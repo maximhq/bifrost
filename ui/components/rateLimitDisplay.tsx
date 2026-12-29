@@ -100,7 +100,7 @@ function Bar({
 					/>
 				</div>
 			</TooltipTrigger>
-			<TooltipContent>
+			<TooltipContent className="pointer-events-none">
 				<p className="font-medium">
 					{current.toLocaleString(getLocale())} / {max.toLocaleString(getLocale())}{" "}
 					{kind === "requests" ? t("rateLimit.req") : t("rateLimit.tokens")}

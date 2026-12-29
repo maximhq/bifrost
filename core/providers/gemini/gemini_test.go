@@ -856,6 +856,160 @@ func TestGenAIToolSchemaConstraintsRoundTripAsNumbers(t *testing.T) {
 	}
 }
 
+// TestGeminiFunctionDeclarationAcceptsSnakeCaseJSONSchemas pins the snake_case spellings of
+// parametersJsonSchema and responseJsonSchema that the google-genai Python SDK sends. Google's API
+// accepts both, so a /genai request carrying only the snake_case field used to reach the model with
+// no tool schema at all. camelCase wins when both are present.
+func TestGeminiFunctionDeclarationAcceptsSnakeCaseJSONSchemas(t *testing.T) {
+	var fd gemini.FunctionDeclaration
+	require.NoError(t, sonic.Unmarshal([]byte(`{
+		"name": "record_ticket",
+		"parameters_json_schema": {"type": "object", "properties": {"zq_ticket_code": {"type": "string"}}, "required": ["zq_ticket_code"]},
+		"response_json_schema": {"type": "string"}
+	}`), &fd))
+	params := parseToolParams(t, &fd)
+	assert.Equal(t, []interface{}{"zq_ticket_code"}, params["required"])
+	require.NotNil(t, fd.ResponseJSONSchema, "response_json_schema dropped")
+	assert.Equal(t, map[string]interface{}{"type": "string"}, fd.ResponseJSONSchema)
+
+	var both gemini.FunctionDeclaration
+	require.NoError(t, sonic.Unmarshal([]byte(`{
+		"name": "f",
+		"parametersJsonSchema": {"type": "object", "properties": {"camel": {"type": "string"}}},
+		"parameters_json_schema": {"type": "object", "properties": {"snake": {"type": "string"}}},
+		"responseJsonSchema": {"type": "integer"},
+		"response_json_schema": {"type": "string"}
+	}`), &both))
+	getSchemaProperty(t, parseToolParams(t, &both), "camel")
+	assert.Equal(t, map[string]interface{}{"type": "integer"}, both.ResponseJSONSchema)
+}
+
+// TestGeminiSchemaAcceptsSnakeCaseKeywords pins the snake_case schema keywords Google ADK and the
+// google-genai SDK send in tool parameters and generationConfig.responseSchema, at every nesting
+// level. camelCase wins when both are present, and an explicit camelCase null still counts as present.
+func TestGeminiSchemaAcceptsSnakeCaseKeywords(t *testing.T) {
+	var s gemini.Schema
+	require.NoError(t, sonic.Unmarshal([]byte(`{
+		"type": "OBJECT",
+		"min_properties": 1,
+		"max_properties": 3,
+		"property_ordering": ["tags", "name"],
+		"properties": {
+			"tags": {"type": "ARRAY", "min_items": 4, "max_items": 6, "items": {"type": "STRING", "min_length": 2, "max_length": 8}},
+			"name": {"any_of": [{"type": "STRING", "min_length": "3"}, {"type": "NULL"}]}
+		}
+	}`), &s))
+	require.NotNil(t, s.MinProperties)
+	require.NotNil(t, s.MaxProperties)
+	assert.Equal(t, int64(1), *s.MinProperties)
+	assert.Equal(t, int64(3), *s.MaxProperties)
+	assert.Equal(t, []string{"tags", "name"}, s.PropertyOrdering)
+	tags := s.Properties["tags"]
+	require.NotNil(t, tags.MinItems)
+	require.NotNil(t, tags.MaxItems)
+	assert.Equal(t, int64(4), *tags.MinItems)
+	assert.Equal(t, int64(6), *tags.MaxItems)
+	require.NotNil(t, tags.Items.MinLength)
+	require.NotNil(t, tags.Items.MaxLength)
+	assert.Equal(t, int64(2), *tags.Items.MinLength)
+	assert.Equal(t, int64(8), *tags.Items.MaxLength)
+	name := s.Properties["name"]
+	require.Len(t, name.AnyOf, 2)
+	require.NotNil(t, name.AnyOf[0].MinLength)
+	assert.Equal(t, int64(3), *name.AnyOf[0].MinLength)
+
+	var both gemini.Schema
+	require.NoError(t, sonic.Unmarshal([]byte(`{
+		"type": "ARRAY",
+		"minItems": 2, "min_items": 4,
+		"maxItems": null, "max_items": 9,
+		"anyOf": [{"type": "STRING"}], "any_of": [{"type": "INTEGER"}, {"type": "NULL"}],
+		"propertyOrdering": ["a"], "property_ordering": ["b"]
+	}`), &both))
+	require.NotNil(t, both.MinItems)
+	assert.Equal(t, int64(2), *both.MinItems)
+	assert.Nil(t, both.MaxItems, "an explicit camelCase null must not be overwritten by the snake_case sibling")
+	require.Len(t, both.AnyOf, 1)
+	assert.Equal(t, gemini.TypeString, both.AnyOf[0].Type)
+	assert.Equal(t, []string{"a"}, both.PropertyOrdering)
+}
+
+// TestGenAISnakeCaseSchemaFieldsSurviveRoundTrip drives a /genai body written the way the
+// google-genai Python SDK and Google ADK write it (snake_case schema field names and keywords, topK
+// as a float) through genai -> Bifrost -> Gemini, the path a Vertex-bound /genai request takes.
+// Before the fix the tool reached the model with no schema, the constraints were gone, and the
+// float topK failed the decode.
+func TestGenAISnakeCaseSchemaFieldsSurviveRoundTrip(t *testing.T) {
+	body := `{
+		"contents": [{"role": "user", "parts": [{"text": "Record ticket ZQ-4471."}]}],
+		"tools": [{"function_declarations": [
+			{
+				"name": "record_ticket",
+				"description": "Record a support ticket.",
+				"parameters_json_schema": {
+					"type": "object",
+					"properties": {"zq_ticket_code": {"type": "string", "minLength": 3}},
+					"required": ["zq_ticket_code"]
+				}
+			},
+			{
+				"name": "tag_items",
+				"parameters": {
+					"type": "OBJECT",
+					"properties": {
+						"tags": {"type": "ARRAY", "min_items": 4, "max_items": 6, "items": {"type": "STRING", "min_length": 2}}
+					},
+					"required": ["tags"]
+				}
+			}
+		]}],
+		"generationConfig": {
+			"topK": 5.0,
+			"responseMimeType": "application/json",
+			"responseSchema": {
+				"type": "OBJECT",
+				"properties": {"colors": {"type": "ARRAY", "min_items": 4, "items": {"type": "STRING"}}},
+				"required": ["colors"]
+			}
+		}
+	}`
+
+	var req gemini.GeminiGenerationRequest
+	require.NoError(t, sonic.Unmarshal([]byte(body), &req))
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	bifrostReq := req.ToBifrostResponsesRequest(ctx)
+	require.NotNil(t, bifrostReq)
+	bifrostReq.Model = "gemini-3.7-flash" // tools beside a JSON response format need Gemini 3+
+
+	out, err := gemini.ToGeminiResponsesRequest(ctx, bifrostReq)
+	require.NoError(t, err)
+	require.Len(t, out.Tools, 1)
+	require.Len(t, out.Tools[0].FunctionDeclarations, 2)
+
+	ticket := parseToolParams(t, out.Tools[0].FunctionDeclarations[0])
+	assert.Equal(t, []interface{}{"zq_ticket_code"}, ticket["required"], "parameters_json_schema must reach the model")
+	assert.Equal(t, float64(3), getSchemaProperty(t, ticket, "zq_ticket_code")["minLength"])
+
+	tags := getSchemaProperty(t, parseToolParams(t, out.Tools[0].FunctionDeclarations[1]), "tags")
+	assert.Equal(t, float64(4), tags["minItems"], "min_items must reach the model")
+	assert.Equal(t, float64(6), tags["maxItems"], "max_items must reach the model")
+	items, ok := tags["items"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, float64(2), items["minLength"], "nested min_length must reach the model")
+
+	require.NotNil(t, out.GenerationConfig.TopK)
+	assert.Equal(t, 5, *out.GenerationConfig.TopK)
+
+	raw, err := sonic.Marshal(out.GenerationConfig)
+	require.NoError(t, err)
+	var cfg map[string]interface{}
+	require.NoError(t, json.Unmarshal(raw, &cfg))
+	responseSchema, ok := cfg["responseJsonSchema"].(map[string]interface{})
+	require.True(t, ok, "response schema must reach the model, got %s", raw)
+	assert.Equal(t, float64(4), getSchemaProperty(t, responseSchema, "colors")["minItems"], "responseSchema min_items must reach the model")
+}
+
 // parseToolParams parses fd.ParametersJSONSchema (raw JSON Schema passthrough) into a
 // map for assertions. All tool conversion paths now use ParametersJSONSchema; fd.Parameters
 // is always nil.
@@ -3944,7 +4098,8 @@ func TestThinkingBudgetValidation_Chat(t *testing.T) {
 			tc := result.GenerationConfig.ThinkingConfig
 			switch {
 			case tt.wantDisabled:
-				assert.False(t, tc.IncludeThoughts, "IncludeThoughts should be false for budget=0")
+				require.NotNil(t, tc.IncludeThoughts)
+				assert.False(t, *tc.IncludeThoughts, "IncludeThoughts should be false for budget=0")
 				require.NotNil(t, tc.ThinkingBudget)
 				assert.Equal(t, int32(0), *tc.ThinkingBudget)
 			case tt.wantDynamic:
@@ -4055,7 +4210,8 @@ func TestThinkingBudgetValidation_Responses(t *testing.T) {
 			tc := result.GenerationConfig.ThinkingConfig
 			switch {
 			case tt.wantDisabled:
-				assert.False(t, tc.IncludeThoughts)
+				require.NotNil(t, tc.IncludeThoughts)
+				assert.False(t, *tc.IncludeThoughts)
 				require.NotNil(t, tc.ThinkingBudget)
 				assert.Equal(t, int32(0), *tc.ThinkingBudget)
 			case tt.wantDynamic:
@@ -4350,7 +4506,7 @@ func TestGenAIThinkingLevel_RoundTripPreservesLevelNotBudget(t *testing.T) {
 		Model: "gemini-3-flash-preview",
 		GenerationConfig: gemini.GenerationConfig{
 			ThinkingConfig: &gemini.GenerationConfigThinkingConfig{
-				IncludeThoughts: true,
+				IncludeThoughts: schemas.Ptr(true),
 				ThinkingLevel:   &level,
 			},
 		},
@@ -4522,6 +4678,142 @@ func TestGenAIPartMediaResolution_AcceptsSnakeCaseKey(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, string(encoded), `"mediaResolution":{"level":"MEDIA_RESOLUTION_LOW","numTokens":256}`)
 	})
+}
+
+// Regression: videoMetadata offsets are protobuf Durations, sent as "60s" by Google's SDKs and as
+// {"seconds":60} in the Vertex REST reference. Typed as time.Duration they failed to decode (/genai
+// answered 400 "Invalid JSON") and would have re-encoded as nanosecond integers.
+func TestGenAIPartVideoMetadata_OffsetsPassThroughInBothForms(t *testing.T) {
+	t.Run("string form from the reported request", func(t *testing.T) {
+		var req gemini.GeminiGenerationRequest
+		require.NoError(t, sonic.Unmarshal([]byte(`{"contents":[{"role":"user","parts":[`+
+			`{"fileData":{"fileUri":"https://www.youtube.com/watch?v=abc","mimeType":"video/*"},`+
+			`"videoMetadata":{"startOffset":"60s","endOffset":"120s"}},`+
+			`{"text":"Transcribe this clip verbatim."}]}],"generationConfig":{"maxOutputTokens":2000}}`), &req))
+
+		encoded, err := sonic.Marshal(req.Contents)
+		require.NoError(t, err)
+		assert.Contains(t, string(encoded), `"startOffset":"60s"`)
+		assert.Contains(t, string(encoded), `"endOffset":"120s"`)
+	})
+
+	t.Run("fractional seconds and fps are kept verbatim", func(t *testing.T) {
+		var part gemini.Part
+		require.NoError(t, sonic.Unmarshal([]byte(
+			`{"fileData":{"fileUri":"gs://b/clip.mp4","mimeType":"video/mp4"},`+
+				`"videoMetadata":{"startOffset":"1.5s","endOffset":"10.25s","fps":2.5}}`), &part))
+
+		encoded, err := sonic.Marshal(part)
+		require.NoError(t, err)
+		assert.Contains(t, string(encoded), `"startOffset":"1.5s"`)
+		assert.Contains(t, string(encoded), `"endOffset":"10.25s"`)
+		assert.Contains(t, string(encoded), `"fps":2.5`)
+	})
+
+	t.Run("object form from the Vertex reference", func(t *testing.T) {
+		var part gemini.Part
+		require.NoError(t, sonic.Unmarshal([]byte(
+			`{"fileData":{"fileUri":"gs://b/clip.mp4","mimeType":"video/mp4"},`+
+				`"videoMetadata":{"startOffset":{"seconds":60},"endOffset":{"seconds":70,"nanos":500000000}}}`), &part))
+
+		encoded, err := sonic.Marshal(part)
+		require.NoError(t, err)
+		assert.Contains(t, string(encoded), `"startOffset":{"seconds":60}`)
+		assert.Contains(t, string(encoded), `"endOffset":{"seconds":70,"nanos":500000000}`)
+	})
+
+	// The decoder reuses the offset for a repeated key, so an earlier object must not outlive a later string.
+	t.Run("a repeated offset key keeps the last value", func(t *testing.T) {
+		const youtube = `{"fileData":{"fileUri":"https://www.youtube.com/watch?v=abc","mimeType":"video/*"},`
+		for _, c := range []struct{ offsets, want string }{
+			{`"startOffset":{"seconds":1},"startOffset":"5s"`, `"startOffset":"5s"`},
+			{`"startOffset":"5s","startOffset":{"seconds":1}`, `"startOffset":{"seconds":1}`},
+		} {
+			var part gemini.Part
+			require.NoError(t, sonic.Unmarshal([]byte(youtube+`"videoMetadata":{`+c.offsets+`}}`), &part))
+			encoded, err := sonic.Marshal(part)
+			require.NoError(t, err)
+			assert.Contains(t, string(encoded), c.want, "re-emitted for %s", c.offsets)
+
+			out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+youtube+`"videoMetadata":{`+c.offsets+`}}]}]}`)
+			want := `"startOffset":"5s"`
+			if strings.Contains(c.want, "seconds") {
+				want = `"startOffset":"1s"`
+			}
+			assert.Contains(t, out, want, "through Bifrost for %s", c.offsets)
+		}
+	})
+}
+
+// roundTripGeminiJSON runs a raw /genai body through Gemini → Bifrost → Gemini and returns the
+// outgoing contents as JSON.
+func roundTripGeminiJSON(t *testing.T, body string) string {
+	t.Helper()
+	var req gemini.GeminiGenerationRequest
+	require.NoError(t, sonic.Unmarshal([]byte(body), &req))
+	encoded, err := sonic.Marshal(roundTripGeminiRequest(t, &req).Contents)
+	require.NoError(t, err)
+	return string(encoded)
+}
+
+// Regression: a /genai YouTube fileData sent without mimeType reached Vertex typeless, and Vertex
+// rejects that ("empty mimeType parameter in fileData") while the Gemini API infers it.
+func TestGenAIYouTubeFileDataWithoutMimeType_GetsVideoMIME(t *testing.T) {
+	out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+
+		`{"fileData":{"fileUri":"https://www.youtube.com/watch?v=abc"}},{"text":"describe"}]}]}`)
+	assert.Contains(t, out, `"mimeType":"video/mp4"`)
+}
+
+// Regression: videoMetadata decoded on /genai but had no carrier on the Bifrost block, so the
+// clip range and frame rate were dropped and Google billed and answered on the whole video.
+func TestGenAIPartVideoMetadata_PreservedThroughBifrostRoundTrip(t *testing.T) {
+	const youtube = `{"fileData":{"fileUri":"https://www.youtube.com/watch?v=abc","mimeType":"video/*"},`
+
+	t.Run("string offsets and fps on a fileData part", func(t *testing.T) {
+		out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+youtube+
+			`"videoMetadata":{"startOffset":"2s","endOffset":"12s","fps":2}},{"text":"describe"}]}]}`)
+		assert.Contains(t, out, `"startOffset":"2s"`)
+		assert.Contains(t, out, `"endOffset":"12s"`)
+		assert.Contains(t, out, `"fps":2`)
+		assert.Equal(t, 1, strings.Count(out, "videoMetadata"), "only the video part may carry videoMetadata: %s", out)
+	})
+
+	t.Run("object offsets arrive as the equivalent string", func(t *testing.T) {
+		out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+youtube+
+			`"videoMetadata":{"startOffset":{"seconds":2,"nanos":500000000},"endOffset":{"seconds":12}}}]}]}`)
+		assert.Contains(t, out, `"startOffset":"2.5s"`)
+		assert.Contains(t, out, `"endOffset":"12s"`)
+	})
+
+	t.Run("inline video part", func(t *testing.T) {
+		out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+
+			`{"inlineData":{"mimeType":"video/mp4","data":"AAAAIGZ0eXBpc29t"},"videoMetadata":{"startOffset":"1.5s"}}]}]}`)
+		assert.Contains(t, out, `"startOffset":"1.5s"`)
+	})
+
+	t.Run("omitted stays omitted", func(t *testing.T) {
+		out := roundTripGeminiJSON(t, `{"contents":[{"role":"user","parts":[`+youtube[:len(youtube)-1]+`}]}]}`)
+		assert.NotContains(t, out, "videoMetadata")
+	})
+}
+
+// /v1/responses and the Go SDK enter at the Bifrost block, so video_metadata sent there must
+// reach Gemini as Part.videoMetadata.
+func TestResponsesVideoMetadata_ReachesGeminiPart(t *testing.T) {
+	var input []schemas.ResponsesMessage
+	require.NoError(t, sonic.Unmarshal([]byte(`[{"role":"user","content":[`+
+		`{"type":"input_file","file_url":"https://www.youtube.com/watch?v=abc","file_type":"video/mp4",`+
+		`"video_metadata":{"fps":1.5,"start_offset":"2s","end_offset":"12s"}},`+
+		`{"type":"input_text","text":"describe","video_metadata":{"start_offset":"2s"}}]}]`), &input))
+
+	out, err := gemini.ToGeminiResponsesRequest(nil, &schemas.BifrostResponsesRequest{Model: "gemini-2.5-flash", Input: input})
+	require.NoError(t, err)
+	encoded, err := sonic.Marshal(out.Contents)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"startOffset":"2s"`)
+	assert.Contains(t, string(encoded), `"endOffset":"12s"`)
+	assert.Contains(t, string(encoded), `"fps":1.5`)
+	assert.Equal(t, 1, strings.Count(string(encoded), "videoMetadata"), "a text part must not carry videoMetadata: %s", encoded)
 }
 
 // Per-part media resolution applies to PDFs and file URIs too, not just inline images. Those take
@@ -6179,4 +6471,33 @@ func TestGenAIPartMediaResolution_SurvivesBatchConversion(t *testing.T) {
 	got := batchReq.Contents[0].Parts[0].MediaResolution
 	require.NotNil(t, got, "batch conversion must preserve per-part media resolution")
 	assert.Equal(t, "MEDIA_RESOLUTION_ULTRA_HIGH", got.Level)
+}
+
+// BenchmarkGenAIVideoPartRoundTrip measures a /genai video part through decode, Gemini → Bifrost →
+// Gemini and encode, without and with videoMetadata (the second case 400'd before it was carried).
+func BenchmarkGenAIVideoPartRoundTrip(b *testing.B) {
+	const part = `{"fileData":{"fileUri":"https://www.youtube.com/watch?v=abc","mimeType":"video/mp4"}`
+	for _, c := range []struct{ name, body string }{
+		{"no_video_metadata", `{"contents":[{"role":"user","parts":[` + part + `},{"text":"describe"}]}]}`},
+		{"video_metadata", `{"contents":[{"role":"user","parts":[` + part + `,"videoMetadata":{"startOffset":"2s","endOffset":"12s","fps":2}},{"text":"describe"}]}]}`},
+	} {
+		body := []byte(c.body)
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var req gemini.GeminiGenerationRequest
+				if err := sonic.Unmarshal(body, &req); err != nil {
+					b.Fatal(err)
+				}
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				out, err := gemini.ToGeminiResponsesRequest(nil, req.ToBifrostResponsesRequest(ctx))
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, err := sonic.Marshal(out); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

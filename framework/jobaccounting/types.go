@@ -153,17 +153,22 @@ type UsageReporter interface {
 	ReportUsage(ctx context.Context, usage UsageReport) error
 }
 
+// UsageReport is one settled job's usage and cost, attributed to the budgets and
+// rate limits its request carried.
 type UsageReport struct {
-	RequestID    string
-	Provider     schemas.ModelProvider
-	Model        string
-	Cost         float64
-	TokensUsed   int64
-	BudgetIDs    []string
-	RateLimitIDs []string
-	UserID       string
-	VirtualKeyID string
-	ModelUsage   []ModelUsage
+	RequestID  string
+	Provider   schemas.ModelProvider
+	Model      string
+	Cost       float64
+	TokensUsed int64
+	// CachedReadTokens is the part of TokensUsed served from the provider's prompt
+	// cache. It is already inside TokensUsed; zero when the usage has no read detail.
+	CachedReadTokens int64
+	BudgetIDs        []string
+	RateLimitIDs     []string
+	UserID           string
+	VirtualKeyID     string
+	ModelUsage       []ModelUsage
 	// SkipRequestCount reports tokens and cost without a request: the job's create already
 	// counted as one (an interaction run), so its settlement must not count a second.
 	SkipRequestCount bool
@@ -174,6 +179,9 @@ type ModelUsage struct {
 	Model      string
 	Cost       float64
 	TokensUsed int64
+	// CachedReadTokens is the part of this model's TokensUsed served from the
+	// provider's prompt cache; zero when its usage has no read detail.
+	CachedReadTokens int64
 }
 
 type PricingManager interface {
@@ -250,6 +258,18 @@ type LogsRecord interface {
 	// CanReport is false when nothing bills this record, which leaves the job's reported marker unset.
 	CanReport() bool
 	Report(ctx context.Context) error
+	// BeginUsage holds the record's counters out of a usage sync's batch from before the row is written until
+	// the charge is done. Without it the sync could read the row, set the counters from it, and then see the
+	// charge land on top. It returns a context to pass on and the function that ends the hold, and does
+	// nothing when the reporter has no UsageGate.
+	BeginUsage(ctx context.Context) (context.Context, func())
+}
+
+// UsageGate is implemented by a reporter whose counters a usage sync can freeze. BeginUsage waits while any
+// of the counters is frozen, then holds them until the returned function runs. The returned context carries the
+// hold, so the report can add the counters it only learns about while it charges.
+type UsageGate interface {
+	BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []string) (context.Context, func())
 }
 
 // ErrPricingInputsUnavailable marks a row that could not be priced because no rate
@@ -329,6 +349,11 @@ type Settlement struct {
 	// Model labels the aggregate row. Object is the request type recorded on it.
 	Model  string
 	Object schemas.RequestType
+
+	// BilledAt is the instant the settlement was priced at, when that is not the moment it was
+	// written. The aggregate row is stamped with it, so a reprice, which reads the time of day
+	// off the row, charges what the settlement charged. Zero means priced at settlement.
+	BilledAt time.Time
 
 	// ApplyDebug attaches this kind's typed detail to the aggregate row. Keeping it
 	// a closure lets logstore.Log stay fully typed while the engine stays generic.

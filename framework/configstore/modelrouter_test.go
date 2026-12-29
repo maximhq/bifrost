@@ -2,6 +2,7 @@ package configstore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -98,12 +99,18 @@ func TestModelRouterTableRoundTripCoversEveryField(t *testing.T) {
 			fillEveryField(t, v.Field(i), "ModelRouter."+name, &seq)
 		}
 	}
-	router.EmbeddingFingerprint = "" // the complexity config's bookkeeping; routers do not store it
+	router.EmbeddingFingerprint = ""     // the complexity config's bookkeeping; routers do not store it
+	router.Routing.PriorityUnset = false // a create's request for the next priority; never stored
+	// Decision-only columns (the suggestions embedding model) are read only
+	// for a decision router, so the router is one, to read every column back.
+	router.Classifier = ComplexityClassifierDecision
 
 	row, err := modelRouterToTable(&router)
 	require.NoError(t, err)
 	back, err := modelRouterFromTable(row)
 	require.NoError(t, err)
+	assert.Nil(t, back.Migration, "only config.json carries CLI hints")
+	router.Migration = nil
 	assert.Equal(t, router, *back)
 }
 
@@ -112,7 +119,7 @@ func TestModelRouterTableRoundTripCoversEveryField(t *testing.T) {
 // must not read back as each other.
 func TestModelRouterTableKeepsAbsentAndZeroBlocksApart(t *testing.T) {
 	t.Run("absent blocks stay absent", func(t *testing.T) {
-		router := ModelRouter{ID: "absent", Name: "Absent", ComplexityAnalyzerConfig: ComplexityAnalyzerConfig{Classifier: ComplexityClassifierSemantic}, Routing: &ModelRouterRouting{Scope: "global"}}
+		router := ModelRouter{ID: "absent", Name: "Absent", Mode: tables.ModelRouterModeClassifier, ComplexityAnalyzerConfig: ComplexityAnalyzerConfig{Classifier: ComplexityClassifierSemantic}, Routing: &ModelRouterRouting{Scope: "global"}}
 		row, err := modelRouterToTable(&router)
 		require.NoError(t, err)
 		assert.Nil(t, row.SemanticProvider)
@@ -123,6 +130,7 @@ func TestModelRouterTableKeepsAbsentAndZeroBlocksApart(t *testing.T) {
 		assert.Nil(t, row.SuggestionsEnabled)
 		assert.Nil(t, row.SuggestionsScheduleEvery)
 		assert.Nil(t, row.SuggestionsTierClassifier)
+		assert.Nil(t, row.SuggestionsEmbeddingProvider)
 
 		back, err := modelRouterFromTable(row)
 		require.NoError(t, err)
@@ -130,7 +138,7 @@ func TestModelRouterTableKeepsAbsentAndZeroBlocksApart(t *testing.T) {
 	})
 
 	t.Run("zero-valued blocks stay present", func(t *testing.T) {
-		router := ModelRouter{ID: "zero", Name: "Zero", ComplexityAnalyzerConfig: ComplexityAnalyzerConfig{
+		router := ModelRouter{ID: "zero", Name: "Zero", Mode: tables.ModelRouterModeClassifier, ComplexityAnalyzerConfig: ComplexityAnalyzerConfig{
 			Classifier: ComplexityClassifierSemantic,
 			Semantic:   &ComplexitySemanticConfig{},
 			Decision:   &ComplexityDecisionConfig{PreviousMessageCount: bifrost.Ptr(0)},
@@ -198,7 +206,7 @@ func TestModelRouterStoreCRUD(t *testing.T) {
 
 	t.Run("create, get and list", func(t *testing.T) {
 		store := setupRDBTestStore(t)
-		// Created in id order, so a created_at tie (falling back to id) cannot reorder them.
+		// Each new router goes after the last in its scope, so billing holds priority 0 and support 1.
 		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("billing", "Billing")))
 		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("support", " Support ")))
 
@@ -213,29 +221,25 @@ func TestModelRouterStoreCRUD(t *testing.T) {
 		for _, r := range routers {
 			ids = append(ids, r.ID)
 		}
-		assert.Equal(t, []string{"billing", "support"}, ids, "oldest first")
+		assert.Equal(t, []string{"billing", "support"}, ids, "lowest priority first")
 	})
 
-	t.Run("taken id or name", func(t *testing.T) {
+	t.Run("taken id", func(t *testing.T) {
 		store := setupRDBTestStore(t)
 		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("support", "Support")))
 		require.ErrorIs(t, store.CreateModelRouter(ctx, testModelRouter("support", "Other")), ErrAlreadyExists)
-		require.ErrorIs(t, store.CreateModelRouter(ctx, testModelRouter("other", "Support")), ErrAlreadyExists)
-
-		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("billing", "Billing")))
-		rename := testModelRouter("billing", "Support")
-		require.ErrorIs(t, store.UpdateModelRouter(ctx, rename), ErrAlreadyExists)
 	})
 
 	t.Run("identity validation", func(t *testing.T) {
 		store := setupRDBTestStore(t)
+		unknownMode := testModelRouter("support", "Support")
+		unknownMode.Mode = "weighted"
 		cases := map[string]*ModelRouter{
-			"empty id":        testModelRouter("  ", "Support"),
-			"id with a space": testModelRouter("support team", "Support"),
-			"id with a slash": testModelRouter("support/team", "Support"),
-			"id too long":     testModelRouter(fmt.Sprintf("%065d", 0), "Support"),
-			"empty name":      testModelRouter("support", " "),
-			"reserved id":     testModelRouter("defaults", "Defaults"),
+			"empty id":     testModelRouter("  ", "Support"),
+			"id too long":  testModelRouter(strings.Repeat("a", 256), "Support"),
+			"empty name":   testModelRouter("support", " "),
+			"reserved id":  testModelRouter("defaults", "Defaults"),
+			"unknown mode": unknownMode,
 		}
 		for name, router := range cases {
 			t.Run(name, func(t *testing.T) {
@@ -244,6 +248,10 @@ func TestModelRouterStoreCRUD(t *testing.T) {
 		}
 		assert.NoError(t, store.CreateModelRouter(ctx, testModelRouter("b2c1a7e0-4c1f-4f7e-9a51-3f0f1d6f8b10", "Support")), "a UUID is a valid id")
 		assert.NoError(t, store.CreateModelRouter(ctx, testModelRouter("default", "Default")), "only `defaults`, a route of its own, is reserved")
+		assert.NoError(t, store.CreateModelRouter(ctx, testModelRouter("support team/eu", "Support EU")), "an id may carry a space and a slash, as a routing rule's may")
+		got, err := store.GetModelRouter(ctx, "support team/eu")
+		require.NoError(t, err)
+		assert.Equal(t, "support team/eu", got.ID)
 	})
 
 	t.Run("invalid config is rejected", func(t *testing.T) {
@@ -261,8 +269,7 @@ func TestModelRouterStoreCRUD(t *testing.T) {
 		require.ErrorIs(t, err, ErrNotFound)
 
 		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("support", "Support")))
-		require.ErrorIs(t, store.UpdateModelRouter(ctx, testModelRouter("missing", "Support")), ErrNotFound,
-			"a missing router is not found even when the name it asks for is taken")
+		require.ErrorIs(t, store.UpdateModelRouter(ctx, testModelRouter("missing", "Support")), ErrNotFound)
 		require.NoError(t, store.DeleteModelRouter(ctx, "support"))
 		_, err = store.GetModelRouter(ctx, "support")
 		require.ErrorIs(t, err, ErrNotFound)
@@ -270,17 +277,16 @@ func TestModelRouterStoreCRUD(t *testing.T) {
 }
 
 // TestModelRouterStaysApartFromComplexityConfig pins that routers and the
-// Complexity Router page's config never touch each other: saving either
-// leaves the other as it was, and a router keeps its own suggestions block.
+// stored Complexity Router settings never touch each other: saving or deleting
+// a router leaves the stored settings as they were, and a router keeps its own
+// suggestions block.
 func TestModelRouterStaysApartFromComplexityConfig(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
-	cfg := testSemanticAnalyzerConfig()
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, cfg))
-	routers, err := store.GetModelRouters(ctx)
-	require.NoError(t, err)
-	assert.Empty(t, routers, "saving the complexity config creates no router")
+	storeComplexityAnalyzerConfig(t, store.DB(), testSemanticAnalyzerConfig())
+	settingsRows := complexitySettingsRows(t, store.DB())
+	require.Len(t, settingsRows, 2)
 
 	router := testModelRouter("support", "Support")
 	router.Suggestions = &ComplexitySuggestionsConfig{Enabled: true, SampleRate: 0.25, LookbackDays: 14, Provider: "openai", Model: "gpt-5"}
@@ -296,14 +302,19 @@ func TestModelRouterStaysApartFromComplexityConfig(t *testing.T) {
 	update := testModelRouter("support", "Support")
 	update.Keywords.SimpleKeywords = []string{"router only"}
 	require.NoError(t, store.UpdateModelRouter(ctx, update))
-	stored, err := store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, cfg.Normalized().Keywords, stored.Keywords, "saving a router leaves the complexity config as it was")
+	assert.Equal(t, settingsRows, complexitySettingsRows(t, store.DB()), "saving a router leaves the stored settings as they were")
 
 	require.NoError(t, store.DeleteModelRouter(ctx, "support"))
-	stored, err = store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
-	assert.NotNil(t, stored, "deleting a router leaves the complexity config in place")
+	assert.Equal(t, settingsRows, complexitySettingsRows(t, store.DB()), "deleting a router leaves the stored settings in place")
+}
+
+// complexitySettingsRows returns the governance_config rows that hold the stored Complexity
+// Router settings, ordered by key.
+func complexitySettingsRows(t *testing.T, db *gorm.DB) []tables.TableGovernanceConfig {
+	t.Helper()
+	var rows []tables.TableGovernanceConfig
+	require.NoError(t, db.Where("key IN ?", []string{tables.ConfigComplexityAnalyzerConfigKey, tables.ConfigComplexitySemanticConfigKey}).Order("key").Find(&rows).Error)
+	return rows
 }
 
 // TestModelRouterSaveCarriesOverBookkeeping pins that a save that omits the
@@ -368,6 +379,92 @@ func TestModelRouterUnreadableRows(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestModelRouterJudgedByItsOwnDecisionModelStaysReadable pins that a stored
+// decision router whose suggestions tier is judged by its own decision model
+// is still read and listed, since earlier releases saved that shape, while a
+// save of that shape is refused.
+func TestModelRouterJudgedByItsOwnDecisionModelStaysReadable(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	router := testModelRouter("support", "Support")
+	router.Classifier = ComplexityClassifierDecision
+	router.Decision = &ComplexityDecisionConfig{Provider: "openai", Model: "gpt-6-luna"}
+	router.Suggestions = &ComplexitySuggestionsConfig{Tier: &ComplexitySuggestionsTierConfig{Classifier: ComplexitySuggestionsTierDecision, Provider: "openai", Model: "gpt-6-sol"}}
+	require.NoError(t, store.CreateModelRouter(ctx, router))
+	require.NoError(t, store.DB().Model(&tables.TableModelRouter{}).Where("id = ?", "support").
+		Update("suggestions_tier_model", "gpt-6-luna").Error)
+
+	got, err := store.GetModelRouter(ctx, "support")
+	require.NoError(t, err)
+	assert.Equal(t, "gpt-6-luna", got.Suggestions.Tier.Model)
+	routers, err := store.GetModelRouters(ctx)
+	require.NoError(t, err)
+	require.Len(t, routers, 1)
+
+	got.Description = "edited"
+	require.ErrorContains(t, store.UpdateModelRouter(ctx, got), "cannot use the router's own decision model")
+	fresh := *got
+	fresh.ID, fresh.Name = "billing", "Billing"
+	require.ErrorContains(t, store.CreateModelRouter(ctx, &fresh), "cannot use the router's own decision model")
+}
+
+// TestModelRouterSuggestionsEmbeddingIsReadOnlyForADecisionRouter pins that a
+// router a released gateway moved off the decision classifier stays readable.
+// Those gateways do not know the suggestions embedding columns, so the save
+// that moves the router leaves them as the decision router had them; they are
+// read only while the router is a decision router, which is the only kind an
+// embedding model is valid on. A decision router reads its embedding model
+// back as saved.
+func TestModelRouterSuggestionsEmbeddingIsReadOnlyForADecisionRouter(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	embedding := &ComplexitySuggestionsEmbedding{Provider: "openai", Model: "text-embedding-3-small"}
+	decision := testModelRouter("decision", "Decision")
+	decision.Classifier = ComplexityClassifierDecision
+	decision.Decision = &ComplexityDecisionConfig{Provider: "openai", Model: "gpt-6-luna"}
+	decision.Suggestions = &ComplexitySuggestionsConfig{Enabled: true, SampleRate: 0.5, LookbackDays: 7, Provider: "openai", Model: "gpt-6-sol", Embedding: embedding}
+	require.NoError(t, store.CreateModelRouter(ctx, decision))
+	got, err := store.GetModelRouter(ctx, "decision")
+	require.NoError(t, err)
+	assert.Equal(t, embedding, got.Suggestions.Embedding, "a decision router reads its embedding model back")
+
+	// A released gateway saves the router as a semantic one with suggestions
+	// off, writing every column it knows and leaving the embedding columns.
+	moved := testModelRouter("moved", "Moved")
+	moved.Suggestions = &ComplexitySuggestionsConfig{Enabled: false, SampleRate: 0.5, LookbackDays: 7, Provider: "openai", Model: "gpt-6-sol"}
+	require.NoError(t, store.CreateModelRouter(ctx, moved))
+	require.NoError(t, store.DB().Model(&tables.TableModelRouter{}).Where("id = ?", "moved").
+		Updates(map[string]any{"suggestions_embedding_provider": "openai", "suggestions_embedding_model": "text-embedding-3-small"}).Error)
+
+	got, err = store.GetModelRouter(ctx, "moved")
+	require.NoError(t, err, "a router a released gateway moved off the decision classifier is read")
+	assert.Equal(t, ComplexityClassifierSemantic, got.Classifier)
+	assert.Nil(t, got.Suggestions.Embedding, "a semantic router has no suggestions embedding model")
+	routers, err := store.GetModelRouters(ctx)
+	require.NoError(t, err)
+	assert.Len(t, routers, 2, "and listed with the rest")
+}
+
+// TestResetKeepsAMigratedRouterMarkedMigrated pins that a router made from
+// routing rules is returned as migrated by a reset that has to rebuild its
+// config from the defaults, as it reads back.
+func TestResetKeepsAMigratedRouterMarkedMigrated(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("support", "Support")))
+	require.NoError(t, store.DB().Model(&tables.TableModelRouter{ID: "support"}).
+		Updates(&tables.TableModelRouter{Meta: &tables.ModelRouterMeta{RoutingRuleIDs: []string{"rule-1"}}}).Error)
+	require.NoError(t, store.DB().Model(&tables.TableModelRouter{}).Where("id = ?", "support").
+		Update("simple_phrases_json", `["unterminated`).Error)
+
+	reset, err := store.ResetModelRouter(ctx, "support", testComplexityAnalyzerConfig())
+	require.NoError(t, err)
+	assert.True(t, reset.MigratedFromRoutingRules)
+	got, err := store.GetModelRouter(ctx, "support")
+	require.NoError(t, err)
+	assert.True(t, got.MigratedFromRoutingRules)
+}
+
 // setupModelRouterMigrationDB is the exemplar migration's test database pinned
 // to one connection: :memory: SQLite gives every pooled connection its own
 // database, and these tests open transactions after the migration.
@@ -421,6 +518,51 @@ func TestMigrationAddModelRouterSuggestionTierColumns(t *testing.T) {
 	assert.Nil(t, back.Suggestions.Tier, "no tier block was saved, so none reads back")
 }
 
+// TestMigrationAddModelRouterSuggestionEmbeddingColumns pins that a router
+// table created before the suggestions embedding block gets its columns, that
+// a router saved then reads back without one, that one saved after keeps it,
+// and that rerunning is a no-op.
+func TestMigrationAddModelRouterSuggestionEmbeddingColumns(t *testing.T) {
+	ctx := context.Background()
+	db := setupModelRouterMigrationDB(t)
+	require.NoError(t, db.AutoMigrate(&tables.TableModelRouter{}))
+	saved := testModelRouter("support", "Support")
+	saved.Suggestions = &ComplexitySuggestionsConfig{Enabled: true, SampleRate: 0.25, LookbackDays: 14, Provider: "openai", Model: "gpt-5"}
+	row, err := modelRouterToTable(saved)
+	require.NoError(t, err)
+	require.NoError(t, db.Create(row).Error)
+	for _, column := range modelRouterSuggestionEmbeddingColumns {
+		require.NoError(t, db.Migrator().DropColumn(&tables.TableModelRouter{}, column))
+	}
+
+	require.NoError(t, migrationAddModelRouterSuggestionEmbeddingColumns(ctx, db, testMigrationLogger))
+	for _, column := range modelRouterSuggestionEmbeddingColumns {
+		assert.True(t, db.Migrator().HasColumn(&tables.TableModelRouter{}, column), column)
+	}
+	require.NoError(t, migrationAddModelRouterSuggestionEmbeddingColumns(ctx, db, testMigrationLogger))
+
+	var stored tables.TableModelRouter
+	require.NoError(t, db.First(&stored, "id = ?", "support").Error)
+	back, err := modelRouterFromTable(&stored)
+	require.NoError(t, err, "a router saved before the migration still reads")
+	require.NotNil(t, back.Suggestions)
+	assert.Nil(t, back.Suggestions.Embedding, "no embedding block was saved, so none reads back")
+
+	decision := testModelRouter("triage", "Triage")
+	decision.Classifier = ComplexityClassifierDecision
+	decision.Decision = &ComplexityDecisionConfig{Provider: "openai", Model: "gpt-6-luna"}
+	decision.Suggestions = &ComplexitySuggestionsConfig{Enabled: true, SampleRate: 0.25, LookbackDays: 14, Provider: "openai", Model: "gpt-5",
+		Embedding: &ComplexitySuggestionsEmbedding{Provider: "openai", Model: "text-embedding-3-small"}}
+	row, err = modelRouterToTable(decision)
+	require.NoError(t, err)
+	require.NoError(t, db.Create(row).Error)
+	var storedDecision tables.TableModelRouter
+	require.NoError(t, db.First(&storedDecision, "id = ?", "triage").Error)
+	back, err = modelRouterFromTable(&storedDecision)
+	require.NoError(t, err)
+	assert.Equal(t, decision.Suggestions.Embedding, back.Suggestions.Embedding)
+}
+
 // EditModelRouter edits the router as stored when it runs, under its row
 // lock: two edits that each add a phrase both land, where reading, editing
 // and saving apart would let the second overwrite the first. An edit that
@@ -468,19 +610,21 @@ func TestEditModelRouterBuildsOnTheStoredRouter(t *testing.T) {
 
 // TestValidateModelRouterIdentityLimits pins the edges of the identity rules
 // the store's identity cases leave out: the longest id and name that still
-// save, a name counted in characters rather than bytes so a non-Latin name gets
-// the full 255, and the punctuation an id may and may not carry.
+// save, both counted in characters rather than bytes so a non-Latin one gets
+// the full 255, and that an id may carry any character, as a routing rule's
+// may.
 func TestValidateModelRouterIdentityLimits(t *testing.T) {
-	longestID := strings.Repeat("a", 64)
+	longestID := strings.Repeat("識", 255)   // 765 bytes
 	longestName := strings.Repeat("語", 255) // 765 bytes
 	cases := []struct {
 		name, id, routerName string
 		wantErr              string
 	}{
-		{"id of 64 characters", longestID, "Support", ""},
+		{"id of 255 multibyte characters", longestID, "Support", ""},
+		{"id of 256 multibyte characters", longestID + "識", "Support", "model router id must be at most 255 characters, got 256"},
 		{"id with dashes, underscores, digits and capitals", "Support_Team-2", "Support", ""},
-		{"id with a dot", "support.team", "Support", "may contain only letters, digits, '-' and '_'"},
-		{"id with a non-ASCII letter", "süpport", "Support", "may contain only letters, digits, '-' and '_'"},
+		{"id with a dot, a slash and a space", "support.team/eu west", "Support", ""},
+		{"id with a non-ASCII letter", "süpport", "Support", ""},
 		{"name of 255 multibyte characters", "support", longestName, ""},
 		{"name of 256 multibyte characters", "support", longestName + "語", "at most 255 characters, got 256"},
 		{"limits are checked after trimming", "  " + longestID + "  ", "  " + longestName + "  ", ""},
@@ -504,6 +648,17 @@ func TestValidateModelRouterIdentityLimits(t *testing.T) {
 		assert.Equal(t, "Tickets and chat", router.Description)
 	})
 
+	t.Run("an empty mode is a classifier, and a mode is read in any letter case", func(t *testing.T) {
+		router := ModelRouter{ID: "support", Name: "Support"}
+		require.NoError(t, ValidateModelRouterIdentity(&router))
+		assert.Equal(t, tables.ModelRouterModeClassifier, router.Mode)
+		router.Mode = " Conditional "
+		require.NoError(t, ValidateModelRouterIdentity(&router))
+		assert.Equal(t, tables.ModelRouterModeConditional, router.Mode)
+		router.Mode = "weighted"
+		require.ErrorContains(t, ValidateModelRouterIdentity(&router), `invalid mode "weighted"`)
+	})
+
 	t.Run("the longest id and name save and read back whole", func(t *testing.T) {
 		store := setupRDBTestStore(t)
 		ctx := context.Background()
@@ -515,51 +670,154 @@ func TestValidateModelRouterIdentityLimits(t *testing.T) {
 	})
 }
 
-// TestModelRouterNameUniqueness pins how two routers' names are compared.
-// Surrounding whitespace is not part of a name, so a padded copy of a taken
-// name is taken too, on create and on rename. Letter case is part of it: the
-// store keeps `Support` and `support` as two routers.
-func TestModelRouterNameUniqueness(t *testing.T) {
+// TestModelRouterNameTaken pins the one thing the store does about names:
+// answer whether another router in a scope has one. A name is taken only
+// within its scope and only by another router; surrounding whitespace is not
+// part of it, and letter case is. The store's own writes never compare names,
+// so two routers can hold the same one, as two routing rules in different
+// scopes can.
+func TestModelRouterNameTaken(t *testing.T) {
 	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("support", "Support")))
+	require.NoError(t, store.CreateModelRouter(ctx, testModelRouterWithRouting("team-support", "Team support",
+		ModelRouterRouting{Scope: "team", ScopeID: bifrost.Ptr("team-1")})))
 
-	t.Run("a name that differs only by surrounding whitespace is taken", func(t *testing.T) {
-		store := setupRDBTestStore(t)
-		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("support", "Support")))
-		require.ErrorIs(t, store.CreateModelRouter(ctx, testModelRouter("other", "  Support\t")), ErrAlreadyExists)
-		_, err := store.GetModelRouter(ctx, "other")
-		require.ErrorIs(t, err, ErrNotFound)
-
-		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("billing", "Billing")))
-		require.ErrorIs(t, store.UpdateModelRouter(ctx, testModelRouter("billing", " Support ")), ErrAlreadyExists)
-		got, err := store.GetModelRouter(ctx, "billing")
+	taken := func(routerID, name, scope string, scopeID *string) bool {
+		t.Helper()
+		got, err := store.ModelRouterNameTaken(ctx, routerID, name, scope, scopeID)
 		require.NoError(t, err)
-		assert.Equal(t, "Billing", got.Name, "a refused rename keeps the name")
+		return got
+	}
+	assert.True(t, taken("other", "Support", "global", nil))
+	assert.True(t, taken("other", "  Support\t", "", nil), "padding is not part of a name, and no scope is the global one")
+	assert.False(t, taken("support", "Support", "global", nil), "a router does not take its own name")
+	assert.False(t, taken("other", "support", "global", nil), "letter case is part of a name")
+	assert.False(t, taken("other", "Support", "team", bifrost.Ptr("team-1")), "a name is taken within its scope only")
+	assert.True(t, taken("other", "Team support", "team", bifrost.Ptr("team-1")))
+	assert.False(t, taken("other", "Team support", "team", bifrost.Ptr("team-2")), "another team is another scope")
+	assert.False(t, taken("other", "Team support", "customer", bifrost.Ptr("team-1")), "a customer and a team with the same id are different scopes")
+	assert.False(t, taken("other", "Team support", "global", nil))
 
-		require.ErrorIs(t, store.CreateModelRouter(ctx, testModelRouter(" support ", "Another")), ErrAlreadyExists,
-			"an id is compared trimmed as well")
-	})
-
-	t.Run("names that differ only by letter case are separate routers", func(t *testing.T) {
-		store := setupRDBTestStore(t)
-		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("support", "Support")))
-		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("support-lower", "support")))
+	t.Run("the store's own writes do not compare names", func(t *testing.T) {
+		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("support-copy", "Support")), "a create with a taken name is stored")
 		require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("billing", "Billing")))
-		require.NoError(t, store.UpdateModelRouter(ctx, testModelRouter("billing", "SUPPORT")))
+		require.NoError(t, store.UpdateModelRouter(ctx, testModelRouter("billing", " Support ")), "a rename to a taken name is stored")
 
 		routers, err := store.GetModelRouters(ctx)
 		require.NoError(t, err)
-		names := make(map[string]string, len(routers))
+		named := 0
 		for _, router := range routers {
-			names[router.ID] = router.Name
+			if router.Name == "Support" {
+				named++
+			}
 		}
-		assert.Equal(t, map[string]string{"support": "Support", "support-lower": "support", "billing": "SUPPORT"}, names)
+		assert.Equal(t, 3, named)
+	})
+
+	t.Run("an id is compared trimmed", func(t *testing.T) {
+		require.ErrorIs(t, store.CreateModelRouter(ctx, testModelRouter(" support ", "Another")), ErrAlreadyExists)
 	})
 }
 
-// TestGetModelRoutersListsOldestFirstWithRoutingAndTargets pins what the list
-// returns: routers in the order they were created, not by id or name, and each
-// one whole, with its own routing and its own targets, as a single read gives.
-func TestGetModelRoutersListsOldestFirstWithRoutingAndTargets(t *testing.T) {
+// TestModelRouterModesAreNonRollbackable pins that add_model_router_modes refuses to roll back:
+// its columns hold each router's mode and settings, which dropping would lose.
+func TestModelRouterModesAreNonRollbackable(t *testing.T) {
+	assert.ErrorContains(t, rollbackModelRouterModes(nil), "non-rollbackable")
+}
+
+// TestModelRouterModeIsSetOnCreate pins that a router's mode is stored when it
+// is created and kept by every later save: an update, an edit and a reset do
+// not change it, whatever the router they are given says.
+func TestModelRouterModeIsSetOnCreate(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	router := testModelRouter("fast-lane", "Fast lane")
+	router.Mode = tables.ModelRouterModeConditional
+	require.NoError(t, store.CreateModelRouter(ctx, router))
+	require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("support", "Support")))
+
+	check := func(when string) {
+		t.Helper()
+		got, err := store.GetModelRouter(ctx, "fast-lane")
+		require.NoError(t, err)
+		assert.Equal(t, tables.ModelRouterModeConditional, got.Mode, when)
+	}
+	check("after create")
+	stored, err := store.GetModelRouter(ctx, "fast-lane")
+	require.NoError(t, err)
+	assert.Equal(t, ComplexityAnalyzerConfig{}, stored.ComplexityAnalyzerConfig,
+		"a conditional router classifies nothing, so the classifier config it was created with is not stored")
+
+	update := testModelRouter("fast-lane", "Fast lane, renamed")
+	update.Mode = tables.ModelRouterModeClassifier
+	require.NoError(t, store.UpdateModelRouter(ctx, update))
+	check("after an update that names another mode")
+
+	_, err = store.EditModelRouter(ctx, "fast-lane", func(r *ModelRouter) (bool, error) {
+		r.Description, r.Mode = "edited", tables.ModelRouterModeClassifier
+		return true, nil
+	})
+	require.NoError(t, err)
+	check("after an edit that names another mode")
+
+	_, err = store.ResetModelRouter(ctx, "fast-lane", testComplexityAnalyzerConfig())
+	require.NoError(t, err)
+	check("after a reset")
+
+	got, err := store.GetModelRouter(ctx, "support")
+	require.NoError(t, err)
+	assert.Equal(t, tables.ModelRouterModeClassifier, got.Mode, "a router created without a mode is a classifier")
+
+	t.Run("meta is set once and kept by every later save", func(t *testing.T) {
+		fromRule := testModelRouter("from-rule", "From a rule")
+		fromRule.Meta = &tables.ModelRouterMeta{RoutingRuleIDs: []string{"rule-7", "rule-8"}}
+		require.NoError(t, store.CreateModelRouter(ctx, fromRule))
+		want := []string{"rule-7", "rule-8"}
+
+		update := testModelRouter("from-rule", "From a rule, renamed")
+		require.NoError(t, store.UpdateModelRouter(ctx, update), "an update carries no meta")
+		_, err := store.EditModelRouter(ctx, "from-rule", func(r *ModelRouter) (bool, error) {
+			r.Description, r.Meta = "edited", nil
+			return true, nil
+		})
+		require.NoError(t, err)
+		_, err = store.ResetModelRouter(ctx, "from-rule", testComplexityAnalyzerConfig())
+		require.NoError(t, err)
+
+		got, err := store.GetModelRouter(ctx, "from-rule")
+		require.NoError(t, err)
+		require.NotNil(t, got.Meta)
+		assert.Equal(t, want, got.Meta.RoutingRuleIDs)
+		raw, err := json.Marshal(got)
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), "routing_rule_ids", "meta is internal, never in the API")
+	})
+
+	t.Run("a router stored before modes existed reads as a classifier", func(t *testing.T) {
+		require.NoError(t, store.DB().Model(&tables.TableModelRouter{}).Where("id = ?", "support").UpdateColumn("mode", "").Error)
+		got, err := store.GetModelRouter(ctx, "support")
+		require.NoError(t, err)
+		assert.Equal(t, tables.ModelRouterModeClassifier, got.Mode)
+		require.NoError(t, store.SetModelRouterTargets(ctx, "support", testModelRouterTargets()), "its tiered targets still save")
+	})
+
+	t.Run("a config.json entry's hash covers a conditional mode", func(t *testing.T) {
+		bare := *testModelRouter("support", "Support")
+		classifier, conditional := bare, bare
+		classifier.Mode = tables.ModelRouterModeClassifier
+		conditional.Mode = tables.ModelRouterModeConditional
+		assert.Equal(t, GenerateModelRouterHash(bare), GenerateModelRouterHash(classifier), "naming the default mode changes nothing")
+		assert.NotEqual(t, GenerateModelRouterHash(bare), GenerateModelRouterHash(conditional))
+	})
+}
+
+// TestGetModelRoutersListsByPriorityWithRoutingAndTargets pins what the lists
+// return: routers by priority, lowest first, as routing rules were listed; the
+// newer first when routers of different scopes share a priority; and each one
+// whole, with its own routing and its own targets, as a single read gives. The
+// paginated list pages the same order.
+func TestGetModelRoutersListsByPriorityWithRoutingAndTargets(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
@@ -568,33 +826,51 @@ func TestGetModelRoutersListsOldestFirstWithRoutingAndTargets(t *testing.T) {
 	require.NoError(t, store.CreateModelRouter(ctx, zeta))
 	require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("alpha", "Alpha")))
 	require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("middle", "Middle")))
+	beta := testModelRouter("beta", "Beta")
+	beta.Routing = &ModelRouterRouting{Scope: "team", ScopeID: bifrost.Ptr("team-1"), Priority: 0}
+	require.NoError(t, store.CreateModelRouter(ctx, beta))
 	require.NoError(t, store.SetModelRouterTargets(ctx, "zeta", testModelRouterTargets()))
 	require.NoError(t, store.SetModelRouterTargets(ctx, "alpha", []tables.TableModelRouterTarget{
 		{Tier: tables.ModelRouterTierMedium, Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1},
 	}))
-	// Creation times set apart by hand, in an order no sort by id or name gives.
+	// Creation times set apart by hand: oldest first would list zeta, alpha, middle, beta, and
+	// neither the ids nor the names sort into the order asserted below.
 	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	for i, id := range []string{"zeta", "alpha", "middle"} {
+	for i, id := range []string{"zeta", "alpha", "middle", "beta"} {
 		require.NoError(t, store.DB().Model(&tables.TableModelRouter{}).Where("id = ?", id).
 			UpdateColumn("created_at", created.Add(time.Duration(i)*time.Hour)).Error)
 	}
+	// beta (team) and alpha (global) share priority 0, and beta is the newer.
+	want := []string{"beta", "alpha", "middle", "zeta"}
 
 	listed, err := store.GetModelRouters(ctx)
 	require.NoError(t, err)
-	require.Len(t, listed, 3)
-	for i, id := range []string{"zeta", "alpha", "middle"} {
-		assert.Equal(t, id, listed[i].ID, "oldest first")
-		single, err := store.GetModelRouter(ctx, id)
+	ids := make([]string, 0, len(listed))
+	byID := make(map[string]ModelRouter, len(listed))
+	for _, router := range listed {
+		ids = append(ids, router.ID)
+		byID[router.ID] = router
+		single, err := store.GetModelRouter(ctx, router.ID)
 		require.NoError(t, err)
-		assert.Equal(t, *single, listed[i], "the list gives the router a single read gives")
+		assert.Equal(t, *single, router, "the list gives the router a single read gives")
 	}
-	assert.Equal(t, zeta.Routing, listed[0].Routing)
-	assert.Len(t, listed[0].Targets, 3)
-	assert.Equal(t, &ModelRouterRouting{Scope: "global", Priority: 0}, listed[1].Routing)
-	require.Len(t, listed[1].Targets, 1)
-	assert.Equal(t, "gpt-4o", derefStr(listed[1].Targets[0].Model))
-	assert.Equal(t, &ModelRouterRouting{Scope: "global", Priority: 1}, listed[2].Routing)
-	assert.Empty(t, listed[2].Targets, "a router without targets lists with none")
+	assert.Equal(t, want, ids, "lowest priority first, the newer first on a tie")
+	assert.Equal(t, zeta.Routing, byID["zeta"].Routing)
+	assert.Len(t, byID["zeta"].Targets, 3)
+	assert.Equal(t, &ModelRouterRouting{Scope: "global", Priority: 0}, byID["alpha"].Routing)
+	require.Len(t, byID["alpha"].Targets, 1)
+	assert.Equal(t, "gpt-4o", derefStr(byID["alpha"].Targets[0].Model))
+	assert.Equal(t, &ModelRouterRouting{Scope: "global", Priority: 1}, byID["middle"].Routing)
+	assert.Empty(t, byID["middle"].Targets, "a router without targets lists with none")
+
+	page, total, err := store.GetModelRoutersPaginated(ctx, ModelRoutersQueryParams{Limit: 2, Offset: 1})
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(want)), total)
+	paged := make([]string, 0, len(page))
+	for _, router := range page {
+		paged = append(paged, router.ID)
+	}
+	assert.Equal(t, want[1:3], paged, "a page holds the routers at its place in the same order")
 }
 
 // TestDeleteModelRouterFreesNameAndPriority pins that deleting a router gives
@@ -624,9 +900,9 @@ func TestDeleteModelRouterFreesNameAndPriority(t *testing.T) {
 }
 
 // TestModelRouterReadsHonorQueryScope pins that router reads honor a row-visibility QueryScope on
-// ctx, as routing rule reads do, so the enterprise DAC wrapper can hide routers whose routing is
-// outside the caller's scope. The scope names model_routers columns, so it narrows only the router
-// rows: a visible router still comes back with its targets. A ctx without a scope reads every router.
+// ctx, so the enterprise DAC wrapper can hide routers whose routing is outside the caller's scope.
+// The scope names model_routers columns, so it narrows only the router rows: a visible router
+// still comes back with its targets. A ctx without a scope reads every router.
 func TestModelRouterReadsHonorQueryScope(t *testing.T) {
 	ctx := context.Background()
 	store := setupRDBTestStore(t)

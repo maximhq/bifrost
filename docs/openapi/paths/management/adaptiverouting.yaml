@@ -91,11 +91,7 @@ adaptive-routing-config:
       '403':
         $ref: '../../openapi.yaml#/components/responses/Forbidden'
       '500':
-        description: The settings could not be saved, or were saved but could not be applied.
-        content:
-          application/json:
-            schema:
-              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 adaptive-routing-config-legacy:
   get:
@@ -235,7 +231,7 @@ adaptive-routing-config-legacy:
             schema:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
       '500':
-        description: The settings could not be saved, or were saved but could not be applied.
+        description: The settings could not be saved, or were saved but could not be applied (error code `saved_not_applied`; the previous settings stay in effect until they are saved again or Bifrost restarts).
         headers:
           Link:
             $ref: '#/_adaptive-routing-legacy-headers/Link'

@@ -628,3 +628,135 @@ func TestCalls_AreCountedPerIdentityAndMethod(t *testing.T) {
 		t.Fatalf("bob's calls = %v", bobCalls)
 	}
 }
+
+// authorize sends an authorization request for clientID with redirectURI, signed in as user when
+// user is not empty, without following a redirect, and returns the status and the Location header.
+func authorize(t *testing.T, base, clientID, redirectURI, user string) (int, string) {
+	t.Helper()
+	sum := sha256.Sum256([]byte("verifier-authorize"))
+	query := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {clientID},
+		"redirect_uri":          {redirectURI},
+		"code_challenge":        {base64.RawURLEncoding.EncodeToString(sum[:])},
+		"code_challenge_method": {"S256"},
+		"state":                 {"state-1"},
+	}
+	if user != "" {
+		query.Set("user", user)
+	}
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := noFollow.Get(base + "/authorize?" + query.Encode())
+	if err != nil {
+		t.Fatalf("authorize: %v", err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode, resp.Header.Get("Location")
+}
+
+// registerClient registers a client with redirectURIs and returns its client_id.
+func registerClient(t *testing.T, base string, redirectURIs ...string) string {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"client_name": "fixture-test", "redirect_uris": redirectURIs})
+	resp, err := http.Post(base+"/register", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	defer resp.Body.Close()
+	var registered struct {
+		ClientID string `json:"client_id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&registered)
+	if registered.ClientID == "" {
+		t.Fatalf("register answered %d with no client_id", resp.StatusCode)
+	}
+	return registered.ClientID
+}
+
+// requireCodeRedirect fails unless authorize answered 302 to redirectURI with a code, the issuer
+// and the state.
+func requireCodeRedirect(t *testing.T, base, redirectURI string, status int, location string) {
+	t.Helper()
+	if status != http.StatusFound {
+		t.Fatalf("authorize with %s answered %d, want 302", redirectURI, status)
+	}
+	got, err := url.Parse(location)
+	if err != nil {
+		t.Fatalf("Location %q: %v", location, err)
+	}
+	want, _ := url.Parse(redirectURI)
+	if got.Scheme != want.Scheme || got.Host != want.Host || got.Path != want.Path {
+		t.Fatalf("authorize redirected to %q, want %s", location, redirectURI)
+	}
+	q := got.Query()
+	if !strings.HasPrefix(q.Get("code"), "code-") || q.Get("iss") != base || q.Get("state") != "state-1" {
+		t.Fatalf("authorize redirect %q lacks the code, iss or state", location)
+	}
+}
+
+// TestOAuth_AnUnknownClientIsRefusedARedirectOffThisMachine checks that an authorization request
+// from a client_id the server does not know, naming a redirect_uri whose host is not loopback, is
+// refused with 400 before the sign-in form and before any code is issued.
+func TestOAuth_AnUnknownClientIsRefusedARedirectOffThisMachine(t *testing.T) {
+	_, base := startFixture(t, config{})
+	for _, redirectURI := range []string{
+		"https://attacker.example/cb",
+		"http://attacker.example/cb",
+		"http://localhost.attacker.example/cb",
+		"http://127.0.0.1.attacker.example/cb",
+		"http://[::2]/cb",
+		"http://0.0.0.0:9/cb",
+		"http://localhost@attacker.example/cb",
+		"http://127.0.0.1:80@attacker.example/cb",
+		"http://localhost./cb",
+		"http://2130706433/cb",
+		"http://localho\u017ft/cb",
+	} {
+		for _, user := range []string{"alice", ""} {
+			status, location := authorize(t, base, "unknown-client", redirectURI, user)
+			if status != http.StatusBadRequest || location != "" {
+				t.Errorf("unknown client, redirect_uri %s, user %q: got %d with Location %q, want 400 and no redirect", redirectURI, user, status, location)
+			}
+		}
+	}
+}
+
+// TestOAuth_AnUnknownClientWithALoopbackRedirectGetsItsCode checks that a client_id the server does
+// not know (registrations are lost on restart) still signs in when its redirect_uri host is
+// loopback: localhost, any 127.0.0.0/8 address or ::1, with or without a port.
+func TestOAuth_AnUnknownClientWithALoopbackRedirectGetsItsCode(t *testing.T) {
+	_, base := startFixture(t, config{})
+	for _, redirectURI := range []string{
+		"http://localhost:9/callback",
+		"http://localhost/callback",
+		"http://LOCALHOST:9/callback",
+		"http://127.0.0.1:9/callback",
+		"http://127.5.6.7/callback",
+		"http://[::1]:9/callback",
+		"https://localhost:8443/callback",
+	} {
+		status, location := authorize(t, base, "unknown-client", redirectURI, "alice")
+		requireCodeRedirect(t, base, redirectURI, status, location)
+		status, _ = authorize(t, base, "unknown-client", redirectURI, "")
+		if status != http.StatusOK {
+			t.Errorf("unknown client, redirect_uri %s, no user: got %d, want the sign-in form (200)", redirectURI, status)
+		}
+	}
+}
+
+// TestOAuth_AKnownClientIsHeldToItsRegisteredRedirects checks that a registered client gets its code
+// at any redirect_uri it registered, loopback or not, and is refused with 400 at one it did not.
+func TestOAuth_AKnownClientIsHeldToItsRegisteredRedirects(t *testing.T) {
+	_, base := startFixture(t, config{})
+	clientID := registerClient(t, base, "https://app.example/cb", "http://localhost:9/callback")
+	for _, redirectURI := range []string{"https://app.example/cb", "http://localhost:9/callback"} {
+		status, location := authorize(t, base, clientID, redirectURI, "alice")
+		requireCodeRedirect(t, base, redirectURI, status, location)
+	}
+	for _, redirectURI := range []string{"https://attacker.example/cb", "http://localhost:9/other", "https://app.example/cb2"} {
+		status, location := authorize(t, base, clientID, redirectURI, "alice")
+		if status != http.StatusBadRequest || location != "" {
+			t.Errorf("known client, unregistered redirect_uri %s: got %d with Location %q, want 400", redirectURI, status, location)
+		}
+	}
+}

@@ -23,7 +23,8 @@ This page is a concise reference for every top-level key in `config.json`. Click
 | `client` | object | Worker pool, logging, CORS, auth enforcement, header filtering, MCP, compat shims | [Client](/deployment-guides/config-json/client) |
 | `agents` | array | Declarative A2A registrations, authentication, access grants, and permitted runtime origins | [Agents](#agents) |
 | `providers` | object | LLM provider API keys, network settings, concurrency | [Providers](/deployment-guides/config-json/providers) |
-| `governance` | object | Admin auth, virtual keys, budgets, rate limits, routing rules, customers, teams, roles and business units | [Governance](/deployment-guides/config-json/governance) |
+| `governance` | object | Admin auth, virtual keys, budgets, rate limits, customers, teams, roles and business units | [Governance](/deployment-guides/config-json/governance) |
+| `model_routers` | array | Routers that pick the provider and model for each request: conditional (CEL condition, weighted targets) or classifier (SIMPLE / MEDIUM / COMPLEX tiers). Needs `config_store` | [`model_routers`](#model_routers) |
 | `alerting` | object | Alert channels, CEL-based rules, history retention, and webhook network controls *(enterprise only)* | [Alerting](/deployment-guides/config-json/alerting) |
 | `guardrails_config` | object | Content moderation providers and CEL-based rules *(enterprise only)* | [Guardrails](/deployment-guides/config-json/guardrails) |
 | `access_profiles` | array | Access profile templates for enterprise RBAC/governance controls *(enterprise only)* | [Access Profiles](/enterprise/access-profiles) |
@@ -32,7 +33,7 @@ This page is a concise reference for every top-level key in `config.json`. Click
 | `circuit_breaker_config` | object | Circuit breaker policies that move traffic from a primary provider and model to a fallback *(enterprise only)* | [Circuit Breaker](/enterprise/circuit-breaker) |
 | `config_store` | object | Configuration database backend - SQLite, PostgreSQL, or disabled (file-only mode) | [Storage](/deployment-guides/config-json/storage#config_store) |
 | `logs_store` | object | Request/response log database - SQLite, PostgreSQL, ClickHouse + optional S3/GCS offload | [Storage](/deployment-guides/config-json/storage#logs_store) |
-| `vector_store` | object | Vector database for semantic cache - Weaviate, Redis, Qdrant, Pinecone, Valkey | [Storage](/deployment-guides/config-json/storage#vector_store) |
+| `vector_store` | object | Vector database for semantic cache - Weaviate, Redis, Valkey, Qdrant, Pinecone, pgvector, Chromem | [Storage](/deployment-guides/config-json/storage#vector_store) |
 | `plugins` | array | Opt-in plugins: `semantic_cache`, `otel`, `maxim`, `datadog`, custom | [Plugins](/deployment-guides/config-json/plugins) |
 | `framework` | object | Model pricing catalog URL and sync interval | [Framework](#framework) |
 | `datasheet_overrides` | array | Edits to the synced model datasheet (limits, capabilities, base prices) and custom models, re-applied after every sync | [Datasheet Editor](/providers/datasheet-editor) |
@@ -107,7 +108,7 @@ Controls the worker pool, logging pipeline, security, and SDK shims. All fields 
 | `prometheus_labels` | array | `[]` | Custom labels for all Prometheus metrics |
 | `compat` | object | - | SDK compatibility shims (`should_drop_params`, `convert_text_to_chat`, etc.) |
 | `mcp_agent_depth` | integer | `10` | Max tool-call recursion depth |
-| `mcp_tool_execution_timeout` | integer or string | `30` | Per-tool execution timeout in seconds (integer = seconds, string = Go duration like "30s", "2m") |
+| `mcp_tool_execution_timeout` | integer or string | `180` | Per-tool execution timeout in seconds (integer = seconds, string = Go duration like "30s", "2m") |
 | `mcp_tool_sync_interval` | integer | `10` | Tool sync interval in minutes (`0` = default of 10 minutes) |
 | `mcp_disable_auto_tool_inject` | boolean | `false` | Disable automatic MCP tool injection |
 | `mcp_openapi_max_spec_mb` | integer | `0` | Size limit in MiB on an OpenAPI MCP server's spec (`0` = default of 32, maximum 256). A pasted or uploaded spec is sent inside a JSON request body, so it is also capped by `max_request_body_size_mb`: to accept a larger one, set that above the spec size with headroom for JSON escaping, and restart the server, since the body limit is read at startup. A request that sends only `spec_url` is not subject to that cap, since the server fetches the document itself; the dashboard, however, saves a URL import as the inline document its preview fetched, so a URL import larger than `max_request_body_size_mb` fails there |
@@ -115,9 +116,14 @@ Controls the worker pool, logging pipeline, security, and SDK shims. All fields 
 | `bifrost_mcp_allow_writes` | boolean | `true` | Whether `/v1/mcp` serves the non-GET `/api` operations as tools. Routes outside `/api` (inference, batch, files) are served either way, and every call is authorized by the caller's own credential |
 | `async_job_result_ttl` | integer | `3600` | TTL for async job results in seconds |
 | `disable_db_pings_in_health` | boolean | `false` | Exclude DB connectivity from `/health` |
-| `routing_chain_max_depth` | integer | `10` | Max routing rule chain evaluation depth |
+| `disable_bifrost_user_agent` | boolean | `false` | Send the HTTP library's default User-Agent to providers and relays instead of `bifrost/<version>`; takes a restart |
+| `routing_chain_max_depth` | integer | `10` | How many times the routers are walked for one request, the first walk included. Bounds [chained](/features/routers#chaining) routers |
 | `mcp_external_client_url` | string \| EnvVar | - | Public base URL used as `redirect_uri` against upstream MCP OAuth providers; supports `"env.MY_VAR"` |
 | `mcp_client_metadata_url` | string \| EnvVar | - | Full HTTPS URL where you host Bifrost's client metadata document for upstream MCP servers that cannot reach Bifrost; when unset, Bifrost serves it itself. Supports `"env.MY_VAR"` |
+| `mcp_oauth_client_name` | string | `Bifrost MCP Gateway` | Name upstream MCP servers show for Bifrost on their consent screens; at most 255 bytes |
+| `mcp_oauth_client_uri` | string | - | HTTPS URL of the website shown with that name; when unset, Bifrost's own public URL is used |
+| `mcp_oauth_logo_uri` | string | - | HTTPS URL of the logo shown with that name; when unset, no logo is sent |
+| `mcp_oauth_return_url_allowlist` | array of strings | `[]` | Origins (`scheme://host[:port]`, no path) an MCP OAuth sign-in may return the browser to; `https` unless the host is `localhost` |
 | `a2a_private_allowlist` | array of strings | `[]` | Private hosts, IPs, or CIDRs permitted for Agent Gateway card, OAuth, and runtime connections; link-local and metadata addresses stay blocked |
 | `a2a_external_client_url` | string or secret reference | - | Public base URL required for Agent Gateway protocol operations; management remains available when unset |
 | `skills_external_client_url` | string or secret reference | - | Public base URL required for skills marketplace registration and serving; skill management and downloads remain available when unset |
@@ -168,7 +174,7 @@ Origin approval applies even without configured runtime credentials. It does not
 
 Keyed by provider name. Each entry contains a `keys` array and optional `network_config`, `concurrency_and_buffer_size`, `proxy_config`.
 
-Supported provider keys: `anthropic`, `azure`, `bedrock`, `bedrock_mantle`, `cerebras`, `cohere`, `deepseek`, `gemini`, `groq`, `mistral`, `ollama`, `opencode-go`, `opencode-zen`, `openai`, `parasail`, `perplexity`, `sgl`, `vertex`, `openrouter`, `elevenlabs`, `huggingface`, `nebius`, `xai`, `replicate`, `vllm`, `runway`, `runware`, `fireworks`, `sarvam`, `wafer`, `databricks`, `minimax`, `byteplus`, `baseten`, `kimchi`, `soniox`.
+Supported provider keys: `anthropic`, `azure`, `bedrock`, `bedrock_mantle`, `cerebras`, `cohere`, `coreweave_forge`, `deepseek`, `gemini`, `groq`, `mistral`, `ollama`, `opencode-go`, `opencode-zen`, `openai`, `parasail`, `perplexity`, `sgl`, `vertex`, `openrouter`, `elevenlabs`, `huggingface`, `nebius`, `xai`, `replicate`, `vllm`, `runway`, `runware`, `fireworks`, `sarvam`, `wafer`, `databricks`, `minimax`, `byteplus`, `baseten`, `kimchi`, `soniox`, `alchemy`.
 
 Full documentation: [Provider Setup](/deployment-guides/config-json/providers).
 
@@ -186,12 +192,21 @@ Seeds governance resources at startup. All sub-keys are optional arrays.
 | `rate_limits` | Request and token rate limits |
 | `customers` | Customer entities (attach budgets/rate limits) |
 | `teams` | Team entities (attach to customers and rate limits; budgets attach to teams through `budgets[].team_id`) |
-| `routing_rules` | CEL-based dynamic provider/model routing |
 | `pricing_overrides` | Scoped per-model pricing overrides |
 | `model_configs` | Per-model rate limit and budget configurations |
 | `projects` | Projects: access gates and accounting scopes that requests opt into, with budgets divisible between members *(enterprise only)* |
 
 Full documentation: [Governance](/deployment-guides/config-json/governance).
+
+---
+
+## `model_routers`
+
+Top-level array of routers. Each entry needs an `id` and a `name`; `mode` is `classifier` (the default) or `conditional`. A conditional router sends the requests its `routing.cel_expression` matches to weighted `targets`. A classifier router classifies each request it takes as `SIMPLE`, `MEDIUM`, or `COMPLEX` with its own settings (`keywords`, `classifier`, `semantic`, `decision`, `llm`, `session`, `suggestions`) and sends it to that tier's `targets`. `routing` sets `enabled`, `scope`, `scope_id`, `cel_expression`, `priority`, `chain`, and `empty_target`. Routers are stored in the config store, so the section is skipped without one.
+
+`governance.routing_rules`, `governance.complexity_analyzer_config`, and `tier_boundaries` on a router were removed in v3.0.0. Startup fails if `governance.routing_rules` is non-empty, or if `governance.complexity_analyzer_config` or a router's `tier_boundaries` is non-null. See [Migrating to v3.0.0](/migration-guides/v3.0.0).
+
+Full documentation: [Model Routers](/deployment-guides/config-json/governance#model-routers) and [Routers](/features/routers).
 
 ---
 
@@ -299,7 +314,7 @@ Enterprise-only. Declares RBAC roles, the access profiles they grant, their data
 | `access_profile` | string | **Deprecated** — single-profile form, kept for existing files. Ignored whenever `access_profiles` is set. |
 | `permissions` | array | `{ resource, operation }` pairs granted to the role. Both values are case-sensitive — see below. |
 
-Resource and operation names must match Bifrost's own spelling exactly. Resources are PascalCase - `VirtualKeys`, `PromptRepository`, `Teams`, `Customers`, `BusinessUnits`, `AccessProfiles`, `Users`, `RBAC`, `APIKeys`, `Logs`, `AuditLogs`, `MCPGateway`, `RoutingRules`, `GuardrailsConfig`, and so on. Operations are normally `Create`, `View`, `Update`, and `Delete`; a few resources add their own, such as `Reveal` on `Logs`, `Download` on `AuditLogs`, and `CreateStandalone` on `VirtualKeys`.
+Resource and operation names must match Bifrost's own spelling exactly. Resources are PascalCase - `VirtualKeys`, `PromptRepository`, `Teams`, `Customers`, `BusinessUnits`, `AccessProfiles`, `Users`, `RBAC`, `APIKeys`, `Logs`, `AuditLogs`, `MCPGateway`, `Routers`, `GuardrailsConfig`, and so on. Operations are normally `Create`, `View`, `Update`, and `Delete`; a few resources add their own, such as `Reveal` on `Logs`, `Download` on `AuditLogs`, and `CreateStandalone` on `VirtualKeys`.
 
 <Warning>
   A permission Bifrost does not recognise is skipped with a warning in the startup logs, not
@@ -384,7 +399,7 @@ Storage backends. Each has `enabled` (boolean), `type` (string), and `config` (o
 |-------|-------|
 | `config_store` | `"sqlite"`, `"postgres"` |
 | `logs_store` | `"sqlite"`, `"postgres"`, `"clickhouse"` (+ optional `object_storage` for LLM and MCP logs) |
-| `vector_store` | `"weaviate"`, `"redis"`, `"qdrant"`, `"pinecone"` (`"redis"` also covers Valkey-compatible endpoints) |
+| `vector_store` | `"weaviate"`, `"redis"`, `"qdrant"`, `"pinecone"`, `"pgvector"`, `"chromem"` (`"redis"` also covers Valkey-compatible endpoints) |
 
 Full documentation: [Storage](/deployment-guides/config-json/storage).
 

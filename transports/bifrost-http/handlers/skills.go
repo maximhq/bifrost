@@ -788,7 +788,7 @@ func auditSkill(skill *tables.TableSkill) any {
 			"file_size_bytes": f.FileSizeBytes,
 		}
 		if f.SourceURL != nil && *f.SourceURL != "" {
-			entry["source_url"] = lib.RedactURLCredentials(*f.SourceURL)
+			entry["source_url"] = lib.SkillSourceOrigin(*f.SourceURL)
 		}
 		files = append(files, entry)
 	}
@@ -846,7 +846,8 @@ func inferLiveFileMimeTypes(ctx context.Context, files []SkillFileEntry, source 
 		}
 		mimeType, err := inferMimeTypeFromURL(ctx, *f.SourceURL)
 		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("file %q: could not infer MIME from URL %q: %v", f.Path, *f.SourceURL, err))
+			// HTTP errors can contain the original URL or a redirect URL.
+			warnings = append(warnings, fmt.Sprintf("file %q: could not infer MIME from URL source %s", f.Path, lib.SkillSourceOrigin(*f.SourceURL)))
 			f.MimeType = "application/octet-stream"
 			continue
 		}

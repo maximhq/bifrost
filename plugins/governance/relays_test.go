@@ -2,9 +2,13 @@ package governance
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -26,14 +30,26 @@ func newPluginForEndpoints(t testing.TB, endpoints ...string) (*GovernancePlugin
 // cases that check they never reach a relay call.
 func newPluginForEndpointsWith(t testing.TB, modelConfigs []configstoreTables.TableModelConfig, endpoints ...string) (*GovernancePlugin, *LocalGovernanceStore) {
 	t.Helper()
+	grants := make([]configstoreTables.TableVirtualKeyRelayGrant, 0, len(endpoints))
+	for _, name := range endpoints {
+		grants = append(grants, configstoreTables.TableVirtualKeyRelayGrant{RelayName: name, Routes: schemas.WhiteList{"*"}})
+	}
+	return newPluginWithRelayGrants(t, modelConfigs, grants...)
+}
+
+// newPluginWithRelayGrants builds the plugin newPluginForEndpoints does, with the key holding exactly
+// these relay grants, routes included.
+func newPluginWithRelayGrants(t testing.TB, modelConfigs []configstoreTables.TableModelConfig, grants ...configstoreTables.TableVirtualKeyRelayGrant) (*GovernancePlugin, *LocalGovernanceStore) {
+	t.Helper()
 	logger := NewMockLogger()
 	budget := buildBudgetWithUsage("pte-budget", 100.0, 0.0, "1d")
 	rl := buildRateLimit("pte-rl", 1_000_000, 1_000)
 	vk := buildVirtualKeyWithBudget("vk-pte", pteTestVKValue, "pte-vk", budget)
 	vk.RateLimit = rl
 	vk.RateLimitID = &rl.ID
-	for _, name := range endpoints {
-		vk.RelayGrants = append(vk.RelayGrants, configstoreTables.TableVirtualKeyRelayGrant{VirtualKeyID: vk.ID, RelayName: name})
+	for _, g := range grants {
+		g.VirtualKeyID = vk.ID
+		vk.RelayConfigs = append(vk.RelayConfigs, g)
 	}
 	cfg := &configstore.GovernanceConfig{
 		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
@@ -51,7 +67,7 @@ func newPluginForEndpointsWith(t testing.TB, modelConfigs []configstoreTables.Ta
 	}
 	store, err := newTestGovernanceStore(t, logger, cfg, nil, nil)
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, store, nil, nil, nil, store.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	return plugin, store
@@ -140,6 +156,98 @@ func TestPreRelayHookGrants(t *testing.T) {
 	assert.Nil(t, short, "a request with no credential and no mandatory key is unrestricted, as for MCP tools")
 }
 
+// relayJobStore is a config store holding relay job rows by id, counting reads, as the provider-job
+// ownership tests fake theirs. A set err fails every read.
+type relayJobStore struct {
+	configstore.ConfigStore
+	rows  map[string]*configstoreTables.TableProviderJob
+	reads int
+	err   error
+}
+
+// GetProviderJob returns the row stored under id, or configstore.ErrNotFound.
+func (s *relayJobStore) GetProviderJob(_ context.Context, id string) (*configstoreTables.TableProviderJob, error) {
+	s.reads++
+	if s.err != nil {
+		return nil, s.err
+	}
+	if row, ok := s.rows[id]; ok {
+		return row, nil
+	}
+	return nil, fmt.Errorf("relay job %s: %w", id, configstore.ErrNotFound)
+}
+
+// record stores generation 1 of a relay job, started on startRouteID ("" for a row from before
+// start routes were recorded).
+func (s *relayJobStore) record(t *testing.T, relayName, routeKey, jobID, startRouteID string) {
+	t.Helper()
+	params, err := json.Marshal(map[string]any{"route_id": startRouteID, "job": map[string]any{"status_path": "status", "poll": map[string]any{"method": "GET", "path": "/jobs/{{job.id}}"}}})
+	require.NoError(t, err)
+	id, _ := jobaccounting.RelayJobRowID(relayName, routeKey, jobID, 1)
+	s.rows[id] = &configstoreTables.TableProviderJob{ID: id, Params: bifrost.Ptr(string(params))}
+}
+
+// TestPreRelayHookRouteGrants covers a key granted some routes of a relay: those routes pass, a
+// sibling route and an unmatched call are refused, and a status check passes when the job's row,
+// read from the config store as the provider-job ownership checks read theirs, names a granted
+// start route.
+func TestPreRelayHookRouteGrants(t *testing.T) {
+	const search, extract = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+	p, _ := newPluginWithRelayGrants(t, nil, configstoreTables.TableVirtualKeyRelayGrant{RelayName: "tavily", Routes: schemas.WhiteList{search}})
+	jobs := &relayJobStore{rows: map[string]*configstoreTables.TableProviderJob{}}
+	p.configStore = jobs
+	var shadow []string
+	call := func(routeID, routePath string, status *schemas.RelayStatusJob) *schemas.RelayPluginShortCircuit {
+		req := endpointReq("tavily")
+		req.RouteID, req.RoutePath, req.ShadowRouteIDs, req.StatusJob = routeID, routePath, shadow, status
+		_, short, err := p.PreRelayHook(a2aVKCtx(pteTestVKValue), req)
+		require.NoError(t, err)
+		return short
+	}
+	statusCheck := func(jobID string) *schemas.RelayStatusJob {
+		return &schemas.RelayStatusJob{JobID: jobID, Templates: []schemas.RelayStatusTemplate{{RouteKey: "poll", FallbackRouteIDs: []string{search, extract}}}}
+	}
+	jobs.record(t, "tavily", "poll", "on-search", search)
+	jobs.record(t, "tavily", "poll", "on-extract", extract)
+	jobs.record(t, "tavily", "poll", "unrecorded", "")
+
+	assert.Nil(t, call(search, "/search", nil), "a granted route is allowed")
+	refused := call(extract, "/extract", nil)
+	require.NotNil(t, refused, "a route the grant does not name is refused")
+	assert.Equal(t, 403, *refused.Error.StatusCode)
+	assert.Contains(t, refused.Error.Error.Message, "Relay 'tavily' is not allowed for route POST /extract")
+	assert.NotNil(t, call("", "", nil), "a call no route matched needs every route")
+	assert.Nil(t, call("", "", statusCheck("on-search")), "a status check on a job started on a granted route is allowed")
+	assert.NotNil(t, call("", "", statusCheck("on-extract")), "a status check on a job started elsewhere is refused")
+	assert.Nil(t, call("", "", statusCheck("unrecorded")), "a row with no start route falls back to the routes sharing the template")
+	jobs.reads = 0
+	assert.Nil(t, call(search, "/search", statusCheck("on-extract")), "a matched route that is granted needs no job lookup")
+	assert.Zero(t, jobs.reads, "the job's row is not read when the matched route allows the call")
+
+	jobs.err = errors.New("connection reset")
+	short := call("", "", statusCheck("on-search"))
+	require.NotNil(t, short, "a status check whose start route cannot be read is not let through")
+	assert.Equal(t, 503, *short.Error.StatusCode, "and is retryable rather than a 403")
+	jobs.err = nil
+
+	shadow = []string{extract}
+	variant := call(search, "/search", nil)
+	require.NotNil(t, variant, "a path variant that could reach an ungranted route is refused")
+	assert.Contains(t, variant.Error.Error.Message, "the path also matches a route this caller is not granted", "the reason names the shadow route, not the granted one")
+	shadow = []string{search}
+	assert.Nil(t, call(search, "/search", nil), "a variant reaching a granted route is allowed")
+
+	all, _ := newPluginForEndpoints(t, "tavily")
+	allJobs := &relayJobStore{rows: map[string]*configstoreTables.TableProviderJob{}}
+	all.configStore = allJobs
+	req := endpointReq("tavily")
+	req.StatusJob = statusCheck("on-search")
+	_, short, err := all.PreRelayHook(a2aVKCtx(pteTestVKValue), req)
+	require.NoError(t, err)
+	assert.Nil(t, short, "an all-routes grant allows an unmatched status check")
+	assert.Zero(t, allJobs.reads, "and never reads the job's row")
+}
+
 func TestPostRelayHookChargesOverallLimits(t *testing.T) {
 	p, store := newPluginForEndpoints(t, "tavily")
 	ctx := a2aVKCtx(pteTestVKValue)
@@ -203,4 +311,39 @@ func TestReportEndpointUsageIsIdempotent(t *testing.T) {
 	data := store.GetGovernanceData(context.Background())
 	assert.InDelta(t, 0.15, data.Budgets["pte-budget"].CurrentUsage, 1e-9, "a retried settlement charges once")
 	assert.EqualValues(t, 0, data.RateLimits["pte-rl"].RequestCurrentUsage, "a settlement counts no request; the start call did")
+}
+
+// A direct key is a provider credential the caller supplies for a model call. A relay never uses
+// it: the relay calls its upstream with the credential stored on the relay. So on a relay call a
+// direct key says nothing about who is calling, and where authentication is mandatory it does not
+// stand in for a virtual key or an authenticated identity.
+func TestPreRelayHookDirectKeyIsNotACallerCredential(t *testing.T) {
+	p, _ := newPluginForEndpoints(t, "tavily")
+	saveClientSettings(t, p.live, configstore.ClientConfig{EnforceAuthOnInference: true})
+
+	directKeyCtx := func() *schemas.BifrostContext {
+		ctx := anonymousA2ACtx()
+		ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct", Value: *schemas.NewSecretVar("anything")})
+		return ctx
+	}
+
+	_, short, err := p.PreRelayHook(directKeyCtx(), endpointReq("tavily"))
+	require.NoError(t, err)
+	require.NotNil(t, short, "a direct key alone must not admit a relay call when authentication is mandatory")
+	require.NotNil(t, short.Error.StatusCode)
+	assert.Equal(t, 401, *short.Error.StatusCode)
+
+	_, short, err = p.PreRelayHook(anonymousA2ACtx(), endpointReq("tavily"))
+	require.NoError(t, err)
+	require.NotNil(t, short, "no credential at all is refused as before")
+	assert.Equal(t, 401, *short.Error.StatusCode)
+
+	_, short, err = p.PreRelayHook(a2aVKCtx(pteTestVKValue), endpointReq("tavily"))
+	require.NoError(t, err)
+	assert.Nil(t, short, "a granted virtual key is admitted")
+
+	saveClientSettings(t, p.live, configstore.ClientConfig{EnforceAuthOnInference: false})
+	_, short, err = p.PreRelayHook(directKeyCtx(), endpointReq("tavily"))
+	require.NoError(t, err)
+	assert.Nil(t, short, "with authentication optional the call is unrestricted, as for any key-less request")
 }

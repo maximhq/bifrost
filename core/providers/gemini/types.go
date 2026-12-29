@@ -2,9 +2,11 @@
 package gemini
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -302,6 +304,8 @@ type FunctionCallingConfig struct {
 	// match [FunctionDeclaration.Name]. With mode set to ANY, model will predict a function
 	// call from the set of function names provided.
 	AllowedFunctionNames []string `json:"allowedFunctionNames,omitempty"`
+	// Optional. Vertex only: stream each function call's arguments as partialArgs pieces.
+	StreamFunctionCallArguments *bool `json:"streamFunctionCallArguments,omitempty"`
 }
 
 // UnmarshalJSON handles both camelCase and snake_case.
@@ -316,7 +320,8 @@ func (f *FunctionCallingConfig) UnmarshalJSON(data []byte) error {
 	type Alias FunctionCallingConfig
 	aux := &struct {
 		*Alias
-		AllowedFunctionNamesSnake []string `json:"allowed_function_names,omitempty"`
+		AllowedFunctionNamesSnake        []string `json:"allowed_function_names,omitempty"`
+		StreamFunctionCallArgumentsSnake *bool    `json:"stream_function_call_arguments,omitempty"`
 	}{
 		Alias: (*Alias)(f),
 	}
@@ -328,6 +333,9 @@ func (f *FunctionCallingConfig) UnmarshalJSON(data []byte) error {
 	// Use snake_case only where camelCase was absent.
 	if f.AllowedFunctionNames == nil && aux.AllowedFunctionNamesSnake != nil {
 		f.AllowedFunctionNames = aux.AllowedFunctionNamesSnake
+	}
+	if f.StreamFunctionCallArguments == nil {
+		f.StreamFunctionCallArguments = aux.StreamFunctionCallArgumentsSnake
 	}
 
 	return nil
@@ -456,6 +464,29 @@ type FunctionDeclaration struct {
 	// specified by the schema is the response value of the function. This field is mutually
 	// exclusive with `response`.
 	ResponseJSONSchema any `json:"responseJsonSchema,omitempty"`
+}
+
+// UnmarshalJSON accepts the snake_case spellings the google-genai SDK sends
+// (parameters_json_schema, response_json_schema); camelCase wins when both are present.
+func (f *FunctionDeclaration) UnmarshalJSON(data []byte) error {
+	type Alias FunctionDeclaration
+	aux := &struct {
+		*Alias
+		ParametersJSONSchemaSnake any `json:"parameters_json_schema,omitempty"`
+		ResponseJSONSchemaSnake   any `json:"response_json_schema,omitempty"`
+	}{
+		Alias: (*Alias)(f),
+	}
+	if err := sonic.Unmarshal(data, aux); err != nil {
+		return err
+	}
+	if aux.ParametersJSONSchemaSnake != nil && !hasJSONKey(data, "parametersJsonSchema") {
+		f.ParametersJSONSchema = aux.ParametersJSONSchemaSnake
+	}
+	if aux.ResponseJSONSchemaSnake != nil && !hasJSONKey(data, "responseJsonSchema") {
+		f.ResponseJSONSchema = aux.ResponseJSONSchemaSnake
+	}
+	return nil
 }
 
 // Behavior defines the function behavior. Defaults to `BLOCKING`.
@@ -1288,7 +1319,8 @@ func (g *GenerationConfig) UnmarshalJSON(data []byte) error {
 		SpeechConfigSnake         *SpeechConfig                   `json:"speech_config,omitempty"`
 		StopSequencesSnake        []string                        `json:"stop_sequences,omitempty"`
 		ThinkingConfigSnake       *GenerationConfigThinkingConfig `json:"thinking_config,omitempty"`
-		TopKSnake                 *int                            `json:"top_k,omitempty"`
+		TopK                      *flexibleSchemaInt64            `json:"topK,omitempty"` // accepts a whole-number float such as 5.0
+		TopKSnake                 *flexibleSchemaInt64            `json:"top_k,omitempty"`
 		TopPSnake                 *float64                        `json:"top_p,omitempty"`
 	}{
 		Alias: (*Alias)(g),
@@ -1357,8 +1389,12 @@ func (g *GenerationConfig) UnmarshalJSON(data []byte) error {
 	if !hasJSONKey(data, "thinkingConfig") && aux.ThinkingConfigSnake != nil {
 		g.ThinkingConfig = aux.ThinkingConfigSnake
 	}
+	topK := aux.TopK
 	if !hasJSONKey(data, "topK") && aux.TopKSnake != nil {
-		g.TopK = aux.TopKSnake
+		topK = aux.TopKSnake
+	}
+	if topK != nil {
+		g.TopK = new(int(*topK))
 	}
 	if !hasJSONKey(data, "topP") && aux.TopPSnake != nil {
 		g.TopP = aux.TopPSnake
@@ -1481,6 +1517,13 @@ func (i *flexibleSchemaInt64) UnmarshalJSON(data []byte) error {
 	case int64:
 		*i = flexibleSchemaInt64(typedValue)
 		return nil
+	case float64:
+		// JSON encoders that keep every number a float send 4 as 4.0; a fractional value is not an integer.
+		if typedValue != math.Trunc(typedValue) || typedValue < math.MinInt64 || typedValue >= math.MaxInt64 {
+			return fmt.Errorf("invalid schema integer constraint %v", typedValue)
+		}
+		*i = flexibleSchemaInt64(typedValue)
+		return nil
 	case string:
 		parsed, err := strconv.ParseInt(typedValue, 10, 64)
 		if err != nil {
@@ -1502,17 +1545,27 @@ func schemaInt64Ptr(value *flexibleSchemaInt64) *int64 {
 }
 
 // UnmarshalJSON accepts both the quoted integer format emitted by this struct's
-// JSON tags and standard numeric JSON Schema constraints used by SDKs.
+// JSON tags and standard numeric JSON Schema constraints used by SDKs, and the
+// snake_case keyword spellings Google ADK and the google-genai SDK send
+// (min_items, any_of, property_ordering, ...); camelCase wins when both are present.
 func (s *Schema) UnmarshalJSON(data []byte) error {
 	type schemaAlias Schema
 	type schemaWithFlexibleConstraints struct {
 		*schemaAlias
-		MaxItems      *flexibleSchemaInt64 `json:"maxItems,omitempty"`
-		MaxLength     *flexibleSchemaInt64 `json:"maxLength,omitempty"`
-		MaxProperties *flexibleSchemaInt64 `json:"maxProperties,omitempty"`
-		MinItems      *flexibleSchemaInt64 `json:"minItems,omitempty"`
-		MinLength     *flexibleSchemaInt64 `json:"minLength,omitempty"`
-		MinProperties *flexibleSchemaInt64 `json:"minProperties,omitempty"`
+		MaxItems              *flexibleSchemaInt64 `json:"maxItems,omitempty"`
+		MaxLength             *flexibleSchemaInt64 `json:"maxLength,omitempty"`
+		MaxProperties         *flexibleSchemaInt64 `json:"maxProperties,omitempty"`
+		MinItems              *flexibleSchemaInt64 `json:"minItems,omitempty"`
+		MinLength             *flexibleSchemaInt64 `json:"minLength,omitempty"`
+		MinProperties         *flexibleSchemaInt64 `json:"minProperties,omitempty"`
+		MaxItemsSnake         *flexibleSchemaInt64 `json:"max_items,omitempty"`
+		MaxLengthSnake        *flexibleSchemaInt64 `json:"max_length,omitempty"`
+		MaxPropertiesSnake    *flexibleSchemaInt64 `json:"max_properties,omitempty"`
+		MinItemsSnake         *flexibleSchemaInt64 `json:"min_items,omitempty"`
+		MinLengthSnake        *flexibleSchemaInt64 `json:"min_length,omitempty"`
+		MinPropertiesSnake    *flexibleSchemaInt64 `json:"min_properties,omitempty"`
+		AnyOfSnake            []*Schema            `json:"any_of,omitempty"`
+		PropertyOrderingSnake []string             `json:"property_ordering,omitempty"`
 	}
 
 	var aux schemaAlias
@@ -1521,13 +1574,27 @@ func (s *Schema) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
+	// The presence scan only runs when a snake_case keyword was sent.
+	constraint := func(camelKey string, camel, snake *flexibleSchemaInt64) *int64 {
+		if snake != nil && !hasJSONKey(data, camelKey) {
+			return schemaInt64Ptr(snake)
+		}
+		return schemaInt64Ptr(camel)
+	}
+
 	*s = Schema(aux)
-	s.MaxItems = schemaInt64Ptr(withConstraints.MaxItems)
-	s.MaxLength = schemaInt64Ptr(withConstraints.MaxLength)
-	s.MaxProperties = schemaInt64Ptr(withConstraints.MaxProperties)
-	s.MinItems = schemaInt64Ptr(withConstraints.MinItems)
-	s.MinLength = schemaInt64Ptr(withConstraints.MinLength)
-	s.MinProperties = schemaInt64Ptr(withConstraints.MinProperties)
+	s.MaxItems = constraint("maxItems", withConstraints.MaxItems, withConstraints.MaxItemsSnake)
+	s.MaxLength = constraint("maxLength", withConstraints.MaxLength, withConstraints.MaxLengthSnake)
+	s.MaxProperties = constraint("maxProperties", withConstraints.MaxProperties, withConstraints.MaxPropertiesSnake)
+	s.MinItems = constraint("minItems", withConstraints.MinItems, withConstraints.MinItemsSnake)
+	s.MinLength = constraint("minLength", withConstraints.MinLength, withConstraints.MinLengthSnake)
+	s.MinProperties = constraint("minProperties", withConstraints.MinProperties, withConstraints.MinPropertiesSnake)
+	if withConstraints.AnyOfSnake != nil && !hasJSONKey(data, "anyOf") {
+		s.AnyOf = withConstraints.AnyOfSnake
+	}
+	if withConstraints.PropertyOrderingSnake != nil && !hasJSONKey(data, "propertyOrdering") {
+		s.PropertyOrdering = withConstraints.PropertyOrderingSnake
+	}
 
 	return nil
 }
@@ -1701,7 +1768,7 @@ func (s *SpeechConfig) UnmarshalJSON(data []byte) error {
 type GenerationConfigThinkingConfig struct {
 	// Optional. Indicates whether to include thoughts in the response. If true, thoughts
 	// are returned only when available.
-	IncludeThoughts bool `json:"includeThoughts,omitempty"`
+	IncludeThoughts *bool `json:"includeThoughts,omitempty"`
 	// Optional. Indicates the thinking budget in tokens.
 	ThinkingBudget *int32 `json:"thinkingBudget,omitempty"`
 
@@ -1729,9 +1796,9 @@ func (tc *GenerationConfigThinkingConfig) UnmarshalJSON(data []byte) error {
 
 	// Prefer camelCase, fall back to snake_case
 	if aux.IncludeThoughts != nil {
-		tc.IncludeThoughts = *aux.IncludeThoughts
+		tc.IncludeThoughts = aux.IncludeThoughts
 	} else if aux.IncludeThoughtsSnake != nil {
-		tc.IncludeThoughts = *aux.IncludeThoughtsSnake
+		tc.IncludeThoughts = aux.IncludeThoughtsSnake
 	}
 
 	if aux.ThinkingBudget != nil {
@@ -2173,9 +2240,66 @@ type VideoMetadata struct {
 	// default value will be 1.0. The FPS range is (0.0, 24.0].
 	FPS *float64 `json:"fps,omitempty"`
 	// Optional. The end offset of the video.
-	EndOffset time.Duration `json:"endOffset,omitempty"`
+	EndOffset *GeminiDuration `json:"endOffset,omitempty"`
 	// Optional. The start offset of the video.
-	StartOffset time.Duration `json:"startOffset,omitempty"`
+	StartOffset *GeminiDuration `json:"startOffset,omitempty"`
+}
+
+// GeminiDuration is a protobuf Duration in whichever JSON form the caller sent, re-emitted unchanged.
+type GeminiDuration struct {
+	Text   string                // "60s" form, as Google's SDKs send it
+	Object *GeminiDurationObject // {"seconds":60,"nanos":0} form, also accepted by the Gemini API and Vertex
+}
+
+// GeminiDurationObject is the object form of a protobuf Duration.
+type GeminiDurationObject struct {
+	Seconds *int64 `json:"seconds,omitempty"`
+	Nanos   *int32 `json:"nanos,omitempty"`
+}
+
+// UnmarshalJSON accepts both the string and the object form of a protobuf Duration.
+func (d *GeminiDuration) UnmarshalJSON(data []byte) error {
+	*d = GeminiDuration{} // a repeated key decodes into the same value; the last one must win
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		return sonic.Unmarshal(trimmed, &d.Text)
+	}
+	d.Object = &GeminiDurationObject{}
+	return sonic.Unmarshal(trimmed, d.Object)
+}
+
+// MarshalJSON emits the Duration in the form it was received.
+func (d GeminiDuration) MarshalJSON() ([]byte, error) {
+	if d.Object != nil {
+		return providerUtils.MarshalSorted(d.Object)
+	}
+	return sonic.Marshal(d.Text)
+}
+
+// stringForm returns the Duration as a "2.5s" string; the object form converts exactly via nanoseconds.
+func (d *GeminiDuration) stringForm() *string {
+	if d == nil {
+		return nil
+	}
+	if d.Object == nil {
+		return new(d.Text)
+	}
+	var total int64
+	if d.Object.Seconds != nil {
+		total = *d.Object.Seconds * int64(time.Second)
+	}
+	if d.Object.Nanos != nil {
+		total += int64(*d.Object.Nanos)
+	}
+	sign := ""
+	if total < 0 {
+		sign, total = "-", -total
+	}
+	whole := strconv.FormatInt(total/int64(time.Second), 10)
+	if frac := total % int64(time.Second); frac != 0 {
+		whole += "." + strings.TrimRight(fmt.Sprintf("%09d", frac), "0")
+	}
+	return new(sign + whole + "s")
 }
 
 // CodeExecutionResult represents the result of executing the [ExecutableCode]. Only generated when using the [CodeExecution]
@@ -2270,6 +2394,36 @@ type FunctionCall struct {
 	Args json.RawMessage `json:"args,omitempty"`
 	// Required. The name of the function to call. Matches [FunctionDeclaration.Name].
 	Name string `json:"name,omitempty"`
+	// Vertex streamFunctionCallArguments: the argument pieces this part carries.
+	PartialArgs []*PartialArg `json:"partialArgs,omitempty"`
+	// Vertex streamFunctionCallArguments: true while more parts of this call follow.
+	WillContinue *bool `json:"willContinue,omitempty"`
+}
+
+// PartialArg is one streamed piece of a function call's arguments: the value of the JSON
+// leaf at JSONPath ("$.a.b[0]"), or a container marker ("$.tags[]", "$.meta{}") with no
+// value. A string can span several pieces. nullValue arrives as JSON null, so a piece with
+// no value whose path is not a container marker is a null.
+type PartialArg struct {
+	JSONPath     string      `json:"jsonPath,omitempty"`
+	StringValue  *string     `json:"stringValue,omitempty"`
+	NumberValue  json.Number `json:"numberValue,omitempty"`
+	BoolValue    *bool       `json:"boolValue,omitempty"`
+	WillContinue *bool       `json:"willContinue,omitempty"`
+	Null         bool        `json:"-"` // written as "nullValue": null
+}
+
+// MarshalJSON writes a null piece's value as "nullValue": null, the way Vertex sends it.
+func (p PartialArg) MarshalJSON() ([]byte, error) {
+	type plain PartialArg
+	b, err := sonic.Marshal(plain(p))
+	if err != nil || !p.Null {
+		return b, err
+	}
+	if len(b) == 2 {
+		return []byte(`{"nullValue":null}`), nil
+	}
+	return append(b[:len(b)-1], `,"nullValue":null}`...), nil
 }
 
 // FunctionResponse represents a function response.
@@ -3909,12 +4063,17 @@ const (
 // decision's input takes. A media block carries its bytes in Data or a location
 // in URI, and always its MimeType.
 type GeminiInteractionsContent struct {
-	Type       string  `json:"type"`
-	Text       *string `json:"text,omitempty"`
-	Data       *string `json:"data,omitempty"` // base64
-	URI        *string `json:"uri,omitempty"`  // Files API URI or HTTPS URL
-	MimeType   *string `json:"mime_type,omitempty"`
-	Resolution *string `json:"resolution,omitempty"` // image or video: "low", "medium", "high", or "ultra_high"
+	Type        string          `json:"type"`
+	Text        *string         `json:"text,omitempty"`
+	Data        *string         `json:"data,omitempty"` // base64
+	URI         *string         `json:"uri,omitempty"`  // Files API URI or HTTPS URL
+	MimeType    *string         `json:"mime_type,omitempty"`
+	Resolution  *string         `json:"resolution,omitempty"`
+	Processing  any             `json:"processing,omitempty"` // mode string or *schemas.DecisionMediaProcessing
+	Channels    *int            `json:"channels,omitempty"`
+	SampleRate  *int            `json:"sample_rate,omitempty"`
+	Name        *string         `json:"name,omitempty"`
+	Annotations json.RawMessage `json:"annotations,omitempty"`
 }
 
 // Gemini decision question types.
@@ -3969,10 +4128,17 @@ type GeminiNoulCriteria struct {
 	FalseDescription *string `json:"false_description,omitempty"`
 }
 
+// GeminiDecisionPromptFeedback reports an input block in a Decisions response.
+type GeminiDecisionPromptFeedback struct {
+	BlockReason        string `json:"block_reason"`
+	BlockReasonMessage string `json:"block_reason_message,omitempty"`
+}
+
 // GeminiDecisionResponse is the body of a successful decisions response.
 type GeminiDecisionResponse struct {
-	Answers map[string]GeminiDecisionAnswer `json:"answers"`
-	Usage   *GeminiDecisionUsage            `json:"usage,omitempty"`
+	Answers        map[string]GeminiDecisionAnswer `json:"answers"`
+	Usage          *GeminiDecisionUsage            `json:"usage,omitempty"`
+	PromptFeedback *GeminiDecisionPromptFeedback   `json:"prompt_feedback,omitempty"`
 }
 
 // GeminiDecisionAnswer is one answer, under its question's name. Which of Noul,

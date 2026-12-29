@@ -1,4 +1,5 @@
 import { Function as ToolFunction } from "./logs";
+import type { AWSSigV4Config } from "./awsSigV4";
 import { SecretVar } from "./schemas";
 
 export type MCPConnectionType = "http" | "stdio" | "sse" | "openapi";
@@ -236,23 +237,11 @@ export interface MCPClientCredentialsConfig {
 	assertion_audience?: string; // client assertion aud; defaults to token_url
 	scopes?: string[];
 	resource?: string; // resource indicator; omitted = the server URL
+	audience?: string; // audience parameter (Auth0); omitted = not sent
 	auth_mode?: MCPResourceAuthMode; // form only, never sent
 	scopes_text?: string; // form only: comma-separated scopes
 	omit_resource?: boolean; // form only: send resource "" so none is sent
 }
-
-// SigV4 signing for auth_type === "aws_sigv4": Bifrost signs every request with
-// its own AWS identity, optionally assuming role_arn first. Values held in an env
-// or vault reference are masked on GET; literals read back as set.
-export interface MCPAWSSigV4Config {
-	region: SecretVar; // signing region, required
-	service?: MCPAWSSigV4Service; // empty: bedrock-agentcore
-	role_arn?: SecretVar; // role to assume before signing
-	external_id?: SecretVar; // needs role_arn
-	session_name?: SecretVar; // needs role_arn; empty: bifrost-session
-}
-
-export type MCPAWSSigV4Service = "bedrock-agentcore" | "aws-mcp" | "lambda" | "execute-api";
 
 export interface OAuthConfig {
 	client_id: SecretVar;
@@ -280,9 +269,23 @@ export interface OAuthConfigUpdate {
 // Code mode on a client's own /mcp/<slug>; "inherit" follows is_code_mode_client.
 export type MCPServerTypeOnSlug = "inherit" | "enabled" | "disabled";
 
+// "inherit" follows the global mcp_last_user_credential setting.
+export type MCPLastUserCredential = "inherit" | "enabled" | "disabled";
+
+// Whose sign-in is standing in for an expired admin sign-in.
+export interface MCPLastUserCredentialInUse {
+	auth_mode: "user" | "vk" | "session";
+	user_id?: string;
+	user?: { id: string; name?: string };
+	virtual_key?: { id: string; name: string };
+	signed_in_at?: string; // RFC3339
+	used_at: string; // RFC3339, when it last refreshed the tool list
+}
+
 export interface MCPClientConfig {
 	client_id: string; // Maps to ClientID in TableMCPClient
 	name: string;
+	description?: string; // One-line summary shown to models in the code mode catalogue (omitted = none)
 	endpoint_slug?: string; // URL-safe, immutable after creation; served at /mcp/<slug>
 	is_code_mode_client?: boolean;
 	server_type_on_slug?: MCPServerTypeOnSlug;
@@ -317,7 +320,7 @@ export interface MCPClientConfig {
 	// Required (with a non-empty audience) for token_exchange auth.
 	token_exchange?: MCPTokenExchangeConfig;
 	client_credentials?: MCPClientCredentialsConfig; // client_credentials only
-	aws_sigv4?: MCPAWSSigV4Config; // aws_sigv4 only
+	aws_sigv4?: AWSSigV4Config; // aws_sigv4 only
 	is_ping_available?: boolean;
 	// Only meaningful when connection_type === "http": whether this client
 	// maintains one persistent connection reused across every caller (true)
@@ -333,6 +336,9 @@ export interface MCPClientConfig {
 	// discovered with their own credential, and the server keeps no admin
 	// credential or tool list of its own.
 	per_user_discovery?: boolean;
+	// per_user_oauth only: a user's sign-in stands in when the admin sign-in
+	// has expired. Missing reads as "inherit".
+	last_user_credential?: MCPLastUserCredential;
 	tool_pricing?: Record<string, number>;
 	max_protocol_version?: string; // Per-client cap on the MCP protocol version ("" = use global, "auto" = newest)
 	// Per-client override (0 = use global). API returns NANOSECONDS
@@ -454,10 +460,14 @@ export interface MCPClient {
 	// seen in its callers' discoveries: how many of those discoveries include
 	// each. Absent until a caller holds one.
 	callers_by_tool?: Record<string, number>;
+	// Present only while a user's sign-in is refreshing the tool list in place
+	// of the expired admin sign-in.
+	last_user_credential_in_use?: MCPLastUserCredentialInUse;
 }
 
 export interface CreateMCPClientRequest {
 	name: string;
+	description?: string; // One-line summary shown to models in code mode; at most 200 characters, no control characters
 	endpoint_slug?: string; // Optional on create (derived from name when blank); immutable after
 	is_code_mode_client?: boolean;
 	server_type_on_slug?: MCPServerTypeOnSlug;
@@ -480,7 +490,7 @@ export interface CreateMCPClientRequest {
 	// (e.g. API-key auth) create the client in pending_verification.
 	token_exchange?: MCPTokenExchangeConfig;
 	client_credentials?: MCPClientCredentialsConfig; // client_credentials only
-	aws_sigv4?: MCPAWSSigV4Config; // aws_sigv4 only
+	aws_sigv4?: AWSSigV4Config; // aws_sigv4 only
 	// per_user_headers-only: a sample set of header values supplied by the
 	// admin so the server can verify upstream + discover tools in the same
 	// create call. Discarded after verification (never persisted). Mirrors
@@ -496,6 +506,8 @@ export interface CreateMCPClientRequest {
 	allowed_extra_headers?: string[];
 	// Per-user auth types only (not openapi). See MCPClientConfig's field doc.
 	per_user_discovery?: boolean;
+	// per_user_oauth only. See MCPClientConfig's field doc.
+	last_user_credential?: MCPLastUserCredential;
 }
 
 export interface OAuthFlowResponse {
@@ -529,6 +541,7 @@ export interface MCPVKConfig {
 
 export interface UpdateMCPClientRequest {
 	name?: string;
+	description?: string; // Omitted = keep, "" = clear; at most 200 characters, no control characters
 	is_code_mode_client?: boolean;
 	server_type_on_slug?: MCPServerTypeOnSlug;
 	headers?: Record<string, SecretVar>;
@@ -551,6 +564,8 @@ export interface UpdateMCPClientRequest {
 	// credential and tool list the server keeps; turning it off deletes every
 	// caller's discovery, and the server needs an admin credential again.
 	per_user_discovery?: boolean;
+	// per_user_oauth only. Omitted keeps the stored value.
+	last_user_credential?: MCPLastUserCredential;
 	tool_pricing?: Record<string, number>;
 	tool_sync_interval?: number; // Per-client override in minutes (0 = use global)
 	max_protocol_version?: string; // "" = use global, "auto" = newest
@@ -563,7 +578,7 @@ export interface UpdateMCPClientRequest {
 	oauth_config?: OAuthConfigUpdate; // Only supported for existing oauth/per_user_oauth clients (credential rotation)
 	token_exchange?: MCPTokenExchangeConfig; // Only supported for existing token_exchange clients; omitted = preserve
 	client_credentials?: MCPClientCredentialsConfig; // Only for existing client_credentials clients; replaced whole, omitted = preserve
-	aws_sigv4?: MCPAWSSigV4Config; // Only for existing aws_sigv4 clients; replaced whole, omitted = preserve
+	aws_sigv4?: AWSSigV4Config; // Only for existing aws_sigv4 clients; replaced whole, omitted = preserve
 	// openapi clients only: replaces the document and/or credentials (merged
 	// onto the stored block; a redacted credential keeps the stored secret) and
 	// rebuilds the server. Omitted = preserve.

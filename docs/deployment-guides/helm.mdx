@@ -404,7 +404,7 @@ bifrost:
     enableLogging: true
     disableContentLogging: false    # set true for HIPAA/compliance
     logRetentionDays: 365
-    enforceGovernanceHeader: true
+    enforceAuthOnInference: true    # require a virtual key (or other credential) on inference requests
     maxRequestBodySizeMb: 100
     allowedOrigins:
       - "https://yourcompany.com"
@@ -450,8 +450,6 @@ bifrost:
     governance:
       enabled: true
       version: 1
-      config:
-        is_vk_mandatory: true
     semanticCache:
       enabled: true
       version: 1
@@ -649,7 +647,7 @@ curl http://localhost:8080/health
     Telemetry, logging, semantic cache, OTel, Datadog, governance
   </Card>
   <Card title="Governance" icon="shield" href="/deployment-guides/helm/governance">
-    Budgets, rate limits, virtual keys, routing rules
+    Budgets, rate limits, virtual keys, routers
   </Card>
   <Card title="Alerting" icon="bell" href="/deployment-guides/helm/alerting">
     Alert channels, CEL rules, history retention, webhook network controls

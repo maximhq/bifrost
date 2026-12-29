@@ -10,6 +10,7 @@ import {
 	LogsHistogramResponse,
 	LogStats,
 	LogStatsResponse,
+	ModelGroupBy,
 	ModelHistogramResponse,
 	ModelRankingsResponse,
 	Pagination,
@@ -24,10 +25,10 @@ import {
 	TokenHistogramResponse,
 } from "@/lib/types/logs";
 import { metadataFilterQueryValue, normalizeMetadataFilters } from "@/lib/utils/metadataFilters";
-import { getPeriodTimezone, withPeriodTimezone } from "@/lib/utils/timeRange";
+import { chartTimezone } from "@/lib/utils/bucketTime";
+import { withPeriodTimezone } from "@/lib/utils/timeRange";
 import { baseApi } from "./baseApi";
 import { GetLogByIdArg, normalizeGetLogByIdArg } from "./logsApi.utils";
-import { RoutingRule } from "@/lib/types/routingRules";
 
 // Helper function to build filter params
 function buildFilterParams(filters: LogFilters): Record<string, string | number> {
@@ -101,12 +102,12 @@ function buildFilterParams(filters: LogFilters): Record<string, string | number>
 	}
 	if (filters.period) {
 		params.period = filters.period;
-		const timezone = getPeriodTimezone(filters.period);
-		if (timezone) params.timezone = timezone;
 	} else {
 		if (filters.start_time) params.start_time = filters.start_time;
 		if (filters.end_time) params.end_time = filters.end_time;
 	}
+	// Calendar periods start, and histogram days split, at midnight in the zone the charts label.
+	params.timezone = filters.timezone || chartTimezone();
 	if (filters.min_latency !== undefined) params.min_latency = filters.min_latency;
 	if (filters.max_latency !== undefined) params.max_latency = filters.max_latency;
 	if (filters.min_cost !== undefined) params.min_cost = filters.min_cost;
@@ -114,6 +115,7 @@ function buildFilterParams(filters: LogFilters): Record<string, string | number>
 	if (filters.min_tokens !== undefined) params.min_tokens = filters.min_tokens;
 	if (filters.max_tokens !== undefined) params.max_tokens = filters.max_tokens;
 	if (filters.missing_cost_only) params.missing_cost_only = "true";
+	if (filters.safeguard_classifier_only) params.safeguard_classifier_only = "true";
 	if (filters.cache_hit_types && filters.cache_hit_types.length > 0) {
 		params.cache_hit_types = filters.cache_hit_types.join(",");
 	}
@@ -155,6 +157,10 @@ function buildFilterParams(filters: LogFilters): Record<string, string | number>
  * Row-cap params shared by the ranking endpoints. `all` wins over `limit`: the
  * backend ignores a limit when all=true so exports are never truncated.
  */
+function buildModelGroupByParams(groupBy?: ModelGroupBy): Record<string, string> {
+	return groupBy === "model" ? { group_by: groupBy } : {};
+}
+
 function buildRankingLimitParams(limit?: number, all?: boolean): Record<string, string | number> {
 	if (all) return { all: "true" };
 	if (limit !== undefined) return { limit };
@@ -290,11 +296,12 @@ export const logsApi = baseApi.injectEndpoints({
 			ModelHistogramResponse,
 			{
 				filters: LogFilters;
+				groupBy?: ModelGroupBy;
 			}
 		>({
-			query: ({ filters }) => ({
+			query: ({ filters, groupBy }) => ({
 				url: "/logs/histogram/models",
-				params: buildFilterParams(filters),
+				params: { ...buildFilterParams(filters), ...buildModelGroupByParams(groupBy) },
 			}),
 			providesTags: ["Logs"],
 		}),
@@ -392,11 +399,12 @@ export const logsApi = baseApi.injectEndpoints({
 				filters: LogFilters;
 				limit?: number;
 				all?: boolean;
+				groupBy?: ModelGroupBy;
 			}
 		>({
-			query: ({ filters, limit, all }) => ({
+			query: ({ filters, limit, all, groupBy }) => ({
 				url: "/logs/rankings",
-				params: { ...buildFilterParams(filters), ...buildRankingLimitParams(limit, all) },
+				params: { ...buildFilterParams(filters), ...buildRankingLimitParams(limit, all), ...buildModelGroupByParams(groupBy) },
 			}),
 			providesTags: ["Logs"],
 		}),
@@ -433,7 +441,7 @@ export const logsApi = baseApi.injectEndpoints({
 				aliases?: string[];
 				selected_keys?: RedactedDBKey[];
 				virtual_keys?: VirtualKey[];
-				routing_rules?: RoutingRule[];
+				model_routers?: { id: string; name: string }[];
 				routing_engines?: string[];
 				stop_reasons?: string[];
 				tool_call_names?: string[];

@@ -7,12 +7,14 @@ import { useDebouncedValue } from "@/hooks/useDebounce";
 import { parseAsSafeString } from "@/lib/queryParamsParser";
 import { getErrorMessage, useGetVirtualKeysQuery } from "@/lib/store";
 import { showLoadError } from "@/lib/utils/loadError";
+import { VirtualKeySortBy } from "@/lib/types/governance";
 import { isValidVirtualKeyMetadataFilterKey } from "@/lib/utils/virtualKeyMetadata";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const POLLING_INTERVAL = 5000;
 const PAGE_SIZE = 25;
@@ -61,12 +63,12 @@ export default function GovernanceVirtualKeysPage() {
 			team_id: urlState.team_id || undefined,
 			user_id: urlState.user_id || undefined,
 			metadata: activeMetadataKey ? { [activeMetadataKey]: urlState.metadata_value } : undefined,
-			sort_by: (urlState.sort_by as "name" | "budget_spent" | "created_at" | "status") || undefined,
+			sort_by: (urlState.sort_by as VirtualKeySortBy) || undefined,
 			order: (urlState.order as "asc" | "desc") || undefined,
 		},
 		{
 			skip: !hasVirtualKeysAccess,
-			pollingInterval: POLLING_INTERVAL,
+			...pollWhileVisible(POLLING_INTERVAL),
 		},
 	);
 

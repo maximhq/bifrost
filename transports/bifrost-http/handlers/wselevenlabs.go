@@ -126,7 +126,7 @@ func (h *WSRealtimeHandler) handleElevenlabsScribeUpgrade(ctx *fasthttp.RequestC
 	preReqCtx, preReqCancel := createBifrostContextFromHeaders(h.handlerStore, setupHeaders)
 	preReqCtx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.RealtimeRequest)
 	preReqCtx.SetValue(schemas.BifrostContextKeyIntegrationType, elevenlabsScribeProtocol.integration)
-	if authErr := refuseUnauthenticatedRealtime(h.config.ClientConfig.EnforceAuthOnInference, preReqCtx, setupHeaders.authorization); authErr != nil {
+	if authErr := refuseUnauthenticatedRealtime(h.config.ClientSettings().EnforceAuthOnInference, preReqCtx, setupHeaders.authorization); authErr != nil {
 		preReqCancel()
 		sendElevenlabsHandshakeError(ctx, newRealtimeWireBifrostError(401, "invalid_api_key", elevenlabsAuthRefusalMessage))
 		return
@@ -137,7 +137,7 @@ func (h *WSRealtimeHandler) handleElevenlabsScribeUpgrade(ctx *fasthttp.RequestC
 		return
 	}
 	populateRealtimeRequestContext(ctx, preReqCtx)
-	// The query feeds routing rules, which have no use for the single-use token a browser client sends.
+	// The query feeds model router conditions, which have no use for the single-use token a browser client sends.
 	if query, ok := preReqCtx.Value(schemas.BifrostContextKeyRequestQuery).(map[string]string); ok {
 		delete(query, "token")
 	}
@@ -170,7 +170,7 @@ func (h *WSSpeechSessionHandler) handleElevenlabsDialogueUpgrade(ctx *fasthttp.R
 	setupHeaders := captureSessionHeaders(ctx)
 	preReqCtx, cancel := createBifrostContextFromHeaders(h.config, setupHeaders)
 	preReqCtx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.SpeechStreamRequest)
-	if h.config.ClientConfig.EnforceAuthOnInference && !governance.PresentedAnyCredential(preReqCtx) {
+	if h.config.ClientSettings().EnforceAuthOnInference && !governance.PresentedAnyCredential(preReqCtx) {
 		cancel()
 		sendElevenlabsHandshakeError(ctx, newRealtimeWireBifrostError(401, "invalid_api_key", elevenlabsAuthRefusalMessage))
 		return
@@ -191,7 +191,7 @@ func (h *WSSpeechSessionHandler) handleElevenlabsDialogueUpgrade(ctx *fasthttp.R
 		WriteBufferSize: 4096,
 		CheckOrigin: func(ctx *fasthttp.RequestCtx) bool {
 			origin := string(ctx.Request.Header.Peek("Origin"))
-			return origin == "" || IsOriginAllowed(origin, h.config.ClientConfig.AllowedOrigins)
+			return origin == "" || IsOriginAllowed(origin, h.config.ClientSettings().AllowedOrigins)
 		},
 	}
 	err := upgrader.Upgrade(ctx, func(conn *ws.Conn) {

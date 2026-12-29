@@ -82,14 +82,14 @@ func extendedCardFixture(t *testing.T, withExtended bool) (*httptest.Server, *a2
 func extendedCardGateway(t *testing.T, upstream *httptest.Server, policy schemas.AgentGatewayAuthPolicy) (*Manager, *proxyRequestHandler) {
 	t.Helper()
 	store := &memoryStore{regs: map[string]schemas.AgentRegistration{}}
-	m, err := NewManager(context.Background(), store, nil, "http://gateway", nil, ManagerConfig{AuthPolicy: policy, PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }})
+	m, err := NewManager(store, nil, "http://gateway", nil, ManagerConfig{AuthPolicy: policy, PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }})
 	require.NoError(t, err)
 	t.Cleanup(m.Close)
-	_, err = m.Create(context.Background(), CreateRequest{Name: "fixture", AgentCardURL: upstream.URL + agentCardPath})
+	_, err = store.create(context.Background(), m, CreateRequest{Name: "fixture", AgentCardURL: upstream.URL + agentCardPath})
 	require.NoError(t, err)
 	runtime, ok := m.runtimes.load("fixture")
 	require.True(t, ok)
-	return m, &proxyRequestHandler{runtime: runtime, manager: m, config: runtime.config}
+	return m, &proxyRequestHandler{runtime: runtime, manager: m, reg: runtime.reg}
 }
 
 // The extended card must describe Bifrost exactly as strongly as the public card

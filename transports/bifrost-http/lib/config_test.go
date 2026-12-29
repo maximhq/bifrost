@@ -4,8 +4,8 @@ package lib
 ===================================================================================
 V1 COMPAT TESTS
 ===================================================================================
-Tests for applyV1Compat, which normalizes ConfigData when config.json sets
-version: 1, restoring v1.4.x semantics (empty arrays = allow all).
+Tests for applyV1CompatProviders and applyV1CompatGovernance, which normalize
+ConfigData when config.json sets version: 1, restoring v1.4.x semantics (empty arrays = allow all).
 
 | Test Name                                        | What It Tests                                |
 |--------------------------------------------------|----------------------------------------------|
@@ -355,6 +355,7 @@ EXPECTED BEHAVIORS SUMMARY
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -369,15 +370,16 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"sync/atomic"
 
+	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 	bifrost "github.com/maximhq/bifrost/core"
-	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -386,19 +388,25 @@ import (
 	"github.com/maximhq/bifrost/framework/encrypt"
 	"github.com/maximhq/bifrost/framework/featureflags"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/mcpcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/maximhq/bifrost/framework/oauth2"
 	"github.com/maximhq/bifrost/framework/objectstore"
+	"github.com/maximhq/bifrost/framework/postgresconn"
+	"github.com/maximhq/bifrost/framework/storehooks"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	otelPlugin "github.com/maximhq/bifrost/plugins/otel"
-	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/sjson"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 // First-admin file setup must default inference auth on without changing existing
@@ -410,7 +418,7 @@ func TestLoadClientConfig_InferenceAuthSetup(t *testing.T) {
 			for _, source := range []string{SourceOfTruthSplit, SourceOfTruthConfigJSON} {
 				t.Run(location+field+source, func(t *testing.T) {
 					store := &MockConfigStore{}
-					cfg := &Config{ConfigStore: store}
+					cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
 					auth := `{"is_enabled":true,"admin_username":"admin","admin_password":"StrongPassword1!"}`
 					if location == "governance" {
 						auth = `{"auth_config":` + auth + `}`
@@ -421,7 +429,7 @@ func TestLoadClientConfig_InferenceAuthSetup(t *testing.T) {
 						var data ConfigData
 						require.NoError(t, json.Unmarshal([]byte(raw), &data))
 						require.NoError(t, loadClientConfig(context.Background(), cfg, &data))
-						assert.Equal(t, want, cfg.ClientConfig.EnforceAuthOnInference, "startup %d", i)
+						assert.Equal(t, want, cfg.ClientSettings().EnforceAuthOnInference, "startup %d", i)
 						require.NoError(t, loadAuthConfig(context.Background(), cfg, &data))
 					}
 					if field == "" {
@@ -430,9 +438,9 @@ func TestLoadClientConfig_InferenceAuthSetup(t *testing.T) {
 						var restart ConfigData
 						require.NoError(t, json.Unmarshal([]byte(raw), &restart))
 						require.NoError(t, loadClientConfig(context.Background(), cfg, &restart))
-						assert.False(t, cfg.ClientConfig.EnforceAuthOnInference, "preserve later opt-out")
+						assert.False(t, cfg.ClientSettings().EnforceAuthOnInference, "preserve later opt-out")
 						if source == "split" {
-							assert.Equal(t, 99, cfg.ClientConfig.LogRetentionDays, "unchanged file preserves UI edits")
+							assert.Equal(t, 99, cfg.ClientSettings().LogRetentionDays, "unchanged file preserves UI edits")
 						}
 						store.clientConfig.EnforceAuthOnInference = true
 					}
@@ -441,11 +449,38 @@ func TestLoadClientConfig_InferenceAuthSetup(t *testing.T) {
 					require.NoError(t, json.Unmarshal([]byte(`{"client":{"log_retention_days":7,"enforce_auth_on_inference":false}}`), &changed))
 					changed.SourceOfTruth = source
 					require.NoError(t, loadClientConfig(context.Background(), cfg, &changed))
-					assert.False(t, cfg.ClientConfig.EnforceAuthOnInference)
+					assert.False(t, cfg.ClientSettings().EnforceAuthOnInference)
 				})
 			}
 		}
 	}
+}
+
+// A tag config the runtime would reject must not reach the store: a stored copy would fail the next
+// startup too, even after the client section is removed from config.json.
+func TestLoadClientConfig_RejectedObjectStorageTagsAreNotStored(t *testing.T) {
+	SetLogger(&testLogger{})
+	store := &MockConfigStore{}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
+	var first ConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"client":{"log_retention_days":7}}`), &first))
+	require.NoError(t, loadClientConfig(context.Background(), cfg, &first))
+	require.NotNil(t, store.clientConfig)
+	store.clientConfigUpdated = false
+
+	var bad ConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"client":{"log_retention_days":7,"object_storage_tags":{"logs":[{"key":"tool","field":"tool_name"}]}}}`), &bad))
+	err := loadClientConfig(context.Background(), cfg, &bad)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "object_storage_tags")
+	assert.False(t, store.clientConfigUpdated, "a rejected config is not written to the store")
+	assert.Nil(t, store.clientConfig.ObjectStorageTags)
+
+	// An env reference the node cannot resolve is not a reason to refuse the config.
+	var unset ConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"client":{"log_retention_days":7,"object_storage_tags":{"logs":[{"key":"env","value":"env.BIFROST_TEST_TAG_UNSET"}]}}}`), &unset))
+	require.NoError(t, loadClientConfig(context.Background(), cfg, &unset))
+	assert.True(t, store.clientConfigUpdated)
 }
 
 // Adding allowed_redirect_uris (or disable_vk_identity) to config.json on a
@@ -458,19 +493,19 @@ func TestLoadClientConfig_OAuth2ServerConfigPolicyFieldsSyncFromFile(t *testing.
 	after := `{"client":{"mcp_server_auth_mode":"both","oauth2_server_config":{"issuer_url":"https://issuer.example.com","allowed_redirect_uris":["` + callback + `"],"disable_vk_identity":true}}}`
 
 	store := &MockConfigStore{}
-	cfg := &Config{ConfigStore: store}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
 	var first ConfigData
 	require.NoError(t, json.Unmarshal([]byte(before), &first))
 	require.NoError(t, loadClientConfig(context.Background(), cfg, &first))
-	require.NotNil(t, cfg.ClientConfig.OAuth2ServerConfig)
-	require.Empty(t, cfg.ClientConfig.OAuth2ServerConfig.AllowedRedirectURIs)
+	require.NotNil(t, cfg.ClientSettings().OAuth2ServerConfig)
+	require.Empty(t, cfg.ClientSettings().OAuth2ServerConfig.AllowedRedirectURIs)
 
 	var second ConfigData
 	require.NoError(t, json.Unmarshal([]byte(after), &second))
 	require.NoError(t, loadClientConfig(context.Background(), cfg, &second))
-	require.NotNil(t, cfg.ClientConfig.OAuth2ServerConfig)
-	assert.Equal(t, []string{callback}, cfg.ClientConfig.OAuth2ServerConfig.AllowedRedirectURIs, "file allowed_redirect_uris must be synced over the DB row")
-	assert.True(t, cfg.ClientConfig.OAuth2ServerConfig.DisableVKIdentity, "file disable_vk_identity must be synced over the DB row")
+	require.NotNil(t, cfg.ClientSettings().OAuth2ServerConfig)
+	assert.Equal(t, []string{callback}, cfg.ClientSettings().OAuth2ServerConfig.AllowedRedirectURIs, "file allowed_redirect_uris must be synced over the DB row")
+	assert.True(t, cfg.ClientSettings().OAuth2ServerConfig.DisableVKIdentity, "file disable_vk_identity must be synced over the DB row")
 }
 
 // A changed client section in config.json replaces the stored client config, but the max protocol
@@ -478,18 +513,64 @@ func TestLoadClientConfig_OAuth2ServerConfigPolicyFieldsSyncFromFile(t *testing.
 func TestLoadClientConfig_FileSyncKeepsMaxProtocolVersion(t *testing.T) {
 	SetLogger(&testLogger{})
 	store := &MockConfigStore{}
-	cfg := &Config{ConfigStore: store}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
 	var first ConfigData
 	require.NoError(t, json.Unmarshal([]byte(`{"client":{"drop_excess_requests":false}}`), &first))
 	require.NoError(t, loadClientConfig(context.Background(), cfg, &first))
-	cfg.ClientConfig.MCPMaxProtocolVersion = schemas.MCPProtocolVersion20250618
-	require.NoError(t, store.UpdateClientConfig(context.Background(), cfg.ClientConfig))
+	cfg.boot.client.MCPMaxProtocolVersion = schemas.MCPProtocolVersion20250618
+	require.NoError(t, store.UpdateClientConfig(context.Background(), cfg.ClientSettings()))
 
 	var changed ConfigData
 	require.NoError(t, json.Unmarshal([]byte(`{"client":{"drop_excess_requests":true}}`), &changed))
 	require.NoError(t, loadClientConfig(context.Background(), cfg, &changed))
-	require.True(t, cfg.ClientConfig.DropExcessRequests, "the file change was synced")
-	assert.Equal(t, schemas.MCPProtocolVersion20250618, cfg.ClientConfig.MCPMaxProtocolVersion)
+	require.True(t, cfg.ClientSettings().DropExcessRequests, "the file change was synced")
+	assert.Equal(t, schemas.MCPProtocolVersion20250618, cfg.ClientSettings().MCPMaxProtocolVersion)
+}
+
+// A changed client section that omits mcp_server_auth_mode and oauth2_server_config keeps the
+// stored ones; a declared value, or source_of_truth config.json, still wins.
+func TestLoadClientConfig_FileSyncKeepsMCPServerAuthMode(t *testing.T) {
+	SetLogger(&testLogger{})
+	setup := func(t *testing.T) (*Config, *MockConfigStore) {
+		store := &MockConfigStore{}
+		cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
+		var first ConfigData
+		require.NoError(t, json.Unmarshal([]byte(`{"client":{"drop_excess_requests":false}}`), &first))
+		require.NoError(t, loadClientConfig(context.Background(), cfg, &first))
+		var oc tables.OAuth2ServerConfig
+		require.NoError(t, json.Unmarshal([]byte(`{"issuer_url":"https://issuer.example.com"}`), &oc))
+		cfg.boot.client.MCPServerAuthMode = tables.MCPServerAuthModeBoth
+		cfg.boot.client.OAuth2ServerConfig = &oc
+		require.NoError(t, store.UpdateClientConfig(context.Background(), cfg.ClientSettings()))
+		return cfg, store
+	}
+	load := func(t *testing.T, cfg *Config, file string) {
+		var changed ConfigData
+		require.NoError(t, json.Unmarshal([]byte(file), &changed))
+		require.NoError(t, loadClientConfig(context.Background(), cfg, &changed))
+		require.True(t, cfg.ClientSettings().DropExcessRequests, "the file change was synced")
+	}
+
+	t.Run("omitted keeps stored", func(t *testing.T) {
+		cfg, store := setup(t)
+		load(t, cfg, `{"client":{"drop_excess_requests":true}}`)
+		for name, cc := range map[string]*configstore.ClientConfig{"live": cfg.ClientSettings(), "stored": store.clientConfig} {
+			assert.Equal(t, tables.MCPServerAuthModeBoth, cc.MCPServerAuthMode, name)
+			require.NotNil(t, cc.OAuth2ServerConfig, name)
+			assert.Equal(t, "https://issuer.example.com", cc.OAuth2ServerConfig.IssuerURL.GetValue(), name)
+		}
+	})
+	t.Run("declared mode wins", func(t *testing.T) {
+		cfg, _ := setup(t)
+		load(t, cfg, `{"client":{"drop_excess_requests":true,"mcp_server_auth_mode":"headers"}}`)
+		assert.Equal(t, tables.MCPServerAuthModeHeaders, cfg.ClientSettings().MCPServerAuthMode)
+	})
+	t.Run("source of truth file wins", func(t *testing.T) {
+		cfg, _ := setup(t)
+		load(t, cfg, `{"source_of_truth":"config.json","client":{"drop_excess_requests":true}}`)
+		assert.Empty(t, cfg.ClientSettings().MCPServerAuthMode)
+		assert.Nil(t, cfg.ClientSettings().OAuth2ServerConfig)
+	})
 }
 
 // A config.json listing a telemetry collector twice still boots: every entry for it is dropped
@@ -501,13 +582,13 @@ func TestLoadClientConfig_DuplicateTelemetryCollectorIsSkipped(t *testing.T) {
 		`{"endpoint":"https://b.example.com"},` +
 		`{"endpoint":" https://a.example.com","headers":{"authorization":"Bearer second"}}]}}}}}}`
 	store := &MockConfigStore{}
-	cfg := &Config{ConfigStore: store}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
 	var data ConfigData
 	require.NoError(t, json.Unmarshal([]byte(file), &data))
 	require.NoError(t, loadClientConfig(context.Background(), cfg, &data))
-	require.NoError(t, validateClientConfig(cfg.ClientConfig))
+	require.NoError(t, validateClientConfig(cfg.ClientSettings()))
 
-	for name, cc := range map[string]*configstore.ClientConfig{"live": cfg.ClientConfig, "stored": store.clientConfig} {
+	for name, cc := range map[string]*configstore.ClientConfig{"live": cfg.ClientSettings(), "stored": store.clientConfig} {
 		dests := cc.OAuth2ServerConfig.ClaudeCodeGateway().Telemetry.Destinations
 		require.Len(t, dests, 1, name)
 		assert.Equal(t, "https://b.example.com", dests[0].Endpoint.GetValue(), name)
@@ -519,7 +600,7 @@ func TestLoadClientConfig_DuplicateTelemetryCollectorIsSkipped(t *testing.T) {
 	var onlyData ConfigData
 	require.NoError(t, json.Unmarshal([]byte(only), &onlyData))
 	require.NoError(t, loadClientConfig(context.Background(), cfg, &onlyData))
-	require.NoError(t, validateClientConfig(cfg.ClientConfig))
+	require.NoError(t, validateClientConfig(cfg.ClientSettings()))
 	telemetry := store.clientConfig.OAuth2ServerConfig.ClaudeCodeGateway().Telemetry
 	assert.False(t, telemetry.Enabled)
 	assert.Empty(t, telemetry.Destinations)
@@ -534,7 +615,7 @@ func TestLoadClientConfig_PartialWildcardRedirectFromFileIsRejected(t *testing.T
 		return `{"client":{"mcp_server_auth_mode":"both","oauth2_server_config":{"issuer_url":"https://issuer.example.com","allowed_redirect_uris":["` + uri + `"]}}}`
 	}
 	store := &MockConfigStore{}
-	cfg := &Config{ConfigStore: store}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
 	var first ConfigData
 	require.NoError(t, json.Unmarshal([]byte(withRedirect("*")), &first))
 	require.NoError(t, loadClientConfig(context.Background(), cfg, &first))
@@ -561,9 +642,9 @@ func TestLoadClientConfig_InferenceAuthExistingAndAbsentClient(t *testing.T) {
 					}
 					var data ConfigData
 					require.NoError(t, json.Unmarshal([]byte(`{"auth_config":{"is_enabled":true,"admin_username":"admin","admin_password":"StrongPassword1!"}`+client+`}`), &data))
-					cfg := &Config{ConfigStore: store}
+					cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
 					require.NoError(t, loadClientConfig(context.Background(), cfg, &data))
-					assert.Equal(t, !existing || enabled, cfg.ClientConfig.EnforceAuthOnInference)
+					assert.Equal(t, !existing || enabled, cfg.ClientSettings().EnforceAuthOnInference)
 				})
 			}
 		}
@@ -577,12 +658,12 @@ func TestLoadClientConfig_InferenceAuthWithoutConfigStore(t *testing.T) {
 	SetLogger(&testLogger{})
 	var data ConfigData
 	require.NoError(t, json.Unmarshal([]byte(`{"client":{"log_retention_days":7},"auth_config":{"is_enabled":true,"admin_username":"admin","admin_password":"StrongPassword1!"}}`), &data))
-	cfg := &Config{}
+	cfg := &Config{boot: &bootConfig{}}
 	require.NoError(t, loadClientConfig(context.Background(), cfg, &data))
-	assert.True(t, cfg.ClientConfig.EnforceAuthOnInference)
+	assert.True(t, cfg.ClientSettings().EnforceAuthOnInference)
 	require.NoError(t, loadAuthConfig(context.Background(), cfg, &data))
-	require.NotNil(t, cfg.GovernanceConfig.AuthConfig)
-	assert.True(t, cfg.GovernanceConfig.AuthConfig.IsEnabled)
+	require.NotNil(t, cfg.AuthSettings())
+	assert.True(t, cfg.AuthSettings().IsEnabled)
 }
 
 // TestLoadClientConfig_InferenceAuthDefaultsOnForFreshDeployments pins the default flip:
@@ -611,9 +692,9 @@ func TestLoadClientConfig_InferenceAuthDefaultsOnForFreshDeployments(t *testing.
 			}
 			var data ConfigData
 			require.NoError(t, json.Unmarshal([]byte(tt.file), &data))
-			cfg := &Config{ConfigStore: store}
+			cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
 			require.NoError(t, loadClientConfig(context.Background(), cfg, &data))
-			assert.Equal(t, tt.want, cfg.ClientConfig.EnforceAuthOnInference)
+			assert.Equal(t, tt.want, cfg.ClientSettings().EnforceAuthOnInference)
 			persisted, err := store.GetClientConfig(context.Background())
 			require.NoError(t, err)
 			require.NotNil(t, persisted)
@@ -623,7 +704,7 @@ func TestLoadClientConfig_InferenceAuthDefaultsOnForFreshDeployments(t *testing.
 			var restart ConfigData
 			require.NoError(t, json.Unmarshal([]byte(tt.file), &restart))
 			require.NoError(t, loadClientConfig(context.Background(), cfg, &restart))
-			assert.Equal(t, tt.want, cfg.ClientConfig.EnforceAuthOnInference, "after restart")
+			assert.Equal(t, tt.want, cfg.ClientSettings().EnforceAuthOnInference, "after restart")
 		})
 	}
 }
@@ -657,7 +738,7 @@ func TestLoadConfig_InferenceAuthSetupFailures(t *testing.T) {
 	for _, failure := range []string{"read auth", "write client", "write auth", "missing password"} {
 		t.Run(failure, func(t *testing.T) {
 			store := NewMockConfigStore()
-			cfg := &Config{ConfigStore: inferenceAuthFailingStore{store, failure}}
+			cfg := &Config{ConfigStore: inferenceAuthFailingStore{store, failure}, boot: &bootConfig{}}
 			var data ConfigData
 			require.NoError(t, json.Unmarshal([]byte(`{"auth_config":{"is_enabled":true,"admin_username":"admin","admin_password":"StrongPassword1!"}}`), &data))
 			if failure == "missing password" {
@@ -823,10 +904,6 @@ func (m *MockConfigStore) RunMigration(context.Context, func(context.Context, *g
 	return nil
 }
 
-func (m *MockConfigStore) RetryOnNotFound(ctx context.Context, fn func(ctx context.Context) (any, error), maxRetries int, retryDelay time.Duration) (any, error) {
-	return fn(ctx)
-}
-
 // Client config
 func (m *MockConfigStore) UpdateClientConfig(ctx context.Context, config *configstore.ClientConfig) error {
 	m.clientConfig = config
@@ -954,16 +1031,21 @@ func (m *MockConfigStore) GetMCPConfig(ctx context.Context) (*schemas.MCPConfig,
 	return m.mcpConfig, nil
 }
 
-// GetMCPClientConfigs returns the stored MCP clients, in creation order like the real store.
-func (m *MockConfigStore) GetMCPClientConfigs(ctx context.Context) ([]*schemas.MCPClientConfig, error) {
-	return m.mcpClients, nil
+// GetMCPClients returns the stored MCP clients as rows, in creation order like the real store. The
+// fake keeps no discovery, so no row holds one.
+func (m *MockConfigStore) GetMCPClients(ctx context.Context) ([]tables.TableMCPClient, error) {
+	rows := make([]tables.TableMCPClient, 0, len(m.mcpClients))
+	for _, client := range m.mcpClients {
+		row, err := mcpClientConfigToTable(client)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
 }
 
 func (m *MockConfigStore) GetMCPClientByID(ctx context.Context, id string) (*tables.TableMCPClient, error) {
-	return nil, nil
-}
-
-func (m *MockConfigStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
 	return nil, nil
 }
 
@@ -971,7 +1053,8 @@ func (m *MockConfigStore) GetMCPClientByName(ctx context.Context, name string) (
 	return nil, nil
 }
 
-func (m *MockConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig *schemas.MCPClientConfig) error {
+// CreateMCPClientConfig records the created client; the fake keeps no discovery, so discovery is dropped.
+func (m *MockConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig *schemas.MCPClientConfig, discovery *schemas.MCPDiscovery) error {
 	m.mcpClients = append(m.mcpClients, clientConfig)
 	m.mcpConfigsCreated = append(m.mcpConfigsCreated, clientConfig)
 	return nil
@@ -991,7 +1074,7 @@ func (m *MockConfigStore) UpdateMCPClientConfig(ctx context.Context, id string, 
 		m.mcpConfig = &schemas.MCPConfig{}
 	}
 
-	// Update the in-memory state to ensure GetMCPClientConfigs returns updated data
+	// Update the in-memory state to ensure GetMCPClients returns updated data
 	for i := range m.mcpClients {
 		if m.mcpClients[i].ID == id {
 			// Found the entry, update it with the new config
@@ -1035,14 +1118,11 @@ func (m *MockConfigStore) UpdateMCPClientConfigHash(ctx context.Context, clientI
 	return true, nil
 }
 
+// UpdateMCPClientDiscovery accepts a discovery for a stored client and keeps none of it, as the
+// fake keeps no discovery; an unknown client is ErrNotFound, as in the real store.
 func (m *MockConfigStore) UpdateMCPClientDiscovery(ctx context.Context, clientID string, discovery *schemas.MCPDiscovery) error {
 	for _, cfg := range m.mcpClients {
 		if cfg.ID == clientID {
-			cfg.DiscoveredTools = discovery.Tools
-			cfg.DiscoveredInstructions = discovery.Instructions
-			cfg.DiscoveredResources = discovery.Resources
-			cfg.DiscoveredResourceTemplates = discovery.ResourceTemplates
-			cfg.DiscoveredPrompts = discovery.Prompts
 			return nil
 		}
 	}
@@ -1086,7 +1166,8 @@ func (m *MockConfigStore) GetProtectedMCPLibrarySlugs(ctx context.Context) ([]st
 	return []string{}, nil
 }
 
-func (m *MockConfigStore) DeleteMCPClientConfig(ctx context.Context, id string) error {
+// DeleteMCPClientConfig drops the client with this ID.
+func (m *MockConfigStore) DeleteMCPClientConfig(ctx context.Context, id string, tx ...*gorm.DB) error {
 	filtered := make([]*schemas.MCPClientConfig, 0, len(m.mcpClients))
 	for _, client := range m.mcpClients {
 		if client == nil || client.ID != id {
@@ -1098,7 +1179,7 @@ func (m *MockConfigStore) DeleteMCPClientConfig(ctx context.Context, id string) 
 }
 
 // Governance config
-func (m *MockConfigStore) GetGovernanceConfig(ctx context.Context) (*configstore.GovernanceConfig, error) {
+func (m *MockConfigStore) GetGovernanceConfig(ctx context.Context, _ ...*gorm.DB) (*configstore.GovernanceConfig, error) {
 	return m.governanceConfig, nil
 }
 
@@ -1240,6 +1321,7 @@ func (m *MockConfigStore) UpdateCustomer(ctx context.Context, customer *tables.T
 	return nil
 }
 
+// DeleteCustomer accepts every delete.
 func (m *MockConfigStore) DeleteCustomer(ctx context.Context, id string, tx ...*gorm.DB) error {
 	return nil
 }
@@ -1269,6 +1351,7 @@ func (m *MockConfigStore) UpdateTeam(ctx context.Context, team *tables.TableTeam
 	return nil
 }
 
+// DeleteTeam accepts every delete.
 func (m *MockConfigStore) DeleteTeam(ctx context.Context, id string, tx ...*gorm.DB) error {
 	return nil
 }
@@ -1306,6 +1389,7 @@ func (m *MockConfigStore) UpdateVirtualKey(ctx context.Context, virtualKey *tabl
 	return nil
 }
 
+// DeleteVirtualKey accepts every delete.
 func (m *MockConfigStore) DeleteVirtualKey(ctx context.Context, id string, tx ...*gorm.DB) error {
 	return nil
 }
@@ -1334,6 +1418,7 @@ func (m *MockConfigStore) GetAgentRegistration(ctx context.Context, name string)
 	return nil, nil
 }
 
+// DeleteAgentRegistration accepts every delete.
 func (m *MockConfigStore) DeleteAgentRegistration(ctx context.Context, name string) error {
 	return nil
 }
@@ -1342,11 +1427,21 @@ func (m *MockConfigStore) SaveAgentPushConfig(ctx context.Context, config *schem
 	return nil
 }
 
+// PrepareAgentPushConfig returns a save that stores config as SaveAgentPushConfig does.
+func (m *MockConfigStore) PrepareAgentPushConfig(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error) {
+	return func(context.Context) error { return nil }, nil
+}
+
 func (m *MockConfigStore) BindAgentPushConfigTask(ctx context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error {
 	return nil
 }
 
 func (m *MockConfigStore) GetAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error) {
+	return nil, nil
+}
+
+// GetAgentPushConfigMetadata returns the config as GetAgentPushConfig does.
+func (m *MockConfigStore) GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error) {
 	return nil, nil
 }
 
@@ -1406,6 +1501,7 @@ func (m *MockConfigStore) ListExpiredVirtualKeysForDeletion(ctx context.Context,
 	return nil, nil
 }
 
+// DeleteExpiredVirtualKey deletes nothing: no key qualifies.
 func (m *MockConfigStore) DeleteExpiredVirtualKey(ctx context.Context, id string, now time.Time, includeUnset bool) (*tables.TableVirtualKey, error) {
 	return nil, nil
 }
@@ -1435,7 +1531,7 @@ func (m *MockConfigStore) GetVirtualKeyMCPConfigsByMCPClientStringIDs(ctx contex
 }
 
 // Virtual key provider config
-func (m *MockConfigStore) GetVirtualKeyProviderConfigs(ctx context.Context, virtualKeyID string) ([]tables.TableVirtualKeyProviderConfig, error) {
+func (m *MockConfigStore) GetVirtualKeyProviderConfigs(ctx context.Context, virtualKeyID string, _ ...*gorm.DB) ([]tables.TableVirtualKeyProviderConfig, error) {
 	return nil, nil
 }
 
@@ -1456,7 +1552,7 @@ func (m *MockConfigStore) DeleteVirtualKeyProviderConfig(ctx context.Context, id
 }
 
 // Virtual key MCP config
-func (m *MockConfigStore) GetVirtualKeyMCPConfigs(ctx context.Context, virtualKeyID string) ([]tables.TableVirtualKeyMCPConfig, error) {
+func (m *MockConfigStore) GetVirtualKeyMCPConfigs(ctx context.Context, virtualKeyID string, _ ...*gorm.DB) ([]tables.TableVirtualKeyMCPConfig, error) {
 	return nil, nil
 }
 
@@ -1493,10 +1589,6 @@ func (m *MockConfigStore) GetFrameworkConfig(ctx context.Context) (*tables.Table
 }
 
 // Feature flags
-func (m *MockConfigStore) ListFeatureFlags(ctx context.Context) ([]tables.TableFeatureFlag, error) {
-	return nil, nil
-}
-
 func (m *MockConfigStore) UpsertFeatureFlag(ctx context.Context, id string, enabled bool, updatedAt int64) error {
 	return nil
 }
@@ -1534,26 +1626,6 @@ func (m *MockConfigStore) UpdateConfig(ctx context.Context, config *tables.Table
 		m.configEntries = make(map[string]string)
 	}
 	m.configEntries[config.Key] = config.Value
-	return nil
-}
-
-func (m *MockConfigStore) GetComplexityAnalyzerConfig(ctx context.Context) (*configstore.ComplexityAnalyzerConfig, error) {
-	if m.governanceConfig == nil {
-		return nil, nil
-	}
-	return m.governanceConfig.ComplexityAnalyzerConfig, nil
-}
-
-func (m *MockConfigStore) UpdateComplexityAnalyzerConfig(ctx context.Context, config *configstore.ComplexityAnalyzerConfig, tx ...*gorm.DB) error {
-	if m.governanceConfig == nil {
-		m.governanceConfig = &configstore.GovernanceConfig{}
-	}
-	if config != nil && config.ConfigHashes.Empty() && m.governanceConfig.ComplexityAnalyzerConfig != nil {
-		copy := *config
-		copy.ConfigHashes = m.governanceConfig.ComplexityAnalyzerConfig.ConfigHashes
-		config = &copy
-	}
-	m.governanceConfig.ComplexityAnalyzerConfig = config
 	return nil
 }
 
@@ -1693,6 +1765,11 @@ func (m *MockConfigStore) GetDatasheetOverrides(ctx context.Context) ([]tables.T
 }
 
 func (m *MockConfigStore) GetDatasheetOverrideByID(ctx context.Context, id string) (*tables.TableDatasheetOverride, error) {
+	return nil, configstore.ErrNotFound
+}
+
+// GetDatasheetOverrideByTarget reports that no override is stored for the target.
+func (m *MockConfigStore) GetDatasheetOverrideByTarget(ctx context.Context, provider, model, mode string, tx ...*gorm.DB) (*tables.TableDatasheetOverride, error) {
 	return nil, configstore.ErrNotFound
 }
 
@@ -2007,10 +2084,6 @@ func (m *MockConfigStore) DeleteMCPPerUserDiscovery(ctx context.Context, mode sc
 	return nil
 }
 
-func (m *MockConfigStore) DeleteMCPPerUserDiscoveriesByClient(ctx context.Context, mcpClientID string) error {
-	return nil
-}
-
 func (m *MockConfigStore) CreateMCPPerUserHeaderFlow(ctx context.Context, flow *tables.TableMCPPerUserHeaderFlow) error {
 	return nil
 }
@@ -2045,43 +2118,6 @@ func (m *MockConfigStore) ReconcileOauthAfterMCPChange(ctx context.Context, mcpC
 	return nil
 }
 func (m *MockConfigStore) ReconcileMCPHeadersAfterMCPChange(ctx context.Context, mcpClientID string) error {
-	return nil
-}
-
-// Routing rules
-func (m *MockConfigStore) GetRoutingRules(ctx context.Context) ([]tables.TableRoutingRule, error) {
-	return nil, nil
-}
-
-func (m *MockConfigStore) GetRoutingRulesByScope(ctx context.Context, scope string, scopeID string) ([]tables.TableRoutingRule, error) {
-	return nil, nil
-}
-
-func (m *MockConfigStore) GetRoutingRule(ctx context.Context, id string) (*tables.TableRoutingRule, error) {
-	return nil, nil
-}
-
-func (m *MockConfigStore) GetRedactedRoutingRules(ctx context.Context, ids []string) ([]tables.TableRoutingRule, error) {
-	return nil, nil
-}
-
-func (m *MockConfigStore) GetRoutingRulesPaginated(ctx context.Context, params configstore.RoutingRulesQueryParams) ([]tables.TableRoutingRule, int64, error) {
-	return nil, 0, nil
-}
-
-func (m *MockConfigStore) CreateRoutingRule(ctx context.Context, rule *tables.TableRoutingRule, tx ...*gorm.DB) error {
-	return nil
-}
-
-func (m *MockConfigStore) UpdateRoutingRule(ctx context.Context, rule *tables.TableRoutingRule, tx ...*gorm.DB) error {
-	return nil
-}
-
-func (m *MockConfigStore) DeleteRoutingRule(ctx context.Context, id string, tx ...*gorm.DB) error {
-	return nil
-}
-
-func (m *MockConfigStore) SyncRoutingRules(ctx context.Context, toAdd []tables.TableRoutingRule, toUpdate []tables.TableRoutingRule, tx ...*gorm.DB) error {
 	return nil
 }
 
@@ -2228,8 +2264,8 @@ func TestMergeGovernanceConfig_ForceFileSyncPreservesBudgetRuntimeState(t *testi
 	}
 	store.governanceConfig = dbGovernance
 	config := &Config{
-		ConfigStore:      store,
-		GovernanceConfig: dbGovernance,
+		ConfigStore: store,
+		boot:        &bootConfig{},
 	}
 	configData := &ConfigData{
 		SourceOfTruth: SourceOfTruthConfigJSON,
@@ -2243,7 +2279,7 @@ func TestMergeGovernanceConfig_ForceFileSyncPreservesBudgetRuntimeState(t *testi
 		},
 	}
 
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
+	require.NoError(t, mergeGovernanceConfig(context.Background(), config, configData))
 
 	require.Len(t, store.governanceItemsUpdated.budgets, 1,
 		"force sync must push the file-present budget through the update path")
@@ -2255,8 +2291,8 @@ func TestMergeGovernanceConfig_ForceFileSyncPreservesBudgetRuntimeState(t *testi
 		"runtime-owned last_reset must not be written back as the Go zero timestamp: got %s, want %s",
 		persisted.LastReset.UTC(), lastReset)
 
-	require.Len(t, config.GovernanceConfig.Budgets, 1)
-	inMemory := config.GovernanceConfig.Budgets[0]
+	require.Len(t, config.boot.governance.Budgets, 1)
+	inMemory := config.boot.governance.Budgets[0]
 	assert.Equal(t, 250.0, inMemory.MaxLimit, "in-memory snapshot must pick up the file's max_limit")
 	assert.Equal(t, 42.5, inMemory.CurrentUsage,
 		"in-memory snapshot must keep the persisted usage the governance store will load")
@@ -2265,437 +2301,8 @@ func TestMergeGovernanceConfig_ForceFileSyncPreservesBudgetRuntimeState(t *testi
 		inMemory.LastReset.UTC(), lastReset)
 }
 
-func TestMergeGovernanceConfig_SyncsComplexityAnalyzerConfig(t *testing.T) {
-	initTestLogger()
-
-	store := NewMockConfigStore()
-	dbGovernance := &configstore.GovernanceConfig{}
-	config := &Config{
-		ConfigStore:      store,
-		GovernanceConfig: dbGovernance,
-	}
-	fileConfig := &configstore.ComplexityAnalyzerConfig{
-		TierBoundaries: configstore.ComplexityTierBoundaries{
-			SimpleMedium:  0.11,
-			MediumComplex: 0.33,
-		},
-		Keywords: configstore.ComplexityEditableKeywordConfig{
-			MediumKeywords:  []string{" Function ", "api", "API", "file-code-seed"},
-			ComplexKeywords: []string{"tradeoffs", "file-reason-seed"},
-			SimpleKeywords:  []string{"hello", "file-simple-seed"},
-		},
-	}
-	configData := &ConfigData{
-		Governance: &configstore.GovernanceConfig{
-			ComplexityAnalyzerConfig: fileConfig,
-		},
-	}
-
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
-
-	stored, err := store.GetComplexityAnalyzerConfig(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, stored)
-	defaults := complexity.DefaultAnalyzerConfig()
-	require.Equal(t, expectedMergedComplexityKeywords(defaults.Keywords.MediumKeywords, fileConfig.Keywords.MediumKeywords), stored.Keywords.MediumKeywords)
-	require.Equal(t, expectedMergedComplexityKeywords(defaults.Keywords.ComplexKeywords, fileConfig.Keywords.ComplexKeywords), stored.Keywords.ComplexKeywords)
-	require.Equal(t, expectedMergedComplexityKeywords(defaults.Keywords.SimpleKeywords, fileConfig.Keywords.SimpleKeywords), stored.Keywords.SimpleKeywords)
-	require.False(t, stored.ConfigHashes.Empty())
-	require.Equal(t, stored, config.GovernanceConfig.ComplexityAnalyzerConfig)
-}
-
-func TestMergeGovernanceConfig_AppliesComplexityAnalyzerConfigWhenHashesAreEmpty(t *testing.T) {
-	initTestLogger()
-
-	store := NewMockConfigStore()
-	dbConfig := testRuntimeComplexityAnalyzerConfig()
-	dbConfig.TierBoundaries.SimpleMedium = 0.12
-	dbConfig.Keywords.MediumKeywords = []string{"ui-code"}
-	dbConfig.ConfigHashes = configstore.ComplexityAnalyzerConfigHashes{}
-	dbGovernance := &configstore.GovernanceConfig{ComplexityAnalyzerConfig: dbConfig}
-	store.governanceConfig = dbGovernance
-	config := &Config{
-		ConfigStore:      store,
-		GovernanceConfig: dbGovernance,
-	}
-	fileConfig := testFileComplexityAnalyzerConfig()
-	fileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(fileConfig)
-	require.NoError(t, err)
-	configData := &ConfigData{
-		Governance: &configstore.GovernanceConfig{
-			ComplexityAnalyzerConfig: fileConfig,
-		},
-	}
-
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
-
-	stored, err := store.GetComplexityAnalyzerConfig(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, stored)
-	require.Equal(t, fileConfig.TierBoundaries, stored.TierBoundaries)
-	require.ElementsMatch(t, []string{"file-code", "ui-code"}, stored.Keywords.MediumKeywords)
-	require.Equal(t, fileHashes, stored.ConfigHashes)
-}
-
-func expectedMergedComplexityKeywords(base, overlay []string) []string {
-	seen := make(map[string]struct{}, len(base)+len(overlay))
-	out := make([]string, 0, len(base)+len(overlay))
-	for _, value := range append(append([]string{}, base...), overlay...) {
-		normalized := strings.ToLower(strings.TrimSpace(value))
-		if normalized == "" {
-			continue
-		}
-		if _, ok := seen[normalized]; ok {
-			continue
-		}
-		seen[normalized] = struct{}{}
-		out = append(out, normalized)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func TestMergeGovernanceConfig_PreservesComplexityAnalyzerConfigWhenSectionHashesMatch(t *testing.T) {
-	initTestLogger()
-
-	store := NewMockConfigStore()
-	fileConfig := testFileComplexityAnalyzerConfig()
-	fileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(fileConfig)
-	require.NoError(t, err)
-
-	dbConfig := testRuntimeComplexityAnalyzerConfig()
-	dbConfig.ConfigHashes = fileHashes
-	dbConfig.TierBoundaries.SimpleMedium = 0.21
-	dbConfig.Keywords.MediumKeywords = []string{"ui-code"}
-	dbGovernance := &configstore.GovernanceConfig{ComplexityAnalyzerConfig: dbConfig}
-	store.governanceConfig = dbGovernance
-	config := &Config{
-		ConfigStore:      store,
-		GovernanceConfig: dbGovernance,
-	}
-	configData := &ConfigData{
-		Governance: &configstore.GovernanceConfig{
-			ComplexityAnalyzerConfig: fileConfig,
-		},
-	}
-
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
-
-	stored, err := store.GetComplexityAnalyzerConfig(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, stored)
-	require.Equal(t, 0.21, stored.TierBoundaries.SimpleMedium)
-	require.Equal(t, []string{"ui-code"}, stored.Keywords.MediumKeywords)
-	require.Equal(t, fileHashes, stored.ConfigHashes)
-}
-
-func TestMergeGovernanceConfig_MergesComplexityKeywordsWhenSectionHashesChange(t *testing.T) {
-	initTestLogger()
-
-	store := NewMockConfigStore()
-	dbConfig := testRuntimeComplexityAnalyzerConfig()
-	dbConfig.ConfigHashes = configstore.ComplexityAnalyzerConfigHashes{
-		TierBoundaries:  "old-tier-hash",
-		MediumKeywords:  "old-code-hash",
-		ComplexKeywords: "old-reason-hash",
-		SimpleKeywords:  "old-simple-hash",
-	}
-	dbConfig.Keywords.MediumKeywords = []string{"ui-code"}
-	dbConfig.Keywords.ComplexKeywords = []string{"ui-reason"}
-	dbConfig.Keywords.SimpleKeywords = []string{"ui-simple"}
-	dbGovernance := &configstore.GovernanceConfig{ComplexityAnalyzerConfig: dbConfig}
-	store.governanceConfig = dbGovernance
-	config := &Config{
-		ConfigStore:      store,
-		GovernanceConfig: dbGovernance,
-	}
-	fileConfig := testFileComplexityAnalyzerConfig()
-	fileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(fileConfig)
-	require.NoError(t, err)
-	configData := &ConfigData{
-		Governance: &configstore.GovernanceConfig{
-			ComplexityAnalyzerConfig: fileConfig,
-		},
-	}
-
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
-
-	stored, err := store.GetComplexityAnalyzerConfig(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, stored)
-	require.Equal(t, fileConfig.TierBoundaries, stored.TierBoundaries)
-	require.ElementsMatch(t, []string{"file-code", "ui-code"}, stored.Keywords.MediumKeywords)
-	require.ElementsMatch(t, []string{"file-reason", "ui-reason"}, stored.Keywords.ComplexKeywords)
-	require.ElementsMatch(t, []string{"file-simple", "ui-simple"}, stored.Keywords.SimpleKeywords)
-	require.Equal(t, fileHashes, stored.ConfigHashes)
-}
-
-func TestMergeGovernanceConfig_OnlyChangedComplexitySectionsApply(t *testing.T) {
-	initTestLogger()
-
-	store := NewMockConfigStore()
-	oldFileConfig := testFileComplexityAnalyzerConfig()
-	oldFileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(oldFileConfig)
-	require.NoError(t, err)
-
-	dbConfig := testRuntimeComplexityAnalyzerConfig()
-	dbConfig.ConfigHashes = oldFileHashes
-	dbConfig.TierBoundaries.SimpleMedium = 0.21
-	dbConfig.Keywords.MediumKeywords = []string{"ui-code"}
-	dbConfig.Keywords.ComplexKeywords = []string{"ui-reason"}
-	dbConfig.Keywords.SimpleKeywords = []string{"ui-simple"}
-	dbGovernance := &configstore.GovernanceConfig{ComplexityAnalyzerConfig: dbConfig}
-	store.governanceConfig = dbGovernance
-	config := &Config{
-		ConfigStore:      store,
-		GovernanceConfig: dbGovernance,
-	}
-
-	newFileConfig := testFileComplexityAnalyzerConfig()
-	newFileConfig.Keywords.MediumKeywords = []string{"file-code", "file-code-new"}
-	newFileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(newFileConfig)
-	require.NoError(t, err)
-	configData := &ConfigData{
-		Governance: &configstore.GovernanceConfig{
-			ComplexityAnalyzerConfig: newFileConfig,
-		},
-	}
-
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
-
-	stored, err := store.GetComplexityAnalyzerConfig(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, stored)
-	require.Equal(t, 0.21, stored.TierBoundaries.SimpleMedium)
-	require.ElementsMatch(t, []string{"file-code", "file-code-new", "ui-code"}, stored.Keywords.MediumKeywords)
-	require.Equal(t, []string{"ui-reason"}, stored.Keywords.ComplexKeywords)
-	require.Equal(t, []string{"ui-simple"}, stored.Keywords.SimpleKeywords)
-	require.Equal(t, oldFileHashes.TierBoundaries, stored.ConfigHashes.TierBoundaries)
-	require.Equal(t, newFileHashes.MediumKeywords, stored.ConfigHashes.MediumKeywords)
-	require.Equal(t, oldFileHashes.ComplexKeywords, stored.ConfigHashes.ComplexKeywords)
-	require.Equal(t, oldFileHashes.SimpleKeywords, stored.ConfigHashes.SimpleKeywords)
-	require.Equal(t, oldFileHashes.ClassifierSettings, stored.ConfigHashes.ClassifierSettings)
-}
-
-// A config.json that says nothing about the classifier has no opinion on it, so a keyword edit
-// in the file must not reset the classifier the dashboard chose. The hashes and the merge decide
-// presence from the file as written; normalising it first would invent a default classifier and
-// then "apply" it.
-func TestMergeGovernanceConfig_FileWithoutClassifierKeepsDashboardClassifier(t *testing.T) {
-	initTestLogger()
-
-	store := NewMockConfigStore()
-	oldFileConfig := testFileComplexityAnalyzerConfig()
-	oldFileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(oldFileConfig)
-	require.NoError(t, err)
-
-	dbConfig := testRuntimeComplexityAnalyzerConfig()
-	dbConfig.ConfigHashes = oldFileHashes
-	dbConfig.Classifier = configstore.ComplexityClassifierDecision
-	dbGovernance := &configstore.GovernanceConfig{ComplexityAnalyzerConfig: dbConfig}
-	store.governanceConfig = dbGovernance
-	config := &Config{
-		ConfigStore:      store,
-		GovernanceConfig: dbGovernance,
-	}
-
-	newFileConfig := testFileComplexityAnalyzerConfig()
-	newFileConfig.Keywords.MediumKeywords = []string{"file-code", "file-code-new"}
-	configData := &ConfigData{
-		Governance: &configstore.GovernanceConfig{
-			ComplexityAnalyzerConfig: newFileConfig,
-		},
-	}
-
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
-
-	stored, err := store.GetComplexityAnalyzerConfig(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, stored)
-	require.Equal(t, configstore.ComplexityClassifierDecision, stored.Classifier)
-	require.Empty(t, stored.ConfigHashes.ClassifierSettings)
-}
-
-func TestMergeGovernanceConfig_SourceOfTruthConfigJSONUsesComplexityFileConfig(t *testing.T) {
-	initTestLogger()
-
-	store := NewMockConfigStore()
-	dbConfig := testRuntimeComplexityAnalyzerConfig()
-	dbConfig.ConfigHashes = configstore.ComplexityAnalyzerConfigHashes{
-		TierBoundaries:  "old-tier-hash",
-		MediumKeywords:  "old-code-hash",
-		ComplexKeywords: "old-reason-hash",
-		SimpleKeywords:  "old-simple-hash",
-	}
-	dbConfig.Keywords.MediumKeywords = []string{"ui-code"}
-	dbGovernance := &configstore.GovernanceConfig{ComplexityAnalyzerConfig: dbConfig}
-	store.governanceConfig = dbGovernance
-	config := &Config{
-		ConfigStore:      store,
-		GovernanceConfig: dbGovernance,
-	}
-	fileConfig := testFileComplexityAnalyzerConfig()
-	fileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(fileConfig)
-	require.NoError(t, err)
-	configData := &ConfigData{
-		SourceOfTruth: SourceOfTruthConfigJSON,
-		Governance: &configstore.GovernanceConfig{
-			ComplexityAnalyzerConfig: fileConfig,
-		},
-	}
-
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
-
-	stored, err := store.GetComplexityAnalyzerConfig(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, stored)
-	require.Equal(t, fileConfig.TierBoundaries, stored.TierBoundaries)
-	require.Equal(t, []string{"file-code"}, stored.Keywords.MediumKeywords)
-	require.Equal(t, fileHashes, stored.ConfigHashes)
-}
-
-// Split-mode startup compares the classifier as written in the file with the last file
-// hash. An omitted classifier is "no opinion" and never overrides the dashboard; only an
-// explicit file classifier whose hash changed is applied.
-func TestMergeGovernanceConfig_ReconcilesComplexityClassifier(t *testing.T) {
-	initTestLogger()
-
-	for _, tc := range []struct {
-		name               string
-		previousClassifier string
-		fileClassifier     string
-		omitAnalyzer       bool
-		wantClassifier     string
-	}{
-		{
-			name:           "omitted classifier with empty previous hash preserves dashboard decision",
-			wantClassifier: configstore.ComplexityClassifierDecision,
-		},
-		{
-			name:               "removing explicit decision from the file preserves dashboard decision",
-			previousClassifier: configstore.ComplexityClassifierDecision,
-			wantClassifier:     configstore.ComplexityClassifierDecision,
-		},
-		{
-			name:               "explicit semantic in file replaces dashboard decision",
-			previousClassifier: configstore.ComplexityClassifierDecision,
-			fileClassifier:     configstore.ComplexityClassifierSemantic,
-			wantClassifier:     configstore.ComplexityClassifierSemantic,
-		},
-		{
-			name:               "unchanged semantic file hash preserves dashboard decision",
-			previousClassifier: configstore.ComplexityClassifierSemantic,
-			wantClassifier:     configstore.ComplexityClassifierDecision,
-		},
-		{
-			name:               "explicit decision in file selects decision",
-			previousClassifier: configstore.ComplexityClassifierSemantic,
-			fileClassifier:     configstore.ComplexityClassifierDecision,
-			wantClassifier:     configstore.ComplexityClassifierDecision,
-		},
-		{
-			name:               "absent analyzer block preserves dashboard decision",
-			previousClassifier: configstore.ComplexityClassifierDecision,
-			omitAnalyzer:       true,
-			wantClassifier:     configstore.ComplexityClassifierDecision,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			store := createTestSQLiteConfigStore(t, t.TempDir())
-			previousFile := testFileComplexityAnalyzerConfig()
-			previousFile.Classifier = tc.previousClassifier
-			previousHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(previousFile)
-			require.NoError(t, err)
-
-			dbConfig := testRuntimeComplexityAnalyzerConfig()
-			dbConfig.Classifier = configstore.ComplexityClassifierDecision
-			dbConfig = schemas.Ptr(dbConfig.Normalized())
-			dbConfig.ConfigHashes = previousHashes
-			require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, dbConfig))
-			dbGovernance := &configstore.GovernanceConfig{ComplexityAnalyzerConfig: dbConfig}
-			config := &Config{ConfigStore: store, GovernanceConfig: dbGovernance}
-			fileConfig := testFileComplexityAnalyzerConfig()
-			fileConfig.Classifier = tc.fileClassifier
-			configData := &ConfigData{Governance: &configstore.GovernanceConfig{ComplexityAnalyzerConfig: fileConfig}}
-			if tc.omitAnalyzer {
-				configData.Governance.ComplexityAnalyzerConfig = nil
-			}
-
-			mergeGovernanceConfig(ctx, config, configData, dbGovernance)
-
-			stored, err := store.GetComplexityAnalyzerConfig(ctx)
-			require.NoError(t, err)
-			require.NotNil(t, stored)
-			require.Equal(t, tc.wantClassifier, stored.Classifier)
-			require.NotNil(t, stored.Decision, "switching classifiers retains decision settings")
-			require.Equal(t, tc.wantClassifier, config.GovernanceConfig.ComplexityAnalyzerConfig.Classifier)
-			switch {
-			case tc.omitAnalyzer:
-				require.Equal(t, previousHashes, stored.ConfigHashes)
-			case tc.fileClassifier == "":
-				// No opinion in the file: the classifier hash is left as it was.
-				require.Equal(t, previousHashes.ClassifierSettings, stored.ConfigHashes.ClassifierSettings)
-			default:
-				fileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(fileConfig)
-				require.NoError(t, err)
-				require.Equal(t, fileHashes.ClassifierSettings, stored.ConfigHashes.ClassifierSettings)
-			}
-		})
-	}
-}
-
-func TestMergeGovernanceConfig_SourceOfTruthConfigJSONMissingComplexityLeavesDBConfig(t *testing.T) {
-	initTestLogger()
-
-	store := NewMockConfigStore()
-	dbConfig := testRuntimeComplexityAnalyzerConfig()
-	dbConfig.ConfigHashes = configstore.ComplexityAnalyzerConfigHashes{
-		TierBoundaries:  "old-tier-hash",
-		MediumKeywords:  "old-code-hash",
-		ComplexKeywords: "old-reason-hash",
-		SimpleKeywords:  "old-simple-hash",
-	}
-	dbGovernance := &configstore.GovernanceConfig{ComplexityAnalyzerConfig: dbConfig}
-	store.governanceConfig = dbGovernance
-	store.configEntries[tables.ConfigComplexityAnalyzerConfigKey] = "stored"
-	config := &Config{
-		ConfigStore:      store,
-		GovernanceConfig: dbGovernance,
-	}
-	configData := &ConfigData{
-		SourceOfTruth: SourceOfTruthConfigJSON,
-		Governance:    &configstore.GovernanceConfig{},
-	}
-
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
-
-	require.Same(t, dbConfig, config.GovernanceConfig.ComplexityAnalyzerConfig)
-	entry, err := store.GetConfig(context.Background(), tables.ConfigComplexityAnalyzerConfigKey)
-	require.NoError(t, err)
-	require.Equal(t, "stored", entry.Value)
-}
-
-func testRuntimeComplexityAnalyzerConfig() *configstore.ComplexityAnalyzerConfig {
-	return &configstore.ComplexityAnalyzerConfig{
-		TierBoundaries: configstore.ComplexityTierBoundaries{
-			SimpleMedium:  0.10,
-			MediumComplex: 0.30,
-		},
-		Keywords: configstore.ComplexityEditableKeywordConfig{
-			MediumKeywords:  []string{"runtime-code"},
-			ComplexKeywords: []string{"runtime-reason"},
-			SimpleKeywords:  []string{"runtime-simple"},
-		},
-	}
-}
-
 func testFileComplexityAnalyzerConfig() *configstore.ComplexityAnalyzerConfig {
 	return &configstore.ComplexityAnalyzerConfig{
-		TierBoundaries: configstore.ComplexityTierBoundaries{
-			SimpleMedium:  0.20,
-			MediumComplex: 0.40,
-		},
 		Keywords: configstore.ComplexityEditableKeywordConfig{
 			MediumKeywords:  []string{"file-code"},
 			ComplexKeywords: []string{"file-reason"},
@@ -2720,7 +2327,11 @@ func (m *MockConfigStore) CreateFolder(ctx context.Context, folder *tables.Table
 func (m *MockConfigStore) UpdateFolder(ctx context.Context, folder *tables.TableFolder) error {
 	return nil
 }
-func (m *MockConfigStore) DeleteFolder(ctx context.Context, id string) error { return nil }
+
+// DeleteFolder accepts every delete.
+func (m *MockConfigStore) DeleteFolder(ctx context.Context, id string) error {
+	return nil
+}
 
 // Prompt Repository - Prompts
 func (m *MockConfigStore) GetPrompts(ctx context.Context, folderID *string) ([]tables.TablePrompt, error) {
@@ -2756,7 +2367,11 @@ func (m *MockConfigStore) GetLatestPromptVersion(ctx context.Context, promptID s
 func (m *MockConfigStore) CreatePromptVersion(ctx context.Context, version *tables.TablePromptVersion) error {
 	return nil
 }
-func (m *MockConfigStore) DeletePromptVersion(ctx context.Context, id uint) error { return nil }
+
+// DeletePromptVersion accepts every delete.
+func (m *MockConfigStore) DeletePromptVersion(ctx context.Context, id uint) error {
+	return nil
+}
 
 // Skills Repository
 func (m *MockConfigStore) CreateSkill(ctx context.Context, skill *tables.TableSkill, version string, objectStore objectstore.ObjectStore) error {
@@ -3304,25 +2919,26 @@ func TestLoadConfig_OpenAPIURLOutsideAppDirFailsBoot(t *testing.T) {
 // an unset writes switch as on, and read the build's default spec while openapi_url
 // is unset or blank.
 func TestGetBifrostURLAndBifrostMCPSettings(t *testing.T) {
+	SetLogger(&testLogger{})
 	const fallback = "https://example.com/default/openapi.json"
-	cfg := &Config{ClientConfig: &configstore.ClientConfig{}}
+	cfg := &Config{boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	assert.Empty(t, cfg.GetBifrostURL())
 	assert.Equal(t, fallback, cfg.GetOpenAPIURL(fallback))
 	assert.True(t, cfg.GetBifrostMCPAllowWrites())
 
 	blank := "  "
-	cfg.FrameworkConfig = &framework.FrameworkConfig{Pricing: &modelcatalog.Config{OpenAPIURL: &blank}}
+	cfg.boot.framework = &configstoreTables.TableFrameworkConfig{OpenAPIURL: &blank}
 	assert.Equal(t, fallback, cfg.GetOpenAPIURL(fallback), "a blank openapi_url reads the default")
 
-	cfg.ClientConfig.BifrostURL = schemas.NewSecretVar(" https://gw.example.com/bifrost/ ")
+	cfg.boot.client.BifrostURL = schemas.NewSecretVar(" https://gw.example.com/bifrost/ ")
 	set := " specs/openapi.json "
-	cfg.FrameworkConfig = &framework.FrameworkConfig{Pricing: &modelcatalog.Config{OpenAPIURL: &set}}
-	cfg.ClientConfig.BifrostMCPAllowWrites = new(false)
+	cfg.boot.framework = &configstoreTables.TableFrameworkConfig{OpenAPIURL: &set}
+	cfg.boot.client.BifrostMCPAllowWrites = new(false)
 	assert.Equal(t, "https://gw.example.com/bifrost", cfg.GetBifrostURL())
 	assert.Equal(t, "specs/openapi.json", cfg.GetOpenAPIURL(fallback))
 	assert.False(t, cfg.GetBifrostMCPAllowWrites())
 
-	cfg.ClientConfig.BifrostURL = schemas.NewSecretVar("not a url")
+	cfg.boot.client.BifrostURL = schemas.NewSecretVar("not a url")
 	assert.Empty(t, cfg.GetBifrostURL())
 
 	// An env reference (saved through the API, or stored before config.json resolved
@@ -3330,7 +2946,7 @@ func TestGetBifrostURLAndBifrostMCPSettings(t *testing.T) {
 	// default rather than a file named after the reference.
 	useEnv := func(value string) string {
 		ref := " env.BIFROST_TEST_OPENAPI_URL "
-		cfg.FrameworkConfig = &framework.FrameworkConfig{Pricing: &modelcatalog.Config{OpenAPIURL: &ref}}
+		cfg.boot.framework = &configstoreTables.TableFrameworkConfig{OpenAPIURL: &ref}
 		t.Setenv("BIFROST_TEST_OPENAPI_URL", value)
 		return cfg.GetOpenAPIURL(fallback)
 	}
@@ -3339,7 +2955,7 @@ func TestGetBifrostURLAndBifrostMCPSettings(t *testing.T) {
 	assert.Equal(t, fallback, useEnv(""), "an env reference that resolves empty reads the default")
 	assert.Equal(t, fallback, useEnv("/etc/openapi.json"), "an env reference that resolves outside the app directory reads the default")
 	unset := "env.BIFROST_TEST_OPENAPI_URL_NEVER_SET"
-	cfg.FrameworkConfig = &framework.FrameworkConfig{Pricing: &modelcatalog.Config{OpenAPIURL: &unset}}
+	cfg.boot.framework = &configstoreTables.TableFrameworkConfig{OpenAPIURL: &unset}
 	assert.Equal(t, fallback, cfg.GetOpenAPIURL(fallback), "an unset env reference reads the default")
 }
 
@@ -3415,23 +3031,66 @@ func makeMCPClientConfig(id, name string) schemas.MCPClientConfig {
 // SQLite Integration Test Helpers
 // =============================================================================
 
-// testLogger is a minimal logger implementation for testing
-type testLogger struct{}
+// testLogger is a minimal logger for tests. It records Fatal and Error, so a test can see a startup
+// that would have stopped, and drops the rest.
+type testLogger struct {
+	mu     sync.Mutex
+	fatals []string
+	errors []string
+}
 
-func (l *testLogger) Debug(msg string, args ...any)                     {}
-func (l *testLogger) Info(msg string, args ...any)                      {}
-func (l *testLogger) Warn(msg string, args ...any)                      {}
-func (l *testLogger) Error(msg string, args ...any)                     {}
-func (l *testLogger) Fatal(msg string, args ...any)                     {}
-func (l *testLogger) SetLevel(level schemas.LogLevel)                   {}
+// Debug drops the message.
+func (l *testLogger) Debug(msg string, args ...any) {}
+
+// Info drops the message.
+func (l *testLogger) Info(msg string, args ...any) {}
+
+// Warn drops the message.
+func (l *testLogger) Warn(msg string, args ...any) {}
+
+// Error records the formatted message.
+func (l *testLogger) Error(msg string, args ...any) { l.record(&l.errors, msg, args...) }
+
+// Fatal records the formatted message instead of exiting.
+func (l *testLogger) Fatal(msg string, args ...any) { l.record(&l.fatals, msg, args...) }
+
+// SetLevel is a no-op: what is recorded does not depend on the level.
+func (l *testLogger) SetLevel(level schemas.LogLevel) {}
+
+// SetOutputType is a no-op: nothing is printed.
 func (l *testLogger) SetOutputType(outputType schemas.LoggerOutputType) {}
+
+// LogHTTPRequest returns a builder that logs nothing.
 func (l *testLogger) LogHTTPRequest(level schemas.LogLevel, msg string) schemas.LogEventBuilder {
 	return schemas.NoopLogEvent
 }
 
-// initTestLogger initializes the global logger for SQLite integration tests
-func initTestLogger() {
-	SetLogger(&testLogger{})
+// record appends one formatted message under the lock; loading logs from goroutines in some paths.
+func (l *testLogger) record(into *[]string, msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	*into = append(*into, fmt.Sprintf(msg, args...))
+}
+
+// Fatals returns the Fatal messages logged so far.
+func (l *testLogger) Fatals() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.fatals)
+}
+
+// Errors returns the Error messages logged so far.
+func (l *testLogger) Errors() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.errors)
+}
+
+// initTestLogger installs a fresh recording logger for SQLite integration tests and returns it.
+func initTestLogger() *testLogger {
+	l := &testLogger{}
+	SetLogger(l)
+	return l
 }
 
 // createTestSQLiteConfigStore creates a real SQLite-backed config store for integration tests.
@@ -4018,7 +3677,7 @@ func TestMergeMCPConfig_HashReconciliationUpdatesAndCreates(t *testing.T) {
 		},
 	}
 
-	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	mergeMCPConfig(ctx, cfg, &ConfigData{MCP: fileMCP}, store.mcpClients)
 
 	require.Len(t, store.mcpClientConfigUpdates, 1, "expected one updated MCP client")
@@ -4094,7 +3753,7 @@ func TestMergeMCPConfig_ToolSyncIntervalAndTimeoutEditsSyncFromFile(t *testing.T
 			tc.edit(fileClient)
 			fileMCP := &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{fileClient}}
 
-			cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+			cfg := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 			mergeMCPConfig(context.Background(), cfg, &ConfigData{MCP: fileMCP}, store.mcpClients)
 
 			require.Len(t, store.mcpClientConfigUpdates, 1, "an edit to only %s in config.json must update the stored client", tc.name)
@@ -4110,7 +3769,7 @@ func TestSourceOfTruthConfigJSON_MCPMissingLeavesDBUntouched(t *testing.T) {
 	store := NewMockConfigStore()
 	store.mcpConfig = &schemas.MCPConfig{}
 	store.mcpClients = []*schemas.MCPClientConfig{{ID: "client-db", Name: "db-client"}}
-	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 
 	loadMCPConfig(context.Background(), cfg, &ConfigData{SourceOfTruth: SourceOfTruthConfigJSON})
 
@@ -4183,7 +3842,7 @@ func TestLoadMCPConfig_RefusesAuthTypesCreateRefuses(t *testing.T) {
 	initTestLogger()
 	store := NewMockConfigStore()
 	store.mcpConfig = &schemas.MCPConfig{}
-	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	configData := &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{
 		{Name: "bogus_auth", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("http://127.0.0.1:9/mcp"), AuthType: "bogus"},
 		{Name: "headers_on_sse", ConnectionType: schemas.MCPConnectionTypeSSE, ConnectionString: schemas.NewSecretVar("http://127.0.0.1:9/sse"), AuthType: schemas.MCPAuthTypePerUserHeaders, PerUserHeaderKeys: []string{"x-key"}},
@@ -4229,7 +3888,7 @@ func TestLoadMCPConfig_ClientCredentialsResolvesTokenEndpoint(t *testing.T) {
 	}
 	store := NewMockConfigStore()
 	store.mcpConfig = &schemas.MCPConfig{}
-	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	configData := &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{
 		{Name: "cc_discovered", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(upstream.URL + "/mcp"), AuthType: schemas.MCPAuthTypeClientCredentials, ClientCredentials: cc()},
 		{Name: "cc_no_metadata", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(bare.URL + "/mcp"), AuthType: schemas.MCPAuthTypeClientCredentials, ClientCredentials: cc()},
@@ -4305,7 +3964,7 @@ func testLoadMCPConfigClientCredentialsStoredClient(t *testing.T, sourceOfTruth 
 		storedClient("cc_no_block"), storedClient("cc_moved"), publicOnly, storedClient("cc_no_auth_type"), storedClient("cc_old_a"), storedClient("cc_old_b"),
 		storedClient("cc_unset_ref"),
 	}
-	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	configData := &ConfigData{SourceOfTruth: sourceOfTruth, MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{
 		// Discovered under the stored public-only rule, so the loopback server is refused.
 		{Name: "cc_public", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(stored.URL + "/mcp"), AuthType: schemas.MCPAuthTypeClientCredentials, ClientCredentials: fileBlock()},
@@ -4383,7 +4042,7 @@ func TestMCPClientConfigToTable_CarriesClientCredentials(t *testing.T) {
 // TestMCPClientConfigToTable_CarriesAWSSigV4: the config.json row keeps the
 // aws_sigv4 block, so it is hashed and stored on sync.
 func TestMCPClientConfigToTable_CarriesAWSSigV4(t *testing.T) {
-	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), RoleARN: schemas.NewSecretVar("arn:aws:iam::123456789012:role/r")}
+	cfg := &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), RoleARN: schemas.NewSecretVar("arn:aws:iam::123456789012:role/r")}
 	row, err := mcpClientConfigToTable(&schemas.MCPClientConfig{Name: "gateway", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeAWSSigV4, AWSSigV4: cfg})
 	require.NoError(t, err)
 	require.NotNil(t, row.AWSSigV4)
@@ -4411,7 +4070,7 @@ func TestLoadMCPConfig_OmittedAuthTypeLoadsAsHeaders(t *testing.T) {
 	initTestLogger()
 	store := NewMockConfigStore()
 	store.mcpConfig = &schemas.MCPConfig{}
-	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	configData := &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{
 		{Name: "no_auth_type", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("http://127.0.0.1:9/mcp")},
 	}}}
@@ -4423,6 +4082,31 @@ func TestLoadMCPConfig_OmittedAuthTypeLoadsAsHeaders(t *testing.T) {
 	assert.Equal(t, schemas.MCPAuthTypeHeaders, cfg.boot.mcpClients[0].AuthType, "the runtime")
 	require.Len(t, store.mcpConfigsCreated, 1)
 	assert.Equal(t, schemas.MCPAuthTypeHeaders, store.mcpConfigsCreated[0].AuthType, "the store")
+}
+
+// TestLoadMCPConfig_NormalizesDescription pins that config.json gets the create API's answer on
+// description: surrounding whitespace is trimmed, and a client whose description breaks the rule
+// (here, spanning several lines) is skipped and not stored, while the client beside it loads.
+func TestLoadMCPConfig_NormalizesDescription(t *testing.T) {
+	initTestLogger()
+	store := NewMockConfigStore()
+	store.mcpConfig = &schemas.MCPConfig{}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
+	client := func(name, description string) *schemas.MCPClientConfig {
+		return &schemas.MCPClientConfig{Name: name, Description: description, ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("http://127.0.0.1:9/mcp"), AuthType: schemas.MCPAuthTypeNone}
+	}
+	configData := &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{
+		client("multi_line", "Dashboards\nalerts"),
+		client("grafana", "  Dashboards and alerts  "),
+	}}}
+
+	loadMCPConfig(context.Background(), cfg, configData)
+
+	require.NotNil(t, cfg.MCPConfig)
+	assert.Equal(t, []string{"grafana"}, mcpClientNames(cfg.boot.mcpClients), "the runtime")
+	assert.Equal(t, "Dashboards and alerts", cfg.boot.mcpClients[0].Description, "the runtime keeps the trimmed description")
+	require.Len(t, store.mcpConfigsCreated, 1)
+	assert.Equal(t, "Dashboards and alerts", store.mcpConfigsCreated[0].Description, "the store keeps the trimmed description")
 }
 
 // TestSourceOfTruthConfigJSON_RefusedAuthTypeKeepsStoredClient: a stored client whose
@@ -10591,6 +10275,178 @@ func TestSQLite_VirtualKey_HashMismatch_FileSync(t *testing.T) {
 	}
 }
 
+func TestVirtualKeyConfigSyncOmittedIsActive(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	tempDir := createTempDir(t)
+	id := uuid.NewString()
+	expiry := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	data := makeConfigDataWithVirtualKeysAndDir(nil, []tables.TableVirtualKey{{
+		ID: id, Name: "key-" + id, Value: *schemas.NewSecretVar("sk-bf-" + id), ExpiresAt: &expiry,
+	}}, tempDir)
+	if port := os.Getenv("BIFROST_REPRO_POSTGRES_PORT"); port != "" {
+		storage := &configstore.PostgresConfig{
+			Host: schemas.NewSecretVar("127.0.0.1"), Port: schemas.NewSecretVar(port),
+			User: schemas.NewSecretVar("bifrost"), Password: schemas.NewSecretVar("bifrost_password"),
+			DBName: schemas.NewSecretVar("bifrost"), SSLMode: schemas.NewSecretVar("disable"),
+		}
+		schema := "vk_sync_" + strings.ReplaceAll(id, "-", "")
+		// Pin both the migration and runtime pools to this test schema.
+		t.Setenv("PGOPTIONS", "-c search_path="+schema)
+		db, err := postgresconn.Open(postgresconn.BuildDSN(storage), storage, nil)
+		require.NoError(t, err)
+		pool, err := db.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, pool.Close()) })
+		require.NoError(t, db.Exec("CREATE SCHEMA "+schema).Error)
+		t.Cleanup(func() { assert.NoError(t, db.Exec("DROP SCHEMA "+schema+" CASCADE").Error) })
+		var currentSchema string
+		require.NoError(t, db.Raw("SELECT current_schema()").Scan(&currentSchema).Error)
+		require.Equal(t, schema, currentSchema)
+		data.ConfigStoreConfig = &configstore.Config{
+			Enabled: true, Type: configstore.ConfigStoreTypePostgres, Config: storage,
+		}
+	}
+	withConfig := func(check func(*Config)) {
+		t.Helper()
+		createConfigFile(t, tempDir, data)
+		cfg, err := LoadConfig(ctx, tempDir)
+		require.NoError(t, err)
+		defer cfg.Close(ctx)
+		check(cfg)
+	}
+	withConfig(func(cfg *Config) {
+		vk := verifyVirtualKeyInDB(t, cfg.ConfigStore, id)
+		require.Equal(t, schemas.Ptr(true), vk.IsActive)
+		vk.IsActive = schemas.Ptr(false)
+		require.NoError(t, cfg.ConfigStore.UpdateVirtualKey(ctx, vk))
+	})
+
+	expiry = expiry.Add(time.Hour)
+	withConfig(func(cfg *Config) {
+		vk := verifyVirtualKeyInDB(t, cfg.ConfigStore, id)
+		require.NotNil(t, vk.ExpiresAt)
+		assert.True(t, vk.ExpiresAt.Equal(expiry))
+		assert.Equal(t, schemas.Ptr(false), vk.IsActive)
+		live, found := cfg.LiveStore.Collections.VirtualKeys.Get(id)
+		require.True(t, found)
+		assert.False(t, live.Active)
+	})
+}
+
+// TestVirtualKeyConfigSyncPreservesDisableAfterRead: a key disabled after the sync read its snapshot stays
+// disabled when the file, which declares no is_active, updates it from that snapshot.
+func TestVirtualKeyConfigSyncPreservesDisableAfterRead(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	dir := createTempDir(t)
+	data := makeConfigDataWithVirtualKeysAndDir(nil, []tables.TableVirtualKey{{
+		ID: "vk-9810", Name: "key-9810", Value: *schemas.NewSecretVar("sk-bf-vk-9810"),
+	}}, dir)
+	createConfigFile(t, dir, data)
+	cfg, err := LoadConfig(ctx, dir)
+	require.NoError(t, err)
+	defer cfg.Close(ctx)
+
+	snapshot, err := cfg.ConfigStore.GetGovernanceConfig(ctx)
+	require.NoError(t, err)
+	require.Len(t, snapshot.VirtualKeys, 1)
+	// A legacy NULL in the boot snapshot has an effective value of true.
+	snapshot.VirtualKeys[0].IsActive = nil
+	key := snapshot.VirtualKeys[0]
+	// The dashboard commits a disable after config sync reads its snapshot.
+	key.IsActive = schemas.Ptr(false)
+	require.NoError(t, cfg.ConfigStore.UpdateVirtualKey(ctx, &key))
+	data.Governance.VirtualKeys[0].Description = "changed in the file"
+	cfg.boot = &bootConfig{governance: snapshot}
+	require.NoError(t, cfg.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		_, err := syncGovernanceConfig(ctx, cfg, data, snapshot, tx, newGovernanceLimitLocks(), &virtualKeyGuardAnswer{})
+		return err
+	}))
+
+	assert.Equal(t, schemas.Ptr(true), cfg.boot.governance.VirtualKeys[0].IsActive)
+	updated := verifyVirtualKeyInDB(t, cfg.ConfigStore, key.ID)
+	assert.Equal(t, "changed in the file", updated.Description)
+	assert.Equal(t, schemas.Ptr(false), updated.IsActive)
+}
+
+// loadVirtualKeyFromRef writes a config.json whose one virtual key takes its value from ref, with a
+// rotation grace period, and loads it. It fails the test on a load error or a fatal log.
+func loadVirtualKeyFromRef(t *testing.T, tempDir, ref string) *Config {
+	t.Helper()
+	logger := initTestLogger()
+	// Written by hand: marshaling a SecretVar writes its resolved value, not the plain ref string.
+	configJSON := fmt.Sprintf(`{
+		"client": {"vk_rotation_cooldown": "168h"},
+		"config_store": {"enabled": true, "type": "sqlite", "config": {"path": %q}},
+		"governance": {"virtual_keys": [{"id": "vk-1", "name": "ref-key", "value": %q}]}
+	}`, filepath.Join(tempDir, "config.db"), ref)
+	require.NoError(t, os.WriteFile(filepath.Join(tempDir, "config.json"), []byte(configJSON), 0o644))
+	config, err := LoadConfig(context.Background(), tempDir)
+	require.NoError(t, err)
+	require.Empty(t, logger.Fatals())
+	require.Equal(t, ref, verifyVirtualKeyInDB(t, config.ConfigStore, "vk-1").Value.GetRawRef())
+	return config
+}
+
+// TestSQLite_VirtualKey_RotationFromUnresolvableRefHasNoGracePeriod checks that a key whose stored
+// env ref no longer resolves still loads when config.json moves it to another ref, rotating with
+// no previous value instead of keeping a ref that cannot resolve.
+func TestSQLite_VirtualKey_RotationFromUnresolvableRefHasNoGracePeriod(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+
+	t.Setenv("BIFROST_TEST_VK_OLD", "sk-bf-old-key")
+	config1 := loadVirtualKeyFromRef(t, tempDir, "env.BIFROST_TEST_VK_OLD")
+	config1.Close(ctx)
+
+	// The value moves to another ref and the old variable is gone.
+	require.NoError(t, os.Unsetenv("BIFROST_TEST_VK_OLD"))
+	t.Setenv("BIFROST_TEST_VK_NEW", "sk-bf-new-key")
+	config2 := loadVirtualKeyFromRef(t, tempDir, "env.BIFROST_TEST_VK_NEW")
+	defer config2.Close(ctx)
+
+	stored := verifyVirtualKeyInDB(t, config2.ConfigStore, "vk-1")
+	assert.Equal(t, "env.BIFROST_TEST_VK_NEW", stored.Value.GetRawRef())
+	assert.Equal(t, "sk-bf-new-key", stored.Value.GetValue())
+	assert.False(t, stored.PreviousValue.IsSet(), "no previous value is kept when the old one cannot be resolved")
+	assert.Nil(t, stored.PreviousValueExpiresAt)
+}
+
+// TestSQLite_VirtualKey_RotationKeepsThePreviousValueNotItsRef checks that a rotation from
+// config.json keeps the retired key itself for the grace period, so it still authenticates and the
+// row can still be saved after the variable that held it is removed.
+func TestSQLite_VirtualKey_RotationKeepsThePreviousValueNotItsRef(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+
+	t.Setenv("BIFROST_TEST_VK_OLD", "sk-bf-old-key")
+	config1 := loadVirtualKeyFromRef(t, tempDir, "env.BIFROST_TEST_VK_OLD")
+	config1.Close(ctx)
+
+	t.Setenv("BIFROST_TEST_VK_NEW", "sk-bf-new-key")
+	config2 := loadVirtualKeyFromRef(t, tempDir, "env.BIFROST_TEST_VK_NEW")
+	defer config2.Close(ctx)
+
+	stored := verifyVirtualKeyInDB(t, config2.ConfigStore, "vk-1")
+	assert.Equal(t, "sk-bf-new-key", stored.Value.GetValue())
+	assert.Equal(t, "sk-bf-old-key", stored.PreviousValue.GetValue())
+	assert.False(t, stored.PreviousValue.IsFromSecret(), "the previous value is the key, not a ref")
+	require.NotNil(t, stored.PreviousValueExpiresAt)
+	assert.True(t, stored.HasActivePreviousValue(time.Now()))
+
+	// With the old variable gone, the retired key still authenticates and the row still saves.
+	require.NoError(t, os.Unsetenv("BIFROST_TEST_VK_OLD"))
+	byOld, err := config2.ConfigStore.GetVirtualKeyByValue(ctx, "sk-bf-old-key")
+	require.NoError(t, err)
+	assert.Equal(t, "vk-1", byOld.ID)
+	reread := verifyVirtualKeyInDB(t, config2.ConfigStore, "vk-1")
+	reread.Description = "edited after the variable was removed"
+	require.NoError(t, config2.ConfigStore.UpdateVirtualKey(ctx, reread))
+}
+
 // TestSQLite_VirtualKey_DBOnlyVK_Preserved tests that VK added via DB is preserved on reload
 func TestSQLite_VirtualKey_DBOnlyVK_Preserved(t *testing.T) {
 	initTestLogger()
@@ -11986,7 +11842,7 @@ func TestSQLite_VirtualKey_WithMCPConfigs(t *testing.T) {
 		Name:           "test-mcp-client",
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
 	}
-	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClientConfig)
+	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClientConfig, nil)
 	if err != nil {
 		t.Fatalf("Failed to create MCP client: %v", err)
 	}
@@ -12075,7 +11931,7 @@ func TestSQLite_VKMCPConfig_Reconciliation(t *testing.T) {
 		Name:           "mcp-client-1",
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
 	}
-	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClientConfig1)
+	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClientConfig1, nil)
 	if err != nil {
 		t.Fatalf("Failed to create MCP client 1: %v", err)
 	}
@@ -12085,7 +11941,7 @@ func TestSQLite_VKMCPConfig_Reconciliation(t *testing.T) {
 		Name:           "mcp-client-2",
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
 	}
-	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClientConfig2)
+	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClientConfig2, nil)
 	if err != nil {
 		t.Fatalf("Failed to create MCP client 2: %v", err)
 	}
@@ -12397,7 +12253,7 @@ func TestSQLite_VirtualKey_DashboardMCPConfig_DeletedOnFileChange(t *testing.T) 
 		Name:           "mcp-client-1",
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
 	}
-	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClient1Config)
+	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClient1Config, nil)
 	if err != nil {
 		t.Fatalf("Failed to create MCP client 1: %v", err)
 	}
@@ -12407,7 +12263,7 @@ func TestSQLite_VirtualKey_DashboardMCPConfig_DeletedOnFileChange(t *testing.T) 
 		Name:           "mcp-client-2",
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
 	}
-	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClient2Config)
+	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClient2Config, nil)
 	if err != nil {
 		t.Fatalf("Failed to create MCP client 2: %v", err)
 	}
@@ -12562,8 +12418,8 @@ func TestSQLite_VKMCPConfig_AddRemove(t *testing.T) {
 	}
 
 	// Create MCP clients
-	config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{ID: "mcp-1", Name: "mcp-1", ConnectionType: schemas.MCPConnectionTypeHTTP})
-	config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{ID: "mcp-2", Name: "mcp-2", ConnectionType: schemas.MCPConnectionTypeHTTP})
+	config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{ID: "mcp-1", Name: "mcp-1", ConnectionType: schemas.MCPConnectionTypeHTTP}, nil)
+	config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{ID: "mcp-2", Name: "mcp-2", ConnectionType: schemas.MCPConnectionTypeHTTP}, nil)
 
 	mcpClient1, _ := config1.ConfigStore.GetMCPClientByName(ctx, "mcp-1")
 	mcpClient2, _ := config1.ConfigStore.GetMCPClientByName(ctx, "mcp-2")
@@ -12684,7 +12540,7 @@ func TestSQLite_VKMCPConfig_UpdateTools(t *testing.T) {
 	}
 
 	// Create MCP client
-	config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{ID: "mcp-client", Name: "mcp-client", ConnectionType: schemas.MCPConnectionTypeHTTP})
+	config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{ID: "mcp-client", Name: "mcp-client", ConnectionType: schemas.MCPConnectionTypeHTTP}, nil)
 	mcpClient, _ := config1.ConfigStore.GetMCPClientByName(ctx, "mcp-client")
 
 	// Create VK with MCP config
@@ -12778,7 +12634,7 @@ func TestSQLite_VK_ProviderAndMCPConfigs_Combined(t *testing.T) {
 	}
 
 	// Create MCP client
-	config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{ID: "mcp-client", Name: "mcp-client", ConnectionType: schemas.MCPConnectionTypeHTTP})
+	config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{ID: "mcp-client", Name: "mcp-client", ConnectionType: schemas.MCPConnectionTypeHTTP}, nil)
 	mcpClient, _ := config1.ConfigStore.GetMCPClientByName(ctx, "mcp-client")
 
 	config1.Close(ctx)
@@ -13903,6 +13759,70 @@ func TestSQLite_Budget_NewFromFile(t *testing.T) {
 	t.Log("✓ New budget from file added to DB with hash")
 }
 
+// TestLoadConfig_RefusesRoutingRulesAndComplexityRouterSettings pins that a gateway does not start
+// on a config.json that still declares routing rules, the Complexity Router settings or a model
+// router's tier_boundaries, with or without a config store: v3.0.0 removed them, and the error names
+// the migration command. An empty routing_rules list declares nothing, so the gateway starts.
+func TestLoadConfig_RefusesRoutingRulesAndComplexityRouterSettings(t *testing.T) {
+	initTestLogger()
+	rules := []tables.TableRoutingRule{{
+		ID: "rr-1", Name: "alias", Scope: "global", CelExpression: `model == "assistant"`, Enabled: schemas.Ptr(true),
+		Targets: []tables.TableRoutingTarget{{Provider: schemas.Ptr("openai"), Model: schemas.Ptr("gpt-4o"), Weight: 1}},
+	}}
+	tierRouter := json.RawMessage(`[{"id":"support","name":"Support","keywords":{"simple_keywords":["hi"],"medium_keywords":["build a form"],"complex_keywords":["design a system"]},"tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4}}]`)
+	cases := []struct {
+		name         string
+		governance   *configstore.GovernanceConfig
+		modelRouters json.RawMessage
+		noStore      bool
+		want         []string
+	}{
+		{name: "routing rules", governance: &configstore.GovernanceConfig{RoutingRules: rules},
+			want: []string{"config.json declares governance.routing_rules, which v3.0.0 removed: routing rules are now model routers. To update config.json, run: npx @maximhq/bifrost-migration-cli routers --config "}},
+		{name: "the Complexity Router settings", governance: &configstore.GovernanceConfig{ComplexityAnalyzerConfig: testFileComplexityAnalyzerConfig()},
+			want: []string{"config.json declares governance.complexity_analyzer_config, which v3.0.0 removed"}},
+		{name: "both, without a config store", governance: &configstore.GovernanceConfig{RoutingRules: rules, ComplexityAnalyzerConfig: testFileComplexityAnalyzerConfig()}, noStore: true,
+			want: []string{"governance.routing_rules and governance.complexity_analyzer_config, which v3.0.0 removed", "(model routers also need config_store enabled)"}},
+		{name: "a model router's tier boundaries", modelRouters: tierRouter,
+			want: []string{`config.json declares tier_boundaries on model router "support", which v3.0.0 removed. To update config.json, run: `}},
+		{name: "an empty routing rules list", governance: &configstore.GovernanceConfig{RoutingRules: []tables.TableRoutingRule{}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tempDir := createTempDir(t)
+			configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+			configData.Governance = tc.governance
+			if tc.noStore {
+				configData.ConfigStoreConfig = &configstore.Config{Enabled: false}
+			}
+			createConfigFile(t, tempDir, configData)
+			if tc.modelRouters != nil {
+				configPath := filepath.Join(tempDir, "config.json")
+				raw, err := os.ReadFile(configPath)
+				require.NoError(t, err)
+				var sections map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(raw, &sections))
+				sections["model_routers"] = tc.modelRouters
+				raw, err = json.MarshalIndent(sections, "", "  ")
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(configPath, raw, 0644))
+			}
+
+			ctx := context.Background()
+			config, err := LoadConfig(ctx, tempDir)
+			if len(tc.want) == 0 {
+				require.NoError(t, err, "a file that declares nothing removed starts")
+				defer config.Close(ctx)
+				return
+			}
+			require.Error(t, err, "the gateway does not start")
+			for _, want := range tc.want {
+				assert.Contains(t, err.Error(), want)
+			}
+		})
+	}
+}
+
 func TestLoadConfig_Governance_FirstImportUsesMergeIDHandling(t *testing.T) {
 	initTestLogger()
 	tempDir := createTempDir(t)
@@ -13921,7 +13841,6 @@ func TestLoadConfig_Governance_FirstImportUsesMergeIDHandling(t *testing.T) {
 			{ID: "vk-explicit", Name: "Explicit VK", Value: *schemas.NewSecretVar("sk-bf-explicit")},
 			{Name: "Generated VK"},
 		},
-		ComplexityAnalyzerConfig: testFileComplexityAnalyzerConfig(),
 	}
 	createConfigFile(t, tempDir, configData)
 
@@ -13982,9 +13901,6 @@ func TestLoadConfig_Governance_FirstImportUsesMergeIDHandling(t *testing.T) {
 	_, err = uuid.Parse(generatedVK.ID)
 	require.NoError(t, err)
 	require.True(t, strings.HasPrefix(generatedVK.Value.GetValue(), "sk-bf-"))
-	require.NotNil(t, config.GovernanceConfig.ComplexityAnalyzerConfig)
-	require.NotNil(t, govConfig.ComplexityAnalyzerConfig)
-	require.Equal(t, govConfig.ComplexityAnalyzerConfig, config.GovernanceConfig.ComplexityAnalyzerConfig)
 }
 
 // TestSQLite_Budget_HashMatch_DBPreserved tests DB budget preserved when hash matches
@@ -14294,6 +14210,116 @@ func TestSQLite_RateLimit_HashMismatch_FileSync(t *testing.T) {
 	t.Log("✓ RateLimit hash mismatch - synced from file")
 }
 
+// writeConfigWithoutCachedReadFlag writes config.json as createConfigFile does, then drops
+// exclude_cached_read_tokens from every governance rate limit, as a file written before the field
+// existed reads.
+func writeConfigWithoutCachedReadFlag(t *testing.T, dir string, data *ConfigData) {
+	t.Helper()
+	createConfigFile(t, dir, data)
+	path := filepath.Join(dir, "config.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read config.json: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse config.json: %v", err)
+	}
+	governance, _ := doc["governance"].(map[string]any)
+	limits, _ := governance["rate_limits"].([]any)
+	if len(limits) == 0 {
+		t.Fatalf("config.json has no governance rate limits: %s", raw)
+	}
+	for _, l := range limits {
+		delete(l.(map[string]any), "exclude_cached_read_tokens")
+	}
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal config.json: %v", err)
+	}
+	if strings.Contains(string(out), "exclude_cached_read_tokens") {
+		t.Fatalf("config.json still names the flag: %s", out)
+	}
+	if err := os.WriteFile(path, out, 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+}
+
+// TestSQLite_RateLimit_FileSyncWritesTheCachedReadFlagItCarries: a config.json reload writes the
+// cached read flag the file says, as a full row: true sets it, an explicit false clears it, and a
+// file written without the field clears it too and stores the hash every earlier build stored for
+// that row. Usage counted before each reload survives it.
+func TestSQLite_RateLimit_FileSyncWritesTheCachedReadFlagItCarries(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	tokenMax, requestMax := int64(5000), int64(50)
+	tokenDur, requestDur := "1h", "1d"
+	const pinnedHash = "d51c5aed45a0b2bc8c48e613f6d334ee44d0d74c7dfec8eb589a889626f7f6a7"
+
+	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+	configData.Governance = &configstore.GovernanceConfig{
+		RateLimits: []tables.TableRateLimit{{
+			ID: "rl-hash", TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur, RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur,
+			ExcludeCachedReadTokens: true,
+		}},
+	}
+	load := func(step string) *tables.TableRateLimit {
+		t.Helper()
+		config, err := LoadConfig(ctx, tempDir)
+		if err != nil {
+			t.Fatalf("%s: LoadConfig failed: %v", step, err)
+		}
+		defer config.Close(ctx)
+		rl, err := config.ConfigStore.GetRateLimit(ctx, "rl-hash")
+		if err != nil {
+			t.Fatalf("%s: GetRateLimit failed: %v", step, err)
+		}
+		// Usage the reload must keep.
+		if err := config.ConfigStore.DB().Model(&tables.TableRateLimit{}).Where("id = ?", "rl-hash").Update("token_current_usage", 321).Error; err != nil {
+			t.Fatalf("%s: set usage: %v", step, err)
+		}
+		return rl
+	}
+
+	createConfigFile(t, tempDir, configData)
+	if rl := load("file says true"); !rl.ExcludeCachedReadTokens || rl.ConfigHash == pinnedHash {
+		t.Fatalf("file says true: flag %v hash %s", rl.ExcludeCachedReadTokens, rl.ConfigHash)
+	}
+
+	configData.Governance.RateLimits[0].ExcludeCachedReadTokens = false
+	createConfigFile(t, tempDir, configData)
+	rl := load("file says false")
+	if rl.ExcludeCachedReadTokens {
+		t.Fatal("file says false: an explicit false must clear the flag")
+	}
+	if rl.ConfigHash != pinnedHash {
+		t.Fatalf("file says false: hash %s, want %s", rl.ConfigHash, pinnedHash)
+	}
+	if rl.TokenCurrentUsage != 321 {
+		t.Fatalf("file says false: usage %d, want the 321 counted before the reload", rl.TokenCurrentUsage)
+	}
+
+	configData.Governance.RateLimits[0].ExcludeCachedReadTokens = true
+	createConfigFile(t, tempDir, configData)
+	if rl := load("file says true again"); !rl.ExcludeCachedReadTokens {
+		t.Fatal("file says true again: flag not set")
+	}
+
+	configData.Governance.RateLimits[0].ExcludeCachedReadTokens = false
+	writeConfigWithoutCachedReadFlag(t, tempDir, configData)
+	rl = load("file without the field")
+	if rl.ExcludeCachedReadTokens {
+		t.Fatal("file without the field: the flag must end false")
+	}
+	if rl.ConfigHash != pinnedHash {
+		t.Fatalf("file without the field: hash %s, want %s", rl.ConfigHash, pinnedHash)
+	}
+	if rl.TokenCurrentUsage != 321 {
+		t.Fatalf("file without the field: usage %d, want the 321 counted before the reload", rl.TokenCurrentUsage)
+	}
+}
+
 // ===================================================================================
 // CUSTOMER HASH TESTS
 // ===================================================================================
@@ -14452,7 +14478,7 @@ func TestSQLite_Customer_GovernedByProfileKeepsItsStoredBudgets(t *testing.T) {
 	config1.Close(ctx)
 
 	// From here on an access profile governs the customer, the way the enterprise build reports it.
-	governance.RegisterLegacyLimitGuard(func(_ context.Context, holderKind, holderID string) (string, error) {
+	governance.RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
 		if holderKind == governance.LegacyLimitHolderCustomer && holderID == "customer-1" {
 			return "Finance Cap", nil
 		}
@@ -14506,7 +14532,7 @@ func TestSQLite_Customer_GovernedByProfileKeepsItsStoredRateLimit(t *testing.T) 
 	require.NoError(t, err)
 	config1.Close(ctx)
 
-	governance.RegisterLegacyLimitGuard(func(_ context.Context, holderKind, holderID string) (string, error) {
+	governance.RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
 		if holderKind == governance.LegacyLimitHolderCustomer && holderID == "customer-1" {
 			return "Finance Cap", nil
 		}
@@ -14531,7 +14557,7 @@ func TestSQLite_Customer_GovernedByProfileKeepsItsStoredRateLimit(t *testing.T) 
 
 // migratedTeamGuard answers the way the enterprise build does once team-1 has been migrated onto an
 // access profile, and nothing else is governed.
-func migratedTeamGuard(_ context.Context, holderKind, holderID string) (string, error) {
+func migratedTeamGuard(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
 	if holderKind == governance.LegacyLimitHolderTeam && holderID == "team-1" {
 		return "Engineering Baseline", nil
 	}
@@ -14913,7 +14939,7 @@ func rateLimitExists(t *testing.T, config *Config, id string) bool {
 func TestSQLite_VirtualKey_OwnerGovernedByProfile_EditedEntryKeepsTheKeysOwnLink(t *testing.T) {
 	for _, adopted := range []bool{true, false} {
 		t.Run(fmt.Sprintf("adopted=%v", adopted), func(t *testing.T) {
-			log := &fatalRecordingLogger{}
+			log := &testLogger{}
 			SetLogger(log)
 			tempDir := createTempDir(t)
 			createConfigFile(t, tempDir, governedKeyConfig(tempDir))
@@ -14964,7 +14990,7 @@ func TestSQLite_VirtualKey_OwnerGovernedByProfile_EditedEntryKeepsTheKeysOwnLink
 func TestSQLite_VirtualKey_RateLimitSharedWithAnotherKey(t *testing.T) {
 	for _, governed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("team_governed=%v", governed), func(t *testing.T) {
-			log := &fatalRecordingLogger{}
+			log := &testLogger{}
 			SetLogger(log)
 			tempDir := createTempDir(t)
 			configData := governedKeyConfig(tempDir)
@@ -15012,7 +15038,7 @@ func TestSQLite_VirtualKey_RateLimitSharedWithAnotherKey(t *testing.T) {
 func TestSQLite_VirtualKey_ProviderConfigBudgetByID(t *testing.T) {
 	for _, governed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("team_governed=%v", governed), func(t *testing.T) {
-			log := &fatalRecordingLogger{}
+			log := &testLogger{}
 			SetLogger(log)
 			tempDir := createTempDir(t)
 			configData := governedKeyConfig(tempDir)
@@ -15052,7 +15078,7 @@ func TestSQLite_VirtualKey_ProviderConfigBudgetByID(t *testing.T) {
 // they are all the key carries, so nothing else marks it as touched. Without a profile they are
 // written as before.
 func TestSQLite_VirtualKey_OwnerGovernedByProfile_NestedRateLimitsNotRecreated(t *testing.T) {
-	log := &fatalRecordingLogger{}
+	log := &testLogger{}
 	SetLogger(log)
 	tempDir := createTempDir(t)
 	configData := governedKeyConfig(tempDir)
@@ -15099,7 +15125,7 @@ func TestSQLite_VirtualKey_OwnerGovernedByProfile_NestedRateLimitsNotRecreated(t
 // skips the model config, so it must skip the budget too: written, it named a model config that does
 // not exist, which failed the foreign key and stopped startup.
 func TestSQLite_VirtualKey_OwnerGovernedByProfile_ModelConfigBudgetNotRecreated(t *testing.T) {
-	log := &fatalRecordingLogger{}
+	log := &testLogger{}
 	SetLogger(log)
 	tempDir := createTempDir(t)
 	declare := func(withBudget bool) *ConfigData {
@@ -15167,7 +15193,7 @@ func TestSQLite_VirtualKey_OwnerMovedThroughAPI(t *testing.T) {
 		{name: "moved_into_governed_team_entry_edited", fileTeam: "team-2", storedTeam: "team-1", profile: true, editEntry: true, wantBudget: 7, wantTeamAfter: "team-2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			log := &fatalRecordingLogger{}
+			log := &testLogger{}
 			SetLogger(log)
 			tempDir := createTempDir(t)
 			declare := func(limit float64, description string) *ConfigData {
@@ -15215,7 +15241,7 @@ func TestSQLite_VirtualKey_OwnerMovedThroughAPI(t *testing.T) {
 func TestSQLite_VirtualKey_ProviderConfigBudgetByStoreAssignedID(t *testing.T) {
 	for _, governed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("team_governed=%v", governed), func(t *testing.T) {
-			log := &fatalRecordingLogger{}
+			log := &testLogger{}
 			SetLogger(log)
 			tempDir := createTempDir(t)
 			createConfigFile(t, tempDir, governedKeyConfig(tempDir))
@@ -15249,7 +15275,7 @@ func TestSQLite_VirtualKey_ProviderConfigBudgetByStoreAssignedID(t *testing.T) {
 // config.json. Under team-1's profile its budget is skipped with it, rather than written for a key
 // that does not exist, which would fail the foreign key and stop startup.
 func TestSQLite_VirtualKey_OwnerGovernedByProfile_UnresolvedNewKeySkipsItsBudget(t *testing.T) {
-	log := &fatalRecordingLogger{}
+	log := &testLogger{}
 	SetLogger(log)
 	tempDir := createTempDir(t)
 	createConfigFile(t, tempDir, governedKeyConfig(tempDir))
@@ -15285,7 +15311,7 @@ func TestSQLite_VirtualKey_OwnerGovernedByProfile_UnresolvedNewKeySkipsItsBudget
 // provider outside its list. The stored hash still differs from the file's, so the next boot, with a
 // working lookup and no profile, applies the whole entry.
 func TestSQLite_VirtualKey_OwnerGuardFails_EditedEntryLeftAsStored(t *testing.T) {
-	log := &fatalRecordingLogger{}
+	log := &testLogger{}
 	SetLogger(log)
 	tempDir := createTempDir(t)
 	createConfigFile(t, tempDir, governedKeyConfig(tempDir))
@@ -15300,7 +15326,7 @@ func TestSQLite_VirtualKey_OwnerGuardFails_EditedEntryLeftAsStored(t *testing.T)
 	edited.Governance.VirtualKeys[0].Description = "edited"
 	edited.Governance.Budgets[0].MaxLimit = 9
 	createConfigFile(t, tempDir, edited)
-	governance.RegisterLegacyLimitGuard(func(context.Context, string, string) (string, error) {
+	governance.RegisterLegacyLimitGuard(func(context.Context, *gorm.DB, string, string) (string, error) {
 		return "", errors.New("guard unavailable")
 	})
 	defer governance.RegisterLegacyLimitGuard(nil)
@@ -15321,7 +15347,7 @@ func TestSQLite_VirtualKey_OwnerGuardFails_EditedEntryLeftAsStored(t *testing.T)
 	assert.Equal(t, before.ConfigHash, vk.ConfigHash, "the stored hash must still differ from the file's so the next boot retries")
 	config2.Close(ctx)
 
-	governance.RegisterLegacyLimitGuard(func(context.Context, string, string) (string, error) { return "", nil })
+	governance.RegisterLegacyLimitGuard(func(context.Context, *gorm.DB, string, string) (string, error) { return "", nil })
 	config3, err := LoadConfig(ctx, tempDir)
 	require.NoError(t, err)
 	defer config3.Close(ctx)
@@ -15346,7 +15372,7 @@ func TestSQLite_Team_GuardLookupFails_SkipsItsLimitsAndBoots(t *testing.T) {
 	require.NoError(t, err)
 	config1.Close(ctx)
 
-	governance.RegisterLegacyLimitGuard(func(context.Context, string, string) (string, error) {
+	governance.RegisterLegacyLimitGuard(func(context.Context, *gorm.DB, string, string) (string, error) {
 		return "", errors.New("connection reset")
 	})
 	defer governance.RegisterLegacyLimitGuard(nil)
@@ -15365,7 +15391,7 @@ func TestSQLite_Team_GuardLookupFails_SkipsItsLimitsAndBoots(t *testing.T) {
 	config2.Close(ctx)
 
 	// The next boot, on the same file, can tell again: nothing governs the team, so its limits apply.
-	governance.RegisterLegacyLimitGuard(func(context.Context, string, string) (string, error) { return "", nil })
+	governance.RegisterLegacyLimitGuard(func(context.Context, *gorm.DB, string, string) (string, error) { return "", nil })
 	config3, err := LoadConfig(ctx, tempDir)
 	require.NoError(t, err)
 	defer config3.Close(ctx)
@@ -15379,7 +15405,7 @@ func TestSQLite_Team_GuardLookupFails_SkipsItsLimitsAndBoots(t *testing.T) {
 // is how an entity looked up twice in one load could get two different answers.
 func flakyGuard(first, later func() (string, error)) governance.LegacyLimitGuard {
 	calls := map[string]int{}
-	return func(_ context.Context, holderKind, holderID string) (string, error) {
+	return func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
 		calls[holderKind+":"+holderID]++
 		if calls[holderKind+":"+holderID] == 1 {
 			return first()
@@ -15412,7 +15438,7 @@ func TestSQLite_Customer_InlineBudgetFollowsTheCustomersOwnLookup(t *testing.T) 
 	require.NoError(t, err)
 	config1.Close(ctx)
 
-	governance.RegisterLegacyLimitGuard(func(context.Context, string, string) (string, error) { return "", nil })
+	governance.RegisterLegacyLimitGuard(func(context.Context, *gorm.DB, string, string) (string, error) { return "", nil })
 	config2, err := LoadConfig(ctx, tempDir)
 	require.NoError(t, err)
 	defer config2.Close(ctx)
@@ -15440,7 +15466,7 @@ func TestSQLite_Team_BudgetStaysSkippedWhileTheTeamsLookupFailed(t *testing.T) {
 	assert.False(t, exists, "the team's lookup failed, so its budget waits for one that answers")
 	config1.Close(ctx)
 
-	governance.RegisterLegacyLimitGuard(func(context.Context, string, string) (string, error) { return "", nil })
+	governance.RegisterLegacyLimitGuard(func(context.Context, *gorm.DB, string, string) (string, error) { return "", nil })
 	config2, err := LoadConfig(ctx, tempDir)
 	require.NoError(t, err)
 	defer config2.Close(ctx)
@@ -15460,7 +15486,7 @@ func TestSQLite_Team_NotMigrated_SplitAppliesAnEditedBudget(t *testing.T) {
 	require.NoError(t, err)
 	config1.Close(ctx)
 
-	governance.RegisterLegacyLimitGuard(func(context.Context, string, string) (string, error) { return "", nil })
+	governance.RegisterLegacyLimitGuard(func(context.Context, *gorm.DB, string, string) (string, error) { return "", nil })
 	defer governance.RegisterLegacyLimitGuard(nil)
 	createConfigFile(t, tempDir, teamBudgetConfig(tempDir, 999))
 
@@ -16154,25 +16180,25 @@ func TestLoadDefaultPlugins_PreservesPlacementAndOrder(t *testing.T) {
 		},
 	}
 
-	config := &Config{ConfigStore: mock}
+	config := &Config{ConfigStore: mock, boot: &bootConfig{}}
 	loadPlugins(context.Background(), config, &ConfigData{})
-	require.Len(t, config.PluginConfigs, 3)
+	require.Len(t, config.boot.plugins, 3)
 
 	// Verify pre_builtin plugin
-	require.NotNil(t, config.PluginConfigs[0].Placement, "Placement should not be nil for plugin-pre")
-	require.Equal(t, schemas.PluginPlacementPreBuiltin, *config.PluginConfigs[0].Placement)
-	require.NotNil(t, config.PluginConfigs[0].Order)
-	require.Equal(t, 2, *config.PluginConfigs[0].Order)
+	require.NotNil(t, config.boot.plugins[0].Placement, "Placement should not be nil for plugin-pre")
+	require.Equal(t, schemas.PluginPlacementPreBuiltin, *config.boot.plugins[0].Placement)
+	require.NotNil(t, config.boot.plugins[0].Order)
+	require.Equal(t, 2, *config.boot.plugins[0].Order)
 
 	// Verify post_builtin plugin
-	require.NotNil(t, config.PluginConfigs[1].Placement, "Placement should not be nil for plugin-post")
-	require.Equal(t, schemas.PluginPlacementPostBuiltin, *config.PluginConfigs[1].Placement)
-	require.NotNil(t, config.PluginConfigs[1].Order)
-	require.Equal(t, 5, *config.PluginConfigs[1].Order)
+	require.NotNil(t, config.boot.plugins[1].Placement, "Placement should not be nil for plugin-post")
+	require.Equal(t, schemas.PluginPlacementPostBuiltin, *config.boot.plugins[1].Placement)
+	require.NotNil(t, config.boot.plugins[1].Order)
+	require.Equal(t, 5, *config.boot.plugins[1].Order)
 
 	// Verify nil placement/order are preserved as nil (not silently defaulted here)
-	require.Nil(t, config.PluginConfigs[2].Placement, "nil Placement in DB should stay nil in PluginConfig")
-	require.Nil(t, config.PluginConfigs[2].Order, "nil Order in DB should stay nil in PluginConfig")
+	require.Nil(t, config.boot.plugins[2].Placement, "nil Placement in DB should stay nil in PluginConfig")
+	require.Nil(t, config.boot.plugins[2].Order, "nil Order in DB should stay nil in PluginConfig")
 }
 
 // TestGetPluginOrder_MatchesSortedOrder verifies GetPluginOrder returns names
@@ -16249,10 +16275,10 @@ func TestMergePluginsFromFile_PlacementChange(t *testing.T) {
 		},
 	}
 
-	config := &Config{ConfigStore: mock}
+	config := &Config{ConfigStore: mock, boot: &bootConfig{}}
 	loadPlugins(context.Background(), config, &ConfigData{})
-	require.Len(t, config.PluginConfigs, 1)
-	require.Equal(t, schemas.PluginPlacementPostBuiltin, *config.PluginConfigs[0].Placement)
+	require.Len(t, config.boot.plugins, 1)
+	require.Equal(t, schemas.PluginPlacementPostBuiltin, *config.boot.plugins[0].Placement)
 
 	// Config file says plugin-a should be pre_builtin with order 1, same version
 	configData := &ConfigData{
@@ -16271,11 +16297,11 @@ func TestMergePluginsFromFile_PlacementChange(t *testing.T) {
 	mergePlugins(context.Background(), config, configData, map[string]string{"plugin-a": "stale-hash"})
 
 	// Should have been replaced because placement changed
-	require.Len(t, config.PluginConfigs, 1)
-	require.NotNil(t, config.PluginConfigs[0].Placement)
-	require.Equal(t, schemas.PluginPlacementPreBuiltin, *config.PluginConfigs[0].Placement, "placement should be updated from file")
-	require.NotNil(t, config.PluginConfigs[0].Order)
-	require.Equal(t, 1, *config.PluginConfigs[0].Order, "order should be updated from file")
+	require.Len(t, config.boot.plugins, 1)
+	require.NotNil(t, config.boot.plugins[0].Placement)
+	require.Equal(t, schemas.PluginPlacementPreBuiltin, *config.boot.plugins[0].Placement, "placement should be updated from file")
+	require.NotNil(t, config.boot.plugins[0].Order)
+	require.Equal(t, 1, *config.boot.plugins[0].Order, "order should be updated from file")
 }
 
 // TestMergePluginsFromFile_NoChangeSkipsMerge verifies that mergePlugins
@@ -16301,7 +16327,7 @@ func TestMergePluginsFromFile_NoChangeSkipsMerge(t *testing.T) {
 		},
 	}
 
-	config := &Config{ConfigStore: mock}
+	config := &Config{ConfigStore: mock, boot: &bootConfig{}}
 	loadPlugins(context.Background(), config, &ConfigData{})
 
 	// Config file has same version, placement, order but different config value
@@ -16322,7 +16348,7 @@ func TestMergePluginsFromFile_NoChangeSkipsMerge(t *testing.T) {
 	mergePlugins(context.Background(), config, configData, nil)
 
 	// Should NOT have been replaced (no baseline hash recorded)
-	configMap, ok := config.PluginConfigs[0].Config.(map[string]any)
+	configMap, ok := config.boot.plugins[0].Config.(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, "db-value", configMap["setting"], "config should remain from DB when version and placement are unchanged")
 }
@@ -16332,12 +16358,12 @@ func TestSourceOfTruthConfigJSON_PluginsMissingLeavesDBUntouched(t *testing.T) {
 	initTestLogger()
 	store := NewMockConfigStore()
 	store.plugins = []*tables.TablePlugin{{Name: "db-plugin", Enabled: true, Config: map[string]any{"setting": "db"}}}
-	config := &Config{ConfigStore: store}
+	config := &Config{ConfigStore: store, boot: &bootConfig{}}
 
 	loadPlugins(context.Background(), config, &ConfigData{SourceOfTruth: SourceOfTruthConfigJSON})
 
-	require.Len(t, config.PluginConfigs, 1)
-	require.Equal(t, "db-plugin", config.PluginConfigs[0].Name)
+	require.Len(t, config.boot.plugins, 1)
+	require.Equal(t, "db-plugin", config.boot.plugins[0].Name)
 	require.Len(t, store.plugins, 1)
 }
 
@@ -16346,7 +16372,7 @@ func TestSourceOfTruthConfigJSON_PluginsPresentEmptyPrunesDB(t *testing.T) {
 	initTestLogger()
 	store := NewMockConfigStore()
 	store.plugins = []*tables.TablePlugin{{Name: "db-plugin", Enabled: true, Config: map[string]any{"setting": "db"}}}
-	config := &Config{ConfigStore: store}
+	config := &Config{ConfigStore: store, boot: &bootConfig{}}
 	configData := &ConfigData{
 		SourceOfTruth: SourceOfTruthConfigJSON,
 		Plugins:       []*schemas.PluginConfig{},
@@ -16354,7 +16380,7 @@ func TestSourceOfTruthConfigJSON_PluginsPresentEmptyPrunesDB(t *testing.T) {
 
 	loadPlugins(context.Background(), config, configData)
 
-	require.Empty(t, config.PluginConfigs)
+	require.Empty(t, config.boot.plugins)
 	require.Empty(t, store.plugins)
 }
 
@@ -16371,7 +16397,7 @@ func TestSourceOfTruthConfigJSON_PluginsPresentFileOverridesDB(t *testing.T) {
 		Version: dbVersion,
 		Config:  map[string]any{"setting": "db-value"},
 	}}
-	config := &Config{ConfigStore: store}
+	config := &Config{ConfigStore: store, boot: &bootConfig{}}
 	fileVersion := schemas.Ptr(int16(1))
 	configData := &ConfigData{
 		SourceOfTruth: SourceOfTruthConfigJSON,
@@ -16385,10 +16411,10 @@ func TestSourceOfTruthConfigJSON_PluginsPresentFileOverridesDB(t *testing.T) {
 
 	loadPlugins(context.Background(), config, configData)
 
-	require.Len(t, config.PluginConfigs, 1)
-	require.Equal(t, "my-plugin", config.PluginConfigs[0].Name)
-	require.False(t, config.PluginConfigs[0].Enabled, "enabled should reflect file value")
-	configMap, ok := config.PluginConfigs[0].Config.(map[string]any)
+	require.Len(t, config.boot.plugins, 1)
+	require.Equal(t, "my-plugin", config.boot.plugins[0].Name)
+	require.False(t, config.boot.plugins[0].Enabled, "enabled should reflect file value")
+	configMap, ok := config.boot.plugins[0].Config.(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, "file-value", configMap["setting"], "config should be file value when source_of_truth=config.json regardless of DB version")
 	require.Len(t, store.plugins, 1)
@@ -16409,7 +16435,7 @@ func TestSourceOfTruthConfigJSON_FileVersionGreaterThanDB(t *testing.T) {
 		Version: dbVersion,
 		Config:  map[string]any{"setting": "db-value"},
 	}}
-	config := &Config{ConfigStore: store}
+	config := &Config{ConfigStore: store, boot: &bootConfig{}}
 	fileVersion := schemas.Ptr(int16(10))
 	configData := &ConfigData{
 		SourceOfTruth: SourceOfTruthConfigJSON,
@@ -16423,10 +16449,10 @@ func TestSourceOfTruthConfigJSON_FileVersionGreaterThanDB(t *testing.T) {
 
 	loadPlugins(context.Background(), config, configData)
 
-	require.Len(t, config.PluginConfigs, 1)
-	require.Equal(t, "my-plugin", config.PluginConfigs[0].Name)
-	require.False(t, config.PluginConfigs[0].Enabled, "enabled should reflect file value")
-	configMap, ok := config.PluginConfigs[0].Config.(map[string]any)
+	require.Len(t, config.boot.plugins, 1)
+	require.Equal(t, "my-plugin", config.boot.plugins[0].Name)
+	require.False(t, config.boot.plugins[0].Enabled, "enabled should reflect file value")
+	configMap, ok := config.boot.plugins[0].Config.(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, "file-value", configMap["setting"], "config should be file value when source_of_truth=config.json")
 	require.Len(t, store.plugins, 1)
@@ -16447,7 +16473,7 @@ func TestSourceOfTruthConfigJSON_FileVersionEqualToDBVersion(t *testing.T) {
 		Version: sameVersion,
 		Config:  map[string]any{"setting": "db-value"},
 	}}
-	config := &Config{ConfigStore: store}
+	config := &Config{ConfigStore: store, boot: &bootConfig{}}
 	configData := &ConfigData{
 		SourceOfTruth: SourceOfTruthConfigJSON,
 		Plugins: []*schemas.PluginConfig{{
@@ -16460,10 +16486,10 @@ func TestSourceOfTruthConfigJSON_FileVersionEqualToDBVersion(t *testing.T) {
 
 	loadPlugins(context.Background(), config, configData)
 
-	require.Len(t, config.PluginConfigs, 1)
-	require.Equal(t, "my-plugin", config.PluginConfigs[0].Name)
-	require.False(t, config.PluginConfigs[0].Enabled, "enabled should reflect file value")
-	configMap, ok := config.PluginConfigs[0].Config.(map[string]any)
+	require.Len(t, config.boot.plugins, 1)
+	require.Equal(t, "my-plugin", config.boot.plugins[0].Name)
+	require.False(t, config.boot.plugins[0].Enabled, "enabled should reflect file value")
+	configMap, ok := config.boot.plugins[0].Config.(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, "file-value", configMap["setting"], "config should be file value when source_of_truth=config.json even at equal version")
 	require.Len(t, store.plugins, 1)
@@ -16478,7 +16504,7 @@ func TestSourceOfTruthConfigJSON_PluginInFileNotInDB(t *testing.T) {
 	initTestLogger()
 	store := NewMockConfigStore()
 	// No plugins in DB
-	config := &Config{ConfigStore: store}
+	config := &Config{ConfigStore: store, boot: &bootConfig{}}
 	fileVersion := schemas.Ptr(int16(1))
 	configData := &ConfigData{
 		SourceOfTruth: SourceOfTruthConfigJSON,
@@ -16492,10 +16518,10 @@ func TestSourceOfTruthConfigJSON_PluginInFileNotInDB(t *testing.T) {
 
 	loadPlugins(context.Background(), config, configData)
 
-	require.Len(t, config.PluginConfigs, 1)
-	require.Equal(t, "new-plugin", config.PluginConfigs[0].Name)
-	require.True(t, config.PluginConfigs[0].Enabled)
-	configMap, ok := config.PluginConfigs[0].Config.(map[string]any)
+	require.Len(t, config.boot.plugins, 1)
+	require.Equal(t, "new-plugin", config.boot.plugins[0].Name)
+	require.True(t, config.boot.plugins[0].Enabled)
+	configMap, ok := config.boot.plugins[0].Config.(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, "file-value", configMap["setting"])
 	require.Len(t, store.plugins, 1)
@@ -16513,7 +16539,7 @@ func TestSourceOfTruthConfigJSON_PluginInDBNotInFile(t *testing.T) {
 		Version: int16(1),
 		Config:  map[string]any{"setting": "db-value"},
 	}}
-	config := &Config{ConfigStore: store}
+	config := &Config{ConfigStore: store, boot: &bootConfig{}}
 	// Non-nil empty slice so sectionPresent("plugins") returns true
 	configData := &ConfigData{
 		SourceOfTruth: SourceOfTruthConfigJSON,
@@ -16522,7 +16548,7 @@ func TestSourceOfTruthConfigJSON_PluginInDBNotInFile(t *testing.T) {
 
 	loadPlugins(context.Background(), config, configData)
 
-	require.Empty(t, config.PluginConfigs, "plugin only in DB should be removed when not in file")
+	require.Empty(t, config.boot.plugins, "plugin only in DB should be removed when not in file")
 	require.Empty(t, store.plugins, "store should have no plugins after sync with empty file plugins")
 }
 
@@ -16980,6 +17006,59 @@ func TestSQLite_SourceOfTruthConfigJSON_ModelConfigOwnedBudgetPruned(t *testing.
 	require.False(t, modelIDs["api-model"], "API model config should be pruned")
 }
 
+// TestSQLite_SourceOfTruthConfigJSON_RateLimitPruneUnlinksThroughTheUpdateCallbacks checks that the
+// config.json prune unlinks a rate limit the file dropped from the model configs naming it with a GORM
+// update, so the callbacks registered on the config store's pools see that write.
+func TestSQLite_SourceOfTruthConfigJSON_RateLimitPruneUnlinksThroughTheUpdateCallbacks(t *testing.T) {
+	initTestLogger()
+	const prunedID = "callback-pruned-rl"
+	var unlinks atomic.Int64
+	// The hook stays registered for the process, so it counts only the unlink naming prunedID.
+	storehooks.RegisterPoolOpened(func(role storehooks.Role, db *gorm.DB) {
+		if role != storehooks.RoleConfig {
+			return
+		}
+		_ = db.Callback().Update().After("gorm:update").Register("test:count_rate_limit_unlinks", func(tx *gorm.DB) {
+			if tx.Statement == nil || tx.Statement.Table != "governance_model_configs" {
+				return
+			}
+			for _, v := range tx.Statement.Vars {
+				if v == prunedID {
+					unlinks.Add(1)
+				}
+			}
+		})
+	})
+	tempDir := createTempDir(t)
+	tokenMax := int64(1000)
+	tokenDur := "1h"
+	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+	configData.Governance = &configstore.GovernanceConfig{
+		RateLimits: []tables.TableRateLimit{{ID: "file-rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}},
+	}
+	createConfigFile(t, tempDir, configData)
+
+	ctx := context.Background()
+	config1, err := LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	require.NoError(t, config1.ConfigStore.CreateRateLimit(ctx, &tables.TableRateLimit{ID: prunedID, TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}))
+	require.NoError(t, config1.ConfigStore.CreateModelConfig(ctx, &tables.TableModelConfig{ID: "api-model", ModelName: "gpt-api", Scope: "global", RateLimitID: stringPtr(prunedID)}))
+	config1.Close(ctx)
+
+	configData.SourceOfTruth = SourceOfTruthConfigJSON
+	createConfigFile(t, tempDir, configData)
+	config2, err := LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	defer config2.Close(ctx)
+
+	require.EqualValues(t, 1, unlinks.Load(), "the prune unlinks the dropped rate limit through the update callbacks")
+	gov, err := config2.ConfigStore.GetGovernanceConfig(ctx)
+	require.NoError(t, err)
+	for _, rl := range gov.RateLimits {
+		require.NotEqual(t, prunedID, rl.ID, "the rate limit the file dropped is pruned")
+	}
+}
+
 // TestSQLite_SourceOfTruthConfigJSON_KeepsModelConfigsOfScopesTheFileCannotDeclare: config.json
 // declares model configs only under "global" and "virtual_key", so a row under any other scope - the
 // enterprise build's per-model limits for an access profile - is not the file's to prune, and neither
@@ -17072,7 +17151,7 @@ func TestSQLite_SourceOfTruthConfigJSON_LimitPruneGuardKeepsWhatItProtects(t *te
 	config1.Close(ctx)
 
 	var askedBudgets, askedRateLimits []string
-	RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
+	RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, _ *gorm.DB, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
 		askedBudgets, askedRateLimits = budgetIDs, rateLimitIDs
 		return map[string]bool{"guarded-budget": true}, map[string]bool{"guarded-rl": true}, nil
 	})
@@ -17099,16 +17178,2088 @@ func TestSQLite_SourceOfTruthConfigJSON_LimitPruneGuardKeepsWhatItProtects(t *te
 	assert.ElementsMatch(t, []string{"file-rl", "guarded-rl"}, rateLimits)
 }
 
-// fatalRecordingLogger is the silent test logger, except that it keeps each Fatal message: LoadConfig
-// reports a failed sync through Fatal, which the test logger otherwise swallows.
-type fatalRecordingLogger struct {
-	testLogger
-	fatals []string
+// bootGovernance writes config.json with this governance section and loads it, returning the config and
+// the boot's logger, which records the Fatal a failed sync reports.
+func bootGovernance(t *testing.T, dir, sourceOfTruth string, gov configstore.GovernanceConfig, edit func(*ConfigData), rewrite ...func([]byte) []byte) (*Config, *testLogger) {
+	t.Helper()
+	log := initTestLogger()
+	configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
+		"openai":    {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
+		"anthropic": {Keys: []schemas.Key{{ID: "key-2", Name: "key-2", Value: *schemas.NewSecretVar("sk-test-2"), Weight: 1}}},
+	}, dir)
+	configData.SourceOfTruth = sourceOfTruth
+	configData.Governance = &gov
+	if edit != nil {
+		edit(configData)
+	}
+	createConfigFile(t, dir, configData)
+	for _, fn := range rewrite {
+		path := filepath.Join(dir, "config.json")
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, fn(raw), 0644))
+	}
+	config, err := LoadConfig(context.Background(), dir)
+	require.NoError(t, err)
+	// A boot a failed assertion aborts never reaches the test's own Close. Close is not safe to repeat,
+	// and it always closes the store, so a store that still answers was never closed.
+	t.Cleanup(func() {
+		if config.ConfigStore == nil {
+			return
+		}
+		if sqlDB, err := config.ConfigStore.DB().DB(); err == nil && sqlDB.Ping() == nil {
+			config.Close(context.Background())
+		}
+	})
+	return config, log
 }
 
-// Fatal records the message instead of exiting.
-func (l *fatalRecordingLogger) Fatal(msg string, args ...any) {
-	l.fatals = append(l.fatals, fmt.Sprintf(msg, args...))
+// governanceRowsWithUpdatedAt lists every governance row a sync writes as "table/id@updated_at", so two
+// boots can be compared row for row, timestamps included. A key's provider configs carry no timestamp.
+func governanceRowsWithUpdatedAt(t *testing.T, config *Config) []string {
+	t.Helper()
+	db := config.ConfigStore.DB()
+	var rows []string
+	for _, table := range []string{"governance_virtual_keys", "governance_teams", "governance_customers", "governance_budgets",
+		"governance_rate_limits", "governance_model_configs"} {
+		var got []struct {
+			ID        string
+			UpdatedAt time.Time
+		}
+		require.NoError(t, db.Table(table).Select("id", "updated_at").Order("id").Scan(&got).Error)
+		for _, row := range got {
+			rows = append(rows, table+"/"+row.ID+"@"+row.UpdatedAt.UTC().Format(time.RFC3339Nano))
+		}
+	}
+	var providerConfigs []tables.TableVirtualKeyProviderConfig
+	require.NoError(t, db.Select("id", "virtual_key_id", "provider").Order("id").Find(&providerConfigs).Error)
+	for _, pc := range providerConfigs {
+		rows = append(rows, fmt.Sprintf("governance_virtual_key_provider_configs/%d@%s/%s", pc.ID, pc.VirtualKeyID, pc.Provider))
+	}
+	return rows
+}
+
+// TestSQLite_GovernanceSyncOfTheSameFileChangesNoRow: without source of truth, syncing a file whose content
+// the store already holds rewrites nothing, inline limits held on tiers and rows only the store holds included.
+func TestSQLite_GovernanceSyncOfTheSameFileChangesNoRow(t *testing.T) {
+	initTestLogger()
+	requestMax := int64(5)
+	requestDur := "1m"
+	governance := func(withOldKey bool) configstore.GovernanceConfig {
+		g := configstore.GovernanceConfig{
+			Budgets:    []tables.TableBudget{{ID: "file-budget", MaxLimit: 100, ResetDuration: "1d"}},
+			RateLimits: []tables.TableRateLimit{{ID: "file-rl", RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur}},
+			Teams:      []tables.TableTeam{{ID: "team-1", Name: "Team One", Budgets: []tables.TableBudget{{ID: "team-budget", MaxLimit: 10, ResetDuration: "1M"}}}},
+			Customers:  []tables.TableCustomer{{ID: "customer-1", Name: "Customer One", RateLimitID: schemas.Ptr("file-rl")}},
+			VirtualKeys: []tables.TableVirtualKey{{ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true),
+				Budgets: []tables.TableBudget{{ID: "vk-budget", MaxLimit: 10, ResetDuration: "1M"}},
+				ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"},
+					Budgets: []tables.TableBudget{{ID: "pc-budget", MaxLimit: 10, ResetDuration: "1M"}}}}}},
+		}
+		if withOldKey {
+			g.VirtualKeys = append(g.VirtualKeys, tables.TableVirtualKey{ID: "vk-old", Name: "vk-old", Value: *schemas.NewSecretVar("sk-bf-vk-old"), IsActive: schemas.Ptr(true),
+				Budgets: []tables.TableBudget{{ID: "vk-old-budget", MaxLimit: 10, ResetDuration: "1M"}}})
+		}
+		return g
+	}
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	var previous []string
+	for boot, withOldKey := range []bool{true, false, false} {
+		config, log := bootGovernance(t, tempDir, "", governance(withOldKey), nil)
+		require.Empty(t, log.Fatals(), "boot %d", boot+1)
+		rows := governanceRowsWithUpdatedAt(t, config)
+		if boot > 0 {
+			assert.Equal(t, previous, rows, "boot %d changed rows", boot+1)
+		}
+		previous = rows
+		config.Close(ctx)
+	}
+	assert.Contains(t, strings.Join(previous, " "), "governance_virtual_keys/vk-old@", "the key only the store holds was dropped")
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_PruneRollsBackWithTheWrites: the prune runs in the sync's
+// transaction, so when it fails, the writes made before it are rolled back with its deletes.
+func TestSQLite_SourceOfTruthConfigJSON_PruneRollsBackWithTheWrites(t *testing.T) {
+	key := func(id string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}
+	}
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{key("vk-old"), key("vk-kept")},
+		Budgets:     []tables.TableBudget{{ID: "old-budget", MaxLimit: 10, ResetDuration: "1M"}},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	// The last statement of the prune, deleting the undeclared old-budget, fails with a non-retryable
+	// error. Only that delete fails, so vk-old's own cleanup goes through and its delete is really made.
+	var injected bool
+	oldKeyRows := int64(-1)
+	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+		require.NoError(t, store.DB().Callback().Delete().After("gorm:delete").Register("test:fail_prune", func(tx *gorm.DB) {
+			if tx.Statement.Table != "governance_budgets" || !slices.Contains(tx.Statement.Vars, any("old-budget")) {
+				return
+			}
+			injected = true
+			// Read through the sync's own transaction: the key delete must already be made, or the
+			// rollback assertion below proves nothing.
+			if err := tx.Session(&gorm.Session{NewDB: true}).Model(&tables.TableVirtualKey{}).Where("id = ?", "vk-old").Count(&oldKeyRows).Error; err != nil {
+				_ = tx.AddError(err)
+				return
+			}
+			_ = tx.AddError(errors.New("injected prune failure"))
+		}))
+	})
+	defer RegisterConfigStoreReadyHook(nil)
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{key("vk-kept"), key("vk-new")},
+		Budgets:     []tables.TableBudget{{ID: "new-budget", MaxLimit: 10, ResetDuration: "1M"}},
+	}, nil)
+	require.Len(t, log.Fatals(), 1)
+	assert.Contains(t, log.Fatals()[0], "injected prune failure")
+	require.True(t, injected, "the old-budget delete was never reached")
+	assert.Zero(t, oldKeyRows, "vk-old was not deleted before the failing budget delete")
+
+	var keys []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Order("id").Pluck("id", &keys).Error)
+	assert.Equal(t, []string{"vk-kept", "vk-old"}, keys, "the key delete or the key create survived the rollback")
+	var budgets []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Order("id").Pluck("id", &budgets).Error)
+	assert.Equal(t, []string{"old-budget"}, budgets, "the budget write survived the rollback")
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_ReplacementKeyTakesTheDroppedKeysValueOrName: a key given a new id in
+// config.json while keeping its value or name replaces the stored one: the dropped key is deleted before the
+// new one is written, since both columns are unique.
+func TestSQLite_SourceOfTruthConfigJSON_ReplacementKeyTakesTheDroppedKeysValueOrName(t *testing.T) {
+	for _, tc := range []struct{ name, newName, newValue string }{
+		{"same value", "team-b", "sk-bf-same"},
+		{"same name", "team-a", "sk-bf-other"},
+		{"same value and name", "team-a", "sk-bf-same"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initTestLogger()
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+				{ID: "vk-old", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-same"), IsActive: schemas.Ptr(true)},
+			}}, nil)
+			require.Empty(t, log.Fatals())
+			config.Close(ctx)
+
+			config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+				{ID: "vk-new", Name: tc.newName, Value: *schemas.NewSecretVar(tc.newValue), IsActive: schemas.Ptr(true)},
+			}}, nil)
+			defer config.Close(ctx)
+			require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+			var stored []tables.TableVirtualKey
+			require.NoError(t, config.ConfigStore.DB().Find(&stored).Error)
+			require.Len(t, stored, 1)
+			assert.Equal(t, "vk-new", stored[0].ID)
+			assert.Equal(t, tc.newName, stored[0].Name)
+			assert.Equal(t, tc.newValue, stored[0].Value.GetValue())
+		})
+	}
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_GuardedKeyIsNotDeletedEarly: a key the prune guard protects stays,
+// as the prune leaves it.
+func TestSQLite_SourceOfTruthConfigJSON_GuardedKeyIsNotDeletedEarly(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-guarded", Name: "guarded", Value: *schemas.NewSecretVar("sk-bf-guarded"), IsActive: schemas.Ptr(true)},
+		{ID: "vk-dropped", Name: "dropped", Value: *schemas.NewSecretVar("sk-bf-dropped"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	RegisterVirtualKeyPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string) (map[string]bool, error) {
+		return map[string]bool{"vk-guarded": true}, nil
+	})
+	defer RegisterVirtualKeyPruneGuard(nil)
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-new", Name: "dropped", Value: *schemas.NewSecretVar("sk-bf-dropped"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Order("id").Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-guarded", "vk-new"}, ids)
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_DroppedKeyModelConfigMovesBeforeThePrune: a dropped key no file entry
+// collides with is pruned after the writes, so a model config the file moves off it to a kept key, still
+// linking a rate limit only the store holds, survives. The key's delete cascades to the model configs it
+// still holds and their limits.
+func TestSQLite_SourceOfTruthConfigJSON_DroppedKeyModelConfigMovesBeforeThePrune(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	key := func(id string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}
+	}
+	modelConfig := func(scopeID string) tables.TableModelConfig {
+		return tables.TableModelConfig{ID: "mc-m", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey,
+			ScopeID: schemas.Ptr(scopeID), RateLimitID: schemas.Ptr("rl-r")}
+	}
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		RateLimits:   []tables.TableRateLimit{{ID: "rl-r", TokenMaxLimit: schemas.Ptr(int64(100)), TokenResetDuration: schemas.Ptr("1h")}},
+		VirtualKeys:  []tables.TableVirtualKey{key("vk-old"), key("vk-keep")},
+		ModelConfigs: []tables.TableModelConfig{modelConfig("vk-old")},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	// The file has no rate_limits section, so the prune leaves rl-r, which only the store holds.
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys:  []tables.TableVirtualKey{key("vk-keep")},
+		ModelConfigs: []tables.TableModelConfig{modelConfig("vk-keep")},
+	}, nil, func(raw []byte) []byte {
+		out, err := sjson.DeleteBytes(raw, "governance.rate_limits")
+		require.NoError(t, err)
+		return out
+	})
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+	var mc tables.TableModelConfig
+	require.NoError(t, config.ConfigStore.DB().First(&mc, "id = ?", "mc-m").Error)
+	require.NotNil(t, mc.ScopeID)
+	assert.Equal(t, "vk-keep", *mc.ScopeID)
+	require.NotNil(t, mc.RateLimitID)
+	assert.Equal(t, "rl-r", *mc.RateLimitID)
+	_, err := config.ConfigStore.GetRateLimit(ctx, "rl-r")
+	assert.NoError(t, err, "the model config's rate limit was deleted")
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-keep"}, ids, "the dropped key was not pruned")
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_SkippedRenameDoesNotDeleteTheDroppedKeyEarly: a file entry whose value
+// is a secret reference that does not resolve is not written, so its name takes nothing from the dropped key.
+// The key is pruned after the writes, so the model config the file moves off it keeps its rate limit.
+func TestSQLite_SourceOfTruthConfigJSON_SkippedRenameDoesNotDeleteTheDroppedKeyEarly(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	key := func(id string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}
+	}
+	modelConfig := func(scopeID string) tables.TableModelConfig {
+		return tables.TableModelConfig{ID: "mc-m", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey,
+			ScopeID: schemas.Ptr(scopeID), RateLimitID: schemas.Ptr("rl-r")}
+	}
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		RateLimits:   []tables.TableRateLimit{{ID: "rl-r", TokenMaxLimit: schemas.Ptr(int64(100)), TokenResetDuration: schemas.Ptr("1h")}},
+		VirtualKeys:  []tables.TableVirtualKey{key("vk-old"), key("vk-keep")},
+		ModelConfigs: []tables.TableModelConfig{modelConfig("vk-old")},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableRateLimit{}).Where("id = ?", "rl-r").UpdateColumn("token_current_usage", 40).Error)
+	config.Close(ctx)
+
+	// vk-keep takes vk-old's name with a value from an unset variable; rl-r is left to the store.
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys:  []tables.TableVirtualKey{key("vk-keep")},
+		ModelConfigs: []tables.TableModelConfig{modelConfig("vk-keep")},
+	}, nil, func(raw []byte) []byte {
+		out, err := sjson.DeleteBytes(raw, "governance.rate_limits")
+		require.NoError(t, err)
+		out, err = sjson.SetBytes(out, "governance.virtual_keys.0.name", "vk-old")
+		require.NoError(t, err)
+		out, err = sjson.SetBytes(out, "governance.virtual_keys.0.value", "env.BIFROST_TEST_UNSET_RENAMED_VK_VALUE")
+		require.NoError(t, err)
+		return out
+	})
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals(), "the sync failed, which stops startup")
+	var mc tables.TableModelConfig
+	require.NoError(t, config.ConfigStore.DB().First(&mc, "id = ?", "mc-m").Error)
+	require.NotNil(t, mc.ScopeID)
+	assert.Equal(t, "vk-keep", *mc.ScopeID)
+	require.NotNil(t, mc.RateLimitID)
+	assert.Equal(t, "rl-r", *mc.RateLimitID)
+	rl, err := config.ConfigStore.GetRateLimit(ctx, "rl-r")
+	require.NoError(t, err, "the model config's rate limit was deleted")
+	assert.EqualValues(t, 40, rl.TokenCurrentUsage, "the moved model config's rate limit lost its usage")
+	var keys []tables.TableVirtualKey
+	require.NoError(t, config.ConfigStore.DB().Find(&keys).Error)
+	require.Len(t, keys, 1, "the dropped key was not pruned")
+	assert.Equal(t, "vk-keep", keys[0].ID)
+	assert.Equal(t, "vk-keep", keys[0].Name, "the skipped rename was written")
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_DroppedKeyBudgetMovedInlineKeepsUsage: a dropped key no file entry
+// collides with keeps its budget until the writes move it to a kept key, so the budget keeps its spend.
+func TestSQLite_SourceOfTruthConfigJSON_DroppedKeyBudgetMovedInlineKeepsUsage(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	budget := []tables.TableBudget{{ID: "moved-budget", MaxLimit: 10, ResetDuration: "1M"}}
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-old", Name: "old", Value: *schemas.NewSecretVar("sk-bf-old"), IsActive: schemas.Ptr(true), Budgets: budget},
+		{ID: "vk-keep", Name: "keep", Value: *schemas.NewSecretVar("sk-bf-keep"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "moved-budget").UpdateColumn("current_usage", 7).Error)
+	config.Close(ctx)
+
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-keep", Name: "keep", Value: *schemas.NewSecretVar("sk-bf-keep"), IsActive: schemas.Ptr(true), Budgets: budget},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	var got tables.TableBudget
+	require.NoError(t, config.ConfigStore.DB().First(&got, "id = ?", "moved-budget").Error)
+	assert.EqualValues(t, 7, got.CurrentUsage, "the moved budget lost its spend")
+	require.NotNil(t, got.ModelConfigID, "the moved budget has no owner")
+	var tier tables.TableModelConfig
+	require.NoError(t, config.ConfigStore.DB().First(&tier, "id = ?", *got.ModelConfigID).Error)
+	assert.Equal(t, tables.ModelConfigScopeVirtualKey, tier.Scope)
+	require.NotNil(t, tier.ScopeID)
+	assert.Equal(t, "vk-keep", *tier.ScopeID, "the moved budget is not on vk-keep's tier")
+	assert.Equal(t, tables.ModelConfigAllModels, tier.ModelName)
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-keep"}, ids, "the dropped key was not pruned")
+}
+
+// TestSQLite_DefaultMode_ReplacementKeyWithTheStoredValueStillFails: without source of truth the file
+// deletes nothing, so the stored key keeps its value and the new key collides.
+func TestSQLite_DefaultMode_ReplacementKeyWithTheStoredValueStillFails(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, "", configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-old", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-same"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	config, log = bootGovernance(t, tempDir, "", configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-new", Name: "team-b", Value: *schemas.NewSecretVar("sk-bf-same"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Len(t, log.Fatals(), 1)
+	assert.Contains(t, log.Fatals()[0], "failed to create virtual key vk-new")
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-old"}, ids)
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_EarlyKeyDeleteRollsBackWithTheSync: a failure later in the sync, after
+// the replacement key is written, rolls back the delete of the dropped key along with the replacement's create.
+func TestSQLite_SourceOfTruthConfigJSON_EarlyKeyDeleteRollsBackWithTheSync(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{{ID: "vk-old", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-same"), IsActive: schemas.Ptr(true),
+			Budgets: []tables.TableBudget{{ID: "vk-old-budget", MaxLimit: 10, ResetDuration: "1M"}}}},
+		Budgets: []tables.TableBudget{{ID: "old-budget", MaxLimit: 10, ResetDuration: "1M"}},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "vk-old-budget").UpdateColumn("current_usage", 7).Error)
+	config.Close(ctx)
+
+	// A budget delete fails only once vk-new is written in the transaction: the prune's delete of the
+	// undeclared budget, not the early delete of vk-old, which runs before any key is written.
+	firedAfterReplacement := false
+	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+		require.NoError(t, store.DB().Callback().Delete().Before("gorm:delete").Register("test:fail_late", func(tx *gorm.DB) {
+			if tx.Statement.Table != "governance_budgets" {
+				return
+			}
+			var n int64
+			err := tx.Session(&gorm.Session{NewDB: true}).Model(&tables.TableVirtualKey{}).Where("id = ?", "vk-new").Count(&n).Error
+			if err == nil && n == 1 {
+				firedAfterReplacement = true
+				_ = tx.AddError(errors.New("injected late failure"))
+			}
+		}))
+	})
+	defer RegisterConfigStoreReadyHook(nil)
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{{ID: "vk-new", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-same"), IsActive: schemas.Ptr(true)}},
+	}, nil)
+	defer config.Close(ctx)
+	require.True(t, firedAfterReplacement, "the failure hit before the replacement key was written")
+	require.Len(t, log.Fatals(), 1)
+	assert.Contains(t, log.Fatals()[0], "injected late failure")
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-old"}, ids, "the early delete or the replacement survived the rollback")
+	var budget tables.TableBudget
+	require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", "vk-old-budget").Error, "vk-old's budget was not restored")
+	assert.EqualValues(t, 7, budget.CurrentUsage)
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_KeyMatchedByNameIsNotDeletedEarly: an entry without an id takes the
+// stored key of its name, so that key is not a dropped key and keeps its id and value.
+func TestSQLite_SourceOfTruthConfigJSON_KeyMatchedByNameIsNotDeletedEarly(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-old", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-old"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{Name: "team-a", IsActive: schemas.Ptr(true)},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	var stored []tables.TableVirtualKey
+	require.NoError(t, config.ConfigStore.DB().Find(&stored).Error)
+	require.Len(t, stored, 1)
+	assert.Equal(t, "vk-old", stored[0].ID)
+	assert.Equal(t, "sk-bf-old", stored[0].Value.GetValue(), "the key's value changed, so its credential stops working")
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_NameAdoptedKeyIsNotSentToTheGuard: a key an entry without an id
+// keeps by name is not dropped, so the guard is never asked about it, and a guard that would protect it
+// does not keep the budget, rate limit and tier the file removes from it.
+func TestSQLite_SourceOfTruthConfigJSON_NameAdoptedKeyIsNotSentToTheGuard(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	requestMax, requestDur := int64(5), "1m"
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		RateLimits: []tables.TableRateLimit{{ID: "rl-r", RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur}},
+		VirtualKeys: []tables.TableVirtualKey{{ID: "vk-a", Name: "team-a", Value: *schemas.NewSecretVar("sk-bf-a"), IsActive: schemas.Ptr(true),
+			RateLimitID: schemas.Ptr("rl-r"), Budgets: []tables.TableBudget{{ID: "vk-a-budget", MaxLimit: 10, ResetDuration: "1M"}}}},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	var tiers int64
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableModelConfig{}).Where("scope_id = ?", "vk-a").Count(&tiers).Error)
+	require.NotZero(t, tiers, "the key's limits were not written to a tier")
+	config.Close(ctx)
+
+	var asked []string
+	RegisterVirtualKeyPruneGuard(func(_ context.Context, _ configstore.ConfigStore, _ *gorm.DB, ids []string) (map[string]bool, error) {
+		asked = append(asked, ids...)
+		protected := make(map[string]bool, len(ids)+1)
+		for _, id := range ids {
+			protected[id] = true
+		}
+		protected["vk-a"] = true
+		return protected, nil
+	})
+	defer RegisterVirtualKeyPruneGuard(nil)
+	// The file keeps team-a by name and removes all of its limits.
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{{Name: "team-a", IsActive: schemas.Ptr(true)}},
+	}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	assert.NotContains(t, asked, "vk-a", "the guard was asked about a key the file keeps by name")
+
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-a"}, ids)
+	_, err := config.ConfigStore.GetBudget(ctx, "vk-a-budget")
+	assert.ErrorIs(t, err, configstore.ErrNotFound, "the removed budget was kept")
+	_, err = config.ConfigStore.GetRateLimit(ctx, "rl-r")
+	assert.ErrorIs(t, err, configstore.ErrNotFound, "the removed rate limit was kept")
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableModelConfig{}).Where("scope_id = ?", "vk-a").Count(&tiers).Error)
+	assert.Zero(t, tiers, "the removed limits' tier was kept")
+}
+
+// TestSQLite_KeyGuardAnswerAsksOnlyNewCandidates: the prune asks the guard again only about keys the
+// start of the sync did not, and keeps the earlier answer for the rest.
+func TestSQLite_KeyGuardAnswerAsksOnlyNewCandidates(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	var calls [][]string
+	RegisterVirtualKeyPruneGuard(func(_ context.Context, _ configstore.ConfigStore, _ *gorm.DB, ids []string) (map[string]bool, error) {
+		calls = append(calls, slices.Clone(ids))
+		return map[string]bool{"vk-a": true, "vk-c": true}, nil
+	})
+	defer RegisterVirtualKeyPruneGuard(nil)
+	answer := &virtualKeyGuardAnswer{}
+	require.NoError(t, store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		answer.resolve(ctx, store, tx, []string{"vk-a", "vk-b"})
+		answer.resolve(ctx, store, tx, []string{"vk-a", "vk-b"})
+		answer.resolve(ctx, store, tx, []string{"vk-b", "vk-c"})
+		return nil
+	}))
+	assert.Equal(t, [][]string{{"vk-a", "vk-b"}, {"vk-c"}}, calls)
+	assert.Equal(t, map[string]bool{"vk-a": true, "vk-c": true}, answer.protected)
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_KeyGuardIsAskedOncePerSync: the early delete and the prune share one
+// guard answer, so a sync that drops keys queries the guard once, with every dropped key.
+func TestSQLite_SourceOfTruthConfigJSON_KeyGuardIsAskedOncePerSync(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-guarded", Name: "guarded", Value: *schemas.NewSecretVar("sk-bf-guarded"), IsActive: schemas.Ptr(true)},
+		{ID: "vk-dropped", Name: "dropped", Value: *schemas.NewSecretVar("sk-bf-dropped"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	var calls [][]string
+	RegisterVirtualKeyPruneGuard(func(_ context.Context, _ configstore.ConfigStore, _ *gorm.DB, ids []string) (map[string]bool, error) {
+		calls = append(calls, slices.Sorted(slices.Values(ids)))
+		return map[string]bool{"vk-guarded": true}, nil
+	})
+	defer RegisterVirtualKeyPruneGuard(nil)
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-new", Name: "dropped", Value: *schemas.NewSecretVar("sk-bf-dropped"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	assert.Equal(t, [][]string{{"vk-dropped", "vk-guarded"}}, calls)
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Order("id").Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-guarded", "vk-new"}, ids)
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_ProtectedCollidingKeyIsKept: the guard's answer reaches the early
+// delete, so a protected key whose name the file reuses is not deleted. The replacement then collides with
+// it, the sync fails and rolls back, and the protected key is kept.
+func TestSQLite_SourceOfTruthConfigJSON_ProtectedCollidingKeyIsKept(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-guarded", Name: "guarded", Value: *schemas.NewSecretVar("sk-bf-guarded"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	RegisterVirtualKeyPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string) (map[string]bool, error) {
+		return map[string]bool{"vk-guarded": true}, nil
+	})
+	defer RegisterVirtualKeyPruneGuard(nil)
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-new", Name: "guarded", Value: *schemas.NewSecretVar("sk-bf-new"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Len(t, log.Fatals(), 1, "the replacement did not collide with the protected key")
+	assert.Contains(t, log.Fatals()[0], "failed to create virtual key vk-new")
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-guarded"}, ids, "the protected key was deleted or the replacement written")
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_KeyGuardErrorKeepsEveryKey: a failing guard protects every dropped key
+// in both the early delete and the prune, and its error is logged once.
+func TestSQLite_SourceOfTruthConfigJSON_KeyGuardErrorKeepsEveryKey(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-a", Name: "a", Value: *schemas.NewSecretVar("sk-bf-a"), IsActive: schemas.Ptr(true)},
+		{ID: "vk-b", Name: "b", Value: *schemas.NewSecretVar("sk-bf-b"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	calls := 0
+	RegisterVirtualKeyPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string) (map[string]bool, error) {
+		calls++
+		return nil, errors.New("guard unavailable")
+	})
+	defer RegisterVirtualKeyPruneGuard(nil)
+	config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+		{ID: "vk-c", Name: "c", Value: *schemas.NewSecretVar("sk-bf-c"), IsActive: schemas.Ptr(true)},
+	}}, nil)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	assert.Equal(t, 1, calls)
+	guardErrors := 0
+	for _, msg := range log.Errors() {
+		if strings.Contains(msg, "failed to resolve protected virtual keys") {
+			guardErrors++
+		}
+	}
+	assert.Equal(t, 1, guardErrors, "the guard error was not logged exactly once")
+	var ids []string
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Order("id").Pluck("id", &ids).Error)
+	assert.Equal(t, []string{"vk-a", "vk-b", "vk-c"}, ids)
+}
+
+// TestSQLite_DeleteDroppedVirtualKeys_DeletesOnlyUnprotectedCollidingKeys: only a dropped key whose name
+// or value a file entry takes goes early. A protected colliding key is kept and nothing is locked; a dropped
+// key nothing collides with is left to the prune.
+func TestSQLite_DeleteDroppedVirtualKeys_DeletesOnlyUnprotectedCollidingKeys(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{
+			{ID: "vk-guarded", Name: "guarded", Value: *schemas.NewSecretVar("sk-bf-guarded"), IsActive: schemas.Ptr(true),
+				Budgets: []tables.TableBudget{{ID: "vk-guarded-budget", MaxLimit: 10, ResetDuration: "1M"}}},
+			{ID: "vk-by-value", Name: "by-value", Value: *schemas.NewSecretVar("sk-bf-by-value"), IsActive: schemas.Ptr(true)},
+			{ID: "vk-unrelated", Name: "unrelated", Value: *schemas.NewSecretVar("sk-bf-unrelated"), IsActive: schemas.Ptr(true)},
+		},
+		Budgets:    []tables.TableBudget{{ID: "shared-budget", MaxLimit: 10, ResetDuration: "1M"}},
+		RateLimits: []tables.TableRateLimit{{ID: "shared-rl", TokenMaxLimit: schemas.Ptr(int64(100)), TokenResetDuration: schemas.Ptr("1h")}},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	defer config.Close(ctx)
+
+	stored, err := config.ConfigStore.GetGovernanceConfig(ctx)
+	require.NoError(t, err)
+	// Replacements take vk-guarded's name and vk-by-value's value; nothing takes vk-unrelated's.
+	configData := &ConfigData{
+		Governance: &configstore.GovernanceConfig{
+			VirtualKeys: []tables.TableVirtualKey{
+				{ID: "vk-new-a", Name: "guarded", Value: *schemas.NewSecretVar("sk-bf-new-a"), IsActive: schemas.Ptr(true)},
+				{ID: "vk-new-b", Name: "new-b", Value: *schemas.NewSecretVar("sk-bf-by-value"), IsActive: schemas.Ptr(true)},
+			},
+			Budgets:    []tables.TableBudget{{ID: "shared-budget", MaxLimit: 10, ResetDuration: "1M"}},
+			RateLimits: []tables.TableRateLimit{{ID: "shared-rl", TokenMaxLimit: schemas.Ptr(int64(100)), TokenResetDuration: schemas.Ptr("1h")}},
+		},
+	}
+	dropped := droppedVirtualKeys(stored.VirtualKeys, configData)
+	require.ElementsMatch(t, []string{"vk-guarded", "vk-by-value", "vk-unrelated"}, dropped)
+	storedIDs := func() []string {
+		var ids []string
+		require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Order("id").Pluck("id", &ids).Error)
+		return ids
+	}
+
+	// Records, at each delete of a governance row, whether the limits were already locked. The sweeps that run beside the
+	// store delete rows of their own tables at any time.
+	locks := newGovernanceLimitLocks()
+	var deletes, deletesBeforeLocks int
+	require.NoError(t, config.ConfigStore.DB().Callback().Delete().Before("gorm:delete").Register("test:delete_after_locks", func(db *gorm.DB) {
+		if !strings.HasPrefix(db.Statement.Table, "governance_") {
+			return
+		}
+		deletes++
+		if !locks.budgets["shared-budget"] || !locks.rateLimits["shared-rl"] {
+			deletesBeforeLocks++
+		}
+	}))
+	t.Cleanup(func() { _ = config.ConfigStore.DB().Callback().Delete().Remove("test:delete_after_locks") })
+
+	// Both colliding keys protected: nothing goes and nothing is locked.
+	require.NoError(t, config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		deleted, err := deleteDroppedVirtualKeys(ctx, config.ConfigStore, tx, locks, stored, configData, dropped, map[string]bool{"vk-guarded": true, "vk-by-value": true})
+		assert.False(t, deleted)
+		return err
+	}))
+	assert.Empty(t, locks.budgets, "budgets were locked with nothing to delete")
+	assert.Empty(t, locks.rateLimits, "rate limits were locked with nothing to delete")
+	assert.Zero(t, deletes, "a delete ran with every colliding key protected")
+	assert.Equal(t, []string{"vk-by-value", "vk-guarded", "vk-unrelated"}, storedIDs(), "a protected colliding key was deleted")
+
+	// With vk-guarded protected, only vk-by-value goes, after the limits are locked.
+	require.NoError(t, config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		deleted, err := deleteDroppedVirtualKeys(ctx, config.ConfigStore, tx, locks, stored, configData, dropped, map[string]bool{"vk-guarded": true})
+		assert.True(t, deleted)
+		return err
+	}))
+	assert.Positive(t, deletes, "the colliding key was not deleted")
+	assert.Zero(t, deletesBeforeLocks, "a delete ran before the limits were locked")
+	assert.Equal(t, []string{"vk-guarded", "vk-unrelated"}, storedIDs(), "a non-colliding key was deleted early, or the colliding one was kept")
+
+	// A replica whose read still has vk-by-value, which another replica deleted, retries from a fresh read.
+	err = config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		_, err := deleteDroppedVirtualKeys(ctx, config.ConfigStore, tx, newGovernanceLimitLocks(), stored, configData, dropped, map[string]bool{"vk-guarded": true})
+		return err
+	})
+	require.Error(t, err)
+	assert.True(t, isRetryableGovernanceSyncError(err), "a key deleted by another replica was not retryable: %v", err)
+}
+
+// TestSQLite_GovernanceSyncRetriesTransactionConflicts: a deadlock or serialization failure aborts the
+// sync's transaction on Postgres, so the sync runs again from an untouched copy of the file and a fresh
+// store read. Any other error, or the last failed attempt, stays fatal. The error is injected with a
+// gorm callback because SQLite never raises one.
+func TestSQLite_GovernanceSyncRetriesTransactionConflicts(t *testing.T) {
+	inlineBudget := func(id string) []tables.TableBudget {
+		return []tables.TableBudget{{ID: id, MaxLimit: 10, ResetDuration: "1M"}}
+	}
+	governanceFile := func() *configstore.GovernanceConfig {
+		return &configstore.GovernanceConfig{
+			Budgets: []tables.TableBudget{{ID: "file-budget", MaxLimit: 100, ResetDuration: "1d"}},
+			// An id-less team is given an id by the merge, and its hash must still be the file's as written. A
+			// legacy calendar flag is promoted to its team at parse time, so a retry must promote it again.
+			Teams: []tables.TableTeam{{ID: "team-1", Name: "Team One", Budgets: []tables.TableBudget{{ID: "team-budget", MaxLimit: 10, ResetDuration: "1M",
+				CalendarAlignedInput: schemas.Ptr(true)}}}, {Name: "Team Two"}},
+			Customers: []tables.TableCustomer{{ID: "customer-1", Name: "Customer One", Budgets: inlineBudget("customer-budget")}},
+			VirtualKeys: []tables.TableVirtualKey{{ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true),
+				Budgets: inlineBudget("vk-budget"),
+				ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"},
+					Budgets: inlineBudget("pc-budget")}}}},
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		failures  int
+		err       error
+		wantFatal bool
+	}{
+		{name: "clean import", failures: 0},
+		{name: "deadlock retried", failures: 2, err: errors.New("ERROR: deadlock detected (SQLSTATE 40P01)")},
+		{name: "serialization failure retried", failures: 1, err: errors.New("ERROR: could not serialize access (SQLSTATE 40001)")},
+		{name: "conflict on every attempt is fatal", failures: governanceSyncAttempts, err: errors.New("ERROR: deadlock detected (SQLSTATE 40P01)"), wantFatal: true},
+		{name: "key deleted by another replica retried", failures: 1, err: fmt.Errorf("virtual key vk-x was deleted after the sync read the store: %w", errGovernanceStoreChanged)},
+		{name: "other errors are not retried", failures: 1, err: errors.New("disk full"), wantFatal: true},
+	} {
+		for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
+			t.Run(tc.name+"/source_of_truth="+sourceOfTruth, func(t *testing.T) {
+				recorder := initTestLogger()
+				tempDir := createTempDir(t)
+				providers := map[string]providerFileEntry{
+					"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
+				}
+				configData := makeConfigDataWithProvidersAndDir(providers, tempDir)
+				configData.SourceOfTruth = sourceOfTruth
+				configData.Governance = governanceFile()
+				createConfigFile(t, tempDir, configData)
+
+				ctx := context.Background()
+				// The same file synced on its first attempt, for the retried sync to match.
+				var baselineStore []string
+				if !tc.wantFatal {
+					baselineDir := createTempDir(t)
+					baselineData := makeConfigDataWithProvidersAndDir(providers, baselineDir)
+					baselineData.SourceOfTruth = sourceOfTruth
+					baselineData.Governance = governanceFile()
+					createConfigFile(t, baselineDir, baselineData)
+					baseline, err := LoadConfig(ctx, baselineDir)
+					require.NoError(t, err)
+					require.Empty(t, recorder.Fatals())
+					stored, err := baseline.ConfigStore.GetGovernanceConfig(ctx)
+					require.NoError(t, err)
+					baselineStore = governanceSummary(stored)
+					baseline.Close(ctx)
+				}
+
+				// Installed only after the baseline closed, so the baseline cannot use up the injected failures.
+				// Fails the last budget insert of each attempt, after the attempt has edited its copy of the file;
+				// creates counts every attempt at it, failed or not.
+				creates, failures := 0, 0
+				RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+					require.NoError(t, store.DB().Callback().Create().Before("gorm:create").Register("test:fail_sync", func(tx *gorm.DB) {
+						if tx.Statement.Table != "governance_budgets" || tx.Statement.Schema == nil {
+							return
+						}
+						if budget, ok := tx.Statement.Dest.(*tables.TableBudget); ok && budget.ID == "pc-budget" {
+							creates++
+							if failures < tc.failures {
+								failures++
+								_ = tx.AddError(tc.err)
+							}
+						}
+					}))
+				})
+				defer RegisterConfigStoreReadyHook(nil)
+
+				config, err := LoadConfig(ctx, tempDir)
+				require.NoError(t, err)
+				if tc.wantFatal {
+					config.Close(ctx)
+					require.Len(t, recorder.Fatals(), 1)
+					assert.Contains(t, recorder.Fatals()[0], tc.err.Error())
+					// A conflict on every attempt uses all of them; any other error is not retried.
+					assert.Equal(t, tc.failures, failures)
+					if configstore.IsRetryableTransactionError(tc.err) {
+						assert.Equal(t, governanceSyncAttempts, creates, "a conflict on every attempt must use every attempt")
+					} else {
+						assert.Equal(t, 1, creates, "a non-retryable error must not be retried")
+					}
+					return
+				}
+				assert.Empty(t, recorder.Fatals())
+				assert.Equal(t, tc.failures, failures)
+				// One create per attempt: the clean import succeeds first time, a recovery once after its failures.
+				assert.Equal(t, tc.failures+1, creates)
+				for _, id := range []string{"file-budget", "team-budget", "customer-budget", "vk-budget", "pc-budget"} {
+					exists, _ := countBudget(t, config, id)
+					assert.True(t, exists, "budget %s was not written by the retry", id)
+					_, loaded := config.LiveStore.Collections.Budgets.Get(id)
+					assert.True(t, loaded, "the live store does not hold budget %s", id)
+				}
+				stored, err := config.ConfigStore.GetGovernanceConfig(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, baselineStore, governanceSummary(stored), "the retried sync stored something a first-attempt sync does not")
+				assert.Contains(t, baselineStore, "team Team One hash-set=true calendar=true budgets=0", "the legacy calendar flag was not promoted")
+				var before tables.TableTeam
+				require.NoError(t, config.ConfigStore.DB().Where("name = ?", "Team Two").First(&before).Error)
+				config.Close(ctx)
+
+				// The same file again changes nothing.
+				config, err = LoadConfig(ctx, tempDir)
+				require.NoError(t, err)
+				defer config.Close(ctx)
+				var after tables.TableTeam
+				require.NoError(t, config.ConfigStore.DB().Where("name = ?", "Team Two").First(&after).Error)
+				assert.Equal(t, before.ID, after.ID)
+				assert.Equal(t, before.ConfigHash, after.ConfigHash)
+				// Source of truth rewrites every declared row on each boot.
+				if sourceOfTruth == "" {
+					assert.True(t, before.UpdatedAt.Equal(after.UpdatedAt), "the retried sync stored a hash the next boot does not match")
+				}
+				assert.Empty(t, recorder.Fatals())
+			})
+		}
+	}
+}
+
+// TestSQLite_GovernanceKeyReferenceConflictsAreRetried: the provider_key_name lookup runs on every attempt,
+// so a serialization failure there is retried like one in the merge, while a missing key stays fatal at once.
+func TestSQLite_GovernanceKeyReferenceConflictsAreRetried(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		keyName   string
+		wantFatal string
+		lookups   int
+	}{
+		{name: "conflict in the lookup is retried", keyName: "key-1", lookups: 2},
+		{name: "missing key is fatal", keyName: "missing-key", wantFatal: "provider key not found", lookups: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := initTestLogger()
+			tempDir := createTempDir(t)
+			configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
+				"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
+			}, tempDir)
+			configData.Governance = &configstore.GovernanceConfig{PricingOverrides: []tables.TablePricingOverride{{
+				ID: "po-1", Name: "po", ScopeKind: "provider_key", ProviderKeyName: schemas.Ptr(tc.keyName),
+				MatchType: "exact", Pattern: "gpt-4o", PricingPatchJSON: "{}",
+			}}}
+			createConfigFile(t, tempDir, configData)
+
+			// Only the name lookup selects key_id alone; its first run fails as Postgres would under contention.
+			lookups := 0
+			RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.DB().Callback().Query().Before("gorm:query").Register("test:fail_key_lookup", func(tx *gorm.DB) {
+					if _, ok := tx.Statement.Dest.(*tables.TableKey); !ok || !slices.Equal(tx.Statement.Selects, []string{"key_id"}) {
+						return
+					}
+					lookups++
+					if lookups == 1 && tc.wantFatal == "" {
+						_ = tx.AddError(errors.New("ERROR: could not serialize access (SQLSTATE 40001)"))
+					}
+				}))
+			})
+			defer RegisterConfigStoreReadyHook(nil)
+
+			ctx := context.Background()
+			config, err := LoadConfig(ctx, tempDir)
+			require.NoError(t, err)
+			defer config.Close(ctx)
+			assert.Equal(t, tc.lookups, lookups)
+			if tc.wantFatal != "" {
+				require.Len(t, recorder.Fatals(), 1)
+				assert.Contains(t, recorder.Fatals()[0], tc.wantFatal)
+				return
+			}
+			assert.Empty(t, recorder.Fatals())
+			stored, err := config.ConfigStore.GetGovernanceConfig(ctx)
+			require.NoError(t, err)
+			require.Len(t, stored.PricingOverrides, 1)
+			require.NotNil(t, stored.PricingOverrides[0].ProviderKeyID)
+			assert.Equal(t, "key-1", *stored.PricingOverrides[0].ProviderKeyID)
+		})
+	}
+}
+
+// governanceSummary renders what a governance sync writes, leaving out generated team ids and timestamps
+// so two syncs of the same file compare equal.
+func governanceSummary(gov *configstore.GovernanceConfig) []string {
+	if gov == nil {
+		return nil
+	}
+	teamNames := map[string]string{}
+	for _, team := range gov.Teams {
+		teamNames[team.ID] = team.Name
+	}
+	owner := func(id *string) string {
+		if id == nil {
+			return "-"
+		}
+		if name, ok := teamNames[*id]; ok {
+			return name
+		}
+		return *id
+	}
+	budgets := func(rows []tables.TableBudget) []string {
+		out := make([]string, 0, len(rows))
+		for _, b := range rows {
+			out = append(out, fmt.Sprintf("%s max=%v reset=%s usage=%v hash=%s team=%s customer=%s vk=%s pc=%v",
+				b.ID, b.MaxLimit, b.ResetDuration, b.CurrentUsage, b.ConfigHash, owner(b.TeamID), owner(b.CustomerID), owner(b.VirtualKeyID), b.ProviderConfigID != nil))
+		}
+		slices.Sort(out)
+		return out
+	}
+	var out []string
+	for _, line := range budgets(gov.Budgets) {
+		out = append(out, "budget "+line)
+	}
+	for _, team := range gov.Teams {
+		out = append(out, fmt.Sprintf("team %s hash-set=%v calendar=%v budgets=%d", team.Name, team.ConfigHash != "", team.CalendarAligned, len(team.Budgets)))
+		out = append(out, fmt.Sprintf("team %s hash=%s customer=%s budgets=%v", team.Name, team.ConfigHash, owner(team.CustomerID), budgets(team.Budgets)))
+	}
+	for _, customer := range gov.Customers {
+		out = append(out, fmt.Sprintf("customer %s name=%s hash=%s calendar=%v budgets=%v", customer.ID, customer.Name, customer.ConfigHash, customer.CalendarAligned, budgets(customer.Budgets)))
+	}
+	for _, vk := range gov.VirtualKeys {
+		providers := make([]string, 0, len(vk.ProviderConfigs))
+		for _, pc := range vk.ProviderConfigs {
+			providers = append(providers, fmt.Sprintf("%s models=%v budgets=%v", pc.Provider, pc.AllowedModels, budgets(pc.Budgets)))
+		}
+		slices.Sort(providers)
+		out = append(out, fmt.Sprintf("vk %s name=%s hash=%s team=%s calendar=%v budgets=%v providers=%v mcp=%d",
+			vk.ID, vk.Name, vk.ConfigHash, owner(vk.TeamID), vk.CalendarAligned, budgets(vk.Budgets), providers, len(vk.MCPConfigs)))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// usePostgresConfigStore points a boot at a fresh database on local Postgres
+// (docker compose -f tests/docker-compose.yml up -d postgres), dropped when the test ends, or skips the
+// test when no server is reachable.
+func usePostgresConfigStore(t *testing.T) func(*ConfigData) {
+	t.Helper()
+	env := func(key, fallback string) string {
+		if v := os.Getenv(key); v != "" {
+			return v
+		}
+		return fallback
+	}
+	pgConfig := func(db string) *configstore.PostgresConfig {
+		return &configstore.PostgresConfig{
+			Host:     schemas.NewSecretVar(env("BIFROST_TEST_PG_HOST", "localhost")),
+			Port:     schemas.NewSecretVar(env("BIFROST_TEST_PG_PORT", "5432")),
+			User:     schemas.NewSecretVar(env("BIFROST_TEST_PG_USER", "bifrost")),
+			Password: schemas.NewSecretVar(env("BIFROST_TEST_PG_PASSWORD", "bifrost_password")),
+			DBName:   schemas.NewSecretVar(db),
+			SSLMode:  schemas.NewSecretVar("disable"),
+		}
+	}
+	adminConfig := pgConfig(env("BIFROST_TEST_PG_DB", "bifrost"))
+	admin, err := postgresconn.Open(postgresconn.BuildDSN(adminConfig)+" connect_timeout=2", adminConfig, gormlogger.Discard)
+	if err == nil {
+		err = admin.Exec("SELECT 1").Error
+	}
+	if err != nil {
+		t.Skipf("local Postgres unavailable: %v", err)
+	}
+	dbName := fmt.Sprintf("lib_governance_%d", time.Now().UnixNano())
+	require.NoError(t, admin.Exec("CREATE DATABASE "+dbName).Error)
+	t.Cleanup(func() {
+		_ = admin.Exec("DROP DATABASE IF EXISTS " + dbName + " WITH (FORCE)").Error
+		postgresconn.Close(admin, nil)
+	})
+	return func(configData *ConfigData) {
+		configData.ConfigStoreConfig = &configstore.Config{Enabled: true, Type: configstore.ConfigStoreTypePostgres, Config: pgConfig(dbName)}
+	}
+}
+
+// TestPostgres_SourceOfTruthConfigJSON_PruneGuardsRunInsideTheSync: the prune guards read through the sync's
+// transaction. The limit guard sees rows the sync wrote earlier in it, and the key guard, asked once at the
+// start of the sync, sees the stored keys but none the sync writes yet. A guard whose query fails does not
+// abort the transaction: startup succeeds and what the guard would have decided is kept this boot.
+func TestPostgres_SourceOfTruthConfigJSON_PruneGuardsRunInsideTheSync(t *testing.T) {
+	key := func(id string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}
+	}
+	budget := func(id string) tables.TableBudget {
+		return tables.TableBudget{ID: id, MaxLimit: 10, ResetDuration: "1M"}
+	}
+	for _, failing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failing=%v", failing), func(t *testing.T) {
+			initTestLogger()
+			usePostgres := usePostgresConfigStore(t)
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			config, log := bootGovernance(t, tempDir, "", configstore.GovernanceConfig{
+				VirtualKeys: []tables.TableVirtualKey{key("vk-old")},
+				Budgets:     []tables.TableBudget{budget("old-budget")},
+			}, usePostgres)
+			require.Empty(t, log.Fatals())
+			config.Close(ctx)
+
+			// Each guard reports whether the row this sync adds is visible to it.
+			var keyGuardSaw, limitGuardSaw bool
+			countThrough := func(tx *gorm.DB, table, id string) (bool, error) {
+				if failing {
+					table = "no_such_table"
+				}
+				var n int64
+				err := tx.WithContext(ctx).Table(table).Where("id = ?", id).Count(&n).Error
+				return n == 1, err
+			}
+			// The transaction each guard and the sync's first key write ran in.
+			var keyGuardTx, limitGuardTx, syncTx gorm.ConnPool
+			RegisterConfigStoreReadyHook(func(_ context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.DB().Callback().Create().Before("gorm:create").Register("test:sync_txid", func(tx *gorm.DB) {
+					if tx.Statement.Table == "governance_virtual_keys" && syncTx == nil {
+						syncTx = tx.Statement.ConnPool
+					}
+				}))
+			})
+			defer RegisterConfigStoreReadyHook(nil)
+			var keyGuardSawNew bool
+			RegisterVirtualKeyPruneGuard(func(_ context.Context, _ configstore.ConfigStore, tx *gorm.DB, _ []string) (map[string]bool, error) {
+				keyGuardTx = tx.Statement.ConnPool
+				saw, err := countThrough(tx, "governance_virtual_keys", "vk-old")
+				if err != nil {
+					return nil, err
+				}
+				keyGuardSaw = saw
+				keyGuardSawNew, err = countThrough(tx, "governance_virtual_keys", "vk-new")
+				return nil, err
+			})
+			defer RegisterVirtualKeyPruneGuard(nil)
+			RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, tx *gorm.DB, _, _ []string) (map[string]bool, map[string]bool, error) {
+				limitGuardTx = tx.Statement.ConnPool
+				saw, err := countThrough(tx, "governance_budgets", "new-budget")
+				limitGuardSaw = saw
+				return nil, nil, err
+			})
+			defer RegisterGovernanceLimitPruneGuard(nil)
+
+			config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
+				VirtualKeys: []tables.TableVirtualKey{key("vk-new")},
+				Budgets:     []tables.TableBudget{budget("new-budget")},
+			}, usePostgres)
+			defer config.Close(ctx)
+			require.Empty(t, log.Fatals())
+			var keys, budgets []string
+			require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Order("id").Pluck("id", &keys).Error)
+			require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Order("id").Pluck("id", &budgets).Error)
+			if failing {
+				assert.Equal(t, []string{"vk-new", "vk-old"}, keys, "a failed key guard must skip key pruning")
+				assert.Equal(t, []string{"new-budget", "old-budget"}, budgets, "a failed limit guard must skip limit pruning")
+				return
+			}
+			assert.True(t, keyGuardSaw, "the key guard did not read through the sync's transaction")
+			assert.False(t, keyGuardSawNew, "the key guard ran after the sync wrote keys, not at its start")
+			assert.True(t, limitGuardSaw, "the limit guard did not read through the sync's transaction")
+			require.NotNil(t, syncTx, "the sync's key write was not seen")
+			assert.Same(t, syncTx, keyGuardTx, "the key guard ran in another transaction than the sync")
+			assert.Same(t, syncTx, limitGuardTx, "the limit guard ran in another transaction than the sync")
+			assert.Equal(t, []string{"vk-new"}, keys)
+			assert.Equal(t, []string{"new-budget"}, budgets)
+		})
+	}
+}
+
+// TestPostgres_SourceOfTruthConfigJSON_SyncLocksEachLimitOnce: the write pass and the prune run in one
+// transaction, so each budget and rate limit is locked by the first of them and not again. Default mode
+// locks only the rows it writes.
+func TestPostgres_SourceOfTruthConfigJSON_SyncLocksEachLimitOnce(t *testing.T) {
+	rateLimit := func(id string) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, RequestMaxLimit: schemas.Ptr(int64(5)), RequestResetDuration: schemas.Ptr("1m")}
+	}
+	governanceFile := func(budgetLimit float64) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			Budgets:    []tables.TableBudget{{ID: "budget-1", MaxLimit: budgetLimit, ResetDuration: "1M"}, {ID: "budget-2", MaxLimit: 20, ResetDuration: "1M"}},
+			RateLimits: []tables.TableRateLimit{rateLimit("rl-1"), rateLimit("rl-2")},
+		}
+	}
+	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+sourceOfTruth, func(t *testing.T) {
+			initTestLogger()
+			usePostgres := usePostgresConfigStore(t)
+			tempDir := createTempDir(t)
+			ctx := context.Background()
+			config, log := bootGovernance(t, tempDir, sourceOfTruth, governanceFile(10), usePostgres)
+			require.Empty(t, log.Fatals())
+			config.Close(ctx)
+
+			// The edited budget makes both modes write, and so lock.
+			var mu sync.Mutex
+			locks := map[string]int{}
+			RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+				require.NoError(t, store.DB().Callback().Row().Before("gorm:row").Register("test:count_locks", func(tx *gorm.DB) {
+					sql := tx.Statement.SQL.String()
+					if !strings.Contains(sql, "FOR UPDATE OF t") {
+						return
+					}
+					table := strings.Fields(strings.SplitN(sql, " FROM ", 2)[1])[0]
+					mu.Lock()
+					// gorm expands the IN list, so each id is its own var.
+					for _, v := range tx.Statement.Vars {
+						if id, ok := v.(string); ok {
+							locks[table+"/"+id]++
+						}
+					}
+					mu.Unlock()
+				}))
+			})
+			defer RegisterConfigStoreReadyHook(nil)
+			config, log = bootGovernance(t, tempDir, sourceOfTruth, governanceFile(11), usePostgres)
+			defer config.Close(ctx)
+			require.Empty(t, log.Fatals())
+			want := map[string]int{
+				"governance_budgets/budget-1": 1, "governance_budgets/budget-2": 1,
+				"governance_rate_limits/rl-1": 1, "governance_rate_limits/rl-2": 1,
+			}
+			if sourceOfTruth == "" {
+				// Default mode locks only the rows it writes.
+				want = map[string]int{"governance_budgets/budget-1": 1}
+			}
+			assert.Equal(t, want, locks)
+		})
+	}
+}
+
+// TestSQLite_SourceOfTruthConfigJSON_PruneKeepsALimitAModelConfigAddedInTheSameSync: the prune's
+// keep-set reads the snapshot plus this sync's adds, so a rate limit the file no longer declares but a
+// model config it adds now still links is kept, and later boots keep the link.
+func TestSQLite_SourceOfTruthConfigJSON_PruneKeepsALimitAModelConfigAddedInTheSameSync(t *testing.T) {
+	rateLimit := func(id string) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, RequestMaxLimit: schemas.Ptr(int64(5)), RequestResetDuration: schemas.Ptr("1m")}
+	}
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	config, log := bootGovernance(t, tempDir, "", configstore.GovernanceConfig{
+		RateLimits: []tables.TableRateLimit{rateLimit("rl-1"), rateLimit("rl-2")},
+	}, nil)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	declared := configstore.GovernanceConfig{
+		RateLimits: []tables.TableRateLimit{rateLimit("rl-2")},
+		ModelConfigs: []tables.TableModelConfig{{ID: "mc-project", Scope: tables.ModelConfigScopeProject, ScopeID: schemas.Ptr("project-1"),
+			ModelName: "gpt-4o", RateLimitID: schemas.Ptr("rl-1")}},
+	}
+	for boot := 2; boot <= 3; boot++ {
+		config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, declared, nil)
+		require.Empty(t, log.Fatals(), "boot %d failed", boot)
+		var rateLimits []string
+		require.NoError(t, config.ConfigStore.DB().Model(&tables.TableRateLimit{}).Order("id").Pluck("id", &rateLimits).Error)
+		assert.Equal(t, []string{"rl-1", "rl-2"}, rateLimits, "boot %d pruned the rate limit the added model config links", boot)
+		var modelConfig tables.TableModelConfig
+		require.NoError(t, config.ConfigStore.DB().First(&modelConfig, "id = ?", "mc-project").Error)
+		require.NotNil(t, modelConfig.RateLimitID, "boot %d left the model config without its rate limit", boot)
+		assert.Equal(t, "rl-1", *modelConfig.RateLimitID)
+		config.Close(ctx)
+	}
+}
+
+// TestSQLite_CustomerBudgetLinkSurvivesRestarts: a customer with inline budgets that also links a
+// governance.budgets entry by budget_id keeps both budgets on every restart, in both modes.
+func TestSQLite_CustomerBudgetLinkSurvivesRestarts(t *testing.T) {
+	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+sourceOfTruth, func(t *testing.T) {
+			recorder := initTestLogger()
+			tempDir := createTempDir(t)
+			configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+			configData.SourceOfTruth = sourceOfTruth
+			configData.Governance = &configstore.GovernanceConfig{
+				Budgets: []tables.TableBudget{{ID: "cust-linked", MaxLimit: 50, ResetDuration: "1M"}},
+				Customers: []tables.TableCustomer{{ID: "cust-1", Name: "Cust 1", BudgetID: schemas.Ptr("cust-linked"),
+					Budgets: []tables.TableBudget{{ID: "cust-inline", MaxLimit: 50, ResetDuration: "1M"}}}},
+			}
+			createConfigFile(t, tempDir, configData)
+			ctx := context.Background()
+			for boot := 1; boot <= 3; boot++ {
+				config, err := LoadConfig(ctx, tempDir)
+				require.NoError(t, err)
+				assert.Empty(t, recorder.Fatals(), "boot %d", boot)
+				for _, id := range []string{"cust-linked", "cust-inline"} {
+					var budget tables.TableBudget
+					require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", id).Error, "boot %d: budget %s", boot, id)
+					if assert.NotNil(t, budget.CustomerID, "boot %d: budget %s lost its customer", boot, id) {
+						assert.Equal(t, "cust-1", *budget.CustomerID)
+					}
+				}
+				config.Close(ctx)
+			}
+		})
+	}
+}
+
+// TestSQLite_CustomerEditKeepsItsBudgets: editing a customer keeps every budget the file gives it, inline,
+// by budget_id or by customer_id on a governance.budgets entry, with its spend, on every later boot too.
+func TestSQLite_CustomerEditKeepsItsBudgets(t *testing.T) {
+	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
+		for _, linked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("source_of_truth=%s/budget_id=%v", sourceOfTruth, linked), func(t *testing.T) {
+				recorder := initTestLogger()
+				tempDir := createTempDir(t)
+				ctx := context.Background()
+				ids := []string{"cust-inline", "cust-top"}
+				declare := func(name string) {
+					configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+					configData.SourceOfTruth = sourceOfTruth
+					customer := tables.TableCustomer{ID: "cust-1", Name: name,
+						Budgets: []tables.TableBudget{{ID: "cust-inline", MaxLimit: 50, ResetDuration: "1M"}}}
+					budgets := []tables.TableBudget{{ID: "cust-top", MaxLimit: 50, ResetDuration: "1M", CustomerID: schemas.Ptr("cust-1")}}
+					if linked {
+						customer.BudgetID = schemas.Ptr("cust-linked")
+						budgets = append(budgets, tables.TableBudget{ID: "cust-linked", MaxLimit: 50, ResetDuration: "1M"})
+					}
+					configData.Governance = &configstore.GovernanceConfig{Budgets: budgets, Customers: []tables.TableCustomer{customer}}
+					createConfigFile(t, tempDir, configData)
+				}
+				if linked {
+					ids = append(ids, "cust-linked")
+				}
+				declare("Cust 1")
+				config, err := LoadConfig(ctx, tempDir)
+				require.NoError(t, err)
+				require.Empty(t, recorder.Fatals())
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id IN ?", ids).UpdateColumn("current_usage", 7).Error)
+				config.Close(ctx)
+
+				declare("Cust 1 renamed")
+				for boot := 2; boot <= 3; boot++ {
+					config, err := LoadConfig(ctx, tempDir)
+					require.NoError(t, err)
+					assert.Empty(t, recorder.Fatals(), "boot %d", boot)
+					for _, id := range ids {
+						var budget tables.TableBudget
+						require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", id).Error, "boot %d: budget %s", boot, id)
+						if assert.NotNil(t, budget.CustomerID, "boot %d: budget %s lost its customer", boot, id) {
+							assert.Equal(t, "cust-1", *budget.CustomerID)
+						}
+						assert.EqualValues(t, 7, budget.CurrentUsage, "boot %d: budget %s lost its spend", boot, id)
+					}
+					config.Close(ctx)
+				}
+			})
+		}
+	}
+}
+
+// TestSQLite_ATeamHasABudgetTheFileListsToo: a budget that a team's entry states and governance.budgets lists without
+// an owner is the team's, with its spend, whichever of the two the file had first.
+func TestSQLite_ATeamHasABudgetTheFileListsToo(t *testing.T) {
+	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
+		for _, first := range []string{"both", "team", "list"} {
+			t.Run(fmt.Sprintf("source_of_truth=%s/first=%s", sourceOfTruth, first), func(t *testing.T) {
+				recorder := initTestLogger()
+				tempDir := createTempDir(t)
+				ctx := context.Background()
+				start := func(name string, stated, listed bool) *Config {
+					configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+					configData.SourceOfTruth = sourceOfTruth
+					budgets := []tables.TableBudget{{ID: "shared", MaxLimit: 50, ResetDuration: "1M"}}
+					team := tables.TableTeam{ID: "team-1", Name: name}
+					configData.Governance = &configstore.GovernanceConfig{Budgets: []tables.TableBudget{}}
+					if stated {
+						team.Budgets = budgets
+					}
+					if listed {
+						configData.Governance.Budgets = budgets
+					}
+					configData.Governance.Teams = []tables.TableTeam{team}
+					createConfigFile(t, tempDir, configData)
+					config, err := LoadConfig(ctx, tempDir)
+					require.NoError(t, err)
+					require.Empty(t, recorder.Fatals())
+					return config
+				}
+				config := start("Team 1", first != "list", first != "team")
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "shared").UpdateColumn("current_usage", 7).Error)
+				config.Close(ctx)
+				for boot := 2; boot <= 3; boot++ {
+					config := start("Team 1 renamed", true, true)
+					var budget tables.TableBudget
+					require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", "shared").Error)
+					if assert.NotNil(t, budget.TeamID, "boot %d: the budget lost its team", boot) {
+						assert.Equal(t, "team-1", *budget.TeamID)
+					}
+					assert.EqualValues(t, 7, budget.CurrentUsage, "boot %d", boot)
+					config.Close(ctx)
+				}
+			})
+		}
+	}
+}
+
+// TestReparseFileGovernanceMatchesFirstParse: a retried sync re-parses config.json's governance section
+// and gets what the first attempt started from, though loading has since rewritten what the first parse
+// read: the MCP client a version 1 key is backfilled with was rejected, the provider map was rebuilt, the
+// admin password was hashed in place and the failed attempt edited its copy.
+func TestReparseFileGovernanceMatchesFirstParse(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
+	require.NoError(t, store.CreateProviderKey(ctx, schemas.OpenAI,
+		schemas.Key{ID: "k-openai-prod", Name: "OpenAI Prod", Value: *schemas.NewSecretVar("sk-o"), Models: schemas.WhiteList{"*"}, Weight: 1}))
+	config := &Config{ConfigStore: store, boot: &bootConfig{}}
+	raw := []byte(`{"version":1,
+		"providers":{"openai":{"keys":[{"name":"OpenAI Prod","value":"sk-o","weight":1}]}},
+		"mcp":{"client_configs":[{"name":"rejected-client","connection_type":"http"}]},
+		"governance":{
+			"auth_config":{"is_enabled":true,"admin_username":"admin","admin_password":"plain-secret"},
+			"budgets":[{"id":"linked","max_limit":10,"reset_duration":"1M","calendar_aligned":true,"business_unit_id":"bu-1"}],
+			"customers":[{"id":"cust-1","name":"Cust","budget_id":"linked"}],
+			"teams":[{"id":"team-1","name":"Team","budgets":[{"id":"team-b","max_limit":5,"reset_duration":"1d","calendar_aligned":true}]}],
+			"virtual_keys":[{"id":"vk-1","name":"vk-1","value":"sk-bf-vk-1"}],
+			"pricing_overrides":[{"id":"po-1","name":"po","scope_kind":"provider_key","provider_key_name":"OpenAI Prod","match_type":"exact","pattern":"gpt-4o"}]}}`)
+
+	var configData ConfigData
+	require.NoError(t, json.Unmarshal(raw, &configData))
+	var warnings []string
+	prepareGovernance(&configData, func(format string, args ...any) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	})
+	require.Len(t, warnings, 1, "business_unit_id on governance.budgets warns once")
+	require.NoError(t, resolveGovernanceKeyReferences(ctx, config, configData.Governance))
+	first := configData.Governance
+
+	// What the first parse and a correct re-parse both give.
+	vk := first.VirtualKeys[0]
+	require.Len(t, vk.ProviderConfigs, 1)
+	assert.Equal(t, "openai", vk.ProviderConfigs[0].Provider)
+	require.Len(t, vk.MCPConfigs, 1)
+	assert.Equal(t, "rejected-client", vk.MCPConfigs[0].MCPClientName)
+	assert.True(t, first.Teams[0].CalendarAligned)
+	assert.True(t, first.Customers[0].CalendarAligned)
+	assert.Nil(t, first.Budgets[0].BusinessUnitID)
+	assert.Equal(t, "k-openai-prod", *first.PricingOverrides[0].ProviderKeyID)
+	expected, err := reparseFileGovernance(configData.governanceInputs, first.AuthConfig)
+	require.NoError(t, err)
+	require.NoError(t, resolveGovernanceKeyReferences(ctx, config, expected))
+	require.Equal(t, first, expected)
+
+	// Loading moves on: the admin password is hashed in place, the MCP client is rejected, the providers
+	// are rebuilt, and a failed sync attempt edits the section.
+	hashed, err := encrypt.Hash("plain-secret")
+	require.NoError(t, err)
+	first.AuthConfig.AdminPassword = preserveSecretVar(first.AuthConfig.AdminPassword, hashed)
+	configData.MCP.ClientConfigs = nil
+	configData.Providers = map[string]configstore.ProviderConfig{"anthropic": {}}
+	first.Teams[0].ConfigHash = "edited"
+	first.Budgets[0].CurrentUsage = 3
+	first.VirtualKeys[0].ProviderConfigs = nil
+
+	again, err := reparseFileGovernance(configData.governanceInputs, first.AuthConfig)
+	require.NoError(t, err)
+	require.NoError(t, resolveGovernanceKeyReferences(ctx, config, again))
+	assert.Same(t, first.AuthConfig, again.AuthConfig, "the retry must keep the hashed auth config")
+	assert.True(t, isPasswordHash(again.AuthConfig.AdminPassword.GetValue()), "the retry brought back the plaintext password")
+	expected.AuthConfig = first.AuthConfig
+	assert.Equal(t, expected, again)
+	assert.Len(t, warnings, 1, "a retry must not warn again")
+
+	_, err = reparseFileGovernance(newFileGovernanceInputs([]byte(`{"governance":null}`), &ConfigData{Version: 2}), nil)
+	assert.Error(t, err, "a file without a governance section has nothing to retry with")
+}
+
+// TestReparseFileGovernanceMergesDuplicateSections: encoding/json merges two "governance" objects into
+// the one field, so a retry must re-parse to both sections' entries, not only the last object's.
+func TestReparseFileGovernanceMergesDuplicateSections(t *testing.T) {
+	initTestLogger()
+	raw := []byte(`{"version":2,
+		"governance":{"budgets":[{"id":"b-1","max_limit":10,"reset_duration":"1d"}]},
+		"governance":{"rate_limits":[{"id":"rl-1","request_max_limit":5,"request_reset_duration":"1m"}],
+			"customers":[{"id":"cust-1","name":"Cust"}]}}`)
+	var configData ConfigData
+	require.NoError(t, json.Unmarshal(raw, &configData))
+	prepareGovernance(&configData, func(string, ...any) {})
+	first := configData.Governance
+	require.Len(t, first.Budgets, 1, "the first object's budgets were not merged")
+	require.Len(t, first.RateLimits, 1)
+	require.Len(t, first.Customers, 1)
+
+	again, err := reparseFileGovernance(configData.governanceInputs, first.AuthConfig)
+	require.NoError(t, err)
+	assert.Equal(t, first, again, "a retry must re-parse both governance objects")
+}
+
+// TestFileGovernanceInputsFollowFieldBinding: encoding/json binds "Governance" to the governance field, so
+// that spelling must be prepared on the first parse and kept for retries exactly like the lowercase key.
+func TestFileGovernanceInputsFollowFieldBinding(t *testing.T) {
+	initTestLogger()
+	prepared := func(key string) (*configstore.GovernanceConfig, *configstore.GovernanceConfig) {
+		raw := []byte(`{"version":1,
+			"providers":{"openai":{"keys":[{"name":"OpenAI Prod","value":"sk-o","weight":1}]}},
+			"` + key + `":{
+				"teams":[{"id":"team-1","name":"Team","budgets":[{"id":"team-b","max_limit":5,"reset_duration":"1d","calendar_aligned":true}]}],
+				"virtual_keys":[{"id":"vk-1","name":"vk-1","value":"sk-bf-vk-1","provider_configs":[]}]}}`)
+		var configData ConfigData
+		require.NoError(t, json.Unmarshal(raw, &configData))
+		require.NotNil(t, configData.Governance, key)
+		inputs := configData.governanceInputs
+		require.NotNil(t, inputs, "%s: the file was not kept for retries", key)
+		// The first parse is prepared from the decoded config alone, never from the kept bytes.
+		configData.governanceInputs = nil
+		prepareGovernance(&configData, func(string, ...any) {})
+		again, err := reparseFileGovernance(inputs, configData.Governance.AuthConfig)
+		require.NoError(t, err)
+		return configData.Governance, again
+	}
+	lower, lowerAgain := prepared("governance")
+	upper, upperAgain := prepared("Governance")
+
+	assert.True(t, upper.Teams[0].CalendarAligned, "the legacy calendar flag was not promoted")
+	require.Len(t, upper.VirtualKeys[0].ProviderConfigs, 1, "the version 1 key was not backfilled")
+	assert.Equal(t, "openai", upper.VirtualKeys[0].ProviderConfigs[0].Provider)
+	assert.Equal(t, lower, upper)
+	assert.Equal(t, lowerAgain, upperAgain)
+	assert.Equal(t, upper, upperAgain, "a retry must re-prepare the section the same way")
+}
+
+// TestSQLite_AuthSettingsFollowTheStore: once the store holds governance, the auth settings in memory are
+// the stored ones; the file's are used only on the first import. An incomplete file auth config, which
+// loadAuthConfig does not save, must not reach memory.
+func TestSQLite_AuthSettingsFollowTheStore(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+	configData.Governance = &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: "b", MaxLimit: 50, ResetDuration: "1M"}}}
+	createConfigFile(t, tempDir, configData)
+	config, err := LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	config.Close(ctx)
+
+	configData.Governance.AuthConfig = &configstore.AuthConfig{AdminUserName: schemas.NewSecretVar("admin")}
+	createConfigFile(t, tempDir, configData)
+	config, err = LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	defer config.Close(ctx)
+	assert.Nil(t, config.AuthSettings(), "an auth config the store does not hold reached memory")
+}
+
+// TestGovernanceSyncRetryDelayIsJittered: 100ms doubling per attempt, within 50% either way.
+func TestGovernanceSyncRetryDelayIsJittered(t *testing.T) {
+	for attempt := 1; attempt < governanceSyncAttempts; attempt++ {
+		base := 100 * time.Millisecond << (attempt - 1)
+		seen := map[time.Duration]bool{}
+		for range 50 {
+			delay := governanceSyncRetryDelay(attempt)
+			assert.GreaterOrEqual(t, delay, base/2)
+			assert.Less(t, delay, base+base/2)
+			seen[delay] = true
+		}
+		assert.Greater(t, len(seen), 1, "attempt %d: every delay was the same, so there is no jitter", attempt)
+	}
+}
+
+// TestGovernanceSyncLockSet: in default mode the sync locks only the limits it writes and those its
+// changed owners held, so running nodes' usage dumps don't wait on untouched rows. Under source of
+// truth it still locks everything, since it rewrites and prunes everything.
+func TestGovernanceSyncLockSet(t *testing.T) {
+	str := func(s string) *string { return &s }
+	pc := uint(7)
+	// A fresh snapshot per case, since the diff below overwrites entries in place.
+	storedFixture := func() *configstore.GovernanceConfig {
+		budgets := []tables.TableBudget{
+			{ID: "b-team", TeamID: str("t")}, {ID: "b-other-team", TeamID: str("t-other")}, {ID: "b-cust", CustomerID: str("c")},
+			{ID: "b-pc", ProviderConfigID: &pc}, {ID: "b-tier", ModelConfigID: str("tier")}, {ID: "b-standalone"},
+			{ID: "b-prov"}, {ID: "b-k2-tier", ModelConfigID: str("tier-k2")},
+		}
+		rateLimits := []tables.TableRateLimit{}
+		for _, id := range []string{"rl-team", "rl-other", "rl-cust", "rl-key", "rl-pc", "rl-tier", "rl-free", "rl-new", "rl-prov", "rl-k2"} {
+			rateLimits = append(rateLimits, tables.TableRateLimit{ID: id})
+		}
+		return &configstore.GovernanceConfig{
+			Budgets:    budgets,
+			RateLimits: rateLimits,
+			Teams:      []tables.TableTeam{{ID: "t", RateLimitID: str("rl-team")}, {ID: "t-other", RateLimitID: str("rl-other")}},
+			Customers:  []tables.TableCustomer{{ID: "c", RateLimitID: str("rl-cust")}},
+			VirtualKeys: []tables.TableVirtualKey{
+				{ID: "k", RateLimitID: str("rl-key"), ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{ID: pc, VirtualKeyID: "k", Provider: "openai", RateLimitID: str("rl-pc")}}},
+				{ID: "k2", RateLimitID: str("rl-k2")},
+			},
+			ModelConfigs: []tables.TableModelConfig{
+				{ID: "tier", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: str("k"), RateLimitID: str("rl-tier")},
+				{ID: "tier-k2", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: str("k2")},
+			},
+			Providers: []tables.TableProvider{{Name: "openai", BudgetID: str("b-prov"), RateLimitID: str("rl-prov")}},
+		}
+	}
+	file := &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: "b-file-only"}}}
+
+	// diff mirrors syncGovernanceConfig: a changed owner's snapshot entry becomes the file's row, and its
+	// stored row goes to before.
+	diff := func(changed *configstore.GovernanceConfig) (stored, before *configstore.GovernanceConfig) {
+		stored, before = storedFixture(), &configstore.GovernanceConfig{}
+		for _, row := range changed.Teams {
+			if j := slices.IndexFunc(stored.Teams, func(s tables.TableTeam) bool { return s.ID == row.ID }); j >= 0 {
+				before.Teams = append(before.Teams, stored.Teams[j])
+				stored.Teams[j] = row
+			}
+		}
+		for _, row := range changed.Customers {
+			if j := slices.IndexFunc(stored.Customers, func(s tables.TableCustomer) bool { return s.ID == row.ID }); j >= 0 {
+				before.Customers = append(before.Customers, stored.Customers[j])
+				stored.Customers[j] = row
+			}
+		}
+		for _, row := range changed.VirtualKeys {
+			if j := slices.IndexFunc(stored.VirtualKeys, func(s tables.TableVirtualKey) bool { return s.ID == row.ID }); j >= 0 {
+				before.VirtualKeys = append(before.VirtualKeys, stored.VirtualKeys[j])
+				stored.VirtualKeys[j] = row
+			}
+		}
+		for _, row := range changed.ModelConfigs {
+			if j := slices.IndexFunc(stored.ModelConfigs, func(s tables.TableModelConfig) bool { return s.ID == row.ID }); j >= 0 {
+				before.ModelConfigs = append(before.ModelConfigs, stored.ModelConfigs[j])
+				stored.ModelConfigs[j] = row
+			}
+		}
+		for _, row := range changed.Providers {
+			if j := slices.IndexFunc(stored.Providers, func(s tables.TableProvider) bool { return s.Name == row.Name }); j >= 0 {
+				before.Providers = append(before.Providers, stored.Providers[j])
+				stored.Providers[j] = row
+			}
+		}
+		for _, row := range changed.Budgets {
+			if j := slices.IndexFunc(stored.Budgets, func(s tables.TableBudget) bool { return s.ID == row.ID }); j >= 0 {
+				stored.Budgets[j] = row
+			}
+		}
+		return stored, before
+	}
+	lockedIDs := func(sot bool, changed *configstore.GovernanceConfig, preserved []string) ([]string, []string) {
+		stored, before := diff(changed)
+		return governanceSyncLockSet(sot, stored, file, changed, before, preserved)
+	}
+
+	cases := []struct {
+		name                string
+		changed             *configstore.GovernanceConfig
+		preserved           []string
+		budgets, rateLimits []string
+	}{
+		{name: "nothing changed", changed: &configstore.GovernanceConfig{}},
+		{name: "one rate limit", changed: &configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{{ID: "rl-free"}}},
+			rateLimits: []string{"rl-free"}},
+		{name: "standalone budget", changed: &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: "b-standalone", MaxLimit: 5}}},
+			budgets: []string{"b-standalone"}},
+		// The rate limit it linked before the diff and the one it links now.
+		{name: "team relinked", changed: &configstore.GovernanceConfig{Teams: []tables.TableTeam{{ID: "t", RateLimitID: str("rl-new")}}},
+			budgets: []string{"b-team"}, rateLimits: []string{"rl-new", "rl-team"}},
+		{name: "customer", changed: &configstore.GovernanceConfig{Customers: []tables.TableCustomer{{ID: "c"}}},
+			budgets: []string{"b-cust"}, rateLimits: []string{"rl-cust"}},
+		// The file's row names no provider config id; the stored one does, with its budget and rate limit.
+		{name: "virtual key with provider config and tier", changed: &configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{
+			{ID: "k", ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{Provider: "openai"}}}}},
+			budgets: []string{"b-pc", "b-tier"}, rateLimits: []string{"rl-key", "rl-pc", "rl-tier"}},
+		// The budget write rewrites the key's tier, so the unchanged key's limits come along.
+		{name: "changed budget naming an unchanged key", changed: &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: "b-new", VirtualKeyID: str("k")}}},
+			budgets: []string{"b-new", "b-pc", "b-tier"}, rateLimits: []string{"rl-key", "rl-pc", "rl-tier"}},
+		{name: "changed budget naming an unchanged key's provider config", changed: &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: "b-new", ProviderConfigID: &pc}}},
+			budgets: []string{"b-new", "b-pc", "b-tier"}, rateLimits: []string{"rl-key", "rl-pc", "rl-tier"}},
+		{name: "provider", changed: &configstore.GovernanceConfig{Providers: []tables.TableProvider{{Name: "openai", BudgetID: str("b-standalone")}}},
+			budgets: []string{"b-prov", "b-standalone"}, rateLimits: []string{"rl-prov"}},
+		// A governed team keeps the rate limit it links in the store, whatever the file says.
+		{name: "access-profile-governed owner keeps its rate limit", changed: &configstore.GovernanceConfig{Teams: []tables.TableTeam{{ID: "t-other"}}},
+			preserved: []string{"rl-preserved"}, budgets: []string{"b-other-team"}, rateLimits: []string{"rl-other", "rl-preserved"}},
+		// A link is locked as written and trimmed: validators trim it, but a writer may use it raw.
+		{name: "padded link ids lock both forms", changed: &configstore.GovernanceConfig{ModelConfigs: []tables.TableModelConfig{{ID: "mc-new",
+			BudgetIDs: []string{" b-standalone "}, RateLimitID: str(" rl-free ")}}},
+			budgets: []string{" b-standalone ", "b-standalone"}, rateLimits: []string{" rl-free ", "rl-free"}},
+		// linkCustomerBudgetID checks and writes the raw budget_id.
+		{name: "padded customer budget_id locks both forms", changed: &configstore.GovernanceConfig{Customers: []tables.TableCustomer{{ID: "c", BudgetID: str(" b ")}}},
+			budgets: []string{"b-cust", " b ", "b"}, rateLimits: []string{"rl-cust"}},
+		// A row declared padded is stored padded, so its lock must name it as written.
+		{name: "padded row ids are not trimmed", changed: &configstore.GovernanceConfig{Budgets: []tables.TableBudget{{ID: " b-padded "}},
+			RateLimits: []tables.TableRateLimit{{ID: " rl-padded "}}},
+			budgets: []string{" b-padded "}, rateLimits: []string{" rl-padded "}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			budgets, rateLimits := lockedIDs(false, tc.changed, tc.preserved)
+			assert.ElementsMatch(t, tc.budgets, budgets)
+			assert.ElementsMatch(t, tc.rateLimits, rateLimits)
+		})
+	}
+	t.Run("source of truth locks everything", func(t *testing.T) {
+		budgets, rateLimits := lockedIDs(true, &configstore.GovernanceConfig{}, nil)
+		assert.ElementsMatch(t, []string{"b-team", "b-other-team", "b-cust", "b-pc", "b-tier", "b-standalone", "b-prov", "b-k2-tier", "b-file-only"}, budgets)
+		assert.ElementsMatch(t, []string{"rl-team", "rl-other", "rl-cust", "rl-key", "rl-pc", "rl-tier", "rl-free", "rl-new", "rl-prov", "rl-k2"}, rateLimits)
+	})
+}
+
+// TestPostgres_GovernanceSyncLocksEveryLimitRowItWrites boots a Postgres store twice and checks, from the
+// rows' xmin, that every existing budget and rate limit the second sync updated or deleted (cascades
+// included) was taken by the ordered lock before the first limit write. A row written without it is a lock
+// taken out of order, which can deadlock with the usage dump. In default mode untouched rows stay unlocked;
+// under source of truth every row is locked.
+func TestPostgres_GovernanceSyncLocksEveryLimitRowItWrites(t *testing.T) {
+	initTestLogger()
+	str := func(s string) *string { return &s }
+	month := "1M"
+	tokens := int64(1000)
+	rl := func(id string) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, TokenMaxLimit: &tokens, TokenResetDuration: &month}
+	}
+	budget := func(id string) tables.TableBudget {
+		return tables.TableBudget{ID: id, MaxLimit: 100, ResetDuration: month}
+	}
+	key := func(id string) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true),
+			RateLimitID: str("rl-" + id), Budgets: []tables.TableBudget{budget("b-" + id)},
+			ProviderConfigs: []tables.TableVirtualKeyProviderConfig{
+				{Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"}, RateLimitID: str("rl-pc-" + id), Budgets: []tables.TableBudget{budget("b-pc-" + id)}},
+				{Provider: "anthropic", Weight: ptrFloat64(1), AllowedModels: []string{"*"}, Budgets: []tables.TableBudget{budget("b-pc2-" + id)}},
+			}}
+	}
+	v1 := func() configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			RateLimits: []tables.TableRateLimit{rl("rl-a"), rl("rl-b"), rl("rl-c"), rl("rl-d"), rl("rl-t1"), rl("rl-t2"), rl("rl-t3"),
+				rl("rl-k1"), rl("rl-pc-k1"), rl("rl-k2"), rl("rl-pc-k2")},
+			Budgets: []tables.TableBudget{budget("b-free"), budget("b-free2"), budget("b-mc"), budget("b-link"), budget("b-link2"), budget("b-named")},
+			Teams: []tables.TableTeam{
+				{ID: "t1", Name: "t1", RateLimitID: str("rl-t1"), Budgets: []tables.TableBudget{budget("b-t1")}},
+				{ID: "t2", Name: "t2", RateLimitID: str("rl-t2"), Budgets: []tables.TableBudget{budget("b-t2")}},
+				{ID: "t3", Name: "t3", RateLimitID: str("rl-t3"), Budgets: []tables.TableBudget{budget("b-t3")}},
+			},
+			Customers:    []tables.TableCustomer{{ID: "c1", Name: "c1", BudgetID: str("b-link"), Budgets: []tables.TableBudget{budget("b-c1")}}},
+			VirtualKeys:  []tables.TableVirtualKey{key("k1"), key("k2")},
+			ModelConfigs: []tables.TableModelConfig{{ID: "mc1", ModelName: "gpt-4o", BudgetIDs: []string{"b-mc"}, RateLimitID: str("rl-b")}},
+		}
+	}
+	edits := map[string]func(g *configstore.GovernanceConfig){
+		"rate limit edited": func(g *configstore.GovernanceConfig) { g.RateLimits[0].TokenMaxLimit = schemas.Ptr(int64(2000)) },
+		"team relinked and a budget dropped": func(g *configstore.GovernanceConfig) {
+			g.Teams[0].Name, g.Teams[0].RateLimitID, g.Teams[0].Budgets = "t1-edited", str("rl-a"), []tables.TableBudget{budget("b-t1-new")}
+		},
+		"key edited and its provider config budget dropped": func(g *configstore.GovernanceConfig) {
+			g.VirtualKeys[0].Description = "edited"
+			g.VirtualKeys[0].Budgets[0].MaxLimit = 200
+			g.VirtualKeys[0].ProviderConfigs[0].Budgets = []tables.TableBudget{budget("b-pc-k1-new")}
+		},
+		// Removing a provider config deletes its budget by cascade, a row only the stored provider configs name.
+		"key's provider config removed": func(g *configstore.GovernanceConfig) {
+			g.VirtualKeys[0].Description = "edited"
+			g.VirtualKeys[0].ProviderConfigs = g.VirtualKeys[0].ProviderConfigs[:1]
+		},
+		// Dropping openai deletes the budget and rate limit seeded directly on its provider config
+		// (deleteUndeclaredBudgets, DeleteVirtualKeyProviderConfig): rows only the stored provider config names.
+		"key's openai provider config removed": func(g *configstore.GovernanceConfig) {
+			g.VirtualKeys[0].Description = "edited"
+			g.VirtualKeys[0].ProviderConfigs = g.VirtualKeys[0].ProviderConfigs[1:]
+		},
+		"customer relinked": func(g *configstore.GovernanceConfig) {
+			g.Customers[0].Name, g.Customers[0].BudgetID = "c1-edited", str("b-link2")
+		},
+		"model config budgets moved": func(g *configstore.GovernanceConfig) {
+			g.ModelConfigs[0].BudgetIDs, g.ModelConfigs[0].RateLimitID = []string{"b-free2"}, str("rl-c")
+		},
+		"calendar alignment switched on": func(g *configstore.GovernanceConfig) { g.Teams[1].Name, g.Teams[1].CalendarAligned = "t2-edited", true },
+		// A changed budget moves onto k1's tier while k1 itself is unchanged.
+		"budget names an unchanged key": func(g *configstore.GovernanceConfig) {
+			g.Budgets[5].VirtualKeyID, g.Budgets[5].MaxLimit = str("k1"), 300
+		},
+		// t3 is governed by an access profile on the second boot, so its stored rate limit is kept.
+		"governed team relinked": func(g *configstore.GovernanceConfig) {
+			g.Teams[2].Name, g.Teams[2].RateLimitID = "t3-edited", str("rl-d")
+		},
+	}
+	names := make([]string, 0, len(edits))
+	for name := range edits {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	edits["everything at once"] = func(g *configstore.GovernanceConfig) {
+		for _, name := range names {
+			edits[name](g)
+		}
+		// The two single removals keep anthropic when chained, so both provider configs are dropped here.
+		g.VirtualKeys[0].ProviderConfigs = nil
+	}
+	// Nothing edits k2 or b-free, so default mode must leave them unlocked.
+	untouched := map[string][]string{"governance_budgets": {"b-k2", "b-pc-k2", "b-pc2-k2", "b-free"}, "governance_rate_limits": {"rl-k2", "rl-pc-k2"}}
+
+	for name, edit := range edits {
+		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+			t.Run(fmt.Sprintf("%s/source_of_truth=%s", name, mode), func(t *testing.T) {
+				usePostgres := usePostgresConfigStore(t)
+				dir := createTempDir(t)
+				boot := func(gov configstore.GovernanceConfig) *Config {
+					log := initTestLogger()
+					configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
+						"openai":    {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
+						"anthropic": {Keys: []schemas.Key{{ID: "key-2", Name: "key-2", Value: *schemas.NewSecretVar("sk-test-2"), Weight: 1}}},
+					}, dir)
+					usePostgres(configData)
+					configData.SourceOfTruth = mode
+					configData.Governance = &gov
+					createConfigFile(t, dir, configData)
+					config, err := LoadConfig(context.Background(), dir)
+					require.NoError(t, err)
+					require.Empty(t, log.Fatals(), "the governance sync failed")
+					return config
+				}
+				xmins := func(db *gorm.DB, table string) map[string]string {
+					var rows []struct{ ID, Xmin string }
+					require.NoError(t, db.Raw("SELECT id, xmin::text AS xmin FROM "+table).Scan(&rows).Error)
+					out := make(map[string]string, len(rows))
+					for _, r := range rows {
+						out[r.ID] = r.Xmin
+					}
+					return out
+				}
+				tablesOfLimits := []string{"governance_budgets", "governance_rate_limits"}
+
+				config := boot(v1())
+				// Limits held directly by k1's openai provider config, as rows from before the tier migration are.
+				db := config.ConfigStore.DB()
+				var pcIDs []uint
+				require.NoError(t, db.Model(&tables.TableVirtualKeyProviderConfig{}).
+					Where("virtual_key_id = ? AND provider = ?", "k1", "openai").Pluck("id", &pcIDs).Error)
+				require.Len(t, pcIDs, 1)
+				legacyRL := rl("rl-pc-legacy")
+				require.NoError(t, db.Create(&legacyRL).Error)
+				require.NoError(t, db.Model(&tables.TableVirtualKeyProviderConfig{}).Where("id = ?", pcIDs[0]).
+					UpdateColumn("rate_limit_id", "rl-pc-legacy").Error)
+				legacyBudget := budget("b-pc-legacy")
+				legacyBudget.ProviderConfigID = &pcIDs[0]
+				require.NoError(t, db.Create(&legacyBudget).Error)
+				before := map[string]map[string]string{}
+				for _, table := range tablesOfLimits {
+					before[table] = xmins(db, table)
+				}
+				config.Close(context.Background())
+
+				// Ids the ordered lock takes before the first budget or rate limit write, and ids any row lock
+				// takes at any point, which the untouched rows must stay out of.
+				var mu sync.Mutex
+				locked := map[string]map[string]bool{"governance_budgets": {}, "governance_rate_limits": {}}
+				everLocked := map[string]map[string]bool{"governance_budgets": {}, "governance_rate_limits": {}}
+				writing := false
+				RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+					db := store.DB()
+					record := func(tx *gorm.DB) {
+						sql := tx.Statement.SQL.String()
+						mu.Lock()
+						defer mu.Unlock()
+						// The ordered lock is raw SQL ("… FROM <table> AS t … FOR UPDATE OF t"), so the table comes
+						// from the statement text rather than Statement.Table.
+						table := tx.Statement.Table
+						if parts := strings.SplitN(sql, " FROM ", 2); table == "" && len(parts) == 2 {
+							if fields := strings.Fields(parts[1]); len(fields) > 0 {
+								table = fields[0]
+							}
+						}
+						if locked[table] == nil || !strings.Contains(sql, " FOR ") {
+							return
+						}
+						early := strings.Contains(sql, "FOR UPDATE") && strings.Contains(sql, `COLLATE "C"`) && !writing
+						for _, v := range tx.Statement.Vars {
+							ids, _ := v.([]string)
+							if id, ok := v.(string); ok {
+								ids = []string{id}
+							}
+							for _, id := range ids {
+								everLocked[table][id] = true
+								if early {
+									locked[table][id] = true
+								}
+							}
+						}
+					}
+					markWrite := func(tx *gorm.DB) {
+						sql := strings.ToUpper(strings.TrimSpace(tx.Statement.SQL.String()))
+						touchesLimits := slices.Contains(tablesOfLimits, tx.Statement.Table) ||
+							strings.Contains(sql, "GOVERNANCE_BUDGETS") || strings.Contains(sql, "GOVERNANCE_RATE_LIMITS")
+						isWrite := strings.HasPrefix(sql, "UPDATE") || strings.HasPrefix(sql, "DELETE") || strings.HasPrefix(sql, "INSERT")
+						if touchesLimits && isWrite {
+							mu.Lock()
+							writing = true
+							mu.Unlock()
+						}
+					}
+					require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:lock_scope", record))
+					require.NoError(t, db.Callback().Row().Before("gorm:row").Register("test:lock_scope", record))
+					require.NoError(t, db.Callback().Create().After("gorm:create").Register("test:lock_scope", markWrite))
+					require.NoError(t, db.Callback().Update().After("gorm:update").Register("test:lock_scope", markWrite))
+					require.NoError(t, db.Callback().Delete().After("gorm:delete").Register("test:lock_scope", markWrite))
+					require.NoError(t, db.Callback().Raw().After("gorm:raw").Register("test:lock_scope", markWrite))
+				})
+				t.Cleanup(func() { RegisterConfigStoreReadyHook(nil) })
+				if name == "governed team relinked" {
+					governance.RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
+						if holderKind == governance.LegacyLimitHolderTeam && holderID == "t3" {
+							return "Finance Cap", nil
+						}
+						return "", nil
+					})
+					t.Cleanup(func() { governance.RegisterLegacyLimitGuard(nil) })
+				}
+
+				gov := v1()
+				edit(&gov)
+				config = boot(gov)
+				defer config.Close(context.Background())
+				RegisterConfigStoreReadyHook(nil)
+
+				for _, table := range tablesOfLimits {
+					after := xmins(config.ConfigStore.DB(), table)
+					for id, xmin := range before[table] {
+						newXmin, kept := after[id]
+						if kept && newXmin == xmin {
+							continue
+						}
+						assert.True(t, locked[table][id], "%s %s was %s without the ordered lock", table, id,
+							map[bool]string{true: "updated", false: "deleted"}[kept])
+					}
+					for _, id := range untouched[table] {
+						if mode == SourceOfTruthConfigJSON {
+							assert.True(t, locked[table][id], "source of truth left %s %s unlocked", table, id)
+						} else {
+							assert.False(t, everLocked[table][id], "default mode locked untouched %s %s", table, id)
+						}
+					}
+				}
+				if name == "governed team relinked" && mode == "" {
+					// xmin cannot see a change to t3.rate_limit_id, so the link itself is checked.
+					var team tables.TableTeam
+					require.NoError(t, config.ConfigStore.DB().First(&team, "id = ?", "t3").Error)
+					require.NotNil(t, team.RateLimitID, "the governed team lost its rate limit")
+					assert.Equal(t, "rl-t3", *team.RateLimitID, "the governed team was relinked")
+				}
+				if name == "everything at once" {
+					var left int64
+					require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKeyProviderConfig{}).
+						Where("virtual_key_id = ?", "k1").Count(&left).Error)
+					assert.Zero(t, left, "k1 kept a provider config the file removed")
+				}
+				if name == "key's openai provider config removed" && mode == "" {
+					// The scenario must actually delete the provider config's own rows, or it proves nothing.
+					after := xmins(config.ConfigStore.DB(), "governance_budgets")
+					assert.NotContains(t, after, "b-pc-legacy")
+					assert.NotContains(t, xmins(config.ConfigStore.DB(), "governance_rate_limits"), "rl-pc-legacy")
+				}
+			})
+		}
+	}
+}
+
+// TestPostgres_GovernedOwnerRelinkedDuringTheSyncIsKept: a governed team keeps the rate-limit link it has,
+// and its row is locked before that link is read. A relink committed by another writer just after the read
+// then waits for the sync and lands after it, instead of being overwritten with the link the sync read.
+func TestPostgres_GovernedOwnerRelinkedDuringTheSyncIsKept(t *testing.T) {
+	initTestLogger()
+	usePostgres := usePostgresConfigStore(t)
+	dir := createTempDir(t)
+	ctx := context.Background()
+	rateLimit := func(id string) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, TokenMaxLimit: schemas.Ptr(int64(1000)), TokenResetDuration: schemas.Ptr("1M")}
+	}
+	file := func(teamName string) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			RateLimits: []tables.TableRateLimit{rateLimit("r1"), rateLimit("r2")},
+			Teams:      []tables.TableTeam{{ID: "t1", Name: teamName, RateLimitID: schemas.Ptr("r1")}},
+		}
+	}
+	config, log := bootGovernance(t, dir, "", file("t1"), usePostgres)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	governance.RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
+		if holderKind == governance.LegacyLimitHolderTeam && holderID == "t1" {
+			return "Finance Cap", nil
+		}
+		return "", nil
+	})
+	t.Cleanup(func() { governance.RegisterLegacyLimitGuard(nil) })
+	// Right after the sync reads t1's link, another connection relinks t1 to r2. Unlocked, the relink commits
+	// at once and the sync then writes r1 back; locked, it waits for the sync.
+	relinked := make(chan error, 1)
+	var once sync.Once
+	RegisterConfigStoreReadyHook(func(_ context.Context, store configstore.ConfigStore) {
+		require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("test:relink", func(tx *gorm.DB) {
+			if !strings.Contains(tx.Statement.SQL.String(), "governance_teams.id =") {
+				return
+			}
+			once.Do(func() {
+				go func() {
+					relinked <- store.DB().Model(&tables.TableTeam{}).Where("id = ?", "t1").UpdateColumn("rate_limit_id", "r2").Error
+				}()
+				select {
+				case err := <-relinked:
+					relinked <- err
+				case <-time.After(500 * time.Millisecond):
+				}
+			})
+		}))
+	})
+	t.Cleanup(func() { RegisterConfigStoreReadyHook(nil) })
+
+	config, log = bootGovernance(t, dir, "", file("t1-edited"), usePostgres)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	select {
+	case err := <-relinked:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the relink never ran or never finished")
+	}
+	var team tables.TableTeam
+	require.NoError(t, config.ConfigStore.DB().First(&team, "id = ?", "t1").Error)
+	assert.Equal(t, "t1-edited", team.Name, "the sync did not write the team")
+	require.NotNil(t, team.RateLimitID)
+	assert.Equal(t, "r2", *team.RateLimitID, "the sync wrote back the link it read before the relink")
+}
+
+// TestPostgres_GovernedOwnerLinkChangedAfterTheSnapshotIsReAnchored: a governed team keeps the rate limit it
+// links, read once the team is locked. When another writer relinks it after the sync's snapshot and the same
+// deploy turns calendar alignment on, the kept rate limit is the one compared after the writes, so its open
+// window moves onto the boundary and keeps its usage.
+func TestPostgres_GovernedOwnerLinkChangedAfterTheSnapshotIsReAnchored(t *testing.T) {
+	for name, linked := range map[string]*string{"another rate limit": schemas.Ptr("r1"), "none": nil} {
+		t.Run("the snapshot links "+name, func(t *testing.T) { governedOwnerLinkChangedAfterTheSnapshot(t, linked) })
+	}
+}
+
+// governedOwnerLinkChangedAfterTheSnapshot relinks a governed team from the rate limit linked, nil for none, to
+// another right after the sync's snapshot, and checks that the other one is moved onto the calendar with its usage.
+func governedOwnerLinkChangedAfterTheSnapshot(t *testing.T, linked *string) {
+	initTestLogger()
+	usePostgres := usePostgresConfigStore(t)
+	dir := createTempDir(t)
+	ctx := context.Background()
+	rateLimit := func(id string) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, TokenMaxLimit: schemas.Ptr(int64(1000)), TokenResetDuration: schemas.Ptr("1Y")}
+	}
+	file := func(teamName string, aligned bool) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			RateLimits: []tables.TableRateLimit{rateLimit("r1"), rateLimit("r2")},
+			Teams:      []tables.TableTeam{{ID: "t1", Name: teamName, RateLimitID: linked, CalendarAligned: aligned}},
+		}
+	}
+	config, log := bootGovernance(t, dir, "", file("t1", false), usePostgres)
+	require.Empty(t, log.Fatals())
+	yearStart := tables.GetCalendarPeriodStart("1Y", time.Now().UTC(), time.January)
+	opened := yearStart.Add(-time.Hour)
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableRateLimit{}).Where("id = ?", "r2").
+		UpdateColumns(map[string]any{"token_current_usage": 40, "token_last_reset": opened, "created_at": opened}).Error)
+	config.Close(ctx)
+
+	governance.RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
+		if holderKind == governance.LegacyLimitHolderTeam && holderID == "t1" {
+			return "Finance Cap", nil
+		}
+		return "", nil
+	})
+	t.Cleanup(func() { governance.RegisterLegacyLimitGuard(nil) })
+	// The sync's snapshot (its first read of teams inside the transaction) still sees the old link; the relink commits
+	// right after it, before anything locks t1.
+	var once sync.Once
+	RegisterConfigStoreReadyHook(func(_ context.Context, store configstore.ConfigStore) {
+		require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("test:relink_after_snapshot", func(tx *gorm.DB) {
+			if _, inTx := tx.Statement.ConnPool.(gorm.TxCommitter); !inTx || tx.Statement.Table != "governance_teams" {
+				return
+			}
+			once.Do(func() {
+				require.NoError(t, store.DB().Model(&tables.TableTeam{}).Where("id = ?", "t1").UpdateColumn("rate_limit_id", "r2").Error)
+			})
+		}))
+	})
+	t.Cleanup(func() { RegisterConfigStoreReadyHook(nil) })
+
+	config, log = bootGovernance(t, dir, "", file("t1-edited", true), usePostgres)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	var team tables.TableTeam
+	require.NoError(t, config.ConfigStore.DB().First(&team, "id = ?", "t1").Error)
+	require.NotNil(t, team.RateLimitID)
+	require.Equal(t, "r2", *team.RateLimitID, "the relink must land after the snapshot for the test to mean anything")
+	require.True(t, team.CalendarAligned)
+	r2, err := config.ConfigStore.GetRateLimit(ctx, "r2")
+	require.NoError(t, err)
+	assert.EqualValues(t, 40, r2.TokenCurrentUsage)
+	assert.True(t, r2.TokenLastReset.Equal(yearStart), "r2 was not re-anchored on the year boundary, got %s", r2.TokenLastReset)
+}
+
+// TestPostgres_CustomerDeletedWhileTheSyncLocksItsAlignedOwners: a customer is deleted while the sync locks the
+// calendar aligned owners of the file, the customer and its team among them. Both take the customer before the team,
+// so the delete waits for the sync instead of deadlocking with it.
+func TestPostgres_CustomerDeletedWhileTheSyncLocksItsAlignedOwners(t *testing.T) {
+	initTestLogger()
+	usePostgres := usePostgresConfigStore(t)
+	dir := createTempDir(t)
+	ctx := context.Background()
+	file := func(teamName string) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			Customers:  []tables.TableCustomer{{ID: "c1", Name: "c1", CalendarAligned: true}},
+			Teams:      []tables.TableTeam{{ID: "t1", Name: teamName, CustomerID: schemas.Ptr("c1"), CalendarAligned: true}},
+			RateLimits: []tables.TableRateLimit{{ID: "r1", TokenMaxLimit: schemas.Ptr(int64(1000)), TokenResetDuration: schemas.Ptr("1M")}},
+		}
+	}
+	config, log := bootGovernance(t, dir, "", file("t1"), usePostgres)
+	require.Empty(t, log.Fatals())
+	config.Close(ctx)
+
+	deleted := make(chan error, 1)
+	var once sync.Once
+	RegisterConfigStoreReadyHook(func(_ context.Context, store configstore.ConfigStore) {
+		// The first owner lock of the sync is held when the delete starts, and it gets time to take its own first lock.
+		locked := func(tx *gorm.DB) {
+			sql := tx.Statement.SQL.String()
+			if !strings.Contains(sql, "governance_teams AS t") && !strings.Contains(sql, "governance_customers AS t") {
+				return
+			}
+			once.Do(func() {
+				go func() { deleted <- store.DeleteCustomer(ctx, "c1") }()
+				time.Sleep(300 * time.Millisecond)
+			})
+		}
+		require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("test:delete_customer", locked))
+		require.NoError(t, store.DB().Callback().Row().After("gorm:row").Register("test:delete_customer", locked))
+	})
+	t.Cleanup(func() { RegisterConfigStoreReadyHook(nil) })
+
+	config, log = bootGovernance(t, dir, "", file("t1-edited"), usePostgres)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	select {
+	case err := <-deleted:
+		require.NoError(t, err, "the delete must wait for the sync")
+	case <-time.After(20 * time.Second):
+		t.Fatal("the sync locked no owner")
+	}
+}
+
+// TestPostgres_PeriodChangedBeforeTheLockIsTheOneAWindowIsMovedOn: another writer changes a rate limit's period
+// while the sync runs, before the sync locks the row. The open window is judged by the period the row has once it is
+// locked, so it moves onto the boundary and keeps its usage.
+func TestPostgres_PeriodChangedBeforeTheLockIsTheOneAWindowIsMovedOn(t *testing.T) {
+	initTestLogger()
+	usePostgres := usePostgresConfigStore(t)
+	dir := createTempDir(t)
+	ctx := context.Background()
+	file := func(teamName string, aligned bool) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			RateLimits: []tables.TableRateLimit{{ID: "r1", TokenMaxLimit: schemas.Ptr(int64(1000)), TokenResetDuration: schemas.Ptr("1h")}},
+			Teams:      []tables.TableTeam{{ID: "t1", Name: teamName, RateLimitID: schemas.Ptr("r1"), CalendarAligned: aligned}},
+		}
+	}
+	config, log := bootGovernance(t, dir, "", file("t1", false), usePostgres)
+	require.Empty(t, log.Fatals())
+	yearStart := tables.GetCalendarPeriodStart("1Y", time.Now().UTC(), time.January)
+	opened := yearStart.Add(-2 * time.Hour)
+	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableRateLimit{}).Where("id = ?", "r1").
+		UpdateColumns(map[string]any{"token_current_usage": 40, "token_last_reset": opened, "created_at": opened}).Error)
+	config.Close(ctx)
+
+	// The guard is asked about the edited team once the team is locked and before any limit is.
+	var writer *gorm.DB
+	RegisterConfigStoreReadyHook(func(_ context.Context, store configstore.ConfigStore) { writer = store.DB() })
+	t.Cleanup(func() { RegisterConfigStoreReadyHook(nil) })
+	governance.RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, _, _ string) (string, error) {
+		return "", writer.Model(&tables.TableRateLimit{}).Where("id = ?", "r1").UpdateColumn("token_reset_duration", "1Y").Error
+	})
+	t.Cleanup(func() { governance.RegisterLegacyLimitGuard(nil) })
+
+	config, log = bootGovernance(t, dir, "", file("t1-edited", true), usePostgres)
+	defer config.Close(ctx)
+	require.Empty(t, log.Fatals())
+	r1, err := config.ConfigStore.GetRateLimit(ctx, "r1")
+	require.NoError(t, err)
+	require.Equal(t, "1Y", *r1.TokenResetDuration, "the period must change during the sync for the test to mean anything")
+	assert.EqualValues(t, 40, r1.TokenCurrentUsage)
+	assert.True(t, r1.TokenLastReset.Equal(yearStart), "r1 was not moved onto the year boundary, got %s", r1.TokenLastReset)
 }
 
 // TestSQLite_SourceOfTruthConfigJSON_KeepsInlineLimitsAcrossRestarts: budgets and rate limits declared
@@ -17159,7 +19310,7 @@ func TestSQLite_SourceOfTruthConfigJSON_KeepsInlineLimitsAcrossRestarts(t *testi
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			recorder := &fatalRecordingLogger{}
+			recorder := &testLogger{}
 			SetLogger(recorder)
 			defer initTestLogger()
 			tempDir := createTempDir(t)
@@ -17582,7 +19733,7 @@ func TestSQLite_SourceOfTruthConfigJSON_LimitPruneGuardFailureKeepsEveryCandidat
 	require.NoError(t, config1.ConfigStore.CreateRateLimit(ctx, &tables.TableRateLimit{ID: "stale-rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}))
 	config1.Close(ctx)
 
-	RegisterGovernanceLimitPruneGuard(func(context.Context, configstore.ConfigStore, []string, []string) (map[string]bool, map[string]bool, error) {
+	RegisterGovernanceLimitPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string, []string) (map[string]bool, map[string]bool, error) {
 		return nil, nil, errors.New("connection reset")
 	})
 	defer RegisterGovernanceLimitPruneGuard(nil)
@@ -17601,7 +19752,7 @@ func TestSQLite_SourceOfTruthConfigJSON_LimitPruneGuardFailureKeepsEveryCandidat
 	assert.Equal(t, 2, rateLimits)
 	config2.Close(ctx)
 
-	RegisterGovernanceLimitPruneGuard(func(context.Context, configstore.ConfigStore, []string, []string) (map[string]bool, map[string]bool, error) {
+	RegisterGovernanceLimitPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string, []string) (map[string]bool, map[string]bool, error) {
 		return nil, nil, nil
 	})
 	config3, err := LoadConfig(ctx, tempDir)
@@ -17654,7 +19805,7 @@ func TestSQLite_SourceOfTruthConfigJSON_BulkEntityPruning(t *testing.T) {
 		ID:             "mcp-dashboard",
 		Name:           "dashboard_mcp",
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 	require.NoError(t, config1.ConfigStore.UpsertPlugin(ctx, &tables.TablePlugin{
 		Name:    "dashboard-plugin",
 		Enabled: true,
@@ -17681,7 +19832,7 @@ func TestSQLite_SourceOfTruthConfigJSON_BulkEntityPruning(t *testing.T) {
 	require.Len(t, dbKeys[schemas.OpenAI], 1)
 	require.Equal(t, "openai-key-1", dbKeys[schemas.OpenAI][0].Name)
 
-	mcpClients, err := config2.ConfigStore.GetMCPClientConfigs(ctx)
+	mcpClients, err := storedMCPClients(ctx, config2.ConfigStore)
 	require.NoError(t, err)
 	require.Len(t, mcpClients, 1)
 	require.Equal(t, "file_mcp", mcpClients[0].Name)
@@ -17703,6 +19854,8 @@ func TestSQLite_SourceOfTruthConfigJSON_BulkEntityPruning(t *testing.T) {
 	require.Equal(t, "team-file", gov.Teams[0].ID)
 }
 
+// TestUpdateGovernanceConfigInStore_RejectsSharedGovernanceIDs: a model config or provider that links a
+// budget or rate limit another owner already holds fails the write.
 func TestUpdateGovernanceConfigInStore_RejectsSharedGovernanceIDs(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
@@ -17714,23 +19867,30 @@ func TestUpdateGovernanceConfigInStore_RejectsSharedGovernanceIDs(t *testing.T) 
 		providerAdds []tables.TableProvider,
 		providerUpdates []tables.TableProvider,
 	) error {
-		return updateGovernanceConfigInStore(
-			ctx,
-			cfg,
-			nil, nil, // budgets
-			nil, nil, // rate limits
-			nil, nil, // customers
-			nil, nil, // teams
-			nil, nil, // virtual keys
-			nil, nil, nil, // routing rules (add, update, delete)
-			nil, nil, // pricing overrides
-			modelAdds, modelUpdates,
-			providerAdds, providerUpdates,
-			nil,
-			false,
-			nil,
-			nil,
-		)
+		return cfg.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+			return updateGovernanceConfigInStore(
+				ctx,
+				cfg,
+				tx,
+				newGovernanceLimitLocks(),
+				&configstore.GovernanceConfig{
+					ModelConfigs: slices.Concat(modelAdds, modelUpdates),
+					Providers:    slices.Concat(providerAdds, providerUpdates),
+				}, nil, // changed, before
+				nil, nil, // budgets
+				nil, nil, // rate limits
+				nil, nil, // customers
+				nil, nil, // teams
+				nil, nil, // virtual keys
+				nil, nil, // pricing overrides
+				modelAdds, modelUpdates,
+				providerAdds, providerUpdates,
+				false,
+				nil,
+				nil,
+				nil, // alignment before
+			)
+		})
 	}
 
 	setupConfig := func(t *testing.T) (*Config, string, string) {
@@ -17763,7 +19923,7 @@ func TestUpdateGovernanceConfigInStore_RejectsSharedGovernanceIDs(t *testing.T) 
 			return nil
 		}))
 
-		return &Config{ConfigStore: store}, budgetID, rateLimitID
+		return &Config{ConfigStore: store, boot: &bootConfig{}}, budgetID, rateLimitID
 	}
 
 	t.Run("model add rejects budget linked to another model", func(t *testing.T) {
@@ -20748,9 +22908,10 @@ func getSchemaTypeMappings() []schemaTypeMapping {
 		{"governance.virtual_keys.mcp_configs", reflect.TypeOf(tables.TableVirtualKeyMCPConfig{}), true},
 		{"governance.virtual_keys.agent_grants", reflect.TypeOf(tables.TableVirtualKeyAgentGrant{}), true},
 		{"governance.auth_config", reflect.TypeOf(configstore.AuthConfig{}), false},
-		{"governance.complexity_analyzer_config", reflect.TypeOf(configstore.ComplexityAnalyzerConfig{}), false},
-		{"governance.complexity_analyzer_config.tier_boundaries", reflect.TypeOf(configstore.ComplexityTierBoundaries{}), false},
-		{"governance.complexity_analyzer_config.keywords", reflect.TypeOf(configstore.ComplexityEditableKeywordConfig{}), false},
+		// A classifier model router's settings are ComplexityAnalyzerConfig's; the router's own
+		// fields are listed in excludedSchemaFields["model_routers"].
+		{"model_routers", reflect.TypeOf(configstore.ComplexityAnalyzerConfig{}), true},
+		{"model_routers.keywords", reflect.TypeOf(configstore.ComplexityEditableKeywordConfig{}), false},
 
 		// Plugins
 		{"plugins", reflect.TypeOf(schemas.PluginConfig{}), true},
@@ -20795,15 +22956,15 @@ var excludedGoFields = map[string]map[string]bool{
 		"mcp_server_max_protocol_version": true,
 	},
 	"configstore.ProviderConfig": {"ConfigHash": true},
-	// Phrase suggestions are a model router's: the type is shared with
-	// model_routers entries, whose schema has suggestions, and the complexity
-	// analyzer config's schema refuses them.
-	"configstore.ComplexityAnalyzerConfig": {"suggestions": true},
 	// GovernanceConfig - some fields are internal/enterprise
 	"configstore.GovernanceConfig": {
 		"model_configs": true, // Internal
 		"providers":     true, // Internal
-		"routing_rules": true, // Internal
+		// Read only so the loader can refuse a file that declares them: v3.0.0 removed routing
+		// rules and the Complexity Router settings, which became model routers, and the schema
+		// does not declare them.
+		"routing_rules":              true,
+		"complexity_analyzer_config": true,
 	},
 	// Table types have DB-specific fields
 	"tables.TableBudget": {
@@ -20914,6 +23075,16 @@ var excludedGoFields = map[string]map[string]bool{
 
 // excludedSchemaFields are schema fields that don't exist in Go structs (schema-only documentation)
 var excludedSchemaFields = map[string]map[string]bool{
+	// A model router's own fields, beside the classifier settings ComplexityAnalyzerConfig maps.
+	"model_routers": {
+		"id":          true,
+		"name":        true,
+		"description": true,
+		"mode":        true,
+		"targets":     true,
+		"fallbacks":   true,
+		"routing":     true,
+	},
 	"client": {
 		"allowed_headers": true, // Not in ClientConfig
 	},
@@ -20921,9 +23092,6 @@ var excludedSchemaFields = map[string]map[string]bool{
 		"business_units": true, // Enterprise feature; not in OSS GovernanceConfig
 		"roles":          true, // Enterprise RBAC role bootstrap; not in OSS GovernanceConfig
 		"projects":       true, // Enterprise feature; not in OSS GovernanceConfig
-	},
-	"governance.complexity_analyzer_config.tier_boundaries": {
-		"complex_reasoning": true, // Retired boundary; accepted for backward-compatible config.json validation and ignored
 	},
 	"auth_config": {
 		"disable_auth_on_inference": true, // Deprecated and ignored; kept in schema for backward-compatible config.json validation. Use enforce_auth_on_inference.
@@ -21308,6 +23476,77 @@ func TestResolveFrameworkPricingConfig(t *testing.T) {
 		require.Equal(t, fileSyncSeconds, *normalizedModelCatalog.PricingSyncInterval)
 		// Returned row must carry the new file hash so future restarts can compare.
 		require.NotEmpty(t, normalizedTable.ConfigHash)
+	})
+
+	t.Run("a restart keeps each url under the rule it was stored with", func(t *testing.T) {
+		// config.json names a mirror on the operator's network. First start: no row yet.
+		mirror := "http://127.0.0.1:9000/pricing.json"
+		fileConfig := &framework.FrameworkConfig{
+			Pricing: &modelcatalog.Config{PricingURL: &mirror, PricingSyncInterval: &fileSyncSeconds},
+		}
+		firstTable, firstCatalog, _ := ResolveFrameworkPricingConfig(nil, fileConfig)
+		require.Equal(t, mirror, *firstTable.PricingURL)
+		require.False(t, firstTable.PricingURLPublicOnly)
+		require.False(t, firstCatalog.PricingURLPublicOnly)
+		require.False(t, firstCatalog.ModelParametersURLPublicOnly)
+		require.False(t, firstCatalog.MCPLibraryURLPublicOnly)
+
+		// Restart with the same config.json: the mirror keeps the config.json rule.
+		secondTable, secondCatalog, needsDBUpdate := ResolveFrameworkPricingConfig(firstTable, fileConfig)
+		require.False(t, needsDBUpdate)
+		require.Equal(t, mirror, *secondCatalog.PricingURL)
+		require.False(t, secondTable.PricingURLPublicOnly)
+		require.False(t, secondCatalog.PricingURLPublicOnly)
+
+		// The API then replaces all three URLs; the handler stores them as public-only.
+		apiURL := "https://api-saved.example.com/feed.json"
+		apiRow := *secondTable
+		apiRow.PricingURL, apiRow.ModelParametersURL, apiRow.MCPLibraryURL = &apiURL, &apiURL, &apiURL
+		apiRow.PricingURLPublicOnly, apiRow.ModelParametersURLPublicOnly, apiRow.MCPLibraryURLPublicOnly = true, true, true
+
+		// Restart with the same config.json: the stored URLs win and stay public-only,
+		// in the row and in the catalog config.
+		thirdTable, thirdCatalog, needsDBUpdate := ResolveFrameworkPricingConfig(&apiRow, fileConfig)
+		require.False(t, needsDBUpdate)
+		require.Equal(t, apiURL, *thirdCatalog.PricingURL)
+		require.True(t, thirdTable.PricingURLPublicOnly)
+		require.True(t, thirdTable.ModelParametersURLPublicOnly)
+		require.True(t, thirdTable.MCPLibraryURLPublicOnly)
+		require.True(t, thirdCatalog.PricingURLPublicOnly)
+		require.True(t, thirdCatalog.ModelParametersURLPublicOnly)
+		require.True(t, thirdCatalog.MCPLibraryURLPublicOnly)
+
+		// A startup repair of another column rewrites the row; the marks go with it.
+		repairRow := apiRow
+		repairRow.LiveModelsSyncInterval = nil
+		repairedTable, _, needsDBUpdate := ResolveFrameworkPricingConfig(&repairRow, fileConfig)
+		require.True(t, needsDBUpdate)
+		require.True(t, repairedTable.PricingURLPublicOnly)
+		require.True(t, repairedTable.ModelParametersURLPublicOnly)
+		require.True(t, repairedTable.MCPLibraryURLPublicOnly)
+
+		// config.json changes its pricing_url: that URL goes back to the config.json
+		// rule; the URLs config.json does not set keep the stored value and mark.
+		otherMirror := "http://10.0.0.5/pricing.json"
+		changedFile := &framework.FrameworkConfig{
+			Pricing: &modelcatalog.Config{PricingURL: &otherMirror, PricingSyncInterval: &fileSyncSeconds},
+		}
+		fourthTable, fourthCatalog, needsDBUpdate := ResolveFrameworkPricingConfig(&apiRow, changedFile)
+		require.True(t, needsDBUpdate)
+		require.Equal(t, otherMirror, *fourthTable.PricingURL)
+		require.False(t, fourthTable.PricingURLPublicOnly)
+		require.False(t, fourthCatalog.PricingURLPublicOnly)
+		require.Equal(t, apiURL, *fourthTable.ModelParametersURL)
+		require.True(t, fourthTable.ModelParametersURLPublicOnly)
+		require.True(t, fourthCatalog.ModelParametersURLPublicOnly)
+		require.True(t, fourthTable.MCPLibraryURLPublicOnly)
+		require.True(t, fourthCatalog.MCPLibraryURLPublicOnly)
+
+		// No config.json at all: the stored URLs and marks still load.
+		fifthTable, fifthCatalog, _ := ResolveFrameworkPricingConfig(&apiRow, nil)
+		require.True(t, fifthTable.PricingURLPublicOnly)
+		require.True(t, fifthCatalog.PricingURLPublicOnly)
+		require.True(t, fifthCatalog.MCPLibraryURLPublicOnly)
 	})
 
 	t.Run("db wins when file hash matches stored hash (user edited via UI)", func(t *testing.T) {
@@ -22050,6 +24289,7 @@ func TestLoadAuthConfigFromFile_PasswordHashing(t *testing.T) {
 	t.Run("plain text password gets hashed", func(t *testing.T) {
 		mockStore := NewMockConfigStore()
 		config := &Config{
+			boot:        &bootConfig{},
 			ConfigStore: mockStore,
 		}
 		plainPassword := "mysecretpassword"
@@ -22083,6 +24323,7 @@ func TestLoadAuthConfigFromFile_PasswordHashing(t *testing.T) {
 	t.Run("already hashed password is not re-hashed", func(t *testing.T) {
 		mockStore := NewMockConfigStore()
 		config := &Config{
+			boot:        &bootConfig{},
 			ConfigStore: mockStore,
 		}
 		// Create a bcrypt hash of a password
@@ -22117,6 +24358,7 @@ func TestLoadAuthConfigFromFile_PasswordHashing(t *testing.T) {
 	t.Run("empty password is not hashed", func(t *testing.T) {
 		mockStore := NewMockConfigStore()
 		config := &Config{
+			boot:        &bootConfig{},
 			ConfigStore: mockStore,
 		}
 		configData := &ConfigData{
@@ -22147,6 +24389,7 @@ func TestLoadAuthConfigFromFile_PasswordHashing(t *testing.T) {
 			IsEnabled:     true,
 		}
 		config := &Config{
+			boot:        &bootConfig{},
 			ConfigStore: mockStore,
 		}
 		configData := &ConfigData{
@@ -22182,6 +24425,7 @@ func TestLoadAuthConfigFromFile_PasswordHashing(t *testing.T) {
 			AdminPassword: schemas.NewSecretVar(hashedPassword),
 			IsEnabled:     true}
 		config := &Config{
+			boot:        &bootConfig{},
 			ConfigStore: mockStore,
 		}
 		configData := &ConfigData{
@@ -22205,6 +24449,7 @@ func TestLoadAuthConfigFromFile_PasswordHashing(t *testing.T) {
 	t.Run("nil auth config in file is skipped", func(t *testing.T) {
 		mockStore := NewMockConfigStore()
 		config := &Config{
+			boot:        &bootConfig{},
 			ConfigStore: mockStore,
 		}
 		configData := &ConfigData{
@@ -22223,6 +24468,7 @@ func TestLoadAuthConfigFromFile_PasswordHashing(t *testing.T) {
 		t.Setenv("TEST_ADMIN_USERNAME", "envadmin")
 		mockStore := NewMockConfigStore()
 		config := &Config{
+			boot:        &bootConfig{},
 			ConfigStore: mockStore,
 		}
 		configData := &ConfigData{
@@ -22252,6 +24498,7 @@ func TestLoadAuthConfigFromFile_PasswordHashing(t *testing.T) {
 		t.Setenv("TEST_ADMIN_PASSWORD", "envpassword123")
 		mockStore := NewMockConfigStore()
 		config := &Config{
+			boot:        &bootConfig{},
 			ConfigStore: mockStore,
 		}
 		configData := &ConfigData{
@@ -22284,6 +24531,7 @@ func TestLoadAuthConfigFromFile_PasswordHashing(t *testing.T) {
 		t.Setenv("TEST_ADMIN_PASS", "envpass456")
 		mockStore := NewMockConfigStore()
 		config := &Config{
+			boot:        &bootConfig{},
 			ConfigStore: mockStore,
 		}
 		configData := &ConfigData{
@@ -22319,6 +24567,7 @@ func TestLoadAuthConfigFromFile_PasswordHashing(t *testing.T) {
 		// Don't set the env variable - it should result in empty value
 		mockStore := NewMockConfigStore()
 		config := &Config{
+			boot:        &bootConfig{},
 			ConfigStore: mockStore,
 		}
 		configData := &ConfigData{
@@ -22358,6 +24607,7 @@ func TestLoadAuthConfigFromFile_PasswordHashing(t *testing.T) {
 			IsEnabled:     true,
 		}
 		config := &Config{
+			boot:        &bootConfig{},
 			ConfigStore: mockStore,
 		}
 		configData := &ConfigData{
@@ -22394,6 +24644,7 @@ func TestLoadAuthConfigFromFile_PasswordHashing(t *testing.T) {
 			AdminPassword: schemas.NewSecretVar(hashedPassword),
 			IsEnabled:     true}
 		config := &Config{
+			boot:        &bootConfig{},
 			ConfigStore: mockStore,
 		}
 		configData := &ConfigData{
@@ -22441,11 +24692,10 @@ func TestLoadConfig_GovernanceAuthConfig_PersistsFromFirstImport(t *testing.T) {
 	config2, err := LoadConfig(ctx, tempDir)
 	require.NoError(t, err)
 	defer config2.Close(ctx)
-	require.NotNil(t, config2.GovernanceConfig)
-	require.NotNil(t, config2.GovernanceConfig.AuthConfig)
-	require.Equal(t, "nested-admin", config2.GovernanceConfig.AuthConfig.AdminUserName.GetValue())
-	require.True(t, isPasswordHash(config2.GovernanceConfig.AuthConfig.AdminPassword.GetValue()))
-	require.True(t, config2.GovernanceConfig.AuthConfig.IsEnabled)
+	require.NotNil(t, config2.AuthSettings())
+	require.Equal(t, "nested-admin", config2.AuthSettings().AdminUserName.GetValue())
+	require.True(t, isPasswordHash(config2.AuthSettings().AdminPassword.GetValue()))
+	require.True(t, config2.AuthSettings().IsEnabled)
 }
 
 // =============================================================================
@@ -22485,10 +24735,28 @@ func addProviderWithKeys(ctx context.Context, store configstore.ConfigStore, pro
 	return nil
 }
 
+// deleteProviderRow deletes a provider's row and drops it from cfg's live store, as a provider
+// delete and its removal do; a failed delete drops nothing.
+func deleteProviderRow(ctx context.Context, cfg *Config, provider schemas.ModelProvider) error {
+	if err := cfg.ConfigStore.DeleteProvider(ctx, provider); err != nil {
+		return err
+	}
+	return cfg.removeProvider(ctx, provider)
+}
+
+// addProviderRow writes an empty provider row and refreshes it into cfg's live store, as a provider
+// create and its reload do; a failed write refreshes nothing.
+func addProviderRow(ctx context.Context, cfg *Config, provider schemas.ModelProvider) error {
+	if err := cfg.ConfigStore.AddProvider(ctx, provider, configstore.ProviderConfig{}); err != nil {
+		return err
+	}
+	return refreshProviderRow(ctx, cfg, provider)
+}
+
 // TestProviderPrefixRegistration_ConfigLifecycle checks that a provider's "name/model" prefix is
-// recognized once AddProvider returns and stops being recognized once RemoveProvider drops it,
-// and that a failed write leaves it as it was. A provider written to the database elsewhere and
-// then refreshed into this config registers its prefix the same way.
+// recognized once a written provider is refreshed into memory and stops being recognized once its
+// delete drops it, and that a failed write leaves it as it was. A provider written to the
+// database elsewhere and then refreshed into this config registers its prefix the same way.
 func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	initTestLogger()
 	const provider schemas.ModelProvider = "Config Prefix Registration"
@@ -22497,7 +24765,7 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	store := cfg.ConfigStore
 	ctx := context.Background()
 	model := string(provider) + "/namespace/model"
-	if err := cfg.AddProvider(ctx, provider, configstore.ProviderConfig{}); err != nil {
+	if err := addProviderRow(ctx, cfg, provider); err != nil {
 		t.Fatal(err)
 	}
 	parsedProvider, parsedModel := schemas.ParseModelString(model, "")
@@ -22506,14 +24774,14 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	}
 
 	cfg.ConfigStore = &mockConfigStoreDeleteProvider{ConfigStore: store, deleteProviderErr: errors.New("delete failed")}
-	if err := cfg.RemoveProvider(ctx, provider); err == nil {
+	if err := deleteProviderRow(ctx, cfg, provider); err == nil {
 		t.Fatal("expected persistence failure")
 	}
 	if !schemas.IsKnownProvider(string(provider)) {
 		t.Fatal("failed removal unregistered the retained configuration")
 	}
 	cfg.ConfigStore = store
-	if err := cfg.RemoveProvider(ctx, provider); err != nil {
+	if err := deleteProviderRow(ctx, cfg, provider); err != nil {
 		t.Fatal(err)
 	}
 	if schemas.IsKnownProvider(string(provider)) {
@@ -22521,7 +24789,7 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	}
 
 	cfg.ConfigStore = &mockConfigStoreAddProvider{ConfigStore: store, addProviderErr: errors.New("add failed")}
-	if err := cfg.AddProvider(ctx, provider, configstore.ProviderConfig{}); err == nil {
+	if err := addProviderRow(ctx, cfg, provider); err == nil {
 		t.Fatal("expected persistence failure")
 	}
 	if schemas.IsKnownProvider(string(provider)) {
@@ -22529,7 +24797,7 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	}
 
 	// A provider written elsewhere is registered when this config refreshes it, and unregistered
-	// when a delete whose rows are already gone drops it.
+	// when its delete drops it.
 	cfg.ConfigStore = store
 	if err := store.AddProvider(ctx, provider, configstore.ProviderConfig{}); err != nil {
 		t.Fatal(err)
@@ -22540,148 +24808,13 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	if !schemas.IsKnownProvider(string(provider)) {
 		t.Fatal("refreshed configuration did not register its prefix")
 	}
-	if err := store.DeleteProvider(ctx, provider); err != nil {
-		t.Fatal(err)
-	}
-	if err := cfg.RemoveProvider(context.WithValue(ctx, schemas.BifrostContextKeySkipDBUpdate, true), provider); err != nil {
+	if err := deleteProviderRow(ctx, cfg, provider); err != nil {
 		t.Fatal(err)
 	}
 	if schemas.IsKnownProvider(string(provider)) {
 		t.Fatal("configuration removed after its rows were deleted left a registered prefix")
 	}
 }
-
-func TestAddProvider_Success(t *testing.T) {
-	initTestLogger()
-	cfg := providerStore(t, nil, nil)
-
-	err := cfg.AddProvider(context.Background(), "test-provider", configstore.ProviderConfig{})
-	if err != nil {
-		t.Fatalf("expected no error, got: %v", err)
-	}
-	if !cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should be in the live store after a successful add")
-	}
-}
-
-func TestAddProvider_AlreadyExistsInMemory(t *testing.T) {
-	initTestLogger()
-	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{"test-provider": {}}, nil)
-
-	err := cfg.AddProvider(context.Background(), "test-provider", configstore.ProviderConfig{})
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if !errors.Is(err, ErrAlreadyExists) {
-		t.Fatalf("expected ErrAlreadyExists, got: %v", err)
-	}
-}
-
-func TestAddProvider_AlreadyExistsInDB_SyncsToMemory(t *testing.T) {
-	initTestLogger()
-	schemas.UnregisterKnownProvider("test-provider")
-	t.Cleanup(func() { schemas.UnregisterKnownProvider("test-provider") })
-	// Simulate: provider exists in DB but not in memory. This can happen when a previous
-	// AddProvider wrote to DB but the process failed before the live store heard of it.
-	cfg := providerStore(t, nil, nil)
-	config := configstore.ProviderConfig{}
-	if err := addProviderWithKeys(context.Background(), cfg.ConfigStore, "test-provider", config, []schemas.Key{testProviderKey()}); err != nil {
-		t.Fatalf("seeding the database: %v", err)
-	}
-
-	err := cfg.AddProvider(context.Background(), "test-provider", config)
-
-	// Should return ErrAlreadyExists
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if !errors.Is(err, ErrAlreadyExists) {
-		t.Fatalf("expected ErrAlreadyExists, got: %v", err)
-	}
-
-	// The provider should be refreshed into the live store
-	// so that subsequent UpdateProviderConfig calls can succeed
-	if !cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should be refreshed into the live store when DB returns already exists")
-	}
-	if !schemas.IsKnownProvider("test-provider") {
-		t.Fatal("synced configuration should register its provider prefix")
-	}
-}
-
-// TestAddProvider_AlreadyExistsInDB_UnreadableRowFailsAsANotSavedAdd checks that adding a provider
-// whose row is already stored, when that row cannot be read into memory, fails as an add that wrote
-// nothing: the error is neither saved-not-applied nor ErrAlreadyExists, so the caller answers a
-// failed add rather than a created provider.
-func TestAddProvider_AlreadyExistsInDB_UnreadableRowFailsAsANotSavedAdd(t *testing.T) {
-	initTestLogger()
-	const provider schemas.ModelProvider = "test-provider"
-	schemas.UnregisterKnownProvider(provider)
-	t.Cleanup(func() { schemas.UnregisterKnownProvider(provider) })
-	cfg := providerStore(t, nil, nil)
-	if err := cfg.ConfigStore.AddProvider(context.Background(), provider, configstore.ProviderConfig{}); err != nil {
-		t.Fatalf("seeding the database: %v", err)
-	}
-	reads := &failingReads{}
-	reads.install(t, cfg.ConfigStore.DB(), "config_providers")
-	reads.on.Store(true)
-	cfg.ConfigStore = &mockConfigStoreAddProvider{ConfigStore: cfg.ConfigStore, addProviderErr: fmt.Errorf("duplicate provider: %w", configstore.ErrAlreadyExists)}
-	short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-
-	err := cfg.AddProvider(short, provider, configstore.ProviderConfig{})
-
-	if err == nil {
-		t.Fatal("expected an error when the stored row cannot be read")
-	}
-	if reads.failed.Load() == 0 {
-		t.Fatal("expected the stored row to be read")
-	}
-	if IsSavedNotApplied(err) {
-		t.Fatalf("an add that wrote nothing reported saved-not-applied: %v", err)
-	}
-	if errors.Is(err, ErrAlreadyExists) {
-		t.Fatalf("an unreadable stored row reported ErrAlreadyExists: %v", err)
-	}
-	if cfg.IsProviderConfigured(provider) {
-		t.Fatal("an unreadable stored row should not be in memory")
-	}
-}
-
-func TestAddProvider_DBError_DoesNotSyncToMemory(t *testing.T) {
-	initTestLogger()
-	// Non-duplicate DB errors should NOT add the provider to memory
-	cfg := providerStore(t, nil, nil)
-	cfg.ConfigStore = &mockConfigStoreAddProvider{ConfigStore: cfg.ConfigStore, addProviderErr: errors.New("connection refused")}
-
-	err := cfg.AddProvider(context.Background(), "test-provider", configstore.ProviderConfig{})
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-
-	if cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should NOT be in memory when DB returns a non-duplicate error")
-	}
-}
-
-// With the config store disabled, configuration does not change until a restart, so a provider
-// write is refused and memory keeps what boot loaded.
-func TestAddProvider_NilConfigStore_Refuses(t *testing.T) {
-	initTestLogger()
-	cfg := withProviders(t, &Config{}, nil, nil)
-
-	err := cfg.AddProvider(context.Background(), "test-provider", configstore.ProviderConfig{})
-	if !errors.Is(err, ErrNoConfigStore) {
-		t.Fatalf("expected ErrNoConfigStore, got: %v", err)
-	}
-	if cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should not be added when ConfigStore is nil")
-	}
-}
-
-// =============================================================================
-// RemoveProvider Tests
-// =============================================================================
 
 // mockConfigStoreDeleteProvider wraps a config store so a test can make DeleteProvider fail.
 type mockConfigStoreDeleteProvider struct {
@@ -22695,134 +24828,6 @@ func (m *mockConfigStoreDeleteProvider) DeleteProvider(ctx context.Context, prov
 		return m.deleteProviderErr
 	}
 	return m.ConfigStore.DeleteProvider(ctx, provider, tx...)
-}
-
-func TestRemoveProvider_Success(t *testing.T) {
-	initTestLogger()
-	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {},
-	}, map[schemas.ModelProvider][]schemas.Key{
-		"test-provider": {testProviderKey()},
-	})
-
-	err := cfg.RemoveProvider(context.Background(), "test-provider")
-	if err != nil {
-		t.Fatalf("expected no error, got: %v", err)
-	}
-	if cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should be removed from the live store after successful delete")
-	}
-}
-
-func TestRemoveProvider_NotFound(t *testing.T) {
-	initTestLogger()
-	cfg := providerStore(t, nil, nil)
-
-	err := cfg.RemoveProvider(context.Background(), "nonexistent-provider")
-	if !errors.Is(err, ErrNotFound) {
-		t.Fatalf("expected ErrNotFound, got: %v", err)
-	}
-}
-
-func TestRemoveProvider_RepeatedDelete(t *testing.T) {
-	initTestLogger()
-	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {},
-	}, map[schemas.ModelProvider][]schemas.Key{
-		"test-provider": {testProviderKey()},
-	})
-	if err := cfg.RemoveProvider(context.Background(), "test-provider"); err != nil {
-		t.Fatalf("first delete: %v", err)
-	}
-	if err := cfg.RemoveProvider(context.Background(), "test-provider"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("repeated delete: err = %v, want ErrNotFound", err)
-	}
-	// A cluster peer replaying a delete skips the store, and an absent provider is not its error.
-	peer := context.WithValue(context.Background(), schemas.BifrostContextKeySkipDBUpdate, true)
-	for name, store := range map[string]configstore.ConfigStore{"no store": nil, "with store": cfg.ConfigStore} {
-		cfg.ConfigStore = store
-		if err := cfg.RemoveProvider(peer, "test-provider"); err != nil {
-			t.Fatalf("peer delete %s: %v", name, err)
-		}
-	}
-}
-
-func TestRemoveProvider_StoreRowGoneStillClearsMemory(t *testing.T) {
-	initTestLogger()
-	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {},
-	}, map[schemas.ModelProvider][]schemas.Key{
-		"test-provider": {testProviderKey()},
-	})
-	cfg.ConfigStore = &mockConfigStoreDeleteProvider{ConfigStore: cfg.ConfigStore, deleteProviderErr: configstore.ErrNotFound}
-
-	for _, attempt := range []string{"row gone, still in memory", "gone from both"} {
-		if err := cfg.RemoveProvider(context.Background(), "test-provider"); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("%s: err = %v, want ErrNotFound", attempt, err)
-		}
-		if cfg.IsProviderConfigured("test-provider") {
-			t.Fatalf("%s: provider should be removed from memory", attempt)
-		}
-	}
-}
-
-func TestRemoveProvider_DBError_DoesNotRemoveFromMemory(t *testing.T) {
-	initTestLogger()
-	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {},
-	}, map[schemas.ModelProvider][]schemas.Key{
-		"test-provider": {testProviderKey()},
-	})
-	cfg.ConfigStore = &mockConfigStoreDeleteProvider{ConfigStore: cfg.ConfigStore, deleteProviderErr: errors.New("connection refused")}
-
-	err := cfg.RemoveProvider(context.Background(), "test-provider")
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-
-	if !cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should still be in memory when DB delete fails")
-	}
-}
-
-func TestRemoveProvider_NilConfigStore_Refuses(t *testing.T) {
-	initTestLogger()
-	cfg := withProviders(t, &Config{}, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {},
-	}, map[schemas.ModelProvider][]schemas.Key{
-		"test-provider": {testProviderKey()},
-	})
-
-	err := cfg.RemoveProvider(context.Background(), "test-provider")
-	if !errors.Is(err, ErrNoConfigStore) {
-		t.Fatalf("expected ErrNoConfigStore, got: %v", err)
-	}
-	if !cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should stay when ConfigStore is nil")
-	}
-}
-
-// A delete whose rows are already gone from the store: the store is not written again, and the
-// provider leaves memory.
-func TestRemoveProvider_SkipDBUpdate(t *testing.T) {
-	initTestLogger()
-	// When skipDBUpdate is set, DeleteProvider should not be called on the store.
-	// Use a mock that would fail if called, proving it was skipped.
-	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {},
-	}, map[schemas.ModelProvider][]schemas.Key{
-		"test-provider": {testProviderKey()},
-	})
-	cfg.ConfigStore = &mockConfigStoreDeleteProvider{ConfigStore: cfg.ConfigStore, deleteProviderErr: errors.New("should not be called")}
-
-	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeySkipDBUpdate, true)
-	err := cfg.RemoveProvider(ctx, "test-provider")
-	if err != nil {
-		t.Fatalf("expected no error, got: %v", err)
-	}
-	if cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should be removed from memory when skipDBUpdate is true")
-	}
 }
 
 // =============================================================================
@@ -22997,7 +25002,7 @@ func assertDefaultClientConfigValues(t *testing.T, cc configstore.ClientConfig) 
 	require.Equal(t, []string{"*"}, cc.AllowedOrigins, "AllowedOrigins should default to [*]")
 	require.Equal(t, 100, cc.MaxRequestBodySizeMB, "MaxRequestBodySizeMB should default to 100")
 	require.Equal(t, 10, cc.MCPAgentDepth, "MCPAgentDepth should default to 10")
-	require.Equal(t, 30, cc.MCPToolExecutionTimeout, "MCPToolExecutionTimeout should default to 30")
+	require.Equal(t, 180, cc.MCPToolExecutionTimeout, "MCPToolExecutionTimeout should default to 180")
 	require.Equal(t, false, cc.MCPEnableTempTokenAuth, "MCPEnableTempTokenAuth should default to false")
 	require.Equal(t, false, cc.Compat.ConvertTextToChat, "Compat.ConvertTextToChat should default to false")
 	require.Equal(t, false, cc.Compat.ConvertChatToResponses, "Compat.ConvertChatToResponses should default to false")
@@ -23038,7 +25043,7 @@ func TestLoadConfig_NoConfigFile_FreshStart(t *testing.T) {
 	require.NotNil(t, config.ConfigStore, "ConfigStore should be created by default")
 
 	// Verify default client config
-	assertDefaultClientConfigValues(t, *config.ClientConfig)
+	assertDefaultClientConfigValues(t, *config.ClientSettings())
 
 	// HeaderMatcher is nil when no header filter is configured (DefaultClientConfig has nil HeaderFilterConfig)
 	// This is expected behavior - it's only set when HeaderFilterConfig is non-nil
@@ -23050,7 +25055,7 @@ func TestLoadConfig_NoConfigFile_FreshStart(t *testing.T) {
 	// Verify governance/MCP are nil or empty (no config file)
 	// MCP and governance may be nil when no config and no DB data
 	// Plugins should be empty
-	require.Empty(t, config.PluginConfigs, "PluginConfigs should be empty with no config")
+	require.Empty(t, pluginsOf(config), "no plugin should be held with no config")
 
 	// Verify WebSocket defaults
 	require.NotNil(t, config.WebSocketConfig, "WebSocketConfig should have defaults")
@@ -23103,7 +25108,6 @@ func TestLoadConfig_NoConfigFile_ExistingDB(t *testing.T) {
 	require.True(t, hasOpenAI, "OpenAI provider should be loaded from DB")
 
 	// Verify governance loaded from DB
-	require.NotNil(t, config2.GovernanceConfig, "GovernanceConfig should be loaded from DB")
 	require.Len(t, storedGovernance(t, config2).Budgets, 1, "Budget from DB should be preserved")
 }
 
@@ -23157,15 +25161,14 @@ func TestLoadConfig_FullConfigFile_FreshDB(t *testing.T) {
 
 	// Verify all sections loaded
 	require.NotNil(t, config.ConfigStore, "ConfigStore should be initialized")
-	require.Equal(t, 20, config.ClientConfig.InitialPoolSize, "Client config InitialPoolSize from file")
+	require.Equal(t, 20, config.ClientSettings().InitialPoolSize, "Client config InitialPoolSize from file")
 	require.Len(t, providersOf(config), 2, "Should have 2 providers")
-	require.NotNil(t, config.GovernanceConfig, "GovernanceConfig should be loaded")
 	require.Len(t, storedGovernance(t, config).Budgets, 1, "Should have 1 budget")
 	require.Len(t, storedGovernance(t, config).VirtualKeys, 1, "Should have 1 virtual key")
 	require.NotNil(t, config.MCPConfig, "MCPConfig should be loaded")
 	require.Len(t, mcpClientsOf(config), 1, "Should have 1 MCP client")
-	require.Len(t, config.PluginConfigs, 1, "Should have 1 plugin")
-	require.Equal(t, "test-plugin", config.PluginConfigs[0].Name)
+	require.Len(t, pluginsOf(config), 1, "Should have 1 plugin")
+	require.Equal(t, "test-plugin", pluginsOf(config)[0].Name)
 
 	// Verify persisted to DB
 	dbProviders, err := config.ConfigStore.GetProvidersConfig(ctx)
@@ -23200,10 +25203,10 @@ func TestLoadConfig_PartialConfigFile_OnlyProviders(t *testing.T) {
 	require.True(t, hasOpenAI, "OpenAI should be loaded from file")
 
 	// Verify client config gets defaults (no client in file)
-	assertDefaultClientConfigValues(t, *config.ClientConfig)
+	assertDefaultClientConfigValues(t, *config.ClientSettings())
 
 	// Verify other sections are nil/empty
-	require.Empty(t, config.PluginConfigs, "Plugins should be empty")
+	require.Empty(t, pluginsOf(config), "Plugins should be empty")
 
 	// Verify WebSocket defaults applied
 	require.NotNil(t, config.WebSocketConfig, "WebSocketConfig should have defaults")
@@ -23231,10 +25234,10 @@ func TestLoadConfig_PartialConfigFile_OnlyClient(t *testing.T) {
 	defer config.Close(ctx)
 
 	// Verify client config from file
-	require.Equal(t, 50, config.ClientConfig.InitialPoolSize, "InitialPoolSize from file")
-	require.NotNil(t, config.ClientConfig.EnableLogging, "EnableLogging should not be nil")
-	require.Equal(t, false, *config.ClientConfig.EnableLogging, "EnableLogging from file")
-	require.Equal(t, 200, config.ClientConfig.MaxRequestBodySizeMB, "MaxRequestBodySizeMB from file")
+	require.Equal(t, 50, config.ClientSettings().InitialPoolSize, "InitialPoolSize from file")
+	require.NotNil(t, config.ClientSettings().EnableLogging, "EnableLogging should not be nil")
+	require.Equal(t, false, *config.ClientSettings().EnableLogging, "EnableLogging from file")
+	require.Equal(t, 200, config.ClientSettings().MaxRequestBodySizeMB, "MaxRequestBodySizeMB from file")
 
 	// Verify providers auto-detected (no providers in file)
 	// (may be empty if no env vars set, that's fine)
@@ -23262,12 +25265,11 @@ func TestLoadConfig_PartialConfigFile_OnlyGovernance(t *testing.T) {
 	defer config.Close(ctx)
 
 	// Verify governance loaded from file
-	require.NotNil(t, config.GovernanceConfig, "GovernanceConfig should be loaded")
 	require.Len(t, storedGovernance(t, config).Budgets, 1, "Should have 1 budget")
 	require.Equal(t, 500.0, storedGovernance(t, config).Budgets[0].MaxLimit)
 
 	// Verify client config gets defaults
-	assertDefaultClientConfigValues(t, *config.ClientConfig)
+	assertDefaultClientConfigValues(t, *config.ClientSettings())
 }
 
 // TestLoadConfig_PartialConfigFile_OnlyPlugins tests config.json with only plugins section
@@ -23290,11 +25292,11 @@ func TestLoadConfig_PartialConfigFile_OnlyPlugins(t *testing.T) {
 	defer config.Close(ctx)
 
 	// Verify plugins loaded from file
-	require.Len(t, config.PluginConfigs, 1, "Should have 1 plugin")
-	require.Equal(t, "my-plugin", config.PluginConfigs[0].Name)
+	require.Len(t, pluginsOf(config), 1, "Should have 1 plugin")
+	require.Equal(t, "my-plugin", pluginsOf(config)[0].Name)
 
 	// Verify client gets defaults
-	assertDefaultClientConfigValues(t, *config.ClientConfig)
+	assertDefaultClientConfigValues(t, *config.ClientSettings())
 }
 
 // TestLoadConfig_PartialConfigFile_OnlyMCP tests config.json with only MCP section
@@ -23323,7 +25325,7 @@ func TestLoadConfig_PartialConfigFile_OnlyMCP(t *testing.T) {
 	require.Equal(t, "mcp_test", mcpClientsOf(config)[0].Name)
 
 	// Verify client gets defaults
-	assertDefaultClientConfigValues(t, *config.ClientConfig)
+	assertDefaultClientConfigValues(t, *config.ClientSettings())
 }
 
 // TestLoadConfig_PartialConfigFile_ClientAndProviders tests the most common minimal config
@@ -23352,11 +25354,11 @@ func TestLoadConfig_PartialConfigFile_ClientAndProviders(t *testing.T) {
 	defer config.Close(ctx)
 
 	// Verify both sections loaded
-	require.Equal(t, 100, config.ClientConfig.InitialPoolSize)
+	require.Equal(t, 100, config.ClientSettings().InitialPoolSize)
 	require.Len(t, providersOf(config), 2, "Should have 2 providers")
 
 	// Verify other sections empty/nil
-	require.Empty(t, config.PluginConfigs, "Plugins should be empty")
+	require.Empty(t, pluginsOf(config), "Plugins should be empty")
 }
 
 // TestLoadConfig_ConfigFile_NoConfigStoreSection tests config.json without config_store section
@@ -23384,6 +25386,150 @@ func TestLoadConfig_ConfigFile_NoConfigStoreSection(t *testing.T) {
 	require.Len(t, providersOf(config), 1, "Provider should be loaded into memory")
 	_, hasOpenAI := providersOf(config)[schemas.OpenAI]
 	require.True(t, hasOpenAI, "OpenAI should be loaded")
+}
+
+// A Bedrock key's allow_any_bucket survives boot from config.json, with no store (file-only) and
+// with the default SQLite store, where it is written to the key row and read back from it.
+func TestLoadConfig_BedrockAllowAnyBucketSurvivesBoot(t *testing.T) {
+	initTestLogger()
+	const keys = `{"bedrock": {"keys": [{"name": "bedrock-opt-out", "weight": 1, "models": ["*"],
+		"bedrock_key_config": {"access_key": "AKIAIOSFODNN7EXAMPLE", "secret_key": "secret", "region": "us-east-1",
+			"batch_s3_config": {"allow_any_bucket": true}}}]}}`
+	allowAnyBucket := func(t *testing.T, keys []schemas.Key) {
+		t.Helper()
+		require.Len(t, keys, 1)
+		require.NotNil(t, keys[0].BedrockKeyConfig)
+		require.NotNil(t, keys[0].BedrockKeyConfig.BatchS3Config, "the batch config was lost on boot")
+		data, err := sonic.Marshal(keys[0].BedrockKeyConfig.BatchS3Config)
+		require.NoError(t, err)
+		assert.Contains(t, string(data), `"allow_any_bucket":true`, "allow_any_bucket was dropped on boot")
+	}
+	for name, store := range map[string]string{"file-only": `"config_store": {"enabled": false},`, "default store": ""} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			tempDir := createTempDir(t)
+			require.NoError(t, os.WriteFile(filepath.Join(tempDir, "config.json"), []byte(`{`+store+` "providers": `+keys+`}`), 0o600))
+
+			config, err := LoadConfig(ctx, tempDir)
+			require.NoError(t, err)
+			require.NotNil(t, config)
+			defer config.Close(ctx)
+
+			allowAnyBucket(t, config.GetProviderKeys(schemas.Bedrock))
+			if config.ConfigStore == nil {
+				return
+			}
+			stored, err := config.ConfigStore.GetProviderKeys(ctx, schemas.Bedrock)
+			require.NoError(t, err)
+			allowAnyBucket(t, stored)
+		})
+	}
+}
+
+// Boot warns once per Bedrock provider (including a custom provider built on Bedrock), naming every
+// key that lists no buckets and does not opt out, since such a key now refuses every S3 location a
+// virtual-key caller names. Keys with a list or the opt-out, and other providers, are not named.
+func TestBedrockKeysRefusingCallerBuckets(t *testing.T) {
+	bedrockKey := func(name string, cfg *schemas.BatchS3Config) schemas.Key {
+		return schemas.Key{Name: name, BedrockKeyConfig: &schemas.BedrockKeyConfig{BatchS3Config: cfg}}
+	}
+	providers := map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.Bedrock: {},
+		"my-bedrock":    {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Bedrock}},
+		schemas.OpenAI:  {},
+	}
+	keys := map[schemas.ModelProvider][]schemas.Key{
+		schemas.Bedrock: {
+			bedrockKey("no-config", nil),
+			bedrockKey("empty-list", &schemas.BatchS3Config{}),
+			bedrockKey("listed", &schemas.BatchS3Config{Buckets: []schemas.S3BucketConfig{{BucketName: "team"}}}),
+			bedrockKey("opt-out", &schemas.BatchS3Config{AllowAnyBucket: true}),
+		},
+		"my-bedrock":   {bedrockKey("custom-open", nil)},
+		schemas.OpenAI: {{Name: "openai-key"}},
+	}
+	lines := bedrockKeysRefusingCallerBuckets(providers, keys)
+	require.Len(t, lines, 2, "%v", lines)
+	assert.Contains(t, lines[0], `provider bedrock keys "empty-list", "no-config" list no buckets`)
+	assert.Contains(t, lines[1], `provider my-bedrock keys "custom-open" list no buckets`)
+	for _, line := range lines {
+		assert.Contains(t, line, "batch_s3_config.buckets")
+		assert.Contains(t, line, "batch_s3_config.allow_any_bucket")
+	}
+}
+
+// bootWarnLogger is a test logger that keeps every warning, for checks on what boot logs.
+type bootWarnLogger struct {
+	testLogger
+	mu       sync.Mutex
+	warnings []string
+}
+
+// Warn records one warning.
+func (l *bootWarnLogger) Warn(msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warnings = append(l.warnings, fmt.Sprintf(msg, args...))
+}
+
+// TestSkillsRegistryMIMEWarningDoesNotLogSourceURL: the warning for a skill file whose type cannot be read
+// from its URL names the file, not the URL, which can carry credentials.
+func TestSkillsRegistryMIMEWarningDoesNotLogSourceURL(t *testing.T) {
+	recorder := &bootWarnLogger{}
+	SetLogger(recorder)
+	t.Cleanup(func() { initTestLogger() })
+	const rawURL = "https://user:password-secret@example.com/%zz/path-secret?token=query-secret"
+	files := configEntryToTableFiles(t.Context(), &SkillsRegistryEntry{
+		Name: "fixture",
+		Files: []SkillsRegistryFile{{
+			Path: "fixture.txt", SourceType: "url", URL: rawURL,
+		}},
+	})
+	require.Equal(t, "application/octet-stream", files[0].MimeType)
+	require.Equal(t, rawURL, *files[0].SourceURL)
+	require.Len(t, recorder.warnings, 1)
+	require.Contains(t, recorder.warnings[0], "<invalid-url>")
+	for _, secret := range []string{"password-secret", "path-secret", "query-secret"} {
+		require.NotContains(t, recorder.warnings[0], secret)
+	}
+}
+
+// Boot from config.json, with no store and with the default SQLite store, logs the warning for a
+// Bedrock key that lists no buckets. Boot keeps keys apart from provider configs, so this checks the
+// keys boot really loaded, not a hand-built ProviderConfig.Keys.
+func TestLoadConfig_WarnsAboutBedrockKeysThatListNoBuckets(t *testing.T) {
+	const keys = `{"bedrock": {"keys": [{"name": "bedrock-open", "weight": 1, "models": ["*"],
+		"bedrock_key_config": {"access_key": "AKIAIOSFODNN7EXAMPLE", "secret_key": "secret", "region": "us-east-1"}},
+		{"name": "bedrock-listed", "weight": 1, "models": ["*"],
+		"bedrock_key_config": {"access_key": "AKIAIOSFODNN7EXAMPLE", "secret_key": "secret", "region": "us-east-1",
+			"batch_s3_config": {"buckets": [{"bucket_name": "team"}]}}}]}}`
+	for name, store := range map[string]string{"file-only": `"config_store": {"enabled": false},`, "default store": ""} {
+		t.Run(name, func(t *testing.T) {
+			recorder := &bootWarnLogger{}
+			SetLogger(recorder)
+			t.Cleanup(func() { initTestLogger() })
+			ctx := context.Background()
+			tempDir := createTempDir(t)
+			require.NoError(t, os.WriteFile(filepath.Join(tempDir, "config.json"), []byte(`{`+store+` "providers": `+keys+`}`), 0o600))
+
+			config, err := LoadConfig(ctx, tempDir)
+			require.NoError(t, err)
+			require.NotNil(t, config)
+			defer config.Close(ctx)
+
+			recorder.mu.Lock()
+			defer recorder.mu.Unlock()
+			var found []string
+			for _, warning := range recorder.warnings {
+				if strings.Contains(warning, "list no buckets in batch_s3_config") {
+					found = append(found, warning)
+				}
+			}
+			require.Len(t, found, 1, "boot did not warn once about the Bedrock key that lists no buckets: %v", recorder.warnings)
+			assert.Contains(t, found[0], `provider bedrock keys "bedrock-open" list no buckets`)
+			assert.NotContains(t, found[0], "bedrock-listed")
+		})
+	}
 }
 
 // TestLoadConfig_ConfigFile_ConfigStoreDisabled tests config.json with config_store explicitly disabled
@@ -23485,7 +25631,6 @@ func TestLoadConfig_PartialConfigFile_WithExistingDB(t *testing.T) {
 	config1, err := LoadConfig(ctx, tempDir)
 	require.NoError(t, err)
 	require.Len(t, providersOf(config1), 2, "Should have 2 providers from first load")
-	require.NotNil(t, config1.GovernanceConfig)
 	config1.Close(ctx)
 
 	// Second run: config.json with only changed providers (no governance section)
@@ -23509,7 +25654,6 @@ func TestLoadConfig_PartialConfigFile_WithExistingDB(t *testing.T) {
 	require.Contains(t, providersOf(config2), schemas.OpenAI, "OpenAI should be present")
 
 	// Verify governance preserved from DB (not wiped by missing section in file)
-	require.NotNil(t, config2.GovernanceConfig, "Governance should be preserved from DB")
 	require.Len(t, storedGovernance(t, config2).Budgets, 1, "Budget should be preserved from DB")
 
 	_, hasAnthropic := providersOf(config2)[schemas.Anthropic]
@@ -23547,7 +25691,7 @@ func TestLoadConfig_DefaultClientConfig_Values(t *testing.T) {
 	require.NotNil(t, config)
 	defer config.Close(ctx)
 
-	assertDefaultClientConfigValues(t, *config.ClientConfig)
+	assertDefaultClientConfigValues(t, *config.ClientSettings())
 }
 
 // TestLoadConfig_PartialClientConfig_DefaultsFillGaps tests that missing client fields get defaults
@@ -23573,17 +25717,17 @@ func TestLoadConfig_PartialClientConfig_DefaultsFillGaps(t *testing.T) {
 	defer config.Close(ctx)
 
 	// Verify explicit values from file
-	require.Equal(t, 50, config.ClientConfig.InitialPoolSize, "InitialPoolSize from file")
-	require.NotNil(t, config.ClientConfig.EnableLogging, "EnableLogging should not be nil")
-	require.Equal(t, true, *config.ClientConfig.EnableLogging, "EnableLogging from file")
+	require.Equal(t, 50, config.ClientSettings().InitialPoolSize, "InitialPoolSize from file")
+	require.NotNil(t, config.ClientSettings().EnableLogging, "EnableLogging should not be nil")
+	require.Equal(t, true, *config.ClientSettings().EnableLogging, "EnableLogging from file")
 
 	// Verify zero-value fields get defaults
-	require.Equal(t, DefaultClientConfig.MaxRequestBodySizeMB, config.ClientConfig.MaxRequestBodySizeMB,
+	require.Equal(t, DefaultClientConfig.MaxRequestBodySizeMB, config.ClientSettings().MaxRequestBodySizeMB,
 		"MaxRequestBodySizeMB should get default when zero in file")
 }
 
 // =============================================================================
-// applyV1Compat unit tests
+// applyV1CompatProviders and applyV1CompatGovernance unit tests
 // =============================================================================
 
 // makeV1ProviderKey is a helper that builds a schemas.Key for compat tests.
@@ -23633,7 +25777,7 @@ func TestApplyV1Compat_ProviderKey_EmptyModels(t *testing.T) {
 		nil, nil,
 	)
 
-	applyV1Compat(cd)
+	applyV1CompatProviders(cd)
 
 	for _, key := range cd.ProviderKeys["openai"] {
 		require.Equal(t, schemas.WhiteList{"*"}, key.Models,
@@ -23651,7 +25795,7 @@ func TestApplyV1Compat_ProviderKey_WildcardUnchanged(t *testing.T) {
 		nil, nil,
 	)
 
-	applyV1Compat(cd)
+	applyV1CompatProviders(cd)
 
 	require.Equal(t, schemas.WhiteList{"*"}, cd.ProviderKeys["openai"][0].Models)
 }
@@ -23667,7 +25811,7 @@ func TestApplyV1Compat_ProviderKey_ExplicitUnchanged(t *testing.T) {
 		nil, nil,
 	)
 
-	applyV1Compat(cd)
+	applyV1CompatProviders(cd)
 
 	require.Equal(t, models, cd.ProviderKeys["openai"][0].Models)
 }
@@ -23687,7 +25831,7 @@ func TestApplyV1Compat_VK_EmptyProviderConfigs(t *testing.T) {
 		},
 	)
 
-	applyV1Compat(cd)
+	applyV1CompatGovernance(cd)
 
 	vk := cd.Governance.VirtualKeys[0]
 	require.Len(t, vk.ProviderConfigs, 2, "expected one entry per configured provider")
@@ -23725,7 +25869,7 @@ func TestApplyV1Compat_VK_ProviderConfig_EmptyAllowedModels(t *testing.T) {
 		},
 	)
 
-	applyV1Compat(cd)
+	applyV1CompatGovernance(cd)
 
 	pc := cd.Governance.VirtualKeys[0].ProviderConfigs[0]
 	require.Equal(t, schemas.WhiteList{"*"}, pc.AllowedModels)
@@ -23748,7 +25892,7 @@ func TestApplyV1Compat_VK_ProviderConfig_EmptyKeyIDs(t *testing.T) {
 		},
 	)
 
-	applyV1Compat(cd)
+	applyV1CompatGovernance(cd)
 
 	pc := cd.Governance.VirtualKeys[0].ProviderConfigs[0]
 	require.True(t, pc.AllowAllKeys, "AllowAllKeys should be set to true when Keys is empty")
@@ -23771,7 +25915,7 @@ func TestApplyV1Compat_VK_ProviderConfig_AlreadyAllowAll(t *testing.T) {
 		},
 	)
 
-	applyV1Compat(cd)
+	applyV1CompatGovernance(cd)
 
 	pc := cd.Governance.VirtualKeys[0].ProviderConfigs[0]
 	require.True(t, pc.AllowAllKeys)
@@ -23794,7 +25938,7 @@ func TestApplyV1Compat_VK_EmptyMCPConfigs(t *testing.T) {
 		},
 	)
 
-	applyV1Compat(cd)
+	applyV1CompatGovernance(cd)
 
 	vk := cd.Governance.VirtualKeys[0]
 	require.Len(t, vk.MCPConfigs, 2, "expected one entry per configured MCP client")
@@ -23826,7 +25970,7 @@ func TestApplyV1Compat_VK_NonEmptyMCPConfigs(t *testing.T) {
 		},
 	)
 
-	applyV1Compat(cd)
+	applyV1CompatGovernance(cd)
 
 	// Non-empty mcp_configs must be left alone — no backfill.
 	require.Len(t, cd.Governance.VirtualKeys[0].MCPConfigs, 1)
@@ -23843,7 +25987,8 @@ func TestApplyV1Compat_NoGovernance(t *testing.T) {
 		nil, nil,
 	)
 
-	require.NotPanics(t, func() { applyV1Compat(cd) })
+	applyV1CompatProviders(cd)
+	require.NotPanics(t, func() { applyV1CompatGovernance(cd) })
 	require.Equal(t, schemas.WhiteList{"*"}, cd.ProviderKeys["openai"][0].Models)
 }
 
@@ -23858,7 +26003,7 @@ func TestApplyV1Compat_NoMCP(t *testing.T) {
 		},
 	)
 
-	applyV1Compat(cd)
+	applyV1CompatGovernance(cd)
 
 	require.Empty(t, cd.Governance.VirtualKeys[0].MCPConfigs,
 		"MCPConfigs should remain empty when no MCP clients are configured")
@@ -23881,7 +26026,7 @@ func TestApplyV1Compat_MultipleProviders(t *testing.T) {
 		nil, nil,
 	)
 
-	applyV1Compat(cd)
+	applyV1CompatProviders(cd)
 
 	for _, k := range cd.ProviderKeys["openai"] {
 		require.Equal(t, schemas.WhiteList{"*"}, k.Models, "openai key %q should be [*]", k.Name)
@@ -24019,17 +26164,17 @@ func TestLoadPlugins_OtelPluginSpanFilterPassthrough(t *testing.T) {
 		},
 	}
 
-	cfg := &Config{}
+	cfg := &Config{boot: &bootConfig{}}
 	loadPlugins(ctx, cfg, configData)
 
 	var found *schemas.PluginConfig
-	for _, pc := range cfg.PluginConfigs {
+	for _, pc := range cfg.boot.plugins {
 		if pc.Name == otelPlugin.PluginName {
 			found = pc
 			break
 		}
 	}
-	require.NotNil(t, found, "OTEL plugin should be present in PluginConfigs after loadPlugins")
+	require.NotNil(t, found, "OTEL plugin should be in the boot plugin set after loadPlugins")
 
 	pluginCfg, ok := found.Config.(map[string]any)
 	require.True(t, ok, "OTEL plugin Config should be map[string]any")
@@ -24383,6 +26528,30 @@ func TestLoadAgentsConfigInvalidDeclarationKeepsRegistration(t *testing.T) {
 	assert.Contains(t, agentNamesInStore(t, store), "keep-me", "an invalid declaration must not prune its existing registration")
 }
 
+// TestLoadAgentsConfigAWSSigV4 loads a signed agent and skips the ones that could not sign.
+func TestLoadAgentsConfigAWSSigV4(t *testing.T) {
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	config := &Config{ConfigStore: store}
+
+	configData := parseConfigData(t, `{
+		"agents": [
+			{"name": "signed", "agent_card_url": "https://example.com/card", "runtime_auth": {"type": "aws_sigv4", "aws_sigv4": {"region": "us-west-2"}}},
+			{"name": "no-block", "agent_card_url": "https://example.com/card", "runtime_auth": {"type": "aws_sigv4"}},
+			{"name": "bad-region", "agent_card_url": "https://example.com/card", "discovery_auth": {"type": "aws_sigv4", "aws_sigv4": {"region": "oregon"}}},
+			{"name": "reserved-header", "agent_card_url": "https://example.com/card", "runtime_auth": {"type": "aws_sigv4", "aws_sigv4": {"region": "us-west-2"}, "headers": {"Authorization": "token"}}}
+		]
+	}`)
+	loadAgentsConfig(context.Background(), config, configData)
+
+	names := agentNamesInStore(t, store)
+	require.Len(t, names, 1)
+	require.Contains(t, names, "signed")
+	registration, err := store.GetAgentRegistration(context.Background(), "signed")
+	require.NoError(t, err)
+	assert.Equal(t, "us-west-2", registration.RuntimeAuth.AWSSigV4.Region.GetValue())
+}
+
 func TestLoadAgentsConfigWithoutSection(t *testing.T) {
 	initTestLogger()
 	store := createTestSQLiteConfigStore(t, t.TempDir())
@@ -24581,12 +26750,12 @@ func TestApplyMCPGlobalSettingsToClientConfig_ToolSyncInterval(t *testing.T) {
 			clientConfig := &configstore.ClientConfig{MCPToolSyncInterval: tt.startingMinutes}
 			require.NoError(t, store.UpdateClientConfig(ctx, clientConfig))
 
-			cfg := &Config{ConfigStore: store, ClientConfig: clientConfig}
+			cfg := &Config{ConfigStore: store, boot: &bootConfig{client: clientConfig}}
 			mcpCfg := &schemas.MCPConfig{ToolSyncInterval: tt.fileInterval}
 
 			applyMCPGlobalSettingsToClientConfig(ctx, cfg, mcpCfg, tt.fileIsTruth)
 
-			assert.Equal(t, tt.expectedMinutes, cfg.ClientConfig.MCPToolSyncInterval, "in-memory value")
+			assert.Equal(t, tt.expectedMinutes, cfg.ClientSettings().MCPToolSyncInterval, "in-memory value")
 			assert.Equal(t, tt.expectedMCPCfg, mcpCfg.ToolSyncInterval, "value handed to bifrost.Init")
 
 			persisted, err := store.GetClientConfig(ctx)
@@ -24622,7 +26791,7 @@ func TestApplyMCPGlobalSettingsToClientConfig_MaxProtocolVersion(t *testing.T) {
 			// mcp.server_max_protocol_version follows the same rules for /mcp.
 			clientConfig := &configstore.ClientConfig{MCPMaxProtocolVersion: tc.stored, MCPServerMaxProtocolVersion: tc.stored}
 			require.NoError(t, store.UpdateClientConfig(ctx, clientConfig))
-			cfg := &Config{ConfigStore: store, ClientConfig: clientConfig}
+			cfg := &Config{ConfigStore: store, boot: &bootConfig{client: clientConfig}}
 			mcpCfg := &schemas.MCPConfig{MaxProtocolVersion: tc.file, ServerMaxProtocolVersion: tc.file}
 
 			applyMCPGlobalSettingsToClientConfig(ctx, cfg, mcpCfg, tc.fileIsTruth)
@@ -24655,7 +26824,7 @@ func TestCodeModeLimitsFromConfigFile(t *testing.T) {
 	store := createTestSQLiteConfigStore(t, t.TempDir())
 	ctx := context.Background()
 	require.NoError(t, store.UpdateClientConfig(ctx, cc))
-	cfg := &Config{ConfigStore: store, ClientConfig: cc}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{client: cc}}
 	mcpCfg := &schemas.MCPConfig{}
 	applyMCPGlobalSettingsToClientConfig(ctx, cfg, mcpCfg, false)
 	require.NotNil(t, mcpCfg.ToolManagerConfig)
@@ -24690,7 +26859,7 @@ func TestOAuthPrivateAllowlistFromConfigFile(t *testing.T) {
 	require.NotNil(t, mcpFromStore.ToolManagerConfig)
 	assert.Equal(t, fromToolManager, mcpFromStore.ToolManagerConfig.OAuthPrivateAllowlist)
 
-	cfg := &Config{ConfigStore: store, ClientConfig: cc}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{client: cc}}
 	mcpCfg := &schemas.MCPConfig{}
 	applyMCPGlobalSettingsToClientConfig(ctx, cfg, mcpCfg, false)
 	require.NotNil(t, mcpCfg.ToolManagerConfig)
@@ -24730,7 +26899,7 @@ func TestLoadClientConfig_ToolManagerOnlyFileReconciles(t *testing.T) {
 	ctx := context.Background()
 	start := func(tm *schemas.MCPToolManagerConfig) *configstore.ClientConfig {
 		t.Helper()
-		cfg := &Config{ConfigStore: store}
+		cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
 		require.NoError(t, loadClientConfig(ctx, cfg, &ConfigData{MCP: &MCPFileConfig{MCPConfig: schemas.MCPConfig{ToolManagerConfig: tm}}}))
 		stored, err := store.GetClientConfig(ctx)
 		require.NoError(t, err)
@@ -24752,6 +26921,169 @@ func TestLoadClientConfig_ToolManagerOnlyFileReconciles(t *testing.T) {
 	assert.Equal(t, 9, unchanged.MCPAgentDepth, "an unchanged file must keep dashboard edits")
 }
 
+// A row stored by a release before #10771, under a config.json with a tool_manager_config but
+// no client section, carries that release's hash of the file: the default client config, with
+// the old 30s tool timeout default, and tm applied. The file did not change, so an upgrade must
+// keep what the dashboard saved and move the stored hash forward instead of treating the new
+// hash as a file edit, whether or not the file sets the timeout.
+func TestLoadClientConfig_ToolManagerOnlyFileKeepsDashboardEditsAcrossHashChange(t *testing.T) {
+	initTestLogger()
+	for name, fileTM := range map[string]schemas.MCPToolManagerConfig{
+		"file omits the timeout": {MaxAgentDepth: 5},
+		"file sets the timeout":  {MaxAgentDepth: 5, ToolExecutionTimeout: schemas.Duration(60 * time.Second)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := createTestSQLiteConfigStore(t, t.TempDir())
+			ctx := context.Background()
+			tm := &fileTM
+			start := func() *configstore.ClientConfig {
+				t.Helper()
+				cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
+				require.NoError(t, loadClientConfig(ctx, cfg, &ConfigData{MCP: &MCPFileConfig{MCPConfig: schemas.MCPConfig{ToolManagerConfig: tm}}}))
+				stored, err := store.GetClientConfig(ctx)
+				require.NoError(t, err)
+				return stored
+			}
+
+			stored := start()
+			if tm.ToolExecutionTimeout.D() <= 0 {
+				assert.Equal(t, 180, stored.MCPToolExecutionTimeout, "a fresh store gets the 180s default")
+			}
+
+			// Rewrite the row as the previous release left it: its hash, plus a timeout and
+			// an agent depth the dashboard set afterwards.
+			legacy := new(DefaultClientConfig)
+			applyToolManagerToClientConfig(legacy, tm)
+			if tm.ToolExecutionTimeout.D() <= 0 {
+				legacy.MCPToolExecutionTimeout = legacyDefaultMCPToolExecutionTimeout
+			}
+			legacyHash, err := legacy.GenerateClientConfigHashWithToolManager(tm)
+			require.NoError(t, err)
+			currentHash, err := toolManagerOnlyHash(tm)
+			require.NoError(t, err)
+			require.NotEqual(t, currentHash, legacyHash, "the hash must have changed, or this test proves nothing")
+			stored.ConfigHash = legacyHash
+			stored.MCPToolExecutionTimeout = 45
+			stored.MCPAgentDepth = 9
+			require.NoError(t, store.UpdateClientConfig(ctx, stored))
+
+			upgraded := start()
+			assert.Equal(t, 45, upgraded.MCPToolExecutionTimeout, "an unchanged file must keep the dashboard's timeout across the hash change")
+			assert.Equal(t, 9, upgraded.MCPAgentDepth, "an unchanged file must keep the dashboard's agent depth across the hash change")
+			assert.Equal(t, currentHash, upgraded.ConfigHash, "the stored hash must move to the current one")
+
+			// The file's own edit still wins afterwards.
+			tm = &schemas.MCPToolManagerConfig{MaxAgentDepth: 6}
+			assert.Equal(t, 6, start().MCPAgentDepth, "an edited tool_manager_config must still reach the store")
+		})
+	}
+}
+
+// TestToolManagerOnlyHash_IgnoresClientDefaults pins that the hash of a tool_manager_config-only
+// file covers what the file sets and nothing else. If a DefaultClientConfig default fed into it,
+// changing that default would change the hash of an unchanged file, and the next start would
+// apply the file over the dashboard's settings as if it had been edited.
+func TestToolManagerOnlyHash_IgnoresClientDefaults(t *testing.T) {
+	tm := &schemas.MCPToolManagerConfig{MaxAgentDepth: 5}
+	before, err := toolManagerOnlyHash(tm)
+	require.NoError(t, err)
+
+	saved := DefaultClientConfig
+	t.Cleanup(func() { DefaultClientConfig = saved })
+	DefaultClientConfig.MCPToolExecutionTimeout = 600
+	DefaultClientConfig.MCPAgentDepth = 20
+	DefaultClientConfig.MaxRequestBodySizeMB = 500
+
+	after, err := toolManagerOnlyHash(tm)
+	require.NoError(t, err)
+	assert.Equal(t, before, after, "changing client config defaults must not change the hash of an unchanged file")
+}
+
+// TestToolManagerOnlyHash_CoversEveryField pins that setting any one field of a
+// tool_manager_config changes its hash. A field the hash misses is one whose edit in
+// config.json is never applied: the unchanged hash keeps the stored row. The loop
+// walks the struct, so a field added later is covered without touching this test.
+func TestToolManagerOnlyHash_CoversEveryField(t *testing.T) {
+	empty, err := toolManagerOnlyHash(&schemas.MCPToolManagerConfig{})
+	require.NoError(t, err)
+	typ := reflect.TypeOf(schemas.MCPToolManagerConfig{})
+	for i := range typ.NumField() {
+		field := typ.Field(i)
+		t.Run(field.Name, func(t *testing.T) {
+			var tm schemas.MCPToolManagerConfig
+			v := reflect.ValueOf(&tm).Elem().Field(i)
+			switch v.Kind() {
+			case reflect.Int, reflect.Int64:
+				v.SetInt(7)
+			case reflect.Bool:
+				v.SetBool(true)
+			case reflect.String:
+				v.SetString("tool")
+			case reflect.Slice:
+				v.Set(reflect.MakeSlice(v.Type(), 1, 1))
+			case reflect.Pointer:
+				v.Set(reflect.New(v.Type().Elem()))
+			default:
+				t.Fatalf("no non-zero value for %s of kind %s; extend this test", field.Name, v.Kind())
+			}
+			got, err := toolManagerOnlyHash(&tm)
+			require.NoError(t, err)
+			assert.NotEqual(t, empty, got, "setting %s must change the hash", field.Name)
+		})
+	}
+
+	ordered, err := toolManagerOnlyHash(&schemas.MCPToolManagerConfig{OAuthPrivateAllowlist: []string{"10.0.0.0/8", "localhost"}})
+	require.NoError(t, err)
+	reordered, err := toolManagerOnlyHash(&schemas.MCPToolManagerConfig{OAuthPrivateAllowlist: []string{"localhost", "10.0.0.0/8"}})
+	require.NoError(t, err)
+	assert.Equal(t, ordered, reordered, "reordering the allowlist is not an edit")
+}
+
+// TestLoadClientConfig_ToolManagerOnlyFileAppliesInstructionCaps pins that, with no client
+// section, changing or clearing max_instructions_per_client or max_instructions_total in the
+// file reaches the store, while restarting on the unchanged file keeps a dashboard edit.
+func TestLoadClientConfig_ToolManagerOnlyFileAppliesInstructionCaps(t *testing.T) {
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	ctx := context.Background()
+	start := func(tm *schemas.MCPToolManagerConfig) *configstore.ClientConfig {
+		t.Helper()
+		cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
+		require.NoError(t, loadClientConfig(ctx, cfg, &ConfigData{MCP: &MCPFileConfig{MCPConfig: schemas.MCPConfig{ToolManagerConfig: tm}}}))
+		stored, err := store.GetClientConfig(ctx)
+		require.NoError(t, err)
+		return stored
+	}
+	caps := func(perClient, total int) *schemas.MCPToolManagerConfig {
+		return &schemas.MCPToolManagerConfig{MaxAgentDepth: 5, MaxInstructionsPerClient: perClient, MaxInstructionsTotal: total}
+	}
+
+	first := start(caps(4096, 8192))
+	assert.Equal(t, 4096, first.MCPMaxInstructionsPerClient)
+	assert.Equal(t, 8192, first.MCPMaxInstructionsTotal)
+
+	for _, step := range []struct {
+		name             string
+		perClient, total int
+	}{
+		{"change max_instructions_per_client", 1024, 8192},
+		{"change max_instructions_total", 1024, 2048},
+		{"clear max_instructions_per_client", 0, 2048},
+		{"clear max_instructions_total", 0, 0},
+		{"set both again", 512, 1024},
+	} {
+		got := start(caps(step.perClient, step.total))
+		assert.Equal(t, step.perClient, got.MCPMaxInstructionsPerClient, step.name)
+		assert.Equal(t, step.total, got.MCPMaxInstructionsTotal, step.name)
+	}
+
+	// A dashboard edit, then a restart with the same file: the edit survives.
+	edited := start(caps(512, 1024))
+	edited.MCPMaxInstructionsPerClient = 300
+	require.NoError(t, store.UpdateClientConfig(ctx, edited))
+	assert.Equal(t, 300, start(caps(512, 1024)).MCPMaxInstructionsPerClient, "an unchanged file must keep dashboard edits")
+}
+
 // TestLoadClientConfig_InvalidAllowlistIsNeverPersisted pins that client config
 // reconciliation validates before it writes: an invalid oauth_private_allowlist
 // in config.json fails startup without reaching the store, so fixing the file
@@ -24761,7 +27093,7 @@ func TestLoadClientConfig_InvalidAllowlistIsNeverPersisted(t *testing.T) {
 	ctx := context.Background()
 	start := func(store configstore.ConfigStore, tm *schemas.MCPToolManagerConfig) error {
 		t.Helper()
-		return loadClientConfig(ctx, &Config{ConfigStore: store}, &ConfigData{MCP: &MCPFileConfig{MCPConfig: schemas.MCPConfig{ToolManagerConfig: tm}}})
+		return loadClientConfig(ctx, &Config{ConfigStore: store, boot: &bootConfig{}}, &ConfigData{MCP: &MCPFileConfig{MCPConfig: schemas.MCPConfig{ToolManagerConfig: tm}}})
 	}
 	invalid := &schemas.MCPToolManagerConfig{MaxAgentDepth: 5, OAuthPrivateAllowlist: []string{"169.254.169.254"}}
 
@@ -24831,7 +27163,7 @@ func TestOAuthPrivateAllowlistExplicitEmptyIsAFileChange(t *testing.T) {
 	ctx := context.Background()
 	start := func(tm *schemas.MCPToolManagerConfig) *configstore.ClientConfig {
 		t.Helper()
-		require.NoError(t, loadClientConfig(ctx, &Config{ConfigStore: store}, &ConfigData{MCP: &MCPFileConfig{MCPConfig: schemas.MCPConfig{ToolManagerConfig: tm}}}))
+		require.NoError(t, loadClientConfig(ctx, &Config{ConfigStore: store, boot: &bootConfig{}}, &ConfigData{MCP: &MCPFileConfig{MCPConfig: schemas.MCPConfig{ToolManagerConfig: tm}}}))
 		stored, err := store.GetClientConfig(ctx)
 		require.NoError(t, err)
 		return stored
@@ -24880,7 +27212,7 @@ func TestUpdateMCPClientConfig_RejectsNegativeToolSyncInterval(t *testing.T) {
 		Name:             "neg-update",
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:1/mcp"),
-	}))
+	}, nil))
 	err := store.UpdateMCPClientConfig(ctx, "neg-update", &configstoreTables.TableMCPClient{
 		ClientID:         "neg-update",
 		Name:             "neg-update",
@@ -24958,7 +27290,7 @@ func TestMergeMCPConfig_EndpointSlugOnlyEditIsReconciled(t *testing.T) {
 	store.mcpConfig = &schemas.MCPConfig{}
 	store.mcpClients = []*schemas.MCPClientConfig{existing}
 
-	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	mergeMCPConfig(ctx, cfg, &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{declared("renamed")}}}, store.mcpClients)
 
 	require.Len(t, store.mcpClientConfigUpdates, 1, "an endpoint_slug-only edit must be reconciled, not skipped")
@@ -24992,7 +27324,7 @@ func TestMergeMCPConfig_ServerTypeOnSlugEditIsReconciled(t *testing.T) {
 	store.mcpConfig = &schemas.MCPConfig{}
 	store.mcpClients = []*schemas.MCPClientConfig{existing}
 
-	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	mergeMCPConfig(ctx, cfg, &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{declared(schemas.MCPServerTypeOnSlugDisabled)}}}, store.mcpClients)
 
 	require.Len(t, store.mcpClientConfigUpdates, 1, "a server_type_on_slug-only edit must be reconciled, not skipped")
@@ -25030,7 +27362,7 @@ func TestMergeMCPConfig_PreCodeModeHashKeepsDBEdits(t *testing.T) {
 	mock.mcpConfig = &schemas.MCPConfig{}
 	mock.mcpClients = []*schemas.MCPClientConfig{existing}
 
-	cfg := &Config{ConfigStore: mock, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	cfg := &Config{ConfigStore: mock, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	mergeMCPConfig(ctx, cfg, &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{declared(true)}}}, mock.mcpClients)
 
 	currentRow, err := mcpClientConfigToTable(declared(true))
@@ -25050,7 +27382,7 @@ func TestMergeMCPConfig_PreCodeModeHashKeepsDBEdits(t *testing.T) {
 	upgraded.ConfigHash = currentHash
 	mock.mcpClients = []*schemas.MCPClientConfig{upgraded}
 	mock.mcpClientConfigUpdates = nil
-	cfg = &Config{ConfigStore: mock, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	cfg = &Config{ConfigStore: mock, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	mergeMCPConfig(ctx, cfg, &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{declared(false)}}}, mock.mcpClients)
 
 	require.Len(t, mock.mcpClientConfigUpdates, 1, "turning code mode off in config.json is a file edit")
@@ -25064,7 +27396,7 @@ func TestMergeMCPConfig_PreCodeModeHashKeepsDBEdits(t *testing.T) {
 	withoutCodeMode.ConfigHash = legacyHash
 	mock.mcpClients = []*schemas.MCPClientConfig{withoutCodeMode}
 	mock.mcpClientConfigUpdates = nil
-	cfg = &Config{ConfigStore: mock, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	cfg = &Config{ConfigStore: mock, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	mergeMCPConfig(ctx, cfg, &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{declared(true)}}}, mock.mcpClients)
 
 	require.Len(t, mock.mcpClientConfigUpdates, 1, "turning code mode on in config.json is a file edit")
@@ -25108,12 +27440,12 @@ func TestLoadMCPConfig_FileReloadKeepsDerivedEndpointSlug(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := createTestSQLiteConfigStore(t, createTempDir(t))
 
-			first := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+			first := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 			loadMCPConfig(ctx, first, &ConfigData{SourceOfTruth: tc.sot, MCP: fileMCP(schemas.WhiteList{"*"})})
 			_, ok := bySlug(first, "my-web-client")
 			require.True(t, ok, "first boot should serve the derived slug")
 
-			second := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+			second := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 			loadMCPConfig(ctx, second, &ConfigData{SourceOfTruth: tc.sot, MCP: fileMCP(tc.secondTools)})
 			name, ok := bySlug(second, "my-web-client")
 			require.True(t, ok, "reload dropped the stored endpoint_slug from the in-memory client")
@@ -25143,11 +27475,11 @@ func TestPinMCPClientImmutableFields_MaxProtocolVersion(t *testing.T) {
 // keeps the stored one, which the client cannot run without; a declared block wins.
 func TestPinMCPClientImmutableFields_AWSSigV4(t *testing.T) {
 	initTestLogger()
-	stored := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")}
-	declared := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-gov-west-1")}
+	stored := &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")}
+	declared := &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-gov-west-1")}
 	for _, tc := range []struct {
 		name       string
-		file, want *schemas.MCPAWSSigV4Config
+		file, want *schemas.AWSSigV4Config
 	}{
 		{"omitted keeps the stored block", nil, stored},
 		{"declared wins", declared, declared},
@@ -25196,7 +27528,7 @@ func TestLoadMCPConfig_FileReloadKeepsSavedExposeLists(t *testing.T) {
 		}}}
 	}
 	store := createTestSQLiteConfigStore(t, createTempDir(t))
-	first := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	first := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	loadMCPConfig(ctx, first, &ConfigData{MCP: fileMCP(schemas.WhiteList{"*"})})
 	require.Len(t, first.boot.mcpClients, 1)
 
@@ -25206,7 +27538,7 @@ func TestLoadMCPConfig_FileReloadKeepsSavedExposeLists(t *testing.T) {
 	row.PromptsToExpose, row.ResourcesToExpose = schemas.WhiteList{}, schemas.WhiteList{"file:///handbook.md"}
 	require.NoError(t, store.UpdateMCPClientConfig(ctx, id, row))
 
-	second := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	second := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	loadMCPConfig(ctx, second, &ConfigData{MCP: fileMCP(schemas.WhiteList{"web_search"})})
 	require.Len(t, second.boot.mcpClients, 1)
 	assert.Equal(t, schemas.WhiteList{}, second.boot.mcpClients[0].PromptsToExpose, "running config keeps expose-none")
@@ -25233,8 +27565,8 @@ func TestLoadMCPConfig_FileReloadKeepsStoredAWSSigV4(t *testing.T) {
 			ToolsToExecute:   tools,
 		}}}
 	}
-	region := func(r string) *schemas.MCPAWSSigV4Config {
-		return &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(r)}
+	region := func(r string) *schemas.AWSSigV4Config {
+		return &schemas.AWSSigV4Config{Region: schemas.NewSecretVar(r)}
 	}
 	storedRegion := func(t *testing.T, store configstore.ConfigStore, id string) string {
 		t.Helper()
@@ -25244,19 +27576,19 @@ func TestLoadMCPConfig_FileReloadKeepsStoredAWSSigV4(t *testing.T) {
 		return row.AWSSigV4.Region.GetValue()
 	}
 	store := createTestSQLiteConfigStore(t, createTempDir(t))
-	first := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	first := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	loadMCPConfig(ctx, first, &ConfigData{MCP: fileMCP(schemas.WhiteList{"*"}, region("us-east-1"))})
 	require.Len(t, first.boot.mcpClients, 1)
 	id := first.boot.mcpClients[0].ID
 
-	omitted := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	omitted := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	loadMCPConfig(ctx, omitted, &ConfigData{MCP: fileMCP(schemas.WhiteList{"search"}, nil)})
 	require.Len(t, omitted.boot.mcpClients, 1)
 	require.NotNil(t, omitted.boot.mcpClients[0].AWSSigV4)
 	assert.Equal(t, "us-east-1", omitted.boot.mcpClients[0].AWSSigV4.Region.GetValue(), "running config keeps the block")
 	assert.Equal(t, "us-east-1", storedRegion(t, store, id), "stored row keeps the block")
 
-	changed := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	changed := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	loadMCPConfig(ctx, changed, &ConfigData{MCP: fileMCP(schemas.WhiteList{"*"}, region("us-west-2"))})
 	assert.Equal(t, "us-west-2", storedRegion(t, store, id), "a changed block is stored")
 }
@@ -25271,8 +27603,8 @@ func (s *staleMCPReadStore) GetMCPConfig(context.Context) (*schemas.MCPConfig, e
 	return s.stale, nil
 }
 
-// GetMCPClientConfigs answers with no clients: the stale read came before the other instance's insert.
-func (s *staleMCPReadStore) GetMCPClientConfigs(context.Context) ([]*schemas.MCPClientConfig, error) {
+// GetMCPClients answers with no clients: the stale read came before the other instance's insert.
+func (s *staleMCPReadStore) GetMCPClients(context.Context) ([]tables.TableMCPClient, error) {
 	return nil, nil
 }
 
@@ -25302,13 +27634,13 @@ func TestLoadMCPConfig_PeerStoredFileClientFirst(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			store := createTestSQLiteConfigStore(t, createTempDir(t))
-			peer := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+			peer := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 			loadMCPConfig(ctx, peer, &ConfigData{SourceOfTruth: tc.sot, MCP: fileMCP()})
 			stored, err := store.GetMCPClientByName(ctx, "docs_server")
 			require.NoError(t, err)
 			require.NotNil(t, stored)
 
-			node := &Config{ConfigStore: &staleMCPReadStore{ConfigStore: store, stale: tc.stale}, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+			node := &Config{ConfigStore: &staleMCPReadStore{ConfigStore: store, stale: tc.stale}, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 			loadMCPConfig(ctx, node, &ConfigData{SourceOfTruth: tc.sot, MCP: fileMCP()})
 			require.Len(t, node.boot.mcpClients, 1)
 			running := node.boot.mcpClients[0]
@@ -25357,7 +27689,7 @@ func TestLoadMCPConfig_FileReloadKeepsSavedMaxProtocolVersion(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := createTestSQLiteConfigStore(t, createTempDir(t))
-			first := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+			first := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 			loadMCPConfig(ctx, first, &ConfigData{SourceOfTruth: tc.sot, MCP: fileMCP(schemas.WhiteList{"*"})})
 			require.Len(t, first.boot.mcpClients, 1)
 
@@ -25368,7 +27700,7 @@ func TestLoadMCPConfig_FileReloadKeepsSavedMaxProtocolVersion(t *testing.T) {
 			row.MaxProtocolVersion = "2025-06-18"
 			require.NoError(t, store.UpdateMCPClientConfig(ctx, id, row))
 
-			second := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+			second := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 			loadMCPConfig(ctx, second, &ConfigData{SourceOfTruth: tc.sot, MCP: fileMCP(tc.secondTools)})
 			require.Len(t, second.boot.mcpClients, 1)
 			assert.Equal(t, "2025-06-18", second.boot.mcpClients[0].MaxProtocolVersion, "running config keeps the saved cap")
@@ -25415,19 +27747,54 @@ func TestLoadMCPConfig_PerUserDiscoveryFollowsSourceOfTruth(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := createTestSQLiteConfigStore(t, createTempDir(t))
 
-			first := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+			first := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 			loadMCPConfig(ctx, first, &ConfigData{SourceOfTruth: tc.sot, MCP: fileMCP(schemas.Ptr(true))})
 			require.Len(t, first.boot.mcpClients, 1)
 			require.True(t, on(first.boot.mcpClients[0].PerUserDiscovery), "fixture check: the first boot turns the flag on")
 
-			second := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+			second := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 			loadMCPConfig(ctx, second, &ConfigData{SourceOfTruth: tc.sot, MCP: fileMCP(tc.second)})
 			require.Len(t, second.boot.mcpClients, 1)
 			runtime := second.boot.mcpClients[0]
 			assert.Equal(t, tc.want, on(runtime.PerUserDiscovery), "runtime config")
-			stored, err := store.GetMCPClientConfigByID(ctx, runtime.ID)
+			stored, err := storedMCPClient(ctx, store, runtime.ID)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, on(stored.PerUserDiscovery), "stored config")
+		})
+	}
+}
+
+// TestLoadMCPConfig_PerUserHeaderKeysAreLowercased: per_user_header_keys
+// declared with mixed case in config.json reach the runtime and the store
+// lowercase, on the boot that creates the client and on every boot after.
+func TestLoadMCPConfig_PerUserHeaderKeysAreLowercased(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+
+	fileMCP := func() *MCPFileConfig {
+		return &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{{
+			Name:              "notes",
+			ConnectionType:    schemas.MCPConnectionTypeHTTP,
+			ConnectionString:  schemas.NewSecretVar("http://localhost:3001/mcp"),
+			AuthType:          schemas.MCPAuthTypePerUserHeaders,
+			PerUserHeaderKeys: []string{"Authorization"},
+			ToolsToExecute:    schemas.WhiteList{"*"},
+		}}}
+	}
+	want := []string{"authorization"}
+	for _, sot := range []string{SourceOfTruthSplit, SourceOfTruthConfigJSON} {
+		t.Run(sot, func(t *testing.T) {
+			store := createTestSQLiteConfigStore(t, createTempDir(t))
+			for _, boot := range []string{"first boot", "second boot"} {
+				config := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
+				loadMCPConfig(ctx, config, &ConfigData{SourceOfTruth: sot, MCP: fileMCP()})
+				require.Len(t, config.boot.mcpClients, 1, boot)
+				runtime := config.boot.mcpClients[0]
+				assert.Equal(t, want, runtime.PerUserHeaderKeys, "%s: runtime config", boot)
+				stored, err := storedMCPClient(ctx, store, runtime.ID)
+				require.NoError(t, err)
+				assert.Equal(t, want, stored.PerUserHeaderKeys, "%s: stored config", boot)
+			}
 		})
 	}
 }
@@ -25453,14 +27820,14 @@ func TestLoadMCPConfig_ConfigJSONKeepsTheStoredIDOfANameMatch(t *testing.T) {
 	}
 	store := createTestSQLiteConfigStore(t, createTempDir(t))
 
-	first := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	first := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	loadMCPConfig(ctx, first, &ConfigData{SourceOfTruth: SourceOfTruthConfigJSON, MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{
 		client("id-alpha", "alpha", "http://alpha.example/mcp"),
 		client("id-beta", "beta", "http://beta.example/mcp"),
 	}}})
 	require.Len(t, first.boot.mcpClients, 2)
 
-	second := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	second := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	loadMCPConfig(ctx, second, &ConfigData{SourceOfTruth: SourceOfTruthConfigJSON, MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{
 		client("id-beta", "alpha", "http://alpha.example/mcp"),
 	}}})
@@ -25469,9 +27836,9 @@ func TestLoadMCPConfig_ConfigJSONKeepsTheStoredIDOfANameMatch(t *testing.T) {
 	runtime := second.boot.mcpClients[0]
 	assert.Equal(t, "id-alpha", runtime.ID, "the runtime client keeps the ID of the stored client it was matched to by name")
 	assert.Equal(t, "http://alpha.example/mcp", runtime.ConnectionString.GetValue())
-	_, err := store.GetMCPClientConfigByID(ctx, "id-alpha")
+	_, err := storedMCPClient(ctx, store, "id-alpha")
 	require.NoError(t, err)
-	_, err = store.GetMCPClientConfigByID(ctx, "id-beta")
+	_, err = storedMCPClient(ctx, store, "id-beta")
 	assert.ErrorIs(t, err, configstore.ErrNotFound, "beta is no longer declared, so it is pruned")
 }
 
@@ -25517,7 +27884,7 @@ func TestLoadMCPConfig_NewClientsStartPendingTheirAdminStep(t *testing.T) {
 	}
 	store := createTestSQLiteConfigStore(t, createTempDir(t))
 
-	first := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	first := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	loadMCPConfig(ctx, first, &ConfigData{MCP: fileMCP(schemas.WhiteList{"*"})})
 	assert.Equal(t, map[string]bool{"signin": true, "notes": true, "wiki": false}, pending(first))
 
@@ -25531,10 +27898,10 @@ func TestLoadMCPConfig_NewClientsStartPendingTheirAdminStep(t *testing.T) {
 	require.NoError(t, store.UpdateMCPClientDiscovery(ctx, notesID, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{}}))
 	require.NoError(t, store.ClearMCPClientPendingVerification(ctx, notesID))
 
-	second := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	second := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	loadMCPConfig(ctx, second, &ConfigData{MCP: fileMCP(schemas.WhiteList{"search"})})
 	assert.Equal(t, map[string]bool{"signin": true, "notes": false, "wiki": false}, pending(second), "the stored record wins over the edited file")
-	stored, err := store.GetMCPClientConfigByID(ctx, notesID)
+	stored, err := storedMCPClient(ctx, store, notesID)
 	require.NoError(t, err)
 	assert.False(t, stored.PendingVerification)
 }
@@ -25566,7 +27933,7 @@ func TestLoadMCPConfig_TurningPerUserDiscoveryOnOrOffInTheFile(t *testing.T) {
 	}
 	store := createTestSQLiteConfigStore(t, createTempDir(t))
 
-	first := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	first := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	loadMCPConfig(ctx, first, &ConfigData{MCP: fileMCP(nil)})
 	notesID := runtimeClient(t, first, "notes").ID
 	// Verified as verify-headers does it, keeping the admin's sample headers.
@@ -25575,23 +27942,25 @@ func TestLoadMCPConfig_TurningPerUserDiscoveryOnOrOffInTheFile(t *testing.T) {
 	require.NoError(t, store.ClearMCPClientPendingVerification(ctx, notesID))
 	require.NoError(t, store.UpsertMCPPerUserHeaderCredential(ctx, &tables.TableMCPPerUserHeaderCredential{MCPClientID: notesID, AuthMode: "admin", Status: "active", HeadersJSON: `{"x-api-key":"sample"}`}))
 
-	second := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	second := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	loadMCPConfig(ctx, second, &ConfigData{MCP: fileMCP(schemas.Ptr(true))})
 	notes := runtimeClient(t, second, "notes")
 	assert.Equal(t, schemas.Ptr(true), notes.PerUserDiscovery)
 	assert.False(t, notes.PendingVerification, "still verified")
-	assert.Nil(t, notes.DiscoveredTools, "the admin's tools are not kept")
+	storedNotes, err := store.GetMCPClientByID(ctx, notesID)
+	require.NoError(t, err)
+	assert.Nil(t, storedNotes.DiscoveredTools, "the admin's tools are not kept")
 	admin, err := store.GetAdminMCPPerUserHeaderCredentialsByClientIDs(ctx, []string{notesID})
 	require.NoError(t, err)
 	assert.Empty(t, admin, "nor is the admin's credential")
-	wiki, err := store.GetMCPClientConfigByID(ctx, runtimeClient(t, second, "wiki").ID)
+	wiki, err := storedMCPClient(ctx, store, runtimeClient(t, second, "wiki").ID)
 	require.NoError(t, err)
 	assert.NotEqual(t, schemas.Ptr(true), wiki.PerUserDiscovery, "refused for a shared auth type, and the stored client kept")
 
 	require.NoError(t, store.UpsertMCPPerUserDiscovery(ctx, &tables.TableMCPPerUserDiscovery{
 		MCPClientID: notesID, AuthMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice"), Tools: tools, DiscoveryHash: "hash-alice", DiscoveredAt: time.Now(),
 	}))
-	third := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	third := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	loadMCPConfig(ctx, third, &ConfigData{MCP: fileMCP(nil), SourceOfTruth: SourceOfTruthConfigJSON})
 	notes = runtimeClient(t, third, "notes")
 	assert.Equal(t, schemas.Ptr(false), notes.PerUserDiscovery, "omitted under source_of_truth config.json: off")
@@ -25621,23 +27990,25 @@ func TestLoadMCPConfig_RefusesPerUserDiscoveryOnTheStoredAuthType(t *testing.T) 
 			}
 			store := createTestSQLiteConfigStore(t, createTempDir(t))
 
-			first := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+			first := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 			loadMCPConfig(ctx, first, &ConfigData{SourceOfTruth: sot, MCP: wiki(schemas.MCPAuthTypeHeaders, nil)})
 			require.Len(t, first.boot.mcpClients, 1)
 			wikiID := first.boot.mcpClients[0].ID
 			tools := map[string]schemas.ChatTool{"wiki-search": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "wiki-search"}}}
 			require.NoError(t, store.UpdateMCPClientDiscovery(ctx, wikiID, &schemas.MCPDiscovery{Tools: tools}))
 
-			second := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+			second := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 			loadMCPConfig(ctx, second, &ConfigData{SourceOfTruth: sot, MCP: wiki(schemas.MCPAuthTypePerUserHeaders, schemas.Ptr(true))})
 			require.Len(t, second.boot.mcpClients, 1)
 			runtime := second.boot.mcpClients[0]
 			assert.Equal(t, schemas.MCPAuthTypeHeaders, runtime.AuthType)
 			assert.NotEqual(t, schemas.Ptr(true), runtime.PerUserDiscovery, "the runtime is handed the stored client")
-			stored, err := store.GetMCPClientConfigByID(ctx, wikiID)
+			stored, err := storedMCPClient(ctx, store, wikiID)
 			require.NoError(t, err)
 			assert.NotEqual(t, schemas.Ptr(true), stored.PerUserDiscovery, "the flag is not stored on a shared client")
-			assert.Contains(t, stored.DiscoveredTools, "wiki-search", "and nothing turning it on deletes is deleted")
+			storedRow, err := store.GetMCPClientByID(ctx, wikiID)
+			require.NoError(t, err)
+			assert.Contains(t, storedRow.DiscoveredTools, "wiki-search", "and nothing turning it on deletes is deleted")
 		})
 	}
 }
@@ -25653,7 +28024,7 @@ func TestReconcileVirtualMCPsConfig(t *testing.T) {
 	// Source MCP client (resolved by name) and a VK to attach to.
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-1", Name: "github", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 	require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{
 		ID: "vk-1", Name: "test-vk", Value: *schemas.NewSecretVar("vk_test123"), IsActive: schemas.Ptr(true),
 	}))
@@ -25723,7 +28094,7 @@ func TestReconcileVirtualMCPsConfig_DerivesSlugFromName(t *testing.T) {
 
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-1", Name: "github", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 
 	require.NoError(t, reconcileVirtualMCPsConfig(ctx, store, []schemas.VirtualMCPConfig{
 		{
@@ -25768,7 +28139,7 @@ func TestReconcileVirtualMCPsConfig_DedupeNameAndID(t *testing.T) {
 	store := createTestSQLiteConfigStore(t, createTempDir(t))
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-1", Name: "github", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 
 	tool := []schemas.MCPToolSpecConfig{{MCPClientID: "client-1", ToolNames: []string{"*"}}}
 	// Same name, different ID-ness: the second must be skipped by name, not slip through on the ID key.
@@ -25793,7 +28164,7 @@ func TestReconcileVirtualMCPsConfig_PartialApplyAndRelink(t *testing.T) {
 	store := createTestSQLiteConfigStore(t, createTempDir(t))
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-github", Name: "github", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 
 	fileVMCPs := []schemas.VirtualMCPConfig{{
 		Name: "Team Tools",
@@ -25828,7 +28199,7 @@ func TestReconcileVirtualMCPsConfig_PartialApplyAndRelink(t *testing.T) {
 
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-jira", Name: "jira", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 	ids, err = cfg.ReconcileFileVirtualMCPsForClient(ctx, "jira")
 	require.NoError(t, err)
 	assert.Equal(t, []uint{created.ID}, ids)
@@ -25855,7 +28226,7 @@ func TestReconcileFileVirtualMCPsForClient_ReRegisteredClient(t *testing.T) {
 	store := createTestSQLiteConfigStore(t, createTempDir(t))
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-old", Name: "jira", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 	fileVMCPs := []schemas.VirtualMCPConfig{{
 		Name:  "Jira Tools",
 		Tools: []schemas.MCPToolSpecConfig{{MCPClientName: "jira", ToolNames: []string{"*"}}},
@@ -25867,7 +28238,7 @@ func TestReconcileFileVirtualMCPsForClient_ReRegisteredClient(t *testing.T) {
 	require.NoError(t, store.DeleteMCPClientConfig(ctx, "client-old"))
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-new", Name: "jira", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 	ids, err := cfg.ReconcileFileVirtualMCPsForClient(ctx, "jira")
 	require.NoError(t, err)
 	require.Len(t, ids, 1)
@@ -25886,7 +28257,7 @@ func TestReconcileVirtualMCPsConfig_HashMatchClearsStaleIssues(t *testing.T) {
 	store := createTestSQLiteConfigStore(t, createTempDir(t))
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-1", Name: "github", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 	fileVMCPs := []schemas.VirtualMCPConfig{{
 		Name:  "Tools",
 		Tools: []schemas.MCPToolSpecConfig{{MCPClientName: "github", ToolNames: []string{"*"}}},
@@ -25967,17 +28338,17 @@ func TestReconcileProviderKeys_AnthropicWorkloadIdentity(t *testing.T) {
 	dbKey.ConfigHash = syncedHash
 	t.Setenv("RECONCILE_TEST_ANTHROPIC_TOKEN", "jwt-v2")
 
-	merged := reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("")}, []schemas.Key{dbKey})
+	merged, _ := reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("")}, []schemas.Key{dbKey})
 	require.Len(t, merged, 1)
 	require.Equal(t, syncedHash, merged[0].ConfigHash, "a rotated identity token must not read as a config.json edit")
 
 	legacy := dbKey
 	legacy.ConfigHash = ""
-	merged = reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("")}, []schemas.Key{legacy})
+	merged, _ = reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("")}, []schemas.Key{legacy})
 	require.Len(t, merged, 1)
 	require.Empty(t, merged[0].ConfigHash, "a legacy key matching the file keeps the stored version")
 
-	merged = reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("wrkspc_01ghi")}, []schemas.Key{dbKey})
+	merged, _ = reconcileProviderKeys(schemas.Anthropic, []schemas.Key{fileKey("wrkspc_01ghi")}, []schemas.Key{dbKey})
 	require.Len(t, merged, 1)
 	require.NotNil(t, merged[0].AnthropicKeyConfig.WorkloadIdentity.WorkspaceID, "an edited block must replace the stored key")
 	require.NotEqual(t, syncedHash, merged[0].ConfigHash)
@@ -26000,9 +28371,7 @@ func TestRegisterFeatureFlags_WarpDefaultsPerBuildAndIsIdempotent(t *testing.T) 
 	oss, err := featureflags.New(newLiveStoreForTest(t), featureflags.Config{})
 	require.NoError(t, err)
 	require.True(t, oss.IsEnabled(FeatureFlagWarp))
-	_, err = oss.Set(context.Background(), FeatureFlagWarp, false)
-	require.NoError(t, err)
-	require.False(t, oss.IsEnabled(FeatureFlagWarp), "an OSS operator can still turn Warp off")
+	require.NoError(t, oss.Validate(FeatureFlagWarp), "an OSS operator can still turn Warp off")
 
 	enterprise, err := featureflags.New(newLiveStoreForTest(t), featureflags.Config{IsEnterprise: true})
 	require.NoError(t, err)
@@ -26010,9 +28379,7 @@ func TestRegisterFeatureFlags_WarpDefaultsPerBuildAndIsIdempotent(t *testing.T) 
 	status, err := enterprise.Status(FeatureFlagWarp)
 	require.NoError(t, err)
 	require.False(t, status.Default, "the reported default is the enterprise one")
-	_, err = enterprise.Set(context.Background(), FeatureFlagWarp, true)
-	require.NoError(t, err)
-	require.True(t, enterprise.IsEnabled(FeatureFlagWarp))
+	require.NoError(t, enterprise.Validate(FeatureFlagWarp))
 }
 
 // The phrase suggestions dashboard ships behind a flag that is off in both
@@ -26031,334 +28398,8 @@ func TestRegisterFeatureFlags_PhraseSuggestionsOffByDefault(t *testing.T) {
 		store, err := featureflags.New(newLiveStoreForTest(t), featureflags.Config{IsEnterprise: isEnterprise})
 		require.NoError(t, err)
 		require.False(t, store.IsEnabled(FeatureFlagPhraseSuggestions), "enterprise=%v", isEnterprise)
-		_, err = store.Set(context.Background(), FeatureFlagPhraseSuggestions, true)
-		require.NoError(t, err)
-		require.True(t, store.IsEnabled(FeatureFlagPhraseSuggestions), "enterprise=%v: an operator can turn it on", isEnterprise)
+		require.NoError(t, store.Validate(FeatureFlagPhraseSuggestions), "enterprise=%v: an operator can turn it on", isEnterprise)
 	}
-}
-
-// governanceWithRoutingFallbacks decodes routing rules the way config.json is read, so each
-// fallback goes through RoutingFallback.UnmarshalJSON.
-func governanceWithRoutingFallbacks(t *testing.T, fallbacksJSON string) *configstore.GovernanceConfig {
-	t.Helper()
-	var governance configstore.GovernanceConfig
-	require.NoError(t, json.Unmarshal([]byte(`{"routing_rules":[{"id":"rr-1","name":"rr","cel_expression":"true","scope":"global",`+
-		`"targets":[{"provider":"openai","weight":1}],"fallbacks":`+fallbacksJSON+`}]}`), &governance))
-	return &governance
-}
-
-// TestResolveGovernanceKeyReferences_RoutingFallbacks pins config.json provider_key_name resolution
-// for routing-rule fallbacks: a name resolves to that provider's key_id and the alias is dropped,
-// other entries are untouched, and every invalid combination fails the load.
-func TestResolveGovernanceKeyReferences_RoutingFallbacks(t *testing.T) {
-	initTestLogger()
-	ctx := context.Background()
-	store := createTestSQLiteConfigStore(t, t.TempDir())
-	// Key names are unique across providers; the lookup still checks the name belongs to the fallback's provider.
-	require.NoError(t, addProviderWithKeys(ctx, store, schemas.Anthropic, configstore.ProviderConfig{}, []schemas.Key{
-		{ID: "k-anthropic-prod", Name: "Anthropic Prod", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1},
-	}))
-	require.NoError(t, addProviderWithKeys(ctx, store, schemas.Vertex, configstore.ProviderConfig{}, []schemas.Key{
-		{ID: "k-vertex-prod", Name: "Vertex Prod", Value: *schemas.NewSecretVar("sk-v"), Models: schemas.WhiteList{"*"}, Weight: 1},
-	}))
-	config := &Config{ConfigStore: store}
-
-	t.Run("resolves names per provider and leaves other entries alone", func(t *testing.T) {
-		governance := governanceWithRoutingFallbacks(t, `["openai/gpt-4o",`+
-			`{"provider":"vertex","model":"gemini-2.5-pro","provider_key_name":"Vertex Prod"},`+
-			`{"provider":"anthropic","provider_key_name":" Anthropic Prod "},`+
-			`{"provider":"anthropic","model":"claude-sonnet-4","key_id":"k-explicit"}]`)
-		require.NoError(t, resolveGovernanceKeyReferences(ctx, config, governance))
-
-		got := governance.RoutingRules[0].ParsedFallbacks
-		require.Len(t, got, 4)
-		want := []schemas.Fallback{
-			{Provider: schemas.OpenAI, Model: "gpt-4o"},
-			{Provider: schemas.Vertex, Model: "gemini-2.5-pro", KeyID: "k-vertex-prod"},
-			{Provider: schemas.Anthropic, KeyID: "k-anthropic-prod"},
-			{Provider: schemas.Anthropic, Model: "claude-sonnet-4", KeyID: "k-explicit"},
-		}
-		for i, fb := range got {
-			assert.Equal(t, want[i], fb.Resolved(), "fallback %d", i)
-			assert.Nil(t, fb.ProviderKeyName, "fallback %d kept its config-only alias", i)
-		}
-
-		// What gets stored: the resolved key_id, never the alias, and legacy strings untouched.
-		data, err := json.Marshal(got)
-		require.NoError(t, err)
-		assert.Equal(t, `["openai/gpt-4o",{"provider":"vertex","model":"gemini-2.5-pro","key_id":"k-vertex-prod"},`+
-			`{"provider":"anthropic","model":"","key_id":"k-anthropic-prod"},{"provider":"anthropic","model":"claude-sonnet-4","key_id":"k-explicit"}]`, string(data))
-	})
-
-	errorCases := []struct {
-		name      string
-		fallbacks string
-		wantErr   string
-	}{
-		{name: "unknown key name", fallbacks: `[{"provider":"vertex","provider_key_name":"Missing"}]`, wantErr: "fallback provider_key_name resolution failed"},
-		{name: "key name that belongs to another provider", fallbacks: `[{"provider":"anthropic","provider_key_name":"Vertex Prod"}]`, wantErr: "fallback provider_key_name resolution failed"},
-		{name: "key_id together with provider_key_name", fallbacks: `[{"provider":"vertex","key_id":"k","provider_key_name":"Vertex Prod"}]`, wantErr: "cannot set key_id together with provider_key_name"},
-		{name: "provider_key_name without a provider", fallbacks: `[{"provider_key_name":"Vertex Prod"}]`, wantErr: "requires provider to be set"},
-	}
-	for _, tc := range errorCases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := resolveGovernanceKeyReferences(ctx, config, governanceWithRoutingFallbacks(t, tc.fallbacks))
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), tc.wantErr)
-			assert.Contains(t, err.Error(), `"rr-1"`, "the error must name the rule")
-		})
-	}
-
-	t.Run("a name reference without a config store fails the load", func(t *testing.T) {
-		err := resolveGovernanceKeyReferences(ctx, &Config{}, governanceWithRoutingFallbacks(t, `[{"provider":"vertex","provider_key_name":"Vertex Prod"}]`))
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "require config store")
-	})
-
-	t.Run("rules without name references need no config store", func(t *testing.T) {
-		governance := governanceWithRoutingFallbacks(t, `["openai/gpt-4o",{"provider":"vertex","key_id":"k-explicit"}]`)
-		require.NoError(t, resolveGovernanceKeyReferences(ctx, &Config{}, governance))
-		assert.Equal(t, schemas.Fallback{Provider: schemas.Vertex, KeyID: "k-explicit"}, governance.RoutingRules[0].ParsedFallbacks[1].Resolved())
-	})
-}
-
-// configRoutingRule builds a config.json routing rule with one target. Every call returns fresh
-// slices, so a rule reused across simulated boots never shares state the merge wrote into.
-func configRoutingRule(id, name string, priority int, model string) tables.TableRoutingRule {
-	return tables.TableRoutingRule{
-		ID:            id,
-		Name:          name,
-		CelExpression: "true",
-		Scope:         "global",
-		Priority:      priority,
-		Targets:       []tables.TableRoutingTarget{{Provider: schemas.Ptr("openai"), Model: schemas.Ptr(model), Weight: 1}},
-	}
-}
-
-// bootRoutingRules runs the startup governance merge, as loadGovernanceConfig does, for a
-// config.json that declares only the given routing rules, and returns the stored rules by ID.
-func bootRoutingRules(t *testing.T, store configstore.ConfigStore, sourceOfTruth string, rules ...tables.TableRoutingRule) map[string]tables.TableRoutingRule {
-	t.Helper()
-	ctx := context.Background()
-	governanceConfig, err := store.GetGovernanceConfig(ctx)
-	require.NoError(t, err)
-	if governanceConfig == nil {
-		governanceConfig = &configstore.GovernanceConfig{}
-	}
-	config := &Config{ConfigStore: store, GovernanceConfig: governanceConfig}
-	configData := &ConfigData{
-		SourceOfTruth: sourceOfTruth,
-		Governance:    &configstore.GovernanceConfig{RoutingRules: append([]tables.TableRoutingRule{}, rules...)},
-	}
-	mergeGovernanceConfig(ctx, config, configData, governanceConfig)
-	return storedRoutingRules(t, store)
-}
-
-func storedRoutingRules(t *testing.T, store configstore.ConfigStore) map[string]tables.TableRoutingRule {
-	t.Helper()
-	stored, err := store.GetRoutingRules(context.Background())
-	require.NoError(t, err)
-	byID := make(map[string]tables.TableRoutingRule, len(stored))
-	for _, rule := range stored {
-		byID[rule.ID] = rule
-	}
-	return byID
-}
-
-func storedRoutingRuleByName(t *testing.T, rules map[string]tables.TableRoutingRule, name string) tables.TableRoutingRule {
-	t.Helper()
-	var found []tables.TableRoutingRule
-	for _, rule := range rules {
-		if rule.Name == name {
-			found = append(found, rule)
-		}
-	}
-	require.Len(t, found, 1, "expected exactly one stored rule named %q", name)
-	return found[0]
-}
-
-func routingRuleModel(rule tables.TableRoutingRule) string {
-	if len(rule.Targets) == 0 || rule.Targets[0].Model == nil {
-		return ""
-	}
-	return *rule.Targets[0].Model
-}
-
-// Changing a rule's id in split mode leaves the old row in place at the same priority. That
-// used to fail the whole governance sync (and stop startup with "routing rule with priority 7
-// already exists for scope 'global'"); now only the conflicting rule is skipped.
-func TestMergeGovernanceConfig_RoutingRuleIDChangeSkipsPriorityConflict(t *testing.T) {
-	initTestLogger()
-	store := createTestSQLiteConfigStore(t, t.TempDir())
-
-	bootRoutingRules(t, store, "", configRoutingRule("rule-a", "primary", 7, "gpt-4o"))
-
-	rules := bootRoutingRules(t, store, "",
-		configRoutingRule("rule-b", "primary-renamed", 7, "gpt-4.1"),
-		configRoutingRule("rule-c", "secondary", 8, "gpt-4o-mini"),
-	)
-
-	require.Contains(t, rules, "rule-a", "the stored rule keeps its priority")
-	assert.Equal(t, "gpt-4o", routingRuleModel(rules["rule-a"]))
-	assert.NotContains(t, rules, "rule-b", "the rule whose priority is taken is skipped")
-	require.Contains(t, rules, "rule-c", "the rest of the sync still applies")
-	assert.Len(t, rules, 2)
-}
-
-// A rule without an id is inserted once and then matched by name on every later boot: same
-// ID, same config hash, no rewrite. Editing it updates the row in place.
-func TestMergeGovernanceConfig_IDLessRoutingRuleIsStableAcrossBoots(t *testing.T) {
-	initTestLogger()
-	store := createTestSQLiteConfigStore(t, t.TempDir())
-
-	rules := bootRoutingRules(t, store, "", configRoutingRule("", "primary", 7, "gpt-4o"))
-	first := storedRoutingRuleByName(t, rules, "primary")
-	require.NotEmpty(t, first.ID, "a rule without an id gets one")
-	wantHash, err := configstore.GenerateRoutingRuleHash(configRoutingRule("", "primary", 7, "gpt-4o"))
-	require.NoError(t, err)
-	assert.Equal(t, wantHash, first.ConfigHash, "the hash is taken over the rule as written, without the generated ID")
-
-	rules = bootRoutingRules(t, store, "", configRoutingRule("", "primary", 7, "gpt-4o"))
-	require.Len(t, rules, 1)
-	second := rules[first.ID]
-	assert.Equal(t, first.ConfigHash, second.ConfigHash)
-	assert.True(t, first.UpdatedAt.Equal(second.UpdatedAt), "an unchanged rule is not rewritten")
-
-	rules = bootRoutingRules(t, store, "", configRoutingRule("", "primary", 7, "gpt-4.1"))
-	require.Len(t, rules, 1, "editing a rule without an id must not add a second row")
-	assert.Equal(t, "gpt-4.1", routingRuleModel(rules[first.ID]))
-}
-
-// The match key is (name, scope, scope_id): the same name in another scope is another rule, and
-// a rule created outside config.json is adopted when the key matches.
-func TestMergeGovernanceConfig_IDLessRoutingRuleMatchesByNameAndScope(t *testing.T) {
-	initTestLogger()
-	ctx := context.Background()
-	store := createTestSQLiteConfigStore(t, t.TempDir())
-	require.NoError(t, store.CreateTeam(ctx, &tables.TableTeam{ID: "team-1", Name: "Team 1"}))
-
-	teamRule := configRoutingRule("ui-team-rule", "shared", 1, "gpt-4o")
-	teamRule.Scope = "team"
-	teamRule.ScopeID = schemas.Ptr("team-1")
-	require.NoError(t, store.SyncRoutingRules(ctx, []tables.TableRoutingRule{
-		configRoutingRule("ui-global-rule", "shared", 1, "gpt-4o"),
-		teamRule,
-	}, nil))
-
-	fileTeamRule := configRoutingRule("", "shared", 1, "gpt-4.1")
-	fileTeamRule.Scope = "team"
-	fileTeamRule.ScopeID = schemas.Ptr("team-1")
-	rules := bootRoutingRules(t, store, "", fileTeamRule)
-
-	require.Len(t, rules, 2)
-	assert.Equal(t, "gpt-4.1", routingRuleModel(rules["ui-team-rule"]), "the team rule with the same name is updated")
-	assert.Equal(t, "gpt-4o", routingRuleModel(rules["ui-global-rule"]), "the global rule with the same name is untouched")
-}
-
-// A rule without an id is skipped when its name does not identify one rule: two stored global
-// rules share it (NULL scope_id is not covered by the unique index), or the file repeats it.
-func TestMergeGovernanceConfig_IDLessRoutingRuleSkippedWhenNameIsAmbiguous(t *testing.T) {
-	initTestLogger()
-	ctx := context.Background()
-	store := createTestSQLiteConfigStore(t, t.TempDir())
-	require.NoError(t, store.SyncRoutingRules(ctx, []tables.TableRoutingRule{
-		configRoutingRule("dup-1", "dup", 1, "gpt-4o"),
-		configRoutingRule("dup-2", "dup", 2, "gpt-4o"),
-	}, nil))
-
-	rules := bootRoutingRules(t, store, "",
-		configRoutingRule("", "dup", 3, "gpt-4.1"),
-		configRoutingRule("", "repeated", 4, "gpt-4o"),
-		configRoutingRule("", "repeated", 5, "gpt-4.1"),
-	)
-
-	require.Len(t, rules, 3)
-	assert.Equal(t, "gpt-4o", routingRuleModel(rules["dup-1"]))
-	assert.Equal(t, "gpt-4o", routingRuleModel(rules["dup-2"]))
-	repeated := storedRoutingRuleByName(t, rules, "repeated")
-	assert.Equal(t, 4, repeated.Priority, "the first declaration of a repeated name wins")
-}
-
-// Priority conflicts among the rules config.json writes: the first declared wins. Rules that
-// swap priorities do not conflict, because the check runs on the state after the sync.
-func TestMergeGovernanceConfig_RoutingRulePriorityConflictsWithinFile(t *testing.T) {
-	initTestLogger()
-
-	t.Run("same priority keeps the first rule", func(t *testing.T) {
-		store := createTestSQLiteConfigStore(t, t.TempDir())
-		rules := bootRoutingRules(t, store, "",
-			configRoutingRule("first", "first", 1, "gpt-4o"),
-			configRoutingRule("second", "second", 1, "gpt-4o"),
-		)
-		require.Len(t, rules, 1)
-		assert.Contains(t, rules, "first")
-	})
-
-	t.Run("swapped priorities both apply", func(t *testing.T) {
-		store := createTestSQLiteConfigStore(t, t.TempDir())
-		bootRoutingRules(t, store, "",
-			configRoutingRule("x", "x", 1, "gpt-4o"),
-			configRoutingRule("y", "y", 2, "gpt-4o"),
-		)
-		rules := bootRoutingRules(t, store, "",
-			configRoutingRule("x", "x", 2, "gpt-4o"),
-			configRoutingRule("y", "y", 1, "gpt-4o"),
-		)
-		assert.Equal(t, 2, rules["x"].Priority)
-		assert.Equal(t, 1, rules["y"].Priority)
-	})
-
-	t.Run("skipped update keeps the stored version", func(t *testing.T) {
-		store := createTestSQLiteConfigStore(t, t.TempDir())
-		bootRoutingRules(t, store, "", configRoutingRule("x", "x", 1, "gpt-4o"))
-		require.NoError(t, store.SyncRoutingRules(context.Background(), []tables.TableRoutingRule{
-			configRoutingRule("ui-rule", "ui", 2, "gpt-4o"),
-		}, nil))
-		rules := bootRoutingRules(t, store, "", configRoutingRule("x", "x", 2, "gpt-4.1"))
-		require.Len(t, rules, 2)
-		assert.Equal(t, 1, rules["x"].Priority)
-		assert.Equal(t, "gpt-4o", routingRuleModel(rules["x"]))
-	})
-}
-
-// With source_of_truth=config.json the rule with the old id is pruned in the same transaction,
-// so changing an id needs no skip, and a rule without an id is never pruned as undeclared.
-func TestMergeGovernanceConfig_ConfigJSONModeRoutingRuleIDs(t *testing.T) {
-	initTestLogger()
-	store := createTestSQLiteConfigStore(t, t.TempDir())
-
-	bootRoutingRules(t, store, SourceOfTruthConfigJSON, configRoutingRule("rule-a", "primary", 7, "gpt-4o"))
-	rules := bootRoutingRules(t, store, SourceOfTruthConfigJSON, configRoutingRule("rule-b", "primary", 7, "gpt-4.1"))
-	require.Len(t, rules, 1)
-	assert.Contains(t, rules, "rule-b")
-
-	rules = bootRoutingRules(t, store, SourceOfTruthConfigJSON, configRoutingRule("", "primary", 7, "gpt-4.1"))
-	require.Len(t, rules, 1)
-	assert.Contains(t, rules, "rule-b", "a rule without an id adopts the stored rule with its name")
-
-	rules = bootRoutingRules(t, store, SourceOfTruthConfigJSON, configRoutingRule("", "primary", 7, "gpt-4.1"))
-	require.Len(t, rules, 1)
-	assert.Contains(t, rules, "rule-b")
-}
-
-// A row an earlier release stored with an empty primary key (a rule without an id, before ids
-// were resolved) is matched by name and, since its hash still matches, left alone.
-func TestMergeGovernanceConfig_LegacyEmptyIDRoutingRuleIsUntouched(t *testing.T) {
-	initTestLogger()
-	store := createTestSQLiteConfigStore(t, t.TempDir())
-
-	legacy := configRoutingRule("", "primary", 7, "gpt-4o")
-	hash, err := configstore.GenerateRoutingRuleHash(legacy)
-	require.NoError(t, err)
-	legacy.ConfigHash = hash
-	require.NoError(t, store.SyncRoutingRules(context.Background(), []tables.TableRoutingRule{legacy}, nil))
-	before := storedRoutingRules(t, store)
-	require.Contains(t, before, "")
-
-	rules := bootRoutingRules(t, store, "", configRoutingRule("", "primary", 7, "gpt-4o"))
-	require.Len(t, rules, 1)
-	require.Contains(t, rules, "")
-	assert.True(t, before[""].UpdatedAt.Equal(rules[""].UpdatedAt), "the legacy row is not rewritten")
 }
 
 // Reconciliation writes carry metadata_json forward inside UpdateClientConfig's transaction, so UI
@@ -26594,6 +28635,40 @@ func TestGetCustomProviderPassthrough(t *testing.T) {
 	}
 }
 
+// TestIsChatGPTPassthroughExcludedFromLimits pins that only the openai provider's own setting leaves
+// ChatGPT sign-in passthrough calls out of limits, and that an unset or missing config leaves them in.
+func TestIsChatGPTPassthroughExcludedFromLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		providers map[schemas.ModelProvider]configstore.ProviderConfig
+		want      bool
+	}{
+		{"openai opts in", map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.OpenAI: {OpenAIConfig: &schemas.OpenAIConfig{ExcludeChatGPTPassthroughFromLimits: true}},
+		}, true},
+		{"openai leaves it off", map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.OpenAI: {OpenAIConfig: &schemas.OpenAIConfig{DisableStore: true}},
+		}, false},
+		{"openai has no openai_config", map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.OpenAI: {},
+		}, false},
+		{"another provider opts in", map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.OpenAI:    {},
+			schemas.Fireworks: {OpenAIConfig: &schemas.OpenAIConfig{ExcludeChatGPTPassthroughFromLimits: true}},
+		}, false},
+		{"no openai provider", map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.Anthropic: {},
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := safeguardLiveConfig(t, configstore.ClientConfig{}, tc.providers)
+			if got := store.IsChatGPTPassthroughExcludedFromLimits(); got != tc.want {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // Directly owned limits older builds wrote move onto the key's tiers on reload, spend intact.
 func TestSQLite_DirectlyOwnedVirtualKeyLimitsAreRepairedOnReload(t *testing.T) {
 	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
@@ -26773,11 +28848,11 @@ func TestSQLite_SourceOfTruthConfigJSON_KeepsTiersOfGuardedVirtualKeys(t *testin
 	first.Close(ctx)
 
 	// The file drops the key and everything it declared; the guard keeps the key.
-	RegisterVirtualKeyPruneGuard(func(context.Context, configstore.ConfigStore, []string) (map[string]bool, error) {
+	RegisterVirtualKeyPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string) (map[string]bool, error) {
 		return map[string]bool{"vk-guarded": true}, nil
 	})
 	defer RegisterVirtualKeyPruneGuard(nil)
-	RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
+	RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, _ *gorm.DB, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
 		keep := map[string]bool{}
 		for _, id := range budgetIDs {
 			keep[id] = true
@@ -27039,7 +29114,7 @@ func TestSQLite_ReloadDoesNotCreateCompetingVirtualKeyTiers(t *testing.T) {
 			require.NoError(t, err)
 			c1.Close(ctx)
 
-			recorder := &fatalRecordingLogger{}
+			recorder := &testLogger{}
 			SetLogger(recorder)
 			defer initTestLogger()
 			createConfigFile(t, dir, declare(dir, true, tc.provider))
@@ -27104,7 +29179,7 @@ func TestSQLite_DroppedProviderConfigKeepsDeclaredModelConfig(t *testing.T) {
 	require.NoError(t, err, "setup: the declared model config should exist")
 	c1.Close(ctx)
 
-	recorder := &fatalRecordingLogger{}
+	recorder := &testLogger{}
 	SetLogger(recorder)
 	defer initTestLogger()
 	createConfigFile(t, dir, declare(false))
@@ -27211,7 +29286,7 @@ func TestSQLite_DeclaredModelConfigAdoptsExistingVirtualKeyTier(t *testing.T) {
 	require.EqualValues(t, 1, tiers, "setup: one generated provider tier")
 	c1.Close(ctx)
 
-	recorder := &fatalRecordingLogger{}
+	recorder := &testLogger{}
 	SetLogger(recorder)
 	defer initTestLogger()
 	createConfigFile(t, dir, declare("file names the tier", true))
@@ -27305,7 +29380,7 @@ func TestSQLite_AdoptedTierKeepsDeclaredBudgetReferences(t *testing.T) {
 	require.NoError(t, err)
 	c1.Close(ctx)
 
-	recorder := &fatalRecordingLogger{}
+	recorder := &testLogger{}
 	SetLogger(recorder)
 	defer initTestLogger()
 	createConfigFile(t, dir, declare("file names the tier", true))
@@ -27722,7 +29797,7 @@ func TestSQLite_ApiOwnedTierRateLimitSurvivesKeyEdit(t *testing.T) {
 // it, or the retained tier loses the limit it is still judged on.
 func TestSQLite_DroppedTierKeepsARateLimitAnotherTierShares(t *testing.T) {
 	initTestLogger()
-	log := &fatalRecordingLogger{}
+	log := &testLogger{}
 	SetLogger(log)
 	ctx := context.Background()
 	dir := createTempDir(t)
@@ -27793,7 +29868,7 @@ func TestSQLite_DroppedTierKeepsARateLimitAnotherTierShares(t *testing.T) {
 // tier is not the file's to drop, so editing the key's entry must leave it funding the tier.
 func TestSQLite_ApiOwnedTierBudgetSurvivesKeyEdit(t *testing.T) {
 	initTestLogger()
-	log := &fatalRecordingLogger{}
+	log := &testLogger{}
 	SetLogger(log)
 	ctx := context.Background()
 	dir := createTempDir(t)
@@ -27857,7 +29932,7 @@ func TestReconcileProviderKeys_LegacyAliasHashKeepsStoredEdits(t *testing.T) {
 		dbKey.ID = "key-1"
 		dbKey.Weight = 0.25 // edited through the API after the last sync
 		dbKey.ConfigHash = legacy
-		merged := reconcileProviderKeys(schemas.OpenAI, []schemas.Key{fileKey}, []schemas.Key{dbKey})
+		merged, _ := reconcileProviderKeys(schemas.OpenAI, []schemas.Key{fileKey}, []schemas.Key{dbKey})
 		require.Len(t, merged, 1)
 		require.Equal(t, 0.25, merged[0].Weight, "the stored edit must survive the hash format change")
 		require.Equal(t, sorted, merged[0].ConfigHash, "the stored hash must be upgraded to the sorted form")
@@ -27870,7 +29945,7 @@ func TestReconcileProviderKeys_LegacyAliasHashKeepsStoredEdits(t *testing.T) {
 		dbKey.ConfigHash = legacy
 		editedFile := fileKey
 		editedFile.Weight = 2
-		merged := reconcileProviderKeys(schemas.OpenAI, []schemas.Key{editedFile}, []schemas.Key{dbKey})
+		merged, _ := reconcileProviderKeys(schemas.OpenAI, []schemas.Key{editedFile}, []schemas.Key{dbKey})
 		require.Len(t, merged, 1)
 		require.Equal(t, float64(2), merged[0].Weight, "a changed config.json must still replace the stored key")
 	})
@@ -28149,20 +30224,20 @@ func newOpenAPIUpdateTestConfig(t *testing.T, failRebuilds bool) (*Config, *sche
 		}
 		return mcpserver.NewMCPServer("openapi-test", "1", mcpserver.WithToolCapabilities(false)), nil
 	}
-	client.SetMCPManager(mcp.NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: factory}, NewBaseAccount(cfg), nil, logger, nil))
+	client.SetMCPInProcessServerFactory(factory)
 	stored := &schemas.MCPClientConfig{
 		ID: "openapi-1", Name: "petstore", ConnectionType: schemas.MCPConnectionTypeOpenAPI, AuthType: schemas.MCPAuthTypeNone,
 		ToolsToExecute: schemas.WhiteList{"*"}, OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: "spec-a"},
 	}
-	require.NoError(t, cfg.ConfigStore.CreateMCPClientConfig(ctx, stored))
+	require.NoError(t, cfg.ConfigStore.CreateMCPClientConfig(ctx, stored, nil))
 	require.NoError(t, cfg.refreshMCPClient(ctx, stored.ID))
-	require.NoError(t, client.AddMCPClient(ctx, stored.ID))
+	require.NoError(t, client.ReloadMCPClient(ctx, stored.ID))
 	cfg.client = client
 	return cfg, stored
 }
 
 // storeMCPClientEdit writes client to its stored row the way the update handler does before it
-// calls UpdateMCPClient.
+// calls ReloadMCPClient.
 func storeMCPClientEdit(t *testing.T, cfg *Config, client *schemas.MCPClientConfig) {
 	t.Helper()
 	row, err := mcpClientConfigToTable(client)
@@ -28170,42 +30245,76 @@ func storeMCPClientEdit(t *testing.T, cfg *Config, client *schemas.MCPClientConf
 	require.NoError(t, cfg.ConfigStore.UpdateMCPClientConfig(context.Background(), client.ID, &row))
 }
 
-// TestUpdateMCPClient_SharedConnectFailureStillAppliesFields: when the runtime
-// saved an update but could not reconnect with it, the management copy (the
-// live store) takes the update too, so it agrees with the database and the
-// runtime instead of serving the old document and merging later edits against it.
-func TestUpdateMCPClient_SharedConnectFailureStillAppliesFields(t *testing.T) {
+// TestReloadMCPClient_FailedConnectStillAppliesFields: when the runtime took
+// an edit but could not reconnect with it, the reload answers a
+// *NotAppliedError and the management copy (the live store) holds the edit
+// too, so it agrees with the database and the runtime instead of serving the
+// old document and merging later edits against it.
+func TestReloadMCPClient_FailedConnectStillAppliesFields(t *testing.T) {
 	cfg, stored := newOpenAPIUpdateTestConfig(t, true)
 	update := *stored
 	update.OpenAPIConfig = &schemas.MCPOpenAPIConfig{Spec: "spec-b"}
 	update.ToolsToExecute = schemas.WhiteList{"listPets"}
 	storeMCPClientEdit(t, cfg, &update)
-	err := cfg.UpdateMCPClient(context.Background(), stored.ID)
-	require.ErrorIs(t, err, mcp.ErrMCPSharedConnectFailedAfterUpdate)
+	err := cfg.ReloadMCPClient(context.Background(), stored.ID)
+	require.ErrorContains(t, err, "client updated, but rebuilding the OpenAPI server from the new configuration failed")
+	assert.True(t, IsNotApplied(err), "a connect that fails is a failed build, not a failed re-read")
+	assert.True(t, IsSavedNotApplied(err), "and the route answers it as saved but not applied")
 	got, ok := cfg.liveMCPClient(stored.ID)
 	require.True(t, ok)
 	assert.Equal(t, "spec-b", got.Config.OpenAPIConfig.Spec)
 	assert.Equal(t, schemas.WhiteList{"listPets"}, got.Config.ToolsToExecute)
 }
 
-// TestUpdateMCPClient_RequirePublicTargetOnlyTightens: the management copy can
+// TestReloadMCPClient_RequirePublicTargetOnlyTightens: the management copy can
 // gain the public-target restriction from an update but never loses it.
-func TestUpdateMCPClient_RequirePublicTargetOnlyTightens(t *testing.T) {
+func TestReloadMCPClient_RequirePublicTargetOnlyTightens(t *testing.T) {
 	cfg, stored := newOpenAPIUpdateTestConfig(t, false)
 	update := *stored
 	update.RequirePublicTarget = true
 	storeMCPClientEdit(t, cfg, &update)
-	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	require.NoError(t, cfg.ReloadMCPClient(context.Background(), stored.ID))
 	got, ok := cfg.liveMCPClient(stored.ID)
 	require.True(t, ok)
 	assert.True(t, got.Config.RequirePublicTarget)
 
 	update.RequirePublicTarget = false
 	storeMCPClientEdit(t, cfg, &update)
-	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	require.NoError(t, cfg.ReloadMCPClient(context.Background(), stored.ID))
 	got, ok = cfg.liveMCPClient(stored.ID)
 	require.True(t, ok)
 	assert.True(t, got.Config.RequirePublicTarget)
+}
+
+// TestReloadMCPClient_KeepsTheDescription: a reload carries the description into the live store
+// and the runtime, and a later reload of another field's edit that stores the same description (as
+// the handler does when the request omits it) keeps it in both.
+func TestReloadMCPClient_KeepsTheDescription(t *testing.T) {
+	cfg, stored := newOpenAPIUpdateTestConfig(t, false)
+	runtimeDescription := func() string {
+		clients, err := cfg.client.GetMCPClients()
+		require.NoError(t, err)
+		require.Len(t, clients, 1)
+		return clients[0].Config.Description
+	}
+	liveDescription := func() string {
+		got, ok := cfg.liveMCPClient(stored.ID)
+		require.True(t, ok)
+		return got.Config.Description
+	}
+
+	update := *stored
+	update.Description = "Pets: list, adopt and return"
+	storeMCPClientEdit(t, cfg, &update)
+	require.NoError(t, cfg.ReloadMCPClient(context.Background(), stored.ID))
+	assert.Equal(t, "Pets: list, adopt and return", liveDescription(), "the live store")
+	assert.Equal(t, "Pets: list, adopt and return", runtimeDescription(), "the runtime")
+
+	update.ToolsToExecute = schemas.WhiteList{"listPets"}
+	storeMCPClientEdit(t, cfg, &update)
+	require.NoError(t, cfg.ReloadMCPClient(context.Background(), stored.ID))
+	assert.Equal(t, "Pets: list, adopt and return", liveDescription(), "the live store keeps it")
+	assert.Equal(t, "Pets: list, adopt and return", runtimeDescription(), "the runtime keeps it")
 }
 
 // TestRemoveMCPClient_DropsItsCatalogPricing: the pricing catalog is keyed by
@@ -28219,7 +30328,7 @@ func TestRemoveMCPClient_DropsItsCatalogPricing(t *testing.T) {
 	other := *stored
 	other.ID, other.Name, other.EndpointSlug = stored.ID+"-other", "other", ""
 	other.ToolPricing = map[string]float64{"listPets": 0.5}
-	require.NoError(t, cfg.ConfigStore.CreateMCPClientConfig(context.Background(), &other))
+	require.NoError(t, cfg.ConfigStore.CreateMCPClientConfig(context.Background(), &other, nil))
 	require.NoError(t, cfg.refreshMCPClient(context.Background(), other.ID))
 	catalog, err := mcpcatalog.Init(context.Background(), cfg.LiveStore, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	require.NoError(t, err)
@@ -28255,7 +30364,7 @@ func billingToolsFileClient(codeMode bool, prices map[string]float64) *schemas.M
 func bootMCPToolPricing(t *testing.T, store configstore.ConfigStore, sourceOfTruth string, client *schemas.MCPClientConfig) *mcpcatalog.MCPCatalog {
 	t.Helper()
 	ctx := context.Background()
-	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	loadMCPConfig(ctx, cfg, &ConfigData{SourceOfTruth: sourceOfTruth, MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{client}}})
 	live := newLiveStoreForTest(t)
 	require.NoError(t, live.LoadAll(ctx, store.DB()))
@@ -28355,7 +30464,7 @@ func TestLoadMCPConfig_UpgradeFillsFileToolPricing(t *testing.T) {
 			old := billingToolsFileClient(tc.storedCodeMode, nil)
 			old.ID = "billing-1"
 			old.ConfigHash = hashOf(billingToolsFileClient(tc.hashedCodeMode, nil))
-			require.NoError(t, store.CreateMCPClientConfig(ctx, old))
+			require.NoError(t, store.CreateMCPClientConfig(ctx, old, nil))
 			editStoredMCPClient(t, store, "billing_tools", func(row *tables.TableMCPClient) {
 				row.Headers = map[string]schemas.SecretVar{"X-Team": *schemas.NewSecretVar("dashboard")}
 				row.ToolPricing = tc.storedPrices
@@ -28421,8 +30530,6 @@ func TestLoadMCPConfig_UpgradeFillKeepsEveryStoredField(t *testing.T) {
 	}
 	stored.PendingOAuthConfig = &schemas.OAuth2Config{AuthorizeURL: "https://auth.example.com/authorize", TokenURL: "https://auth.example.com/token", Scopes: []string{"read"}}
 	stored.OauthConfigID = schemas.Ptr("billing-oauth")
-	stored.DiscoveredTools = map[string]schemas.ChatTool{"search": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "search", Description: &description}}}
-	stored.DiscoveredInstructions = "Call search first."
 	stored.PerUserHeaderKeys = []string{"x-user-token"} // canonical, as the dashboard stores them
 	stored.ToolsToExecute = schemas.WhiteList{"search"}
 	stored.ToolsToAutoExecute = schemas.WhiteList{"search"}
@@ -28430,12 +30537,15 @@ func TestLoadMCPConfig_UpgradeFillKeepsEveryStoredField(t *testing.T) {
 	stored.Disabled = true
 	stored.ToolExecutionTimeout = 45 * time.Second
 	stored.IsPingAvailable = schemas.Ptr(false)
-	require.NoError(t, store.CreateMCPClientConfig(ctx, stored))
+	require.NoError(t, store.CreateMCPClientConfig(ctx, stored, &schemas.MCPDiscovery{
+		Tools:        map[string]schemas.ChatTool{"search": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "search", Description: &description}}},
+		Instructions: "Call search first.",
+	}))
 	before, err := store.GetMCPClientByName(ctx, "billing_tools")
 	require.NoError(t, err)
 
 	filePrices := map[string]float64{"search": 0.25, "fetch": 0.1}
-	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
 	loadMCPConfig(ctx, cfg, &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{billingToolsFileClient(false, filePrices)}}})
 
 	after, err := store.GetMCPClientByName(ctx, "billing_tools")
@@ -28450,10 +30560,10 @@ func TestLoadMCPConfig_UpgradeFillKeepsEveryStoredField(t *testing.T) {
 	assert.Equal(t, configstore.MCPClientConfigFromTable(after), *cfg.boot.mcpClients[0], "the client the boot keeps matches the row written")
 }
 
-// TestUpdateMCPClient_UnsetPerUserDiscoveryKeepsStored: an update that leaves
+// TestReloadMCPClient_UnsetPerUserDiscoveryKeepsStored: an update that leaves
 // per_user_discovery unset keeps the stored value, matching the database and
 // the runtime, instead of clearing the management copy.
-func TestUpdateMCPClient_UnsetPerUserDiscoveryKeepsStored(t *testing.T) {
+func TestReloadMCPClient_UnsetPerUserDiscoveryKeepsStored(t *testing.T) {
 	cfg, stored := newOpenAPIUpdateTestConfig(t, false)
 	stored.PerUserDiscovery = schemas.Ptr(false)
 	storeMCPClientEdit(t, cfg, stored)
@@ -28461,7 +30571,7 @@ func TestUpdateMCPClient_UnsetPerUserDiscoveryKeepsStored(t *testing.T) {
 	update := *stored
 	update.PerUserDiscovery = nil
 	storeMCPClientEdit(t, cfg, &update)
-	require.NoError(t, cfg.UpdateMCPClient(context.Background(), stored.ID))
+	require.NoError(t, cfg.ReloadMCPClient(context.Background(), stored.ID))
 	live, ok := cfg.liveMCPClient(stored.ID)
 	require.True(t, ok)
 	got := live.Config.PerUserDiscovery
@@ -28476,7 +30586,7 @@ func TestLoadClientConfigExplicitEmptySkillsURL(t *testing.T) {
 	ctx := context.Background()
 	start := func(raw string) *Config {
 		t.Helper()
-		cfg := &Config{ConfigStore: store}
+		cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
 		require.NoError(t, loadClientConfig(ctx, cfg, parseConfigData(t, raw)))
 		return cfg
 	}
@@ -28502,7 +30612,7 @@ func TestLoadClientConfigMCPClientMetadataURL(t *testing.T) {
 	ctx := context.Background()
 	start := func(raw string) *Config {
 		t.Helper()
-		cfg := &Config{ConfigStore: store}
+		cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
 		require.NoError(t, loadClientConfig(ctx, cfg, parseConfigData(t, raw)))
 		return cfg
 	}
@@ -28521,6 +30631,80 @@ func TestLoadClientConfigMCPClientMetadataURL(t *testing.T) {
 	require.Empty(t, start(`{"client":{"log_retention_days":7,"mcp_client_metadata_url":"https://localhost/client.json"}}`).GetMCPClientMetadataURL(), "an unusable URL is dropped")
 }
 
+// TestLoadClientConfigMCPOAuthClientIdentity loads the client identity from config.json into the store,
+// keeps a dashboard edit while the file is unchanged, and drops an unusable value when the file changes.
+func TestLoadClientConfigMCPOAuthClientIdentity(t *testing.T) {
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	ctx := context.Background()
+	start := func(raw string) *Config {
+		t.Helper()
+		cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
+		require.NoError(t, loadClientConfig(ctx, cfg, parseConfigData(t, raw)))
+		return cfg
+	}
+	branded := oauth2.ClientIdentity{Name: "Acme AI Gateway", URI: "https://acme.example.com", LogoURI: "https://acme.example.com/logo.png"}
+	file := `{"client":{"log_retention_days":7,"mcp_oauth_client_name":"Acme AI Gateway","mcp_oauth_client_uri":"https://acme.example.com","mcp_oauth_logo_uri":"https://acme.example.com/logo.png"}}`
+	require.Equal(t, branded, start(file).GetMCPOAuthClientIdentity())
+	stored, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "Acme AI Gateway", stored.MCPOAuthClientName)
+
+	stored.MCPOAuthClientName = "Acme Gateway"
+	require.NoError(t, store.UpdateClientConfig(ctx, stored))
+	require.Equal(t, "Acme Gateway", start(file).GetMCPOAuthClientIdentity().Name, "an unchanged file keeps the dashboard's name")
+
+	dropped := start(`{"client":{"log_retention_days":7,"mcp_oauth_client_name":"Acme AI Gateway","mcp_oauth_client_uri":"http://acme.example.com","mcp_oauth_logo_uri":"logo.png"}}`)
+	require.Equal(t, oauth2.ClientIdentity{Name: "Acme AI Gateway"}, dropped.GetMCPOAuthClientIdentity(), "unusable URLs are dropped")
+	require.Equal(t, oauth2.ClientIdentity{}, start(`{"client":{"log_retention_days":7}}`).GetMCPOAuthClientIdentity())
+}
+
+// TestMCPOAuthClientIdentityPolicy is the one table for which client names and client_uri or logo_uri
+// values are accepted, shared by the getter, the API and config.json.
+func TestMCPOAuthClientIdentityPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		ok    bool
+	}{
+		{"unset", "", true},
+		{"plain", "Acme AI Gateway", true},
+		{"non-ASCII", "Acme ゲートウェイ", true},
+		{"at the limit", strings.Repeat("a", 255), true},
+		{"over the limit", strings.Repeat("a", 256), false},
+		{"control character", "Acme\nGateway", false},
+		{"invalid UTF-8", "Acme\xff", false},
+	} {
+		t.Run("name/"+tc.name, func(t *testing.T) {
+			require.Equal(t, tc.ok, ValidateMCPOAuthClientName(tc.value) == nil)
+		})
+	}
+	for _, tc := range []struct {
+		name  string
+		value string
+		ok    bool
+	}{
+		{"unset", "", true},
+		{"origin", "https://acme.example.com", true},
+		{"path and query", "https://cdn.acme.example.com/brand/logo.png?v=2", true},
+		{"http", "http://acme.example.com/logo.png", false},
+		{"no scheme", "acme.example.com/logo.png", false},
+		{"no host", "https:///logo.png", false},
+		{"userinfo", "https://user:pass@acme.example.com", false},
+		{"fragment", "https://acme.example.com/#logo", false},
+		{"data URL", "data:image/png;base64,AAAA", false},
+		{"over the limit", "https://acme.example.com/" + strings.Repeat("a", 512), false},
+	} {
+		t.Run("link/"+tc.name, func(t *testing.T) {
+			require.Equal(t, tc.ok, ValidateMCPOAuthClientLink(tc.value) == nil)
+		})
+	}
+
+	client := &configstore.ClientConfig{MCPOAuthClientName: " Acme AI Gateway ", MCPOAuthClientURI: "http://acme.example.com", MCPOAuthLogoURI: "https://acme.example.com/logo.png"}
+	require.Equal(t, oauth2.ClientIdentity{Name: "Acme AI Gateway", LogoURI: "https://acme.example.com/logo.png"}, (&Config{LiveStore: livestoretest.WithClientSettings(t, *client)}).GetMCPOAuthClientIdentity())
+	require.Equal(t, oauth2.ClientIdentity{}, (*Config)(nil).GetMCPOAuthClientIdentity())
+}
+
 // TestLoadClientConfigExplicitEmptyA2AURL disables a stored Agent Gateway URL while omission preserves dashboard edits.
 func TestLoadClientConfigExplicitEmptyA2AURL(t *testing.T) {
 	initTestLogger()
@@ -28528,7 +30712,7 @@ func TestLoadClientConfigExplicitEmptyA2AURL(t *testing.T) {
 	ctx := context.Background()
 	start := func(raw string) *Config {
 		t.Helper()
-		cfg := &Config{ConfigStore: store}
+		cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
 		require.NoError(t, loadClientConfig(ctx, cfg, parseConfigData(t, raw)))
 		return cfg
 	}
@@ -28550,7 +30734,7 @@ func TestSkillsURLRejectsPrivateComponents(t *testing.T) {
 	initTestLogger()
 	for _, value := range []string{"https://user:password@example.com", "https://example.com?token=private", "https://example.com?"} {
 		client := &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar(value)}
-		require.Empty(t, (&Config{ClientConfig: client}).GetSkillsExternalClientURL())
+		require.Empty(t, (&Config{boot: &bootConfig{client: client}}).GetSkillsExternalClientURL())
 		sanitizeMCPExternalOAuthURLs(client)
 		require.Nil(t, client.SkillsExternalClientURL)
 	}
@@ -28560,7 +30744,7 @@ func TestSkillsURLRejectsPrivateComponents(t *testing.T) {
 func BenchmarkGetSkillsExternalClientURL(b *testing.B) {
 	for _, value := range []string{"", "https://skills.example/path"} {
 		b.Run(value, func(b *testing.B) {
-			cfg := &Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar(value)}}
+			cfg := &Config{boot: &bootConfig{client: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar(value)}}}
 			b.ReportAllocs()
 			for b.Loop() {
 				cfg.GetSkillsExternalClientURL()
@@ -28574,7 +30758,7 @@ func TestPublicURLPolicyAppliesToMCPAndA2A(t *testing.T) {
 	initTestLogger()
 	for _, value := range []string{"https://user:password@example.com", "https://example.com?token=private", "https://example.com#private", "ftp://example.com"} {
 		client := &configstore.ClientConfig{MCPExternalClientURL: schemas.NewSecretVar(value), A2AExternalClientURL: schemas.NewSecretVar(value)}
-		cfg := &Config{ClientConfig: client}
+		cfg := &Config{boot: &bootConfig{client: client}}
 		require.Empty(t, cfg.GetMCPExternalClientURL())
 		require.Empty(t, cfg.GetA2AExternalClientURL())
 		sanitizeMCPExternalOAuthURLs(client)
@@ -28612,7 +30796,7 @@ func TestMCPClientMetadataURLPolicy(t *testing.T) {
 		t.Run(tc.value, func(t *testing.T) {
 			require.Equal(t, tc.want == "", ValidateClientMetadataURL(tc.value) != nil)
 			client := &configstore.ClientConfig{MCPClientMetadataURL: schemas.NewSecretVar(tc.value)}
-			require.Equal(t, tc.want, (&Config{ClientConfig: client}).GetMCPClientMetadataURL())
+			require.Equal(t, tc.want, (&Config{boot: &bootConfig{client: client}}).GetMCPClientMetadataURL())
 			sanitizeMCPExternalOAuthURLs(client)
 			require.Equal(t, tc.want == "", client.MCPClientMetadataURL == nil, "config.json drops a refused URL")
 		})
@@ -28620,7 +30804,7 @@ func TestMCPClientMetadataURLPolicy(t *testing.T) {
 	t.Setenv("BIFROST_TEST_CIMD_URL", "https://public.example.com/bifrost/client.json")
 	client := &configstore.ClientConfig{MCPClientMetadataURL: schemas.NewSecretVar("env.BIFROST_TEST_CIMD_URL")}
 	sanitizeMCPExternalOAuthURLs(client)
-	require.Equal(t, "https://public.example.com/bifrost/client.json", (&Config{ClientConfig: client}).GetMCPClientMetadataURL())
+	require.Equal(t, "https://public.example.com/bifrost/client.json", (&Config{boot: &bootConfig{client: client}}).GetMCPClientMetadataURL())
 	require.Empty(t, (*Config)(nil).GetMCPClientMetadataURL())
 	require.NoError(t, ValidateClientMetadataURL(""), "empty means none is hosted")
 }
@@ -28629,7 +30813,7 @@ func TestMCPClientMetadataURLPolicy(t *testing.T) {
 func TestA2APrivateAllowlist(t *testing.T) {
 	cc := &configstore.ClientConfig{A2APrivateAllowlist: []string{"localhost", "10.0.0.0/8"}}
 	require.NoError(t, validateClientConfig(cc))
-	config := &Config{ClientConfig: cc}
+	config := &Config{boot: &bootConfig{client: cc}}
 	result := config.GetA2APrivateAllowlist()
 	result[0] = "changed"
 	assert.Equal(t, "localhost", config.GetA2APrivateAllowlist()[0])
@@ -28746,6 +30930,35 @@ func relayNamesInStore(t *testing.T, store configstore.ConfigStore) map[string]*
 	return out
 }
 
+// TestLoadRelaysConfigKeepsRouteIDs checks a changed config.json relay keeps the IDs of routes it
+// still declares, since grants name routes by ID, and that a pinned ID is stored as written.
+func TestLoadRelaysConfigKeepsRouteIDs(t *testing.T) {
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	config := &Config{ConfigStore: store}
+	const pinned = "bbbbbbbb-0000-4000-8000-000000000001"
+	declare := func(fee string) *ConfigData {
+		return parseConfigData(t, `{"relays": [{"name": "tavily", "base_url": "https://search.example.com", "auth": {"type": "none"},
+			"usage": {"cost_per_request": `+fee+`},
+			"routes": [{"method": "POST", "path": "/search"}, {"id": "`+pinned+`", "method": "POST", "path": "/extract"}]}]}`)
+	}
+	loadRelaysConfig(context.Background(), config, declare("0.001"))
+	first := relayNamesInStore(t, store)["tavily"]
+	require.NotNil(t, first)
+	require.Len(t, first.Routes, 2)
+	searchID := first.Routes[0].ID
+	require.NotEmpty(t, searchID)
+	assert.Equal(t, pinned, first.Routes[1].ID, "a pinned ID is kept as written")
+
+	loadRelaysConfig(context.Background(), config, declare("0.002"))
+	second := relayNamesInStore(t, store)["tavily"]
+	require.NotNil(t, second)
+	require.Len(t, second.Routes, 2)
+	assert.Equal(t, searchID, second.Routes[0].ID, "an unpinned route keeps its assigned ID when the file changes")
+	assert.Equal(t, pinned, second.Routes[1].ID)
+	assert.InDelta(t, 0.002, *second.Usage.CostPerRequest, 1e-12, "the change was applied")
+}
+
 func TestLoadRelaysConfig(t *testing.T) {
 	initTestLogger()
 	t.Setenv("TAVILY_KEY", "tvly-from-env")
@@ -28799,15 +31012,34 @@ func TestLoadRelaysConfig(t *testing.T) {
 	assert.Equal(t, "changed", stored["tavily"].Description, "a changed declaration updates the row")
 }
 
-// A key's relay_grants in config.json may repeat a name or name a relay that was never stored (a
-// typo, or a declaration skipped as invalid): both would be refused by the store and fail the
-// governance sync, so they are dropped before the store call, the unknown one with a warning.
-func TestGrantableRelayNames(t *testing.T) {
+// A key's relay_grants in config.json may repeat a relay, name a relay that was never stored (a
+// typo, or a declaration skipped as invalid) or name a route the relay does not have: the store
+// would refuse each and fail the governance sync, so they are dropped first, the unknown ones with
+// a warning.
+func TestGrantableRelayGrants(t *testing.T) {
 	initTestLogger()
-	stored := map[string]bool{"tavily": true, "textract": true}
-	assert.Equal(t, []string{"tavily", "textract"}, grantableRelayNames([]string{"tavily", "tavily", "textract", "tavi1y"}, stored, "vk-1", "search"))
-	assert.Equal(t, []string{}, grantableRelayNames([]string{"missing"}, stored, "vk-1", "search"))
-	assert.Equal(t, []string{}, grantableRelayNames(nil, stored, "vk-1", "search"), "no grants stays an explicit empty replacement")
+	const search, gone = "11111111-1111-4111-8111-111111111111", "99999999-9999-4999-8999-999999999999"
+	stored := map[string][]string{"tavily": {search}, "textract": nil}
+	grant := func(name string, routes ...string) configstoreTables.TableVirtualKeyRelayGrant {
+		g := configstoreTables.TableVirtualKeyRelayGrant{RelayName: name}
+		if routes != nil {
+			g.Routes = routes
+		}
+		return g
+	}
+	got := grantableRelayGrants([]configstoreTables.TableVirtualKeyRelayGrant{
+		grant("tavily", search, gone), grant("tavily"), grant("textract", "*"), grant("tavi1y"),
+	}, stored, "vk-1", "search")
+	assert.Equal(t, []configstoreTables.TableVirtualKeyRelayGrant{
+		{RelayName: "tavily", Routes: schemas.WhiteList{search}},
+		{RelayName: "textract", Routes: schemas.WhiteList{"*"}},
+	}, got, "an unknown route is dropped from its grant")
+	assert.Empty(t, grantableRelayGrants([]configstoreTables.TableVirtualKeyRelayGrant{grant("tavily", gone)}, stored, "vk-1", "search"),
+		"a grant left with no route is skipped")
+	assert.Equal(t, []configstoreTables.TableVirtualKeyRelayGrant{}, grantableRelayGrants(nil, stored, "vk-1", "search"), "no grants stays an explicit empty replacement")
+	empty := configstoreTables.TableVirtualKeyRelayGrant{RelayName: "textract", Routes: schemas.WhiteList{}}
+	assert.Empty(t, grantableRelayGrants([]configstoreTables.TableVirtualKeyRelayGrant{grant("textract"), empty}, stored, "vk-1", "search"),
+		"a missing or empty list allows no route, as allowed_models does, so the grant is skipped")
 }
 
 // loadRelayGrantsConfig writes config.json into dir with the given relays and virtual keys, runs
@@ -28872,7 +31104,11 @@ func TestRelayGrantsFromConfigFile(t *testing.T) {
 		ctx := context.Background()
 		config, err := LoadConfig(ctx, dir)
 		require.NoError(t, err)
-		require.NoError(t, config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, vkID, names))
+		grants := make([]configstoreTables.TableVirtualKeyRelayGrant, len(names))
+		for i, name := range names {
+			grants[i] = configstoreTables.TableVirtualKeyRelayGrant{RelayName: name, Routes: schemas.WhiteList{"*"}}
+		}
+		require.NoError(t, config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, vkID, grants))
 		config.Close(ctx)
 	}
 	search := vk("vk-search", "", `[{"relay_name": "tavily"}]`)
@@ -28910,6 +31146,45 @@ func TestRelayGrantsFromConfigFile_NewKeyUnknownRelay(t *testing.T) {
 		`"relays": [{"name": "tavily", "base_url": "https://api.tavily.com", "auth": {"type": "none"}}],`,
 		`[{"id": "vk-new", "name": "vk-new", "value": "sk-bf-new", "relay_grants": [{"relay_name": "tavily"}, {"relay_name": "tavi1y"}]}]`)
 	assert.Equal(t, map[string][]string{"vk-new": {"tavily"}}, got)
+}
+
+// TestRelayConfigsFromConfigFile checks relay_configs in config.json reads routes as allowed_models
+// does, that the deprecated relay_grants still grants whole relays, and that relay_configs wins when
+// a key sends both.
+func TestRelayConfigsFromConfigFile(t *testing.T) {
+	initTestLogger()
+	const search = "11111111-1111-4111-8111-111111111111"
+	dir := t.TempDir()
+	relays := `"relays": [
+		{"name": "tavily", "base_url": "https://api.tavily.com", "auth": {"type": "none"}, "routes": [{"id": "` + search + `", "method": "POST", "path": "/search"}]},
+		{"name": "exa", "base_url": "https://api.exa.ai", "auth": {"type": "none"}}
+	],`
+	loadRelayGrantsConfig(t, dir, "", relays, `[
+		{"id": "vk-all", "name": "vk-all", "value": "sk-bf-all", "relay_configs": [{"relay_name": "tavily", "routes": ["*"]}]},
+		{"id": "vk-some", "name": "vk-some", "value": "sk-bf-some", "relay_configs": [{"relay_name": "tavily", "routes": ["`+search+`"]}]},
+		{"id": "vk-none", "name": "vk-none", "value": "sk-bf-none", "relay_configs": [{"relay_name": "tavily"}, {"relay_name": "exa", "routes": []}]},
+		{"id": "vk-legacy", "name": "vk-legacy", "value": "sk-bf-legacy", "relay_grants": [{"relay_name": "tavily"}]},
+		{"id": "vk-both", "name": "vk-both", "value": "sk-bf-both", "relay_configs": [{"relay_name": "exa", "routes": ["*"]}], "relay_grants": [{"relay_name": "tavily"}]}
+	]`)
+
+	ctx := context.Background()
+	config, err := LoadConfig(ctx, dir)
+	require.NoError(t, err)
+	defer config.Close(ctx)
+	rdb, ok := config.ConfigStore.(*configstore.RDBConfigStore)
+	require.True(t, ok, "fixture check: a sqlite config store")
+	var rows []tables.TableVirtualKeyRelayGrant
+	require.NoError(t, rdb.DB().Find(&rows).Error)
+	got := map[string]schemas.WhiteList{}
+	for _, row := range rows {
+		got[row.VirtualKeyID+"/"+row.RelayName] = row.Routes
+	}
+	assert.Equal(t, map[string]schemas.WhiteList{
+		"vk-all/tavily":    {"*"},
+		"vk-some/tavily":   {search},
+		"vk-legacy/tavily": {"*"},
+		"vk-both/exa":      {"*"},
+	}, got, "no routes grants nothing, relay_grants grants the whole relay, and relay_configs wins over it")
 }
 
 // A relay edited in the dashboard keeps the edit across a restart in split mode when config.json is
@@ -29000,6 +31275,71 @@ func TestIgnoreBudgetBusinessUnitIDs(t *testing.T) {
 	ignoreBudgetBusinessUnitIDs(&ConfigData{}, func(string, ...any) { t.Fatal("no warning without governance") })
 }
 
+func routingConfigFile(t *testing.T, file string) map[string]any {
+	t.Helper()
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal([]byte(file), &raw))
+	return raw
+}
+
+// TestValidateRoutingConfig pins the error for a config.json that declares what v3.0.0
+// removed: one sentence naming every removed key the file declares and every model router that sets
+// tier_boundaries, that routing rules are now model routers (with the config store they need when
+// the file turns it off), and the migration command for the file, quoted when the shell would split
+// the path. An empty routing_rules list and a null tier_boundaries declare nothing.
+func TestValidateRoutingConfig(t *testing.T) {
+	rules := []configstoreTables.TableRoutingRule{{ID: "rr-1", Name: "alias", CelExpression: "true"}}
+	budgets := []configstoreTables.TableBudget{{ID: "b-1", MaxLimit: 10, ResetDuration: "1M"}}
+	refuse := func(file string, data *ConfigData, path string) string {
+		t.Helper()
+		err := validateRoutingConfig(routingConfigFile(t, file), data, path)
+		require.Error(t, err)
+		return err.Error()
+	}
+
+	data := &ConfigData{Governance: &configstore.GovernanceConfig{RoutingRules: rules, ComplexityAnalyzerConfig: &configstore.ComplexityAnalyzerConfig{}, Budgets: budgets}}
+	assert.Equal(t, "config.json declares governance.routing_rules and governance.complexity_analyzer_config, which v3.0.0 removed: routing rules are now model routers. "+
+		"To update config.json, run: npx @maximhq/bifrost-migration-cli routers --config /srv/bifrost/config.json",
+		refuse(`{}`, data, "/srv/bifrost/config.json"))
+	assert.Equal(t, budgets, data.Governance.Budgets, "the rest of governance is kept")
+
+	data = &ConfigData{
+		ConfigStoreConfig: &configstore.Config{Enabled: false},
+		Governance:        &configstore.GovernanceConfig{ComplexityAnalyzerConfig: &configstore.ComplexityAnalyzerConfig{}},
+	}
+	assert.Equal(t, "config.json declares governance.complexity_analyzer_config, which v3.0.0 removed: routing rules are now model routers (model routers also need config_store enabled). "+
+		"To update config.json, run: npx @maximhq/bifrost-migration-cli routers --config /srv/bifrost/config.json",
+		refuse(`{}`, data, "/srv/bifrost/config.json"))
+
+	routers := `{"model_routers":[
+		{"id":"support","tier_boundaries":{"simple_medium":0.2,"medium_complex":0.4}},
+		{"id":"kept","tier_boundaries":null},
+		{"name":"no id","tier_boundaries":{"simple_medium":0.3,"medium_complex":0.6}},
+		{"id":"plain"}]}`
+	assert.Equal(t, `config.json declares tier_boundaries on model routers "support", model_routers[2], which v3.0.0 removed. `+
+		"To update config.json, run: npx @maximhq/bifrost-migration-cli routers --config /srv/bifrost/config.json",
+		refuse(routers, &ConfigData{}, "/srv/bifrost/config.json"))
+
+	assert.Equal(t, `config.json declares governance.routing_rules and tier_boundaries on model router "support", which v3.0.0 removed: routing rules are now model routers. `+
+		"To update config.json, run: npx @maximhq/bifrost-migration-cli routers --config /srv/bifrost/config.json",
+		refuse(`{"model_routers":[{"id":"support","tier_boundaries":{}}]}`, &ConfigData{Governance: &configstore.GovernanceConfig{RoutingRules: rules}}, "/srv/bifrost/config.json"))
+
+	assert.Contains(t, refuse(`{"model_routers":[{"id":"support","tier_boundaries":{}}]}`,
+		&ConfigData{Governance: &configstore.GovernanceConfig{RoutingRules: rules, ComplexityAnalyzerConfig: &configstore.ComplexityAnalyzerConfig{}}}, "/srv/bifrost/config.json"),
+		`declares governance.routing_rules, governance.complexity_analyzer_config and tier_boundaries on model router "support", which`)
+
+	data = &ConfigData{Governance: &configstore.GovernanceConfig{RoutingRules: []configstoreTables.TableRoutingRule{}}}
+	require.NoError(t, validateRoutingConfig(routingConfigFile(t, `{"model_routers":[{"id":"kept","tier_boundaries":null}]}`), data, "/srv/bifrost/config.json"), "an empty list and a null declare nothing")
+	assert.Nil(t, data.Governance.RoutingRules)
+
+	require.NoError(t, validateRoutingConfig(nil, nil, "/srv/bifrost/config.json"))
+	require.NoError(t, validateRoutingConfig(nil, &ConfigData{}, "/srv/bifrost/config.json"))
+
+	// A path the shell would split is quoted, so the printed command runs as copied.
+	assert.Contains(t, refuse(`{}`, &ConfigData{Governance: &configstore.GovernanceConfig{RoutingRules: rules}}, "/srv/bifrost data/it's/config.json"),
+		`routers --config '/srv/bifrost data/it'\''s/config.json'`)
+}
+
 // TestReconcileFileVirtualMCPsForClient_KeepsFirstDuplicate verifies that registering a client
 // named only by a later duplicate declaration leaves the first declaration in place, as the load
 // did, while a unique declaration naming the client still re-links.
@@ -29009,7 +31349,7 @@ func TestReconcileFileVirtualMCPsForClient_KeepsFirstDuplicate(t *testing.T) {
 	store := createTestSQLiteConfigStore(t, createTempDir(t))
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-github", Name: "github", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 	fileVMCPs := []schemas.VirtualMCPConfig{
 		{Name: "Shared", Tools: []schemas.MCPToolSpecConfig{{MCPClientName: "github", ToolNames: []string{"*"}}}},
 		{Name: "Shared", Tools: []schemas.MCPToolSpecConfig{{MCPClientName: "jira", ToolNames: []string{"*"}}}},
@@ -29021,7 +31361,7 @@ func TestReconcileFileVirtualMCPsForClient_KeepsFirstDuplicate(t *testing.T) {
 
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-jira", Name: "jira", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 	ids, err := cfg.ReconcileFileVirtualMCPsForClient(ctx, "jira")
 	require.NoError(t, err)
 
@@ -29105,7 +31445,7 @@ func TestProcessProvider_KeyServiceTier(t *testing.T) {
 				CustomProviderConfig: tc.custom,
 			}
 			keys := []schemas.Key{{Name: "k", Value: *schemas.NewSecretVar("sk-1"), Weight: 1, ServiceTier: schemas.Ptr(tc.tier)}}
-			err := processProvider(nil, tc.provider, cfg, keys, map[schemas.ModelProvider]configstore.ProviderConfig{}, map[schemas.ModelProvider][]schemas.Key{})
+			_, err := processProvider(nil, tc.provider, cfg, keys, map[schemas.ModelProvider]configstore.ProviderConfig{}, map[schemas.ModelProvider][]schemas.Key{})
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("processProvider err = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -29114,4 +31454,956 @@ func TestProcessProvider_KeyServiceTier(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestProcessProvider_RawRequestResponseMode pins that a config.json provider with an unknown
+// raw_request_response_mode is rejected at load instead of silently behaving as "all".
+func TestProcessProvider_RawRequestResponseMode(t *testing.T) {
+	for _, tc := range []struct {
+		mode    schemas.RawRequestResponseMode
+		wantErr bool
+	}{
+		{mode: ""},
+		{mode: schemas.RawRequestResponseModeAll},
+		{mode: schemas.RawRequestResponseModeErrorsOnly},
+		{mode: "errors_onyl", wantErr: true},
+		{mode: "ERRORS_ONLY", wantErr: true},
+	} {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			cfg := configstore.ProviderConfig{
+				StoreRawRequestResponse: true,
+				RawRequestResponseMode:  tc.mode,
+			}
+			keys := []schemas.Key{{Name: "k", Value: *schemas.NewSecretVar("sk-1"), Weight: 1}}
+			_, err := processProvider(nil, "openai", cfg, keys, map[schemas.ModelProvider]configstore.ProviderConfig{}, map[schemas.ModelProvider][]schemas.Key{})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("processProvider err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), "raw_request_response_mode") {
+				t.Fatalf("expected the error to name raw_request_response_mode, got %v", err)
+			}
+		})
+	}
+}
+
+// storedMCPClients reads every MCP client row and converts each with
+// configstore.MCPClientConfigFromTable, in creation order, as the boot does.
+func storedMCPClients(ctx context.Context, store configstore.ConfigStore) ([]*schemas.MCPClientConfig, error) {
+	rows, err := store.GetMCPClients(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*schemas.MCPClientConfig, 0, len(rows))
+	for i := range rows {
+		config := configstore.MCPClientConfigFromTable(&rows[i])
+		out = append(out, &config)
+	}
+	return out, nil
+}
+
+// storedMCPClient reads one MCP client's row and converts it with configstore.MCPClientConfigFromTable.
+func storedMCPClient(ctx context.Context, store configstore.ConfigStore, id string) (*schemas.MCPClientConfig, error) {
+	row, err := store.GetMCPClientByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	config := configstore.MCPClientConfigFromTable(row)
+	return &config, nil
+}
+
+// safeguardLiveConfig returns a Config whose live store holds client as its client settings and
+// one record per provider, as the safeguard lookups read them.
+func safeguardLiveConfig(t testing.TB, client configstore.ClientConfig, providers map[schemas.ModelProvider]configstore.ProviderConfig) *Config {
+	t.Helper()
+	live := livestoretest.New(t)
+	records := []livestore.Record{livestore.Rec(live.Singletons.ClientSettings.Collection, &client)}
+	for name, config := range providers {
+		records = append(records, livestore.Rec(live.Collections.Providers, &registry.Provider{Name: name, Config: config}))
+	}
+	require.NoError(t, live.LoadRecords(t.Context(), records))
+	return &Config{LiveStore: live}
+}
+
+func TestSafeguardClassifierModelEligibility(t *testing.T) {
+	cfg := safeguardLiveConfig(t, configstore.ClientConfig{}, nil)
+	require.True(t, cfg.SupportsClassifierScore(schemas.OpenAI, "gpt-6-luna"))
+	require.True(t, cfg.SupportsClassifierScore(schemas.Typesafe, "laya"))
+	require.False(t, cfg.SupportsClassifierText(schemas.OpenAI, "gpt-6-luna"))
+	require.True(t, cfg.SupportsClassifierText(schemas.OpenAI, "gpt-4o-mini"))
+
+	// Classifier prompts are chat requests, so a completion-only model cannot serve them.
+	sheet := filepath.Join(t.TempDir(), "pricing.json")
+	require.NoError(t, os.WriteFile(sheet, []byte(`{
+		"gpt-3.5-turbo-instruct": {"provider": "openai", "mode": "completion", "input_cost_per_token": 1e-06, "output_cost_per_token": 1e-06},
+		"gpt-4o-mini": {"provider": "openai", "mode": "chat", "input_cost_per_token": 1e-06, "output_cost_per_token": 1e-06}
+	}`), 0o600))
+	ds, dsErr := datasheet.New(nil, cfg.LiveStore, bifrost.NewNoOpLogger(), datasheet.Config{URL: "file://" + sheet})
+	require.NoError(t, dsErr)
+	require.NoError(t, ds.LoadFromURLIntoMemory(context.Background()))
+	catalog, err := modelcatalog.NewTestCatalogWithDatasheet(ds)
+	require.NoError(t, err)
+	cfg.ModelCatalog = catalog
+	require.False(t, cfg.SupportsClassifierText(schemas.OpenAI, "gpt-3.5-turbo-instruct"))
+	require.True(t, cfg.SupportsClassifierText(schemas.OpenAI, "gpt-4o-mini"))
+}
+
+func TestSafeguardCustomTypesafeScore(t *testing.T) {
+	const custom = "my-typesafe"
+	cfg := safeguardLiveConfig(t, configstore.ClientConfig{}, map[schemas.ModelProvider]configstore.ProviderConfig{
+		custom: {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Typesafe}},
+	})
+	require.True(t, cfg.UsesDecisionClassifier(custom, "laya"))
+	require.True(t, cfg.SupportsClassifierScore(custom, "laya"), "ten severity levels fit every native Decisions route")
+}
+
+func TestSafeguardReviewerNeedsChat(t *testing.T) {
+	const custom = "embeddings-only"
+	cfg := safeguardLiveConfig(t, configstore.ClientConfig{}, map[schemas.ModelProvider]configstore.ProviderConfig{
+		custom: {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, AllowedRequests: &schemas.AllowedRequests{Embedding: true}}},
+	})
+	require.False(t, cfg.SupportsClassifierText(custom, "uncatalogued"), "a provider without chat cannot run classifier prompts")
+	require.False(t, cfg.SupportsClassifierScore(custom, "uncatalogued"))
+}
+
+func TestHasSafeguardModels(t *testing.T) {
+	pair := &schemas.SafeguardsClassifier{Classifier: schemas.ProviderModel{Provider: "openai", Model: "a"}, Reviewer: schemas.ProviderModel{Provider: "openai", Model: "b"}}
+	cfg := safeguardLiveConfig(t, configstore.ClientConfig{}, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}})
+	require.False(t, cfg.HasSafeguardModels())
+	cfg = safeguardLiveConfig(t, configstore.ClientConfig{}, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}, schemas.Groq: {SafeguardsClassifier: pair}})
+	require.True(t, cfg.HasSafeguardModels())
+	cfg = safeguardLiveConfig(t, configstore.ClientConfig{SafeguardsClassifier: pair}, nil)
+	require.True(t, cfg.HasSafeguardModels())
+}
+
+func BenchmarkSafeguardNativeScoreEligibility(b *testing.B) {
+	cfg := safeguardLiveConfig(b, configstore.ClientConfig{}, map[schemas.ModelProvider]configstore.ProviderConfig{
+		"my-typesafe": {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Typesafe}},
+	})
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		model    string
+	}{
+		{schemas.OpenAI, "gpt-6-luna"},
+		{"my-typesafe", "laya"},
+	} {
+		b.Run(string(tc.provider), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				cfg.SupportsClassifierScore(tc.provider, tc.model)
+			}
+		})
+	}
+}
+
+func TestValidateRoutingRoles(t *testing.T) {
+	for _, role := range []string{`{"entity_dac":{"RoutingRules":"team-data"}}`, `{"permissions":[{"resource":"RoutingRules","operation":"View"}]}`} {
+		file := `{"governance":{"roles":[` + role + `]}}`
+		err := validateRoutingConfig(routingConfigFile(t, file), &ConfigData{}, "config.json")
+		require.ErrorContains(t, err, "RoutingRules")
+		require.ErrorContains(t, err, "routers --config")
+		migrated := strings.ReplaceAll(file, "RoutingRules", "Routers")
+		require.NoError(t, validateRoutingConfig(routingConfigFile(t, migrated), &ConfigData{}, "config.json"))
+	}
+}
+
+// TestLoadClientConfigMCPLastUserCredential loads client.mcp_last_user_credential from config.json into the
+// runtime and the store, keeps a dashboard edit while the file is unchanged, and applies the file when it changes.
+func TestLoadClientConfigMCPLastUserCredential(t *testing.T) {
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	ctx := context.Background()
+	start := func(raw string) bool {
+		t.Helper()
+		cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
+		require.NoError(t, loadClientConfig(ctx, cfg, parseConfigData(t, raw)))
+		return cfg.ClientSettings().MCPLastUserCredential
+	}
+	stored := func() bool {
+		t.Helper()
+		clientConfig, err := store.GetClientConfig(ctx)
+		require.NoError(t, err)
+		return clientConfig.MCPLastUserCredential
+	}
+	require.False(t, start(`{"client":{"log_retention_days":7}}`), "off unless the file turns it on")
+	on := `{"client":{"log_retention_days":7,"mcp_last_user_credential":true}}`
+	require.True(t, start(on))
+	require.True(t, stored())
+
+	clientConfig, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	clientConfig.MCPLastUserCredential = false
+	require.NoError(t, store.UpdateClientConfig(ctx, clientConfig))
+	require.False(t, start(on), "an unchanged file keeps the dashboard's value")
+
+	clientConfig.MCPLastUserCredential = true
+	require.NoError(t, store.UpdateClientConfig(ctx, clientConfig))
+	require.False(t, start(`{"client":{"log_retention_days":7,"mcp_last_user_credential":false}}`), "a changed file is applied")
+	require.False(t, stored())
+}
+
+// TestLoadMCPConfig_LastUserCredential: the file's last_user_credential replaces
+// the stored one in both modes, an entry that omits it inherits the global
+// setting, and enabling it off per_user_oauth skips the entry.
+func TestLoadMCPConfig_LastUserCredential(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+
+	fileMCP := func(mode schemas.MCPLastUserCredential) *MCPFileConfig {
+		return &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{{
+			Name:               "notes",
+			ConnectionType:     schemas.MCPConnectionTypeHTTP,
+			ConnectionString:   schemas.NewSecretVar("http://localhost:3001/mcp"),
+			AuthType:           schemas.MCPAuthTypePerUserOauth,
+			ToolsToExecute:     schemas.WhiteList{"*"},
+			LastUserCredential: mode,
+		}}}
+	}
+
+	for _, sot := range []string{SourceOfTruthSplit, SourceOfTruthConfigJSON} {
+		for _, second := range []schemas.MCPLastUserCredential{schemas.MCPLastUserCredentialInherit, schemas.MCPLastUserCredentialDisabled, schemas.MCPLastUserCredentialEnabled} {
+			t.Run(sot+"/"+second.String(), func(t *testing.T) {
+				store := createTestSQLiteConfigStore(t, createTempDir(t))
+
+				first := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
+				loadMCPConfig(ctx, first, &ConfigData{SourceOfTruth: sot, MCP: fileMCP(schemas.MCPLastUserCredentialEnabled)})
+				require.Len(t, first.boot.mcpClients, 1)
+				require.Equal(t, schemas.MCPLastUserCredentialEnabled, first.boot.mcpClients[0].LastUserCredential, "fixture check: the first boot enables it")
+
+				next := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
+				loadMCPConfig(ctx, next, &ConfigData{SourceOfTruth: sot, MCP: fileMCP(second)})
+				require.Len(t, next.boot.mcpClients, 1)
+				runtime := next.boot.mcpClients[0]
+				assert.Equal(t, second, runtime.LastUserCredential, "runtime config")
+				stored, err := store.GetMCPClientByID(ctx, runtime.ID)
+				require.NoError(t, err)
+				assert.Equal(t, second, stored.LastUserCredential, "stored config")
+			})
+		}
+	}
+
+	// Refused on an auth type other than per_user_oauth: the entry is skipped.
+	rejected := &Config{ConfigStore: createTestSQLiteConfigStore(t, createTempDir(t)), boot: &bootConfig{client: &configstore.ClientConfig{}}}
+	headers := fileMCP(schemas.MCPLastUserCredentialEnabled)
+	headers.ClientConfigs[0].AuthType = schemas.MCPAuthTypeHeaders
+	loadMCPConfig(ctx, rejected, &ConfigData{SourceOfTruth: SourceOfTruthConfigJSON, MCP: headers})
+	assert.Empty(t, rejected.boot.mcpClients, "a headers client enabling the setting must not be loaded")
+
+	// An unknown value of either inherit/enabled/disabled setting skips the entry.
+	for _, set := range []func(*schemas.MCPClientConfig){
+		func(c *schemas.MCPClientConfig) { c.LastUserCredential = "on" },
+		func(c *schemas.MCPClientConfig) { c.ServerTypeOnSlug = "on" },
+	} {
+		unknown := &Config{ConfigStore: createTestSQLiteConfigStore(t, createTempDir(t)), boot: &bootConfig{client: &configstore.ClientConfig{}}}
+		file := fileMCP(schemas.MCPLastUserCredentialInherit)
+		set(file.ClientConfigs[0])
+		loadMCPConfig(ctx, unknown, &ConfigData{SourceOfTruth: SourceOfTruthConfigJSON, MCP: file})
+		assert.Empty(t, unknown.boot.mcpClients, "a client with an unknown setting value must not be loaded")
+	}
+
+	// A stored client keeps its auth type, so a file that redeclares it as
+	// per_user_oauth cannot enable the setting on it.
+	for _, sot := range []string{SourceOfTruthSplit, SourceOfTruthConfigJSON} {
+		t.Run(sot+"/stored auth type refuses it", func(t *testing.T) {
+			store := createTestSQLiteConfigStore(t, createTempDir(t))
+			stored := fileMCP(schemas.MCPLastUserCredentialInherit)
+			stored.ClientConfigs[0].AuthType = schemas.MCPAuthTypeHeaders
+			first := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
+			loadMCPConfig(ctx, first, &ConfigData{SourceOfTruth: sot, MCP: stored})
+			require.Len(t, first.boot.mcpClients, 1)
+
+			next := &Config{ConfigStore: store, boot: &bootConfig{client: &configstore.ClientConfig{}}}
+			loadMCPConfig(ctx, next, &ConfigData{SourceOfTruth: sot, MCP: fileMCP(schemas.MCPLastUserCredentialEnabled)})
+			require.Len(t, next.boot.mcpClients, 1)
+			runtime := next.boot.mcpClients[0]
+			assert.Equal(t, schemas.MCPAuthTypeHeaders, runtime.AuthType)
+			assert.Equal(t, schemas.MCPLastUserCredentialInherit, runtime.LastUserCredential, "runtime config")
+			kept, err := store.GetMCPClientByID(ctx, runtime.ID)
+			require.NoError(t, err)
+			assert.Equal(t, schemas.MCPLastUserCredentialInherit, kept.LastUserCredential, "stored config")
+		})
+	}
+}
+
+// TestMCPOAuthReturnURL pins which allowlist entries are accepted and which return URLs an allowlist
+// lets a callback redirect to: only an http(s) URL whose origin is listed exactly, in the
+// re-serialized form the browser is sent.
+func TestMCPOAuthReturnURL(t *testing.T) {
+	for _, tc := range []struct {
+		entry string
+		valid bool
+	}{
+		{"https://app.example.com", true},
+		{"https://app.example.com/", true},
+		{"https://APP.example.com:8443", true},
+		{"http://localhost:3000", true},
+		{"http://127.0.0.1", true},
+		{"http://app.example.com", false}, // plain http off loopback
+		{"https://app.example.com/path", false},
+		{"https://app.example.com?x=1", false},
+		{"https://app.example.com#x", false},
+		{"https://*.example.com", false},
+		{"https://[EMAIL-2]", false},
+		{"app.example.com", false},
+		{"//app.example.com", false},
+		{"ftp://app.example.com", false},
+		{"*", false},
+		{"", false},
+	} {
+		t.Run("entry "+tc.entry, func(t *testing.T) {
+			err := ValidateMCPOAuthReturnURLAllowlist([]string{tc.entry})
+			require.Equal(t, tc.valid, err == nil, "%v", err)
+			err = validateClientConfig(&configstore.ClientConfig{MCPOAuthReturnURLAllowlist: []string{tc.entry}})
+			require.Equal(t, tc.valid, err == nil, "%v", err)
+			if err != nil {
+				require.Contains(t, err.Error(), "mcp_oauth_return_url_allowlist")
+			}
+		})
+	}
+	require.NoError(t, ValidateMCPOAuthReturnURLAllowlist(nil))
+
+	allowlist := []string{"https://app.example.com", "http://localhost:3000", "https://other.example.com:8443/"}
+	for _, tc := range []struct {
+		returnURL string
+		want      string // "" when refused
+	}{
+		{"https://app.example.com", "https://app.example.com"},
+		{"https://app.example.com/mcp/done?tenant=acme", "https://app.example.com/mcp/done?tenant=acme"},
+		{"https://app.example.com:443/done", "https://app.example.com:443/done"}, // default port is the same origin
+		{"HTTPS://APP.EXAMPLE.COM/done", "https://APP.EXAMPLE.COM/done"},
+		{"http://localhost:3000/cb", "http://localhost:3000/cb"},
+		{"https://other.example.com:8443/cb", "https://other.example.com:8443/cb"},
+		{"https://other.example.com/cb", ""},              // another port
+		{"http://app.example.com/done", ""},               // another scheme
+		{"http://localhost:3001/cb", ""},                  // another port
+		{"https://app.example.com.evil.test/done", ""},    // suffix of another host
+		{"https://evil.test/https://app.example.com", ""}, // allowed origin in the path
+		{"https://[EMAIL-3]/done", ""},                    // userinfo
+		{"https://evil.test\\@app.example.com/done", ""},  // backslash a browser reads as a slash
+		{"https://app.example.com\\.evil.test/done", ""},  // backslash in the host
+		{"//app.example.com/done", ""},                    // scheme-relative
+		{"/workspace/home", "/workspace/home"},            // a dashboard page needs no entry
+		{"/workspace/home?tab=access&mcp_client_id=c1", "/workspace/home?tab=access&mcp_client_id=c1"},
+		{"/workspace/mcp-sessions/", "/workspace/mcp-sessions/"},
+		{"/workspace", ""},                                           // not under /workspace/
+		{"/", ""},                                                    // not a dashboard page
+		{"/api/session/logout", ""},                                  // an API route
+		{"/workspace/../api/session/logout", ""},                     // walks out of the dashboard
+		{"/workspace/%2e%2e/api/session/logout", ""},                 // encoded dot segment
+		{"/workspace//evil.test", ""},                                // empty segment
+		{"/\\evil.test/workspace/", ""},                              // backslash a browser reads as a slash
+		{"/workspace/\\evil.test", ""},                               // backslash
+		{"/workspace/%5cevil.test", ""},                              // encoded backslash
+		{"/workspace/home#frag", ""},                                 // fragment
+		{"/workspace/home\tx", ""},                                   // control character a browser drops
+		{"/workspace/\r\nSet-Cookie: a=b", ""},                       // header injection
+		{"workspace/home", ""},                                       // no leading slash
+		{"javascript:alert(1)", ""},                                  // not http(s)
+		{"https://app.example.com/done#frag", ""},                    // fragment
+		{"https://app.example.com/\r\nSet-Cookie: a=b", ""},          // header injection
+		{"https://app.example.com/" + strings.Repeat("a", 2100), ""}, // too long
+	} {
+		t.Run("return_url "+tc.returnURL[:min(len(tc.returnURL), 60)], func(t *testing.T) {
+			got, err := ResolveMCPOAuthReturnURL(tc.returnURL, allowlist)
+			require.Equal(t, tc.want == "", err != nil, "%v", err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	for returnURL, want := range map[string]bool{
+		"/workspace/home":         true,
+		"/":                       true,
+		"//evil.test/workspace/":  false, // scheme-relative: another host
+		"/\\evil.test/workspace/": false, // a browser reads the backslash as a slash
+		"https://app.example.com": false,
+		"workspace/home":          false,
+		"":                        false,
+	} {
+		require.Equal(t, want, IsMCPOAuthReturnPath(returnURL), "IsMCPOAuthReturnPath(%q)", returnURL)
+	}
+
+	got, err := ResolveMCPOAuthReturnURL("", nil)
+	require.NoError(t, err, "no return_url keeps the Bifrost page")
+	require.Empty(t, got)
+	_, err = ResolveMCPOAuthReturnURL("https://app.example.com/done", nil)
+	require.ErrorContains(t, err, "mcp_oauth_return_url_allowlist", "an empty allowlist refuses every absolute return_url")
+	got, err = ResolveMCPOAuthReturnURL("/workspace/home?tab=access", nil)
+	require.NoError(t, err, "a dashboard page is allowed with nothing allowlisted")
+	require.Equal(t, "/workspace/home?tab=access", got)
+
+	cfg := &Config{boot: &bootConfig{client: &configstore.ClientConfig{MCPOAuthReturnURLAllowlist: []string{"https://app.example.com"}}}}
+	listed := cfg.GetMCPOAuthReturnURLAllowlist()
+	listed[0] = "https://evil.test"
+	require.Equal(t, []string{"https://app.example.com"}, cfg.GetMCPOAuthReturnURLAllowlist(), "callers get a copy")
+	require.Nil(t, (*Config)(nil).GetMCPOAuthReturnURLAllowlist())
+}
+
+func TestNativeDecisionModel_Alchemy(t *testing.T) {
+	schemas.SetCapabilityResolver(func(provider schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+		if provider == schemas.Alchemy && model == "org/systemone-v1" {
+			return &schemas.ModelCapabilities{SupportsDecisions: schemas.Ptr(true)}
+		}
+		if provider == schemas.Alchemy && model == "org/systemone-disabled" {
+			return &schemas.ModelCapabilities{SupportsDecisions: schemas.Ptr(false)}
+		}
+		return nil
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	assert.True(t, nativeDecisionModel(schemas.Alchemy, "org/systemone-v1", "org/systemone-v1"),
+		"Alchemy model marked supports_decisions=true in datasheet must be native")
+	assert.False(t, nativeDecisionModel(schemas.Alchemy, "org/systemone-disabled", "org/systemone-disabled"),
+		"Alchemy model marked supports_decisions=false must not be native")
+	assert.False(t, nativeDecisionModel(schemas.Alchemy, "zai-org/GLM-5.3", "zai-org/GLM-5.3"),
+		"Alchemy model without datasheet row must fall back to false (no invented prefix)")
+}
+
+// bootCalendarGovernance boots once from the given governance section and returns the loaded config.
+func bootCalendarGovernance(t *testing.T, dir, sourceOfTruth string, gov configstore.GovernanceConfig) *Config {
+	t.Helper()
+	log := initTestLogger()
+	configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
+		"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
+	}, dir)
+	configData.SourceOfTruth = sourceOfTruth
+	configData.Governance = &gov
+	createConfigFile(t, dir, configData)
+	config, err := LoadConfig(context.Background(), dir)
+	require.NoError(t, err)
+	require.Empty(t, log.Fatals(), "the governance sync failed")
+	return config
+}
+
+// calendarWeekStart is the UTC Monday t falls in, the boundary a weekly aligned window adopts.
+func calendarWeekStart(t time.Time) time.Time {
+	return tables.GetCalendarPeriodStart("1w", t, tables.QuarterStartNotApplicable)
+}
+
+// openedBefore is a rolling week opened just before boundary and still open now, so switching alignment
+// on re-anchors it rather than leaving an overdue window to the reset sweep. The boot reads the wall
+// clock, so these fixtures are weekly: the gap back to Monday is always shorter than the rolling week,
+// where a 30-day month cannot reach back to the 1st on the 31st.
+func openedBefore(t *testing.T, boundary time.Time) time.Time {
+	t.Helper()
+	opened := boundary.Add(-time.Second)
+	skipIfWindowMoved(t, boundary, opened)
+	return opened
+}
+
+// skipIfWindowMoved skips when the run reached the next Monday or the fixture's rolling week ran out,
+// which can only happen in the last second before the boundary.
+func skipIfWindowMoved(t *testing.T, boundary, opened time.Time) {
+	t.Helper()
+	if now := time.Now(); !calendarWeekStart(now).Equal(boundary) || now.Sub(opened) >= 7*24*time.Hour {
+		t.Skip("the run reached the next week boundary")
+	}
+}
+
+// TestSQLite_CalendarAlignedSwitchedOnKeepsSpend: config.json switching calendar_aligned on moves each
+// open window onto the calendar boundary, as the API does, so the next reset sweep keeps its spend.
+func TestSQLite_CalendarAlignedSwitchedOnKeepsSpend(t *testing.T) {
+	week := "1w"
+	tokenMax := int64(1000)
+	weekly := func(id string) tables.TableBudget {
+		return tables.TableBudget{ID: id, MaxLimit: 100, ResetDuration: week}
+	}
+	rateLimit := tables.TableRateLimit{ID: "rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &week}
+	cases := []struct {
+		name    string
+		declare func(aligned bool, suffix string) configstore.GovernanceConfig
+		budgets []string
+	}{
+		{"team", func(aligned bool, suffix string) configstore.GovernanceConfig {
+			return configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit},
+				Teams: []tables.TableTeam{{ID: "t", Name: "t" + suffix, CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl"), Budgets: []tables.TableBudget{weekly("b")}}}}
+		}, []string{"b"}},
+		{"customer", func(aligned bool, suffix string) configstore.GovernanceConfig {
+			return configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit},
+				Customers: []tables.TableCustomer{{ID: "c", Name: "c" + suffix, CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl"), Budgets: []tables.TableBudget{weekly("b")}}}}
+		}, []string{"b"}},
+		{"virtual key", func(aligned bool, suffix string) configstore.GovernanceConfig {
+			return configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit},
+				VirtualKeys: []tables.TableVirtualKey{{ID: "k", Name: "k", Description: suffix, Value: *schemas.NewSecretVar("sk-bf-k"), IsActive: schemas.Ptr(true),
+					CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl"), Budgets: []tables.TableBudget{weekly("b-key")},
+					ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"}, Budgets: []tables.TableBudget{weekly("b-pc")}}}}}}
+		}, []string{"b-key", "b-pc"}},
+		{"model config", func(aligned bool, suffix string) configstore.GovernanceConfig {
+			model := "gpt-4o"
+			if suffix != "" {
+				model = "gpt-4o-mini"
+			}
+			return configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit}, Budgets: []tables.TableBudget{weekly("b")},
+				ModelConfigs: []tables.TableModelConfig{{ID: "mc", ModelName: model, CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl"), BudgetIDs: []string{"b"}}}}
+		}, []string{"b"}},
+	}
+	for _, tc := range cases {
+		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+			for _, alignedBefore := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/source_of_truth=%s/aligned_before=%t", tc.name, mode, alignedBefore), func(t *testing.T) {
+					initTestLogger()
+					dir := createTempDir(t)
+					ctx := context.Background()
+					boundary := calendarWeekStart(time.Now())
+					opened := openedBefore(t, boundary)
+					config := bootCalendarGovernance(t, dir, mode, tc.declare(alignedBefore, ""))
+					db := config.ConfigStore.DB()
+					for _, id := range tc.budgets {
+						require.NoError(t, db.Model(&tables.TableBudget{}).Where("id = ?", id).
+							UpdateColumns(map[string]any{"current_usage": 7, "last_reset": opened, "created_at": opened}).Error)
+					}
+					require.NoError(t, db.Model(&tables.TableRateLimit{}).Where("id = ?", "rl").
+						UpdateColumns(map[string]any{"token_current_usage": 7, "token_last_reset": opened, "created_at": opened}).Error)
+					config.Close(ctx)
+
+					// Another field changes too, so default mode rewrites the owner from the file.
+					config = bootCalendarGovernance(t, dir, mode, tc.declare(true, "-edited"))
+					defer config.Close(ctx)
+					skipIfWindowMoved(t, boundary, opened)
+					want := boundary
+					if alignedBefore {
+						// Already aligned: nothing switched on, so the windows are left as they were.
+						want = opened
+					}
+					for _, id := range tc.budgets {
+						var budget tables.TableBudget
+						require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", id).Error)
+						assert.EqualValues(t, 7, budget.CurrentUsage, "%s lost its usage", id)
+						assert.True(t, budget.LastReset.Equal(want), "%s: last_reset %s, want %s", id, budget.LastReset, want)
+					}
+					var rl tables.TableRateLimit
+					require.NoError(t, config.ConfigStore.DB().First(&rl, "id = ?", "rl").Error)
+					assert.EqualValues(t, 7, rl.TokenCurrentUsage)
+					assert.True(t, rl.TokenLastReset.Equal(want), "rate limit: token_last_reset %s, want %s", rl.TokenLastReset, want)
+					if alignedBefore {
+						return
+					}
+					// The governance store counts from the records boot loaded; its sweep must find nothing due.
+					store, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), config.ConfigStore, config.LiveStore, nil)
+					require.NoError(t, err)
+					defer store.Close()
+					resets := store.ResetExpiredBudgetsInMemory(ctx, false, tc.budgets...)
+					skipIfWindowMoved(t, boundary, opened)
+					assert.Empty(t, resets, "the reset sweep cleared the budgets")
+				})
+			}
+		}
+	}
+}
+
+// TestSQLite_CalendarAlignedLimitsMovedOntoAlignedOwnersKeepSpend: a budget or rate limit the sync moves
+// onto an aligned owner becomes calendar-aligned without that owner's flag switching, so it is re-anchored
+// too: an old-style key limit moved onto the key's new limits model config, a stored rate limit declared
+// onto a key switched on, and a budget listed by an already-aligned model config.
+func TestSQLite_CalendarAlignedLimitsMovedOntoAlignedOwnersKeepSpend(t *testing.T) {
+	week := "1w"
+	tokenMax := int64(1000)
+	rateLimit := func(id string) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, TokenMaxLimit: &tokenMax, TokenResetDuration: &week}
+	}
+	weekly := func(id string) tables.TableBudget {
+		return tables.TableBudget{ID: id, MaxLimit: 100, ResetDuration: week}
+	}
+	key := func(aligned bool, rateLimitID *string, budgets []tables.TableBudget, pcs []tables.TableVirtualKeyProviderConfig) tables.TableVirtualKey {
+		return tables.TableVirtualKey{ID: "k", Name: "k", Value: *schemas.NewSecretVar("sk-bf-k"), IsActive: schemas.Ptr(true),
+			CalendarAligned: aligned, RateLimitID: rateLimitID, Budgets: budgets, ProviderConfigs: pcs}
+	}
+	openai := func(rateLimitID *string, budgets []tables.TableBudget) []tables.TableVirtualKeyProviderConfig {
+		return []tables.TableVirtualKeyProviderConfig{{Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"}, RateLimitID: rateLimitID, Budgets: budgets}}
+	}
+	cases := []struct {
+		name       string
+		before     configstore.GovernanceConfig
+		seed       func(t *testing.T, db *gorm.DB)
+		after      configstore.GovernanceConfig
+		budgets    []string
+		rateLimits []string
+	}{
+		{
+			// The budget names the key directly and no model config holds it.
+			name:   "old-style key budget and rate limit",
+			before: configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit("rl")}, VirtualKeys: []tables.TableVirtualKey{key(false, nil, nil, nil)}},
+			seed: func(t *testing.T, db *gorm.DB) {
+				budget := weekly("b")
+				budget.VirtualKeyID = schemas.Ptr("k")
+				require.NoError(t, db.Where("scope_id = ?", "k").Delete(&tables.TableModelConfig{}).Error)
+				require.NoError(t, db.Create(&budget).Error)
+				require.NoError(t, db.Model(&tables.TableVirtualKey{}).Where("id = ?", "k").UpdateColumn("rate_limit_id", "rl").Error)
+			},
+			after:      configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit("rl")}, VirtualKeys: []tables.TableVirtualKey{key(true, schemas.Ptr("rl"), []tables.TableBudget{weekly("b")}, nil)}},
+			budgets:    []string{"b"},
+			rateLimits: []string{"rl"},
+		},
+		{
+			name:   "old-style provider config budget and rate limit",
+			before: configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit("rl")}, VirtualKeys: []tables.TableVirtualKey{key(false, nil, nil, openai(nil, nil))}},
+			seed: func(t *testing.T, db *gorm.DB) {
+				var pc tables.TableVirtualKeyProviderConfig
+				require.NoError(t, db.Where("virtual_key_id = ? AND provider = ?", "k", "openai").First(&pc).Error)
+				budget := weekly("b")
+				budget.ProviderConfigID = &pc.ID
+				require.NoError(t, db.Where("scope_id = ?", "k").Delete(&tables.TableModelConfig{}).Error)
+				require.NoError(t, db.Create(&budget).Error)
+				require.NoError(t, db.Model(&tables.TableVirtualKeyProviderConfig{}).Where("id = ?", pc.ID).UpdateColumn("rate_limit_id", "rl").Error)
+			},
+			after:      configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit("rl")}, VirtualKeys: []tables.TableVirtualKey{key(true, nil, nil, openai(schemas.Ptr("rl"), []tables.TableBudget{weekly("b")}))}},
+			budgets:    []string{"b"},
+			rateLimits: []string{"rl"},
+		},
+		{
+			name:       "stored rate limit declared onto a key switched on",
+			before:     configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit("rl")}, VirtualKeys: []tables.TableVirtualKey{key(false, nil, nil, nil)}},
+			after:      configstore.GovernanceConfig{RateLimits: []tables.TableRateLimit{rateLimit("rl")}, VirtualKeys: []tables.TableVirtualKey{key(true, schemas.Ptr("rl"), nil, nil)}},
+			rateLimits: []string{"rl"},
+		},
+		{
+			name: "budget listed by an already-aligned model config",
+			before: configstore.GovernanceConfig{Budgets: []tables.TableBudget{weekly("b")},
+				ModelConfigs: []tables.TableModelConfig{{ID: "mc", ModelName: "gpt-4o", CalendarAligned: true}}},
+			after: configstore.GovernanceConfig{Budgets: []tables.TableBudget{weekly("b")},
+				ModelConfigs: []tables.TableModelConfig{{ID: "mc", ModelName: "gpt-4o", CalendarAligned: true, BudgetIDs: []string{"b"}}}},
+			budgets: []string{"b"},
+		},
+	}
+	for _, tc := range cases {
+		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+			t.Run(tc.name+"/source_of_truth="+mode, func(t *testing.T) {
+				initTestLogger()
+				dir := createTempDir(t)
+				ctx := context.Background()
+				boundary := calendarWeekStart(time.Now())
+				opened := openedBefore(t, boundary)
+				config := bootCalendarGovernance(t, dir, mode, tc.before)
+				db := config.ConfigStore.DB()
+				if tc.seed != nil {
+					tc.seed(t, db)
+				}
+				for _, id := range tc.budgets {
+					require.NoError(t, db.Model(&tables.TableBudget{}).Where("id = ?", id).
+						UpdateColumns(map[string]any{"current_usage": 7, "last_reset": opened, "created_at": opened}).Error)
+				}
+				for _, id := range tc.rateLimits {
+					require.NoError(t, db.Model(&tables.TableRateLimit{}).Where("id = ?", id).
+						UpdateColumns(map[string]any{"token_current_usage": 7, "token_last_reset": opened, "created_at": opened}).Error)
+				}
+				config.Close(ctx)
+
+				config = bootCalendarGovernance(t, dir, mode, tc.after)
+				defer config.Close(ctx)
+				skipIfWindowMoved(t, boundary, opened)
+				for _, id := range tc.budgets {
+					var budget tables.TableBudget
+					require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", id).Error)
+					assert.EqualValues(t, 7, budget.CurrentUsage, "%s lost its usage", id)
+					assert.True(t, budget.LastReset.Equal(boundary), "%s: last_reset %s, want %s", id, budget.LastReset, boundary)
+				}
+				for _, id := range tc.rateLimits {
+					var rl tables.TableRateLimit
+					require.NoError(t, config.ConfigStore.DB().First(&rl, "id = ?", id).Error)
+					assert.EqualValues(t, 7, rl.TokenCurrentUsage, "%s lost its usage", id)
+					assert.True(t, rl.TokenLastReset.Equal(boundary), "%s: token_last_reset %s, want %s", id, rl.TokenLastReset, boundary)
+				}
+			})
+		}
+	}
+}
+
+// TestSQLite_CalendarAlignedLimitPassLeavesOthersAlone: the per-limit check re-anchors only what became
+// aligned: a rate limit shared with a rolling team is re-anchored once, a limit the prune deletes is skipped,
+// a limit that stays rolling and a budget created in this sync keep their windows.
+func TestSQLite_CalendarAlignedLimitPassLeavesOthersAlone(t *testing.T) {
+	week := "1w"
+	tokenMax := int64(1000)
+	weekly := func(id string) tables.TableBudget {
+		return tables.TableBudget{ID: id, MaxLimit: 100, ResetDuration: week}
+	}
+	declare := func(alignedOn bool, extra bool) configstore.GovernanceConfig {
+		suffix := ""
+		if alignedOn {
+			suffix = "-edited"
+		}
+		gov := configstore.GovernanceConfig{
+			RateLimits: []tables.TableRateLimit{{ID: "shared", TokenMaxLimit: &tokenMax, TokenResetDuration: &week}},
+			Teams: []tables.TableTeam{
+				{ID: "t-on", Name: "t-on" + suffix, CalendarAligned: alignedOn, RateLimitID: schemas.Ptr("shared"), Budgets: []tables.TableBudget{weekly("b-on")}},
+				{ID: "t-rolling", Name: "t-rolling" + suffix, RateLimitID: schemas.Ptr("shared"), Budgets: []tables.TableBudget{weekly("b-rolling")}},
+			},
+		}
+		if !alignedOn {
+			gov.Teams[0].Budgets = append(gov.Teams[0].Budgets, weekly("b-dropped"))
+		}
+		if extra {
+			// On the rolling team, so its window is the creation time, not a calendar start.
+			gov.Teams[1].Budgets = append(gov.Teams[1].Budgets, weekly("b-new"))
+		}
+		return gov
+	}
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			initTestLogger()
+			dir := createTempDir(t)
+			ctx := context.Background()
+			boundary := calendarWeekStart(time.Now())
+			opened := openedBefore(t, boundary)
+			config := bootCalendarGovernance(t, dir, mode, declare(false, false))
+			db := config.ConfigStore.DB()
+			for _, id := range []string{"b-on", "b-rolling", "b-dropped"} {
+				require.NoError(t, db.Model(&tables.TableBudget{}).Where("id = ?", id).
+					UpdateColumns(map[string]any{"current_usage": 7, "last_reset": opened, "created_at": opened}).Error)
+			}
+			require.NoError(t, db.Model(&tables.TableRateLimit{}).Where("id = ?", "shared").
+				UpdateColumns(map[string]any{"token_current_usage": 7, "token_last_reset": opened, "created_at": opened}).Error)
+			config.Close(ctx)
+
+			startedAt := time.Now()
+			config = bootCalendarGovernance(t, dir, mode, declare(true, true))
+			defer config.Close(ctx)
+			skipIfWindowMoved(t, boundary, opened)
+			read := func(id string) tables.TableBudget {
+				var b tables.TableBudget
+				require.NoError(t, config.ConfigStore.DB().First(&b, "id = ?", id).Error)
+				return b
+			}
+			assert.True(t, read("b-on").LastReset.Equal(boundary), "the switched-on team's budget was not re-anchored")
+			assert.True(t, read("b-rolling").LastReset.Equal(opened), "a budget that stays rolling was moved")
+			created := read("b-new")
+			assert.True(t, created.CreatedAt.After(startedAt.Add(-time.Minute)), "b-new was not created in this sync")
+			assert.False(t, created.LastReset.Equal(boundary), "a budget created this sync was re-anchored")
+			var shared tables.TableRateLimit
+			require.NoError(t, config.ConfigStore.DB().First(&shared, "id = ?", "shared").Error)
+			assert.EqualValues(t, 7, shared.TokenCurrentUsage)
+			assert.True(t, shared.TokenLastReset.Equal(boundary), "the shared rate limit: token_last_reset %s, want %s", shared.TokenLastReset, boundary)
+			if mode == SourceOfTruthConfigJSON {
+				var count int64
+				require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "b-dropped").Count(&count).Error)
+				assert.Zero(t, count, "the prune kept the dropped budget")
+			}
+		})
+	}
+}
+
+// TestSQLite_CalendarAlignedSwitchedOnAfterAnAPIWriteBeforeTheLockIsReAnchored: the sync decides what
+// switched on from the rows it locks, not from its snapshot, so an API write turning the team off between
+// the snapshot read and the locked alignment read still ends with the file's switch re-anchored. A write
+// after the locked read cannot happen on Postgres: the row stays locked until commit.
+func TestSQLite_CalendarAlignedSwitchedOnAfterAnAPIWriteBeforeTheLockIsReAnchored(t *testing.T) {
+	initTestLogger()
+	dir := createTempDir(t)
+	ctx := context.Background()
+	team := func(aligned bool) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{Teams: []tables.TableTeam{{ID: "t", Name: "t", CalendarAligned: aligned,
+			Budgets: []tables.TableBudget{{ID: "b", MaxLimit: 100, ResetDuration: "1w"}}}}}
+	}
+	config := bootCalendarGovernance(t, dir, SourceOfTruthConfigJSON, team(true))
+	config.Close(ctx)
+
+	boundary := calendarWeekStart(time.Now())
+	opened := openedBefore(t, boundary)
+	injected, alignmentReadAfterInjection := false, false
+	alignmentRead := func(tx *gorm.DB) bool {
+		return len(tx.Statement.Selects) == 2 && tx.Statement.Selects[0] == "id" && tx.Statement.Selects[1] == "calendar_aligned"
+	}
+	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+		require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("test:api_turns_alignment_off", func(tx *gorm.DB) {
+			if tx.Statement.Table != "governance_teams" {
+				return
+			}
+			if _, inTx := tx.Statement.ConnPool.(*sql.Tx); !inTx {
+				return
+			}
+			if alignmentRead(tx) {
+				alignmentReadAfterInjection = alignmentReadAfterInjection || injected
+				return
+			}
+			if injected {
+				return
+			}
+			// Right after the sync's snapshot read, an API write turns the team rolling.
+			injected = true
+			db := tx.Session(&gorm.Session{NewDB: true})
+			require.NoError(t, db.Model(&tables.TableTeam{}).Where("id = ?", "t").UpdateColumn("calendar_aligned", false).Error)
+			require.NoError(t, db.Model(&tables.TableBudget{}).Where("id = ?", "b").
+				UpdateColumns(map[string]any{"current_usage": 7, "last_reset": opened, "created_at": opened}).Error)
+		}))
+	})
+	defer RegisterConfigStoreReadyHook(nil)
+	config = bootCalendarGovernance(t, dir, SourceOfTruthConfigJSON, team(true))
+	defer config.Close(ctx)
+	require.True(t, injected, "the snapshot read was not seen")
+	require.True(t, alignmentReadAfterInjection, "the locked alignment read did not run after the API write")
+	skipIfWindowMoved(t, boundary, opened)
+	var budget tables.TableBudget
+	require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", "b").Error)
+	assert.EqualValues(t, 7, budget.CurrentUsage)
+	assert.True(t, budget.LastReset.Equal(boundary), "last_reset %s, want %s", budget.LastReset, boundary)
+}
+
+// TestSQLite_CalendarAlignedSwitchedOnLeavesAnOverdueWindowToTheSweep: a rolling window that already ran
+// out before the calendar boundary (every node down when it closed) is not carried into the new period
+// when the same boot switches alignment on. The reset sweep clears it onto the boundary instead.
+func TestSQLite_CalendarAlignedSwitchedOnLeavesAnOverdueWindowToTheSweep(t *testing.T) {
+	month := "1M"
+	tokenMax := int64(1000)
+	declare := func(aligned bool, suffix string) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			RateLimits: []tables.TableRateLimit{{ID: "rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &month}},
+			Teams: []tables.TableTeam{{ID: "t", Name: "t" + suffix, CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl"),
+				Budgets: []tables.TableBudget{{ID: "b", MaxLimit: 100, ResetDuration: month}}}},
+		}
+	}
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			initTestLogger()
+			dir := createTempDir(t)
+			ctx := context.Background()
+			boundary := tables.GetCalendarPeriodStart(month, time.Now(), tables.QuarterStartNotApplicable)
+			// Its rolling month closed ten days before the boundary.
+			overdue := boundary.Add(-40 * 24 * time.Hour)
+			config := bootCalendarGovernance(t, dir, mode, declare(false, ""))
+			db := config.ConfigStore.DB()
+			require.NoError(t, db.Model(&tables.TableBudget{}).Where("id = ?", "b").
+				UpdateColumns(map[string]any{"current_usage": 7, "last_reset": overdue, "created_at": overdue}).Error)
+			require.NoError(t, db.Model(&tables.TableRateLimit{}).Where("id = ?", "rl").
+				UpdateColumns(map[string]any{"token_current_usage": 7, "token_last_reset": overdue, "created_at": overdue}).Error)
+			config.Close(ctx)
+
+			// Another field changes too, so default mode rewrites the team from the file.
+			config = bootCalendarGovernance(t, dir, mode, declare(true, "-edited"))
+			defer config.Close(ctx)
+			var budget tables.TableBudget
+			require.NoError(t, config.ConfigStore.DB().First(&budget, "id = ?", "b").Error)
+			assert.True(t, budget.LastReset.Equal(overdue), "an overdue budget was re-anchored: last_reset %s", budget.LastReset)
+			var rl tables.TableRateLimit
+			require.NoError(t, config.ConfigStore.DB().First(&rl, "id = ?", "rl").Error)
+			assert.True(t, rl.TokenLastReset.Equal(overdue), "an overdue rate limit was re-anchored: token_last_reset %s", rl.TokenLastReset)
+
+			store, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), config.ConfigStore, config.LiveStore, nil)
+			require.NoError(t, err)
+			defer store.Close()
+			resets := store.ResetExpiredBudgetsInMemory(ctx, false, "b")
+			if !tables.GetCalendarPeriodStart(month, time.Now(), tables.QuarterStartNotApplicable).Equal(boundary) {
+				t.Skip("the run crossed a month boundary")
+			}
+			require.Len(t, resets, 1, "the reset sweep left last period's spend in place")
+			assert.Zero(t, resets[0].CurrentUsage)
+			assert.True(t, resets[0].LastReset.Equal(boundary), "reset onto %s, want %s", resets[0].LastReset, boundary)
+		})
+	}
+}
+
+// TestSQLite_CalendarAlignedSwitchedOnWithAShorterPeriodKeepsSpend: a file that turns calendar_aligned on and
+// makes a window's period shorter keeps the usage of the period still open under the old one. The window moves
+// onto the later of the two boundaries, and the next reset sweep leaves it.
+func TestSQLite_CalendarAlignedSwitchedOnWithAShorterPeriodKeepsSpend(t *testing.T) {
+	max := int64(1000)
+	budget := func(id, period string) tables.TableBudget {
+		return tables.TableBudget{ID: id, MaxLimit: 100, ResetDuration: period}
+	}
+	limits := func(period string) []tables.TableRateLimit {
+		return []tables.TableRateLimit{{ID: "rl", TokenMaxLimit: &max, TokenResetDuration: &period, RequestMaxLimit: &max, RequestResetDuration: &period}}
+	}
+	cases := []struct {
+		name    string
+		declare func(aligned bool, period string) configstore.GovernanceConfig
+	}{
+		{"team", func(aligned bool, period string) configstore.GovernanceConfig {
+			return configstore.GovernanceConfig{RateLimits: limits(period), Budgets: []tables.TableBudget{{ID: "b", MaxLimit: 100, ResetDuration: period, TeamID: schemas.Ptr("t")}},
+				Teams: []tables.TableTeam{{ID: "t", Name: "t-" + period, CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl")}}}
+		}},
+		{"customer", func(aligned bool, period string) configstore.GovernanceConfig {
+			return configstore.GovernanceConfig{RateLimits: limits(period), Customers: []tables.TableCustomer{{ID: "c", Name: "c-" + period, CalendarAligned: aligned,
+				RateLimitID: schemas.Ptr("rl"), Budgets: []tables.TableBudget{budget("b", period)}}}}
+		}},
+		{"virtual key", func(aligned bool, period string) configstore.GovernanceConfig {
+			return configstore.GovernanceConfig{RateLimits: limits(period), VirtualKeys: []tables.TableVirtualKey{{ID: "k", Name: "k", Description: period, Value: *schemas.NewSecretVar("sk-bf-k"),
+				IsActive: schemas.Ptr(true), CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl"), Budgets: []tables.TableBudget{budget("b", period)}}}}
+		}},
+		{"model config", func(aligned bool, period string) configstore.GovernanceConfig {
+			return configstore.GovernanceConfig{RateLimits: limits(period), Budgets: []tables.TableBudget{budget("b", period)},
+				ModelConfigs: []tables.TableModelConfig{{ID: "mc", ModelName: "gpt-4o-" + period, CalendarAligned: aligned, RateLimitID: schemas.Ptr("rl"), BudgetIDs: []string{"b"}}}}
+		}},
+	}
+	for _, tc := range cases {
+		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+			t.Run(tc.name+"/source_of_truth="+mode, func(t *testing.T) {
+				initTestLogger()
+				dir := createTempDir(t)
+				ctx := context.Background()
+				monday := calendarWeekStart(time.Now())
+				// Past a rolling week and inside a rolling month, on every day of this week.
+				opened := monday.Add(-10 * 24 * time.Hour)
+				config := bootCalendarGovernance(t, dir, mode, tc.declare(false, "1M"))
+				db := config.ConfigStore.DB()
+				require.NoError(t, db.Model(&tables.TableBudget{}).Where("id = ?", "b").
+					UpdateColumns(map[string]any{"current_usage": 7, "last_reset": opened, "created_at": opened}).Error)
+				require.NoError(t, db.Model(&tables.TableRateLimit{}).Where("id = ?", "rl").UpdateColumns(map[string]any{
+					"token_current_usage": 7, "token_last_reset": opened, "request_current_usage": 7, "request_last_reset": opened, "created_at": opened}).Error)
+				config.Close(ctx)
+
+				// Another field changes too, so default mode rewrites the owner from the file.
+				config = bootCalendarGovernance(t, dir, mode, tc.declare(true, "1w"))
+				defer config.Close(ctx)
+				want := monday
+				if month := tables.GetCalendarPeriodStart("1M", monday.Add(6*24*time.Hour), tables.QuarterStartNotApplicable); month.After(monday) && !month.After(time.Now()) {
+					want = month // the old period's boundary fell inside this week, and a window never moves back
+				}
+				store, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), config.ConfigStore, config.LiveStore, nil)
+				require.NoError(t, err)
+				defer store.Close()
+				budgetResets := store.ResetExpiredBudgetsInMemory(ctx, false, "b")
+				rateLimitResets := store.ResetExpiredRateLimitsInMemory(ctx, false, "rl")
+				if !calendarWeekStart(time.Now()).Equal(monday) {
+					t.Skip("the run reached the next week boundary")
+				}
+				assert.Empty(t, budgetResets, "the reset sweep cleared the budget")
+				assert.Empty(t, rateLimitResets, "the reset sweep cleared the rate limit")
+				var b tables.TableBudget
+				require.NoError(t, config.ConfigStore.DB().First(&b, "id = ?", "b").Error)
+				assert.Equal(t, "1w", b.ResetDuration)
+				assert.EqualValues(t, 7, b.CurrentUsage)
+				assert.True(t, b.LastReset.Equal(want), "budget: last_reset %s, want %s", b.LastReset, want)
+				var rl tables.TableRateLimit
+				require.NoError(t, config.ConfigStore.DB().First(&rl, "id = ?", "rl").Error)
+				assert.EqualValues(t, 7, rl.TokenCurrentUsage)
+				assert.EqualValues(t, 7, rl.RequestCurrentUsage)
+				assert.True(t, rl.TokenLastReset.Equal(want), "token_last_reset %s, want %s", rl.TokenLastReset, want)
+				assert.True(t, rl.RequestLastReset.Equal(want), "request_last_reset %s, want %s", rl.RequestLastReset, want)
+			})
+		}
+	}
+}
+
+// TestSQLite_CalendarAlignmentReadOnlyWhenGovernanceChanges: a boot whose governance matches the store
+// writes nothing, so nothing can switch on and the calendar pass runs no query. A changed boot does.
+func TestSQLite_CalendarAlignmentReadOnlyWhenGovernanceChanges(t *testing.T) {
+	initTestLogger()
+	dir := createTempDir(t)
+	ctx := context.Background()
+	month := "1M"
+	tokenMax := int64(1000)
+	declare := func(name string) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			RateLimits: []tables.TableRateLimit{{ID: "rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &month}},
+			Teams: []tables.TableTeam{{ID: "t", Name: name, CalendarAligned: true, RateLimitID: schemas.Ptr("rl"),
+				Budgets: []tables.TableBudget{{ID: "b", MaxLimit: 100, ResetDuration: month}}}},
+		}
+	}
+	config := bootCalendarGovernance(t, dir, "", declare("t"))
+	config.Close(ctx)
+
+	queries := 0
+	RegisterConfigStoreReadyHook(func(ctx context.Context, store configstore.ConfigStore) {
+		require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("test:count_calendar_reads", func(tx *gorm.DB) {
+			if _, inTx := tx.Statement.ConnPool.(*sql.Tx); inTx && strings.Contains(tx.Statement.SQL.String(), "calendar_aligned") {
+				queries++
+			}
+		}))
+	})
+	defer RegisterConfigStoreReadyHook(nil)
+
+	config = bootCalendarGovernance(t, dir, "", declare("t"))
+	config.Close(ctx)
+	assert.Zero(t, queries, "an unchanged boot read calendar alignment")
+
+	config = bootCalendarGovernance(t, dir, "", declare("t-edited"))
+	config.Close(ctx)
+	assert.NotZero(t, queries, "a changed boot did not read calendar alignment, so the count proves nothing")
 }

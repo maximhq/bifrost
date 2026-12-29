@@ -46,7 +46,7 @@ func newPluginForA2A(t *testing.T, agents map[string]bool, vk *configstoreTables
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 	}, &liveFixture{enabledAgents: agents})
 	store := h.mustGovernanceStore(logger, nil)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, store, nil, nil, nil, store.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	return plugin, h
@@ -124,7 +124,7 @@ func TestPreA2AHook_PreAuthenticatedUserAccess(t *testing.T) {
 	p, _ := newPluginForA2A(t, map[string]bool{"alpha": false}, nil)
 	ctx := a2aUserCtx()
 	ctx.Grant().SetAccess(grant.NewAccess([]schemas.Permit{
-		grant.NewPermit(grant.PermitAccessProfile, "profile-1", "agents", true, false, nil, nil, grant.WithAgentPermits([]string{"alpha"})),
+		grant.NewPermit(grant.PermitAccessProfile, "profile-1", "agents", true, false, grant.WithAgentPermits([]string{"alpha"})),
 	}, "", nil, "", nil))
 	requireA2AAllowed(t, p, ctx, operationReq("alpha"))
 }
@@ -227,7 +227,7 @@ func TestPreA2AHook_KnownUserWithoutCredentialIsGoverned(t *testing.T) {
 		p, _ := newPluginForA2A(t, map[string]bool{"alpha": false}, nil)
 		ctx := a2aKnownUserCtx()
 		ctx.Grant().SetAccess(grant.NewAccess([]schemas.Permit{
-			grant.NewPermit(grant.PermitAccessProfile, "profile-1", "agents", true, false, nil, nil, grant.WithAgentPermits([]string{"alpha"})),
+			grant.NewPermit(grant.PermitAccessProfile, "profile-1", "agents", true, false, grant.WithAgentPermits([]string{"alpha"})),
 		}, "", nil, "", nil))
 		requireA2AAllowed(t, p, ctx, operationReq("alpha"))
 	})
@@ -335,7 +335,7 @@ func BenchmarkPreA2AHook(b *testing.B) {
 	p := newPluginWithFixture(b, &liveFixture{enabledAgents: agents})
 	ctx := a2aUserCtx()
 	ctx.Grant().SetAccess(grant.NewAccess([]schemas.Permit{
-		grant.NewPermit(grant.PermitAccessProfile, "profile-1", "agents", true, false, nil, nil, grant.WithAgentPermits([]string{"agent-001"})),
+		grant.NewPermit(grant.PermitAccessProfile, "profile-1", "agents", true, false, grant.WithAgentPermits([]string{"agent-001"})),
 	}, "", nil, "", nil))
 	for _, tc := range []struct{ name, agent string }{
 		{"allowed-by-default", "agent-150"},

@@ -8,8 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -133,16 +136,11 @@ var all = map[string]Harness{
 		VersionArgs: []string{
 			"--version",
 		},
-		BasePath:      "/openai",
-		BaseURLEnv:    "OPENAI_BASE_URL",
-		APIKeyEnv:     "OPENAI_API_KEY",
-		AgentTokenEnv: "OPENAI_API_KEY",
-		RunArgsForMod: func(model string) []string {
-			if strings.TrimSpace(model) == "" {
-				return nil
-			}
-			return []string{"--model", opencodeModelRef(model)}
-		},
+		BasePath:          "/openai",
+		BaseURLEnv:        "OPENAI_BASE_URL",
+		APIKeyEnv:         "OPENAI_API_KEY",
+		AgentTokenEnv:     "OPENAI_API_KEY",
+		RunArgsForMod:     opencodeRunArgs,
 		PreLaunch:         opencodePreLaunch,
 		WriteNativeConfig: opencodeWriteNativeConfig,
 		NativeConfigPath:  "~/.config/opencode/opencode.json",
@@ -293,6 +291,35 @@ func opencodePreLaunch(baseURL, apiKey, model string) ([]string, func(), error) 
 	env = append(env, "OPENCODE_CONFIG="+f.Name())
 	cleanupFns = append(cleanupFns, func() { os.Remove(f.Name()) })
 	return env, combineCleanup(cleanupFns), nil
+}
+
+// opencodeMajorVersion is a variable so that tests can replace it.
+var opencodeMajorVersion = sync.OnceValue(func() int {
+	return parseMajorVersion(DetectVersion(Harness{Binary: "opencode"}))
+})
+
+var majorVersionPattern = regexp.MustCompile(`(\d+)\.\d+`)
+
+// parseMajorVersion returns 0 when the output has no version.
+func parseMajorVersion(out string) int {
+	m := majorVersionPattern.FindStringSubmatch(out)
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n
+}
+
+// opencodeRunArgs returns the launch flags for the installed OpenCode version.
+func opencodeRunArgs(model string) []string {
+	// OpenCode 2.x rejects --model on the TUI and its shared server ignores OPENCODE_CONFIG.
+	if opencodeMajorVersion() >= 2 {
+		return []string{"--standalone"}
+	}
+	if strings.TrimSpace(model) == "" {
+		return nil
+	}
+	return []string{"--model", opencodeModelRef(model)}
 }
 
 // opencodeModelRef returns the Opencode model reference.

@@ -29,9 +29,13 @@ import (
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/passthroughparse"
 	"github.com/maximhq/bifrost/framework/tracing"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -303,17 +307,40 @@ func TestChatGPTPassthroughRouterRegistersOnlyCodexRoutes(t *testing.T) {
 		}
 	})
 
+	// The dashboard's catch-all is registered on the same router in the server; a path the
+	// passthrough router does not forward must not fall through to it.
+	r.GET("/{filepath:*}", func(ctx *fasthttp.RequestCtx) {
+		ctx.SetContentType("text/html")
+		ctx.SetStatusCode(fasthttp.StatusOK)
+	})
+
 	cases := []struct {
-		method string
-		uri    string
-		want   int
+		method    string
+		uri       string
+		want      int
+		wantAllow string
 	}{
-		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/codex/models?client_version=0.160.0", fasthttp.StatusNoContent},
-		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/responses", fasthttp.StatusNoContent},
-		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/models", fasthttp.StatusMethodNotAllowed},
-		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/codex/responses", fasthttp.StatusMethodNotAllowed}, // the upgrade is the Codex WebSocket relay's route, not this router's
-		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/conversations", fasthttp.StatusNotFound},
-		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/codex/models/gpt-5.5", fasthttp.StatusNotFound},
+		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/codex/models?client_version=0.160.0", fasthttp.StatusNoContent, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/responses", fasthttp.StatusNoContent, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/images/generations", fasthttp.StatusNoContent, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/images/edits", fasthttp.StatusNoContent, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/realtime/calls", fasthttp.StatusNoContent, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/memories/trace_summarize", fasthttp.StatusNoContent, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/responses/compact", fasthttp.StatusNoContent, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/models", fasthttp.StatusMethodNotAllowed, "GET"},
+		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/codex/responses", fasthttp.StatusMethodNotAllowed, "POST"}, // the upgrade is the Codex WebSocket relay's route, not this router's
+		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/codex/images/generations", fasthttp.StatusMethodNotAllowed, "POST"},
+		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/conversations", fasthttp.StatusNotFound, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/conversation", fasthttp.StatusNotFound, ""},
+		{fasthttp.MethodGet, "/chatgpt_passthrough/backend-api/codex/models/gpt-5.5", fasthttp.StatusNotFound, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/images/variations", fasthttp.StatusNotFound, ""},
+		{fasthttp.MethodDelete, "/chatgpt_passthrough/backend-api/codex/responses/resp_1", fasthttp.StatusNotFound, ""},
+		{fasthttp.MethodGet, "/chatgpt_passthrough", fasthttp.StatusNotFound, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/", fasthttp.StatusNotFound, ""},
+		// The router matches the raw path, so a non-canonical spelling of a listed route is unmatched: a 404,
+		// not a 405 naming the method the route does allow.
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex//responses", fasthttp.StatusNotFound, ""},
+		{fasthttp.MethodPost, "/chatgpt_passthrough/backend-api/codex/%72esponses", fasthttp.StatusNotFound, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.method+" "+tc.uri, func(t *testing.T) {
@@ -322,6 +349,12 @@ func TestChatGPTPassthroughRouterRegistersOnlyCodexRoutes(t *testing.T) {
 			ctx.Request.SetRequestURI(tc.uri)
 			r.Handler(&ctx)
 			require.Equal(t, tc.want, ctx.Response.StatusCode())
+			if tc.want == fasthttp.StatusNoContent {
+				return
+			}
+			require.Equal(t, "application/json", string(ctx.Response.Header.ContentType()))
+			require.True(t, sonic.Valid(ctx.Response.Body()), "error body must be JSON: %s", ctx.Response.Body())
+			require.Equal(t, tc.wantAllow, string(ctx.Response.Header.Peek(fasthttp.HeaderAllow)))
 		})
 	}
 }
@@ -1509,6 +1542,26 @@ func (a passthroughTestAccount) GetConfigForMCPClientByName(string) (*schemas.MC
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a passthroughTestAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a passthroughTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a passthroughTestAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a passthroughTestAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // passthroughTestStore reports the test account's custom providers the way lib.Config does.
 func passthroughTestStore() *mockHandlerStore {
 	return &mockHandlerStore{customProviders: map[schemas.ModelProvider]mockCustomProvider{
@@ -1823,6 +1876,145 @@ func TestHandlePassthrough_ProviderPolicy(t *testing.T) {
 	require.Equal(t, []string{"POST /v1/messages"}, hits, "only the allowed route may reach the upstream")
 }
 
+// TestHandlePassthrough_CustomProviderOptInWithVirtualKey pins the router side of the
+// custom-provider opt-in for a request that presents x-bf-vk: a custom provider that opted in with
+// a policy forwards exactly what its policy lists, even a management route, and one that never
+// opted in is refused before the upstream. No governance runs here, so the key is presented but not
+// resolved; the default skips custom providers before it reads the grant, and the resolved-key case
+// is pinned in core by TestPassthroughVirtualKeyDefault* with passthroughKeepsOpenSidecar.
+func TestHandlePassthrough_CustomProviderOptInWithVirtualKey(t *testing.T) {
+	var mu sync.Mutex
+	var hits []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits = append(hits, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: passthroughTestAccount{baseURL: upstream.URL},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	r := router.New()
+	NewAnthropicPassthroughRouter(client, passthroughTestStore(), nil, &testLogger{}).RegisterRoutes(r, func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next })
+
+	for _, tc := range []struct {
+		provider    schemas.ModelProvider
+		uri         string
+		wantStatus  int
+		wantBodyHas string
+		wantHit     string
+	}{
+		{passthroughSidecar, "/anthropic_passthrough/v1/models/m1/predict", fasthttp.StatusOK, "", "POST /v1/models/m1/predict"},
+		{passthroughSidecar, "/anthropic_passthrough/v1/messages", fasthttp.StatusForbidden, "passthrough route POST /v1/messages is not allowed for provider " + string(passthroughSidecar), ""},
+		{passthroughSidecarOff, "/anthropic_passthrough/v1/messages", fasthttp.StatusForbidden, "passthrough is not enabled for provider " + string(passthroughSidecarOff), ""},
+	} {
+		mu.Lock()
+		hits = nil
+		mu.Unlock()
+		var ctx fasthttp.RequestCtx
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI(tc.uri)
+		ctx.Request.Header.SetContentType("application/json")
+		ctx.Request.Header.Set("x-model-provider", string(tc.provider))
+		ctx.Request.Header.Set("x-bf-vk", "sk-bf-passthrough-caller")
+		ctx.Request.SetBodyString(`{}`)
+		r.Handler(&ctx)
+		require.Equal(t, tc.wantStatus, ctx.Response.StatusCode(), "%s %s: %s", tc.provider, tc.uri, ctx.Response.Body())
+		require.Contains(t, string(ctx.Response.Body()), tc.wantBodyHas, "%s %s", tc.provider, tc.uri)
+		mu.Lock()
+		got := hits
+		mu.Unlock()
+		if tc.wantHit == "" {
+			require.Empty(t, got, "%s %s: nothing may reach the upstream", tc.provider, tc.uri)
+			continue
+		}
+		require.Equal(t, []string{tc.wantHit}, got, "%s %s", tc.provider, tc.uri)
+	}
+}
+
+// TestHandlePassthrough_GovernedVirtualKeyDefault drives the Anthropic passthrough router with the
+// real governance plugin in the pipeline, so the virtual key in x-bf-vk is resolved into the
+// request's grant the way a deployment resolves it. On a built-in provider with no passthrough
+// policy that key reaches the Messages route and is refused the files and batches routes before
+// the upstream, while a caller without a virtual key still reaches every route.
+func TestHandlePassthrough_GovernedVirtualKeyDefault(t *testing.T) {
+	var mu sync.Mutex
+	var hits []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits = append(hits, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	config := libtest.FileOnlyGovernance(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}),
+		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Anthropic: {}},
+		map[schemas.ModelProvider][]schemas.Key{schemas.Anthropic: {{ID: "passthrough-test-key-anthropic", Models: schemas.WhiteList{"*"}, Value: *schemas.NewSecretVar("sk-ant-test-operator-key"), Weight: 1}}},
+		&configstore.GovernanceConfig{VirtualKeys: []configtables.TableVirtualKey{{
+			ID: "passthrough-default-vk", Name: "passthrough-default-vk", Value: *schemas.NewSecretVar("sk-bf-passthrough-default"), IsActive: new(true),
+			ProviderConfigs: []configtables.TableVirtualKeyProviderConfig{{Provider: string(schemas.Anthropic), AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true}},
+		}}})
+	plugin, err := governance.Init(t.Context(), nil, bifrost.NewNoOpLogger(), nil, config.LiveStore, nil, nil)
+	require.NoError(t, err)
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    passthroughTestAccount{baseURL: upstream.URL},
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	r := router.New()
+	NewAnthropicPassthroughRouter(client, passthroughTestStore(), nil, &testLogger{}).RegisterRoutes(r, func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next })
+
+	for _, tc := range []struct {
+		name, method, uri, vk string
+		wantStatus            int
+		wantBodyHas, wantHit  string
+	}{
+		{"virtual key reaches messages", fasthttp.MethodPost, "/anthropic_passthrough/v1/messages", "sk-bf-passthrough-default", fasthttp.StatusOK, "", "POST /v1/messages"},
+		{"virtual key reaches count_tokens", fasthttp.MethodPost, "/anthropic_passthrough/v1/messages/count_tokens", "sk-bf-passthrough-default", fasthttp.StatusOK, "", "POST /v1/messages/count_tokens"},
+		{"virtual key refused files", fasthttp.MethodPost, "/anthropic_passthrough/v1/files", "sk-bf-passthrough-default", fasthttp.StatusForbidden, "passthrough_route_not_allowed", ""},
+		{"virtual key refused file listing", fasthttp.MethodGet, "/anthropic_passthrough/v1/files", "sk-bf-passthrough-default", fasthttp.StatusForbidden, "passthrough_route_not_allowed", ""},
+		{"virtual key refused batches", fasthttp.MethodPost, "/anthropic_passthrough/v1/messages/batches", "sk-bf-passthrough-default", fasthttp.StatusForbidden, "passthrough_route_not_allowed", ""},
+		{"caller without a virtual key keeps files", fasthttp.MethodPost, "/anthropic_passthrough/v1/files", "", fasthttp.StatusOK, "", "POST /v1/files"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			hits = nil
+			mu.Unlock()
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(tc.method)
+			ctx.Request.SetRequestURI(tc.uri)
+			ctx.Request.Header.SetContentType("application/json")
+			if tc.vk != "" {
+				ctx.Request.Header.Set("x-bf-vk", tc.vk)
+			}
+			ctx.Request.SetBodyString(`{}`)
+			r.Handler(&ctx)
+			require.Equal(t, tc.wantStatus, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
+			require.Contains(t, string(ctx.Response.Body()), tc.wantBodyHas)
+			mu.Lock()
+			got := hits
+			mu.Unlock()
+			if tc.wantHit == "" {
+				require.Empty(t, got, "nothing may reach the upstream")
+				return
+			}
+			require.Equal(t, []string{tc.wantHit}, got)
+		})
+	}
+}
+
 func TestHandlePassthrough_ForwardsRepeatedHeaderValues(t *testing.T) {
 	seen := make(chan string, 1)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2078,7 +2270,7 @@ func TestNewChatGPTCodexTurn(t *testing.T) {
 	headers := map[string]string{"chatgpt-account-id": "acct"}
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	req, err := NewChatGPTCodexTurn(ctx, frame, headers)
+	req, err := NewChatGPTCodexTurn(ctx, nil, frame, headers)
 	require.NoError(t, err)
 	require.Equal(t, string(frame), string(req.Body))
 	require.Equal(t, "gpt-5-codex", req.Model)
@@ -2098,8 +2290,26 @@ func TestNewChatGPTCodexTurn(t *testing.T) {
 	require.Contains(t, string(rewritten), "mail [EMAIL]")
 	require.Equal(t, string(frame), string(req.Body), "rewriting must not touch the forwarded frame")
 
-	_, err = NewChatGPTCodexTurn(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), []byte(`{"type":"response.create"`), headers)
+	charged, _ := ctx.Value(schemas.BifrostContextKeyUsageNotCharged).(bool)
+	require.False(t, charged, "without a store saying otherwise a turn is charged")
+
+	_, err = NewChatGPTCodexTurn(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), nil, []byte(`{"type":"response.create"`), headers)
 	require.Error(t, err)
+}
+
+// TestNewChatGPTCodexTurnUsageNotCharged pins that a websocket turn follows the openai provider's
+// setting the way an HTTP turn does: on, the turn is left out of budgets and rate limits; off, it is not.
+func TestNewChatGPTCodexTurnUsageNotCharged(t *testing.T) {
+	frame := []byte(`{"type":"response.create","model":"gpt-5-codex","input":[]}`)
+	for _, excluded := range []bool{true, false} {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		_, err := NewChatGPTCodexTurn(ctx, &mockHandlerStore{chatGPTPassthroughExcludedFromLimits: excluded}, frame, nil)
+		require.NoError(t, err)
+		notCharged, _ := ctx.Value(schemas.BifrostContextKeyUsageNotCharged).(bool)
+		skipLimits, _ := ctx.Value(schemas.BifrostContextKeySkipBudgetAndRateLimits).(bool)
+		require.Equal(t, excluded, notCharged)
+		require.Equal(t, excluded, skipLimits)
+	}
 }
 
 // passthroughRewriteCustom is a custom provider based on Anthropic that may forward every passthrough route.
@@ -2141,6 +2351,26 @@ func (a passthroughRewriteAccount) GetConfigForMCPClient(string) (*schemas.MCPCl
 
 // GetConfigForMCPClientByName finds no MCP client: this account configures none.
 func (a passthroughRewriteAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a passthroughRewriteAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a passthroughRewriteAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a passthroughRewriteAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a passthroughRewriteAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
 	return nil, nil
 }
 
@@ -2522,6 +2752,26 @@ func (a directKeyTestAccount) GetConfigForMCPClientByName(string) (*schemas.MCPC
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a directKeyTestAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a directKeyTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a directKeyTestAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a directKeyTestAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // A direct key is the caller's credential for the provider whose SDK called the route. A drop-in
 // model listing that names no provider used to ask every configured provider and send the key to
 // each of them; it now asks only the route's own provider, refuses when that provider is not
@@ -2578,10 +2828,12 @@ func TestListModelsDirectKeyStaysOnTheRouteProvider(t *testing.T) {
 	ctx := list("/openai/v1/models", map[string]string{"Authorization": "Bearer sk-caller-openai"})
 	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
 	require.Equal(t, map[string][]string{"openai": {"Bearer sk-caller-openai"}}, take(), "the caller's OpenAI key must reach OpenAI only")
+	require.Contains(t, string(ctx.Response.Body()), "gpt-4o-mini", "the listing must carry the models OpenAI answered with")
 
 	ctx = list("/anthropic/v1/models", map[string]string{"x-api-key": "sk-caller-anthropic"})
 	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
 	require.Equal(t, map[string][]string{"anthropic": {"sk-caller-anthropic"}}, take(), "the caller's Anthropic key must reach Anthropic only")
+	require.Contains(t, string(ctx.Response.Body()), "claude-test", "the listing must carry the models Anthropic answered with")
 
 	ctx = list("/openai/v1/models", map[string]string{"Authorization": "Bearer sk-caller-openai", "x-bf-model-provider": "all"})
 	require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
@@ -2654,6 +2906,45 @@ func TestPassthroughQueryStreams(t *testing.T) {
 	assert.False(t, passthroughQueryStreams(http.MethodGet, "include_input=true"))
 	assert.False(t, passthroughQueryStreams(http.MethodGet, ""))
 	assert.False(t, passthroughQueryStreams(http.MethodPost, "stream=true"), "a POST declares streaming in its body")
+}
+
+func TestPassthroughSafeQuery(t *testing.T) {
+	assert.Equal(t, "alt=sse", passthroughSafeQuery(schemas.Gemini, "alt=sse&key=caller"))
+	assert.Equal(t, "alt=sse", passthroughSafeQuery(schemas.Vertex, "key=caller&alt=sse"))
+	assert.Equal(t, "", passthroughSafeQuery(schemas.Gemini, "key=caller"))
+	assert.Equal(t, "", passthroughSafeQuery(schemas.Gemini, "key"), "a bare key name is still the credential parameter")
+	assert.Equal(t, "pageSize=5", passthroughSafeQuery(schemas.Gemini, "k%65y=caller&pageSize=5"), "a percent-encoded name is decoded as the upstream decodes it")
+	assert.Equal(t, "pageSize=5", passthroughSafeQuery(schemas.Gemini, "%6B%65%79=caller&pageSize=5"), "the longest spelling of key (every letter encoded) is still the credential parameter")
+	assert.Equal(t, "%6B%65%79%20=caller&pageSize=5", passthroughSafeQuery(schemas.Gemini, "%6B%65%79%20=caller&pageSize=5"), "a longer encoded name is not key")
+	assert.Equal(t, "api_key=x&keys=y&monkey=z", passthroughSafeQuery(schemas.Gemini, "api_key=x&keys=y&monkey=z"))
+	assert.Equal(t, "pageToken=a%26b", passthroughSafeQuery(schemas.Gemini, "pageToken=a%26b"))
+	assert.Equal(t, "key=caller&alt=sse", passthroughSafeQuery(schemas.OpenAI, "key=caller&alt=sse"), "only Google upstreams read ?key= as a credential")
+	assert.Equal(t, "key=caller", passthroughSafeQuery(schemas.Anthropic, "key=caller"))
+	assert.Equal(t, "", passthroughSafeQuery(schemas.Gemini, ""))
+}
+
+// BenchmarkPassthroughSafeQuery measures the query filter every passthrough request runs: one provider comparison
+// for non-Google upstreams, a substring check for a Google query without a key parameter, and one rebuild of the
+// query only when a key parameter is dropped.
+func BenchmarkPassthroughSafeQuery(b *testing.B) {
+	for _, tc := range []struct {
+		name     string
+		provider schemas.ModelProvider
+		query    string
+	}{
+		{"openai", schemas.OpenAI, "api-version=2024-10-21"},
+		{"gemini without key", schemas.Gemini, "alt=sse"},
+		{"gemini with a key-like name", schemas.Gemini, "alt=sse&monkey=1"},
+		{"gemini with key", schemas.Gemini, "alt=sse&key=sk-bf-caller"},
+		{"gemini with encoded names, no key", schemas.Gemini, strings.Repeat("filter%5Bname%5D=a&", 60) + "alt=sse"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = passthroughSafeQuery(tc.provider, tc.query)
+			}
+		})
+	}
 }
 
 // After provider-injected tools ran, a non-stream response is assembled from several
@@ -2738,12 +3029,34 @@ func (codexPassthroughAccount) GetConfigForMCPClientByName(string) (*schemas.MCP
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (codexPassthroughAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (codexPassthroughAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (codexPassthroughAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (codexPassthroughAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // codexPassthroughReceipt witnesses the real router-to-core request before an explicit synthetic policy denial.
 type codexPassthroughReceipt struct {
 	request          *schemas.BifrostRequest
 	skipKeySelection bool
 	skipModelCheck   bool
 	modelListFilter  schemas.PassthroughModelListFilter
+	usageNotCharged  bool
+	skipLimits       bool
 }
 
 // GetName identifies the isolated test plugin.
@@ -2764,6 +3077,8 @@ func (p *codexPassthroughReceipt) PreLLMHook(ctx *schemas.BifrostContext, req *s
 	p.skipKeySelection, _ = ctx.Value(schemas.BifrostContextKeySkipKeySelection).(bool)
 	p.skipModelCheck, _ = ctx.Value(schemas.BifrostContextKeySkipModelCheck).(bool)
 	p.modelListFilter, _ = ctx.Value(schemas.BifrostContextKeyPassthroughModelListFilter).(schemas.PassthroughModelListFilter)
+	p.usageNotCharged, _ = ctx.Value(schemas.BifrostContextKeyUsageNotCharged).(bool)
+	p.skipLimits, _ = ctx.Value(schemas.BifrostContextKeySkipBudgetAndRateLimits).(bool)
 	status := 403
 	return req, &schemas.LLMPluginShortCircuit{Error: &schemas.BifrostError{StatusCode: &status, Error: &schemas.ErrorField{Message: "synthetic policy denial"}}}, nil
 }
@@ -2803,6 +3118,204 @@ func TestChatGPTPassthroughStreamsWithoutBodyFlag(t *testing.T) {
 			require.Equal(t, "/backend-api/codex/responses", plugin.request.PassthroughRequest.Path)
 			require.Equal(t, body, string(plugin.request.PassthroughRequest.Body))
 			require.Equal(t, "Bearer eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6InN5bnRoZXRpYyJ9.signature", plugin.request.PassthroughRequest.SafeHeaders["authorization"])
+		})
+	}
+}
+
+// TestChatGPTPassthroughAllowHeaderNamesRelayUpgrade covers the responses path with the Codex WebSocket
+// relay registered beside the router, as the server does: a wrong method there is told about both the
+// relay's GET and the router's POST.
+func TestChatGPTPassthroughAllowHeaderNamesRelayUpgrade(t *testing.T) {
+	r := router.New()
+	r.GET(ChatGPTCodexResponsesRoute, func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusUpgradeRequired) })
+	NewChatGPTPassthroughRouter(nil, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r, func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusNoContent) }
+	})
+	cases := []struct {
+		method    string
+		want      int
+		wantAllow string
+	}{
+		{fasthttp.MethodPut, fasthttp.StatusMethodNotAllowed, "POST, GET"},
+		{fasthttp.MethodDelete, fasthttp.StatusMethodNotAllowed, "POST, GET"},
+		{fasthttp.MethodGet, fasthttp.StatusUpgradeRequired, ""},
+		{fasthttp.MethodPost, fasthttp.StatusNoContent, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method, func(t *testing.T) {
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(tc.method)
+			ctx.Request.SetRequestURI(ChatGPTCodexResponsesRoute)
+			r.Handler(&ctx)
+			require.Equal(t, tc.want, ctx.Response.StatusCode())
+			require.Equal(t, tc.wantAllow, string(ctx.Response.Header.Peek(fasthttp.HeaderAllow)))
+		})
+	}
+}
+
+// TestChatGPTPassthroughRefusesTopLevelModelOnRealtimeCall covers a realtime call that names a model where
+// governance reads it as well as at session.model: governance would admit it on the first while chatgpt.com
+// runs the second, so it is refused before any plugin or upstream sees it. The bodies are synthetic.
+func TestChatGPTPassthroughRefusesTopLevelModelOnRealtimeCall(t *testing.T) {
+	jsonBody := `{"model":"gpt-6.3-astra","sdp":"v=0\r\n","session":{"model":"gpt-live-1.1-codex"}}`
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	require.NoError(t, writer.WriteField("model", "gpt-6.3-astra"))
+	require.NoError(t, writer.WriteField("sdp", "v=0"))
+	require.NoError(t, writer.WriteField("session", `{"model":"gpt-live-1.1-codex"}`))
+	require.NoError(t, writer.Close())
+	cases := []struct {
+		name        string
+		contentType string
+		body        []byte
+	}{
+		{"json top-level model", "application/json", []byte(jsonBody)},
+		{"multipart model field", writer.FormDataContentType(), form.Bytes()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin := &codexPassthroughReceipt{}
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: codexPassthroughAccount{}, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			r := router.New()
+			NewChatGPTPassthroughRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI("/chatgpt_passthrough/backend-api/codex/realtime/calls")
+			ctx.Request.Header.SetContentType(tc.contentType)
+			ctx.Request.Header.Set("Authorization", "Bearer eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6InN5bnRoZXRpYyJ9.signature")
+			ctx.Request.SetBody(tc.body)
+			r.Handler(&ctx)
+			require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			require.Contains(t, string(ctx.Response.Body()), "remove the top-level model")
+			require.Nil(t, plugin.request, "the request must be refused before any plugin sees it")
+		})
+	}
+}
+
+// TestChatGPTPassthroughForwardsCodexUnaryRoutes covers the Codex endpoints other than responses and the
+// model list: each is forwarded to the same path on chatgpt.com, buffered, with the caller's ChatGPT token.
+// The bodies are synthetic.
+func TestChatGPTPassthroughForwardsCodexUnaryRoutes(t *testing.T) {
+	jwt := "Bearer eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6InN5bnRoZXRpYyJ9.signature"
+	cases := []struct {
+		path        string
+		contentType string
+		body        string
+		wantModel   string
+	}{
+		{"/backend-api/codex/images/generations", "application/json", `{"model":"gpt-image-2","prompt":"a red square","size":"1024x1024"}`, "gpt-image-2"},
+		{"/backend-api/codex/images/edits", "application/json", `{"model":"gpt-image-2","prompt":"make it blue","images":[{"image_url":"data:image/png;base64,AAAA"}]}`, "gpt-image-2"},
+		{"/backend-api/codex/memories/trace_summarize", "application/json", `{"model":"gpt-5.5","traces":[]}`, "gpt-5.5"},
+		{"/backend-api/codex/responses/compact", "application/json", `{"model":"gpt-5.5","input":[]}`, "gpt-5.5"},
+		{"/backend-api/codex/realtime/calls", "application/sdp", "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n", ""},
+		// The realtime model sits at session.model and is deliberately not read: a virtual key's "*"
+		// covers only catalogued models, and Codex's voice model is not one, so naming it would
+		// refuse every unrestricted key. Unread, it passes keys that allow every OpenAI model.
+		{"/backend-api/codex/realtime/calls", "application/json", `{"sdp":"v=0\r\n","session":{"instructions":"x","model":"gpt-live-1.1-codex"}}`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.path+" "+tc.contentType, func(t *testing.T) {
+			plugin := &codexPassthroughReceipt{}
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: codexPassthroughAccount{}, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			r := router.New()
+			NewChatGPTPassthroughRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI("/chatgpt_passthrough" + tc.path)
+			ctx.Request.Header.SetContentType(tc.contentType)
+			ctx.Request.Header.Set("Authorization", jwt)
+			ctx.Request.SetBodyString(tc.body)
+			r.Handler(&ctx)
+			require.Equal(t, 403, ctx.Response.StatusCode())
+			require.NotNil(t, plugin.request)
+			require.Equal(t, schemas.PassthroughRequest, plugin.request.RequestType, "these endpoints answer with one JSON or SDP body")
+			require.True(t, plugin.skipKeySelection)
+			require.False(t, plugin.skipModelCheck, "the model allowlist still applies")
+			req := plugin.request.PassthroughRequest
+			require.Equal(t, "https://chatgpt.com", req.UpstreamURL)
+			require.Equal(t, tc.path, req.Path)
+			require.Equal(t, tc.wantModel, req.Model)
+			require.Equal(t, tc.body, string(req.Body))
+			require.Equal(t, jwt, req.SafeHeaders["authorization"])
+		})
+	}
+}
+
+// TestChatGPTPassthroughForwardsAstraResponsesInputUnchanged checks that a Codex responses turn carrying
+// audio input, a video reference and the video_read tool reaches the upstream byte for byte. The body is synthetic.
+func TestChatGPTPassthroughForwardsAstraResponsesInputUnchanged(t *testing.T) {
+	plugin := &codexPassthroughReceipt{}
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: codexPassthroughAccount{}, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	r := router.New()
+	NewChatGPTPassthroughRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+	body := `{"model":"gpt-6.3-astra","stream":true,"input":[{"type":"message","role":"user","content":[` +
+		`{"type":"input_text","text":"what is said here?"},` +
+		`{"type":"input_audio","input_audio":{"data":"UklGRiQAAABXQVZF","format":"wav"}},` +
+		`{"type":"input_video_reference","video_id":"video_synthetic"}]}],` +
+		`"tools":[{"type":"video_read"}]}`
+	var ctx fasthttp.RequestCtx
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	ctx.Request.SetRequestURI("/chatgpt_passthrough/backend-api/codex/responses")
+	ctx.Request.Header.SetContentType("application/json")
+	ctx.Request.Header.Set("Authorization", "Bearer eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6InN5bnRoZXRpYyJ9.signature")
+	ctx.Request.SetBodyString(body)
+	r.Handler(&ctx)
+	require.Equal(t, 403, ctx.Response.StatusCode())
+	require.NotNil(t, plugin.request)
+	require.Equal(t, "gpt-6.3-astra", plugin.request.PassthroughRequest.Model)
+	require.Equal(t, body, string(plugin.request.PassthroughRequest.Body))
+}
+
+// TestChatGPTPassthroughUsageNotCharged pins when a passthrough call is left out of budgets and rate
+// limits: only on the ChatGPT route, only when the openai provider opts in, and only when the caller's
+// ChatGPT token is what pays. A call the stored OpenAI key serves is the gateway's spend and is charged.
+func TestChatGPTPassthroughUsageNotCharged(t *testing.T) {
+	const chatGPTToken = "Bearer eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6InN5bnRoZXRpYyJ9.signature"
+	cases := []struct {
+		name     string
+		excluded bool
+		openai   bool // the /openai_passthrough route instead of the ChatGPT one
+		path     string
+		auth     string
+		want     bool
+	}{
+		{name: "toggle on, ChatGPT token", excluded: true, path: "/chatgpt_passthrough/backend-api/codex/responses", auth: chatGPTToken, want: true},
+		{name: "toggle off, ChatGPT token", excluded: false, path: "/chatgpt_passthrough/backend-api/codex/responses", auth: chatGPTToken, want: false},
+		{name: "toggle on, stored key serves a non-ChatGPT token", excluded: true, path: "/chatgpt_passthrough/backend-api/codex/responses", auth: "Bearer sk-not-a-chatgpt-token", want: false},
+		{name: "toggle on, no Authorization", excluded: true, path: "/chatgpt_passthrough/backend-api/codex/responses", want: false},
+		{name: "toggle on, OpenAI passthrough route", excluded: true, openai: true, path: "/openai_passthrough/v1/responses", auth: chatGPTToken, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin := &codexPassthroughReceipt{}
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: codexPassthroughAccount{}, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			store := &mockHandlerStore{chatGPTPassthroughExcludedFromLimits: tc.excluded}
+			r := router.New()
+			if tc.openai {
+				NewOpenAIPassthroughRouter(client, store, nil, &testLogger{}).RegisterRoutes(r)
+			} else {
+				NewChatGPTPassthroughRouter(client, store, nil, &testLogger{}).RegisterRoutes(r)
+			}
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod("POST")
+			ctx.Request.SetRequestURI(tc.path)
+			ctx.Request.Header.SetContentType("application/json")
+			if tc.auth != "" {
+				ctx.Request.Header.Set("Authorization", tc.auth)
+			}
+			ctx.Request.SetBodyString(`{"model":"gpt-5.5","input":[]}`)
+			r.Handler(&ctx)
+			require.NotNil(t, plugin.request, "the request must reach the plugin pipeline")
+			require.Equal(t, tc.want, plugin.usageNotCharged)
+			require.Equal(t, tc.want, plugin.skipLimits, "a call left out of limits must also skip their checks")
 		})
 	}
 }
@@ -2877,6 +3390,26 @@ func (geminiPassthroughAccount) GetConfigForMCPClientByName(string) (*schemas.MC
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (geminiPassthroughAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (geminiPassthroughAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (geminiPassthroughAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (geminiPassthroughAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // TestGenAIPassthroughInteractionsAgentIsTheModel covers Deep Research runs on /genai_passthrough: the
 // create names an agent instead of a model, and the polls, cancels and deletes that follow name none.
 // The agent has to reach key selection, the model allowlist and pricing as the request's model, and
@@ -2940,6 +3473,45 @@ func TestGenAIPassthroughInteractionsAgentIsTheModel(t *testing.T) {
 			require.Equal(t, tc.wantModel, plugin.request.PassthroughRequest.Model)
 			require.Equal(t, tc.wantModelFree, plugin.skipModelCheck)
 			require.Equal(t, tc.body, string(plugin.request.PassthroughRequest.Body), "the body is forwarded unchanged")
+		})
+	}
+}
+
+// TestGenAIPassthroughDropsTheCallersKeyQuery covers a GenAI passthrough call that sends its credential the other
+// way Google APIs read one, ?key=: the key Bifrost selected is the only credential the provider sees, as when the
+// caller's key comes in x-goog-api-key, and the rest of the query is forwarded unchanged.
+func TestGenAIPassthroughDropsTheCallersKeyQuery(t *testing.T) {
+	tests := []struct {
+		name         string
+		uri          string
+		wantQuery    string
+		wantProvider schemas.ModelProvider
+	}{
+		{name: "key after the stream flag", uri: "/genai_passthrough/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key=sk-bf-caller", wantQuery: "alt=sse", wantProvider: schemas.Gemini},
+		{name: "key before the stream flag", uri: "/genai_passthrough/v1beta/models/gemini-2.5-flash:streamGenerateContent?key=sk-bf-caller&alt=sse", wantQuery: "alt=sse", wantProvider: schemas.Gemini},
+		{name: "key alone", uri: "/genai_passthrough/v1beta/models/gemini-2.5-flash:generateContent?key=sk-bf-caller", wantQuery: "", wantProvider: schemas.Gemini},
+		{name: "percent-encoded key name", uri: "/genai_passthrough/v1beta/models/gemini-2.5-flash:generateContent?k%65y=sk-bf-caller&alt=sse", wantQuery: "alt=sse", wantProvider: schemas.Gemini},
+		{name: "repeated key", uri: "/genai_passthrough/v1beta/models/gemini-2.5-flash:generateContent?key=a&alt=sse&key=b", wantQuery: "alt=sse", wantProvider: schemas.Gemini},
+		{name: "names that only contain key stay", uri: "/genai_passthrough/v1beta/models/gemini-2.5-flash:generateContent?api_key=x&keys=y&monkey=z", wantQuery: "api_key=x&keys=y&monkey=z", wantProvider: schemas.Gemini},
+		{name: "vertex", uri: "/genai_passthrough/v1beta1/projects/p/locations/global/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key=sk-bf-caller", wantQuery: "alt=sse", wantProvider: schemas.Vertex},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin := &codexPassthroughReceipt{}
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: geminiPassthroughAccount{}, LLMPlugins: []schemas.LLMPlugin{plugin}, Logger: bifrost.NewNoOpLogger()})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			r := router.New()
+			NewGenAIPassthroughRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r)
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI(tc.uri)
+			ctx.Request.Header.SetContentType("application/json")
+			ctx.Request.SetBodyString(`{"contents":[]}`)
+			r.Handler(&ctx)
+			require.NotNil(t, plugin.request, string(ctx.Response.Body()))
+			require.Equal(t, tc.wantProvider, plugin.request.PassthroughRequest.Provider)
+			require.Equal(t, tc.wantQuery, plugin.request.PassthroughRequest.RawQuery)
 		})
 	}
 }
@@ -3564,7 +4136,10 @@ func runHeldStreamWith(t *testing.T, plugin schemas.LLMPlugin, hold time.Duratio
 // client gets heartbeats during the hold and then every held chunk in order, with no trace of
 // the internal commit marker.
 func TestAnthropicHeldStreamDeliversHeartbeatsThenContent(t *testing.T) {
-	const hold = 2500 * time.Millisecond
+	// The first output is sent at once, so the commit normally lands in milliseconds. The
+	// bound only has to tell "committed on output" from "committed when the hold ended";
+	// a loaded CI runner took 1.35s against the old 1.25s bound.
+	const hold = 4 * time.Second
 	res := runHeldStream(t, &holdUntilFinalPlugin{}, hold, "/anthropic/v1/messages",
 		`{"model":"anthropic/claude-test","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 
@@ -3584,7 +4159,7 @@ func TestAnthropicHeldStreamDeliversHeartbeatsThenContent(t *testing.T) {
 // The neutral OpenAI-shaped route reaches Anthropic through the same core path and must
 // commit a held stream just as early.
 func TestOpenAIChatHeldStreamCommitsEarly(t *testing.T) {
-	const hold = 2500 * time.Millisecond
+	const hold = 4 * time.Second
 	res := runHeldStream(t, &holdUntilFinalPlugin{}, hold, "/openai/v1/chat/completions",
 		`{"model":"anthropic/claude-test","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 
@@ -3676,6 +4251,26 @@ func (a heldDeadlineAccount) GetConfigForMCPClient(string) (*schemas.MCPClientCo
 
 // GetConfigForMCPClientByName finds no MCP client: this account configures none.
 func (a heldDeadlineAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a heldDeadlineAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a heldDeadlineAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a heldDeadlineAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a heldDeadlineAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
 	return nil, nil
 }
 

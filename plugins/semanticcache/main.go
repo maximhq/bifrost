@@ -196,8 +196,8 @@ const (
 // SelectFields enumerates the properties projected back from the vector store
 // on a cache hit. params_hash and from_bifrost_semantic_cache_plugin are
 // filter-only (used in WHERE-style queries to narrow matches) and intentionally
-// omitted from this projection — keep them defined in VectorStoreProperties
-// below so the store creates the columns/indexes, but don't fetch them.
+// omitted from this projection. Stores that index selectively (Qdrant,
+// Weaviate, Redis/Valkey) index only the Filterable properties below.
 var SelectFields = []string{"response", "stream_chunks", "expires_at", "cache_key", "provider", "model"}
 
 var VectorStoreProperties = map[string]vectorstore.VectorStoreProperties{
@@ -396,7 +396,8 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 	// Create state up front so a reused/retried request ID never inherits stale fields.
 	state := plugin.createCacheState(requestID)
 
-	if plugin.isConversationHistoryThresholdExceeded(state, req) || isPrewarmRequest(req) {
+	// A safeguard classifier verdict belongs to one tool call; a cached one would be replayed for another.
+	if plugin.isConversationHistoryThresholdExceeded(state, req) || isPrewarmRequest(req) || req.SafeguardStage() > 0 {
 		plugin.clearCacheState(requestID)
 		return req, nil, nil
 	}
@@ -482,8 +483,10 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 			if err != nil {
 				// Embedding failures (rate-limit, auth, timeout) are
 				// operationally important — surface at Warn and on the response.
+				// The embedding error is already bounded (category, status
+				// code, error type), so the same text goes to both logs.
 				msg := fmt.Sprintf("semantic search skipped: %v", err)
-				plugin.logger.Warn(msg)
+				plugin.logger.Warn("%s", msg)
 				ctx.Log(schemas.LogLevelWarn, msg)
 			} else if shortCircuit != nil {
 				return req, shortCircuit, nil
@@ -1000,11 +1003,8 @@ func (plugin *Plugin) WaitForPendingOperations() {
 	plugin.writersWg.Wait()
 }
 
-// Cleanup signals the background loops to stop and waits for in-flight cache
-// writes to drain before returning. When CleanUpOnShutdown is true, it then
-// deletes every entry tagged from_bifrost_semantic_cache_plugin and drops
-// the namespace — useful for ephemeral test environments. The default is to
-// leave entries in place so they can serve subsequent process restarts.
+// Cleanup stops the background loops and drains in-flight cache writes. It
+// leaves persisted entries in place so unexpired entries survive restarts.
 func (plugin *Plugin) Cleanup() error {
 	plugin.cleanupOnce.Do(func() {
 		close(plugin.stopCh)
@@ -1026,9 +1026,23 @@ func (plugin *Plugin) SetEmbeddingRequestExecutor(executor EmbeddingRequestExecu
 	plugin.embeddingRequestExecutor = executor
 }
 
+// PartialClearError reports a clear that could not delete every entry it found.
+type PartialClearError struct {
+	Deleted int
+	Failed  int
+}
+
+func (e *PartialClearError) Error() string {
+	return fmt.Sprintf("failed to delete %d of %d cache entries", e.Failed, e.Deleted+e.Failed)
+}
+
+// DeletedEntries returns how many entries were deleted despite the failure.
+func (e *PartialClearError) DeletedEntries() int { return e.Deleted }
+
 // ClearCacheForKey deletes every entry written under the given cache_key.
 // Use this to invalidate a tenant or feature scope in bulk. Per-entry
-// deletion is available via ClearCacheForCacheID.
+// deletion is available via ClearCacheForCacheID. It returns a
+// *PartialClearError when some entries could not be deleted.
 func (plugin *Plugin) ClearCacheForKey(cacheKey string) error {
 	queries := []vectorstore.Query{
 		{
@@ -1051,10 +1065,15 @@ func (plugin *Plugin) ClearCacheForKey(cacheKey string) error {
 		return err
 	}
 
+	failed := 0
 	for _, result := range results {
 		if result.Status == vectorstore.DeleteStatusError {
 			plugin.logger.Warn("Failed to delete cache entry for key %s: %s", result.ID, result.Error)
+			failed++
 		}
+	}
+	if failed > 0 {
+		return &PartialClearError{Deleted: len(results) - failed, Failed: failed}
 	}
 
 	plugin.logger.Debug("Deleted all cache entries for key %s", cacheKey)

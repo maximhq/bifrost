@@ -6,7 +6,7 @@ import type { LogEntry } from "@/lib/types/logs";
 
 import i18n from "@/lib/i18n";
 
-import { createColumns, getMessage } from "./columns";
+import { createColumns, getMessage, safeguardStageLabel } from "./columns";
 
 describe("metadata cells", () => {
 	it.each([
@@ -351,5 +351,44 @@ describe("createColumns translations", () => {
 		} finally {
 			await i18n.changeLanguage("en");
 		}
+	});
+});
+describe("safeguard logs", () => {
+	function renderCell(id: string, log: Partial<LogEntry>, grouped = false) {
+		const entry = { object: "responses_stream", cost: 1, children_cost: 2, ...log } as unknown as LogEntry;
+		const table = createTable({
+			data: [entry],
+			columns: createColumns(() => {}, false, [], {}, grouped),
+			getCoreRowModel: getCoreRowModel(),
+			state: {},
+			onStateChange: () => {},
+			renderFallbackValue: null,
+		});
+		const cell = table
+			.getRowModel()
+			.rows[0].getAllCells()
+			.find((c) => c.column.id === id)!;
+		return renderToStaticMarkup(flexRender(cell.column.columnDef.cell, cell.getContext()));
+	}
+	it("keeps the request type on a classifier row", () => {
+		expect(renderCell("request_type", { object: "decisions", safeguards: { stage: 1 } })).toContain("Decisions");
+	});
+	it("shows only the request type on a reviewed row", () => {
+		const html = renderCell("request_type", {
+			safeguards: { requested: true, outcome: "not_flagged", tool_uses: { call1: "not_flagged" } },
+		});
+		expect(html).toContain("Responses Stream");
+		expect(html).not.toContain("Not flagged");
+		expect(html).not.toContain("<summary");
+	});
+	it.each([
+		[1, "Classification"],
+		[2, "Tools Review"],
+	])("names stage %s in the nested row", (stage, label) => {
+		expect(safeguardStageLabel({ stage }, (key) => i18n.t(key, { ns: "observability" }))).toBe(label);
+	});
+	it("adds classifier costs only in the grouped view", () => {
+		expect(renderCell("cost", { safeguards: { requested: true } }, true)).toContain("$3");
+		expect(renderCell("cost", { safeguards: { requested: true } })).toContain("$1");
 	});
 });

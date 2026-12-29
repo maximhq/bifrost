@@ -50,6 +50,29 @@ func TestShouldUseGeminiInteractions(t *testing.T) {
 	assert.True(t, ShouldUseGeminiInteractions(routed, plain))
 }
 
+func deferredInteractionRequest() *schemas.BifrostResponsesRequest {
+	return &schemas.BifrostResponsesRequest{
+		Provider: schemas.Vertex,
+		Model:    "gemini-3.1-pro-preview",
+		Input:    []schemas.ResponsesMessage{interactionsUserText("Hello")},
+		Params: &schemas.ResponsesParameters{
+			Background:  schemas.Ptr(true),
+			ServiceTier: schemas.Ptr(schemas.BifrostServiceTierDeferred),
+		},
+	}
+}
+
+func TestGeminiInteractionsDeferredServiceTier(t *testing.T) {
+	native, err := ToGeminiInteractionsRequest(deferredInteractionRequest())
+	require.NoError(t, err)
+	assert.Equal(t, "deferred", gjson.Get(marshalInteractionsBody(t, native), "service_tier").String())
+
+	roundTrip, err := native.ToBifrostResponsesRequest()
+	require.NoError(t, err)
+	require.NotNil(t, roundTrip.Params.ServiceTier)
+	assert.Equal(t, schemas.BifrostServiceTierDeferred, *roundTrip.Params.ServiceTier)
+}
+
 func TestToGeminiInteractionsRequestSingleTurn(t *testing.T) {
 	req := &schemas.BifrostResponsesRequest{
 		Model: "gemini-3.8-flash",
@@ -680,6 +703,15 @@ func TestGeminiResponsesStreamViaInteractions(t *testing.T) {
 	assert.Equal(t, schemas.ResponsesStreamResponseTypeCompleted, types[len(types)-1])
 }
 
+func BenchmarkGeminiInteractionsDeferredTier(b *testing.B) {
+	req := deferredInteractionRequest()
+	for b.Loop() {
+		if _, err := ToGeminiInteractionsRequest(req); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // BenchmarkToGeminiInteractionsRequest measures converting a multi-turn Responses request with a
 // tool into an Interactions body, the work the /v1/responses -> Gemini Interactions path adds.
 func BenchmarkToGeminiInteractionsRequest(b *testing.B) {
@@ -1003,6 +1035,21 @@ func TestGeminiInteractionsStreamServerToolsAndCitations(t *testing.T) {
 
 // TestToGeminiInteractionsToolsComputerUse pins the computer use tool both ways: a Responses
 // computer tool is Interactions computer_use with its environment, and back.
+func TestToGeminiInteractionsToolsBoundRecursiveParameters(t *testing.T) {
+	const recursive = `{"type":"object","required":["filter"],"properties":{"filter":{"$ref":"#/$defs/Filter"}},"$defs":{"Filter":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/Filter"}}]}}}`
+	var params schemas.ResponsesParameters
+	require.NoError(t, schemas.Unmarshal([]byte(`{"tools":[{"type":"function","name":"search_records","parameters":`+recursive+`}]}`), &params))
+	tools, err := toGeminiInteractionsTools(params.Tools)
+	require.NoError(t, err)
+	wire, err := providerUtils.MarshalSorted(tools[0].Parameters)
+	require.NoError(t, err)
+	assert.NotContains(t, string(wire), `"$ref"`)
+	assert.Equal(t, "string", gjson.GetBytes(wire, "properties.filter.anyOf.1.additionalProperties.anyOf.0.type").String())
+	original, err := providerUtils.MarshalSorted(params.Tools[0].ResponsesToolFunction.Parameters)
+	require.NoError(t, err)
+	assert.JSONEq(t, recursive, string(original))
+}
+
 func TestToGeminiInteractionsToolsComputerUse(t *testing.T) {
 	tools, err := toGeminiInteractionsTools([]schemas.ResponsesTool{{
 		Type:                            schemas.ResponsesToolTypeComputerUsePreview,
@@ -5349,4 +5396,34 @@ func TestBuildGeminiInteractionsBodyRawAppliesEnforcedServiceTier(t *testing.T) 
 	body, bErr := buildGeminiInteractionsBody(ctx, req, false)
 	require.Nil(t, bErr)
 	assert.Equal(t, "flex", gjson.GetBytes(body, "service_tier").String(), "flex tier must be injected into the raw body")
+}
+
+// TestToGeminiInteractionsContentBlocks_FlatInputAudio pins that the Interactions converter takes
+// the flat audio_url input_audio shape, and names the problem for a file_id-only or raw PCM block.
+func TestToGeminiInteractionsContentBlocks_FlatInputAudio(t *testing.T) {
+	items, err := toGeminiInteractionsContentBlocks(&schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+		Type:     schemas.ResponsesInputMessageContentBlockTypeAudio,
+		AudioURL: schemas.Ptr("data:audio/mpeg;base64,SUQz"),
+	}}})
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	require.NotNil(t, items[0].Data)
+	require.NotNil(t, items[0].MimeType)
+	assert.Equal(t, "SUQz", *items[0].Data)
+	assert.Equal(t, "audio/mp3", *items[0].MimeType)
+
+	_, err = toGeminiInteractionsContentBlocks(&schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+		Type:   schemas.ResponsesInputMessageContentBlockTypeAudio,
+		FileID: schemas.Ptr("file-abc123"),
+	}}})
+	require.Error(t, err)
+	assert.True(t, providerUtils.IsInvalidRequestError(err))
+
+	_, err = toGeminiInteractionsContentBlocks(&schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+		Type:        schemas.ResponsesInputMessageContentBlockTypeAudio,
+		AudioURL:    schemas.Ptr("data:audio/pcm;base64,AAAA"),
+		AudioFormat: &schemas.ResponsesInputAudioFormat{Type: "audio/pcm", SampleRate: schemas.Ptr(24000)},
+	}}})
+	require.Error(t, err, "raw pcm must be refused, not sent without its sample rate")
+	assert.True(t, providerUtils.IsInvalidRequestError(err))
 }

@@ -605,3 +605,143 @@ func TestControlVerbsRequirePost(t *testing.T) {
 		t.Errorf("expected 200 for GET state, got %d", state.StatusCode)
 	}
 }
+
+// postInitialize sends an initialize to url through hc with an X-Api-Key header, so a test can see
+// where a redirect fault sends a client and which headers each server received.
+func postInitialize(t *testing.T, hc *http.Client, url, apiKey string) *http.Response {
+	t.Helper()
+	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("failed to build initialize: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("X-Api-Key", apiKey)
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatalf("initialize to %s failed: %v", url, err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	return resp
+}
+
+// headersSeen reads a server's counters.headers_seen through the control API.
+func headersSeen(t *testing.T, fleet *chaosmock.Fleet, name string) map[string][]string {
+	t.Helper()
+	resp, err := http.Get(fleet.URL() + "/control/" + name)
+	if err != nil {
+		t.Fatalf("GET /control/%s failed: %v", name, err)
+	}
+	defer resp.Body.Close()
+	var state struct {
+		Counters struct {
+			HeadersSeen map[string][]string `json:"headers_seen"`
+		} `json:"counters"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&state); err != nil {
+		t.Fatalf("failed to decode /control/%s: %v", name, err)
+	}
+	return state.Counters.HeadersSeen
+}
+
+func TestControlRedirectFaultAnswersWithLocationAndServersRecordHeaders(t *testing.T) {
+	fleet := controlFleet(t)
+	fleet.Add("beta").Tools().Set([]chaosmock.Tool{{Name: "beta_tool"}})
+	alpha := fleet.URL() + "/control/alpha"
+	beta := fleet.ServerURL("beta")
+
+	resp, _ := post(t, alpha+"/faults", map[string]any{"faults": map[string]any{"redirect_to": beta}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 setting redirect_to, got %d", resp.StatusCode)
+	}
+
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	got := postInitialize(t, noFollow, fleet.ServerURL("alpha"), "alpha-key")
+	if got.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("expected a 307 by default, got %d", got.StatusCode)
+	}
+	if loc := got.Header.Get("Location"); loc != beta {
+		t.Errorf("expected Location %q, got %q", beta, loc)
+	}
+
+	post(t, alpha+"/faults", map[string]any{"faults": map[string]any{"redirect_to": beta, "redirect_status": 308}})
+	if got := postInitialize(t, noFollow, fleet.ServerURL("alpha"), "alpha-key"); got.StatusCode != http.StatusPermanentRedirect {
+		t.Errorf("expected redirect_status 308 to answer 308, got %d", got.StatusCode)
+	}
+
+	// A status that is not a redirect, or a status with nowhere to send the client, is refused.
+	for name, faults := range map[string]map[string]any{
+		"redirect_status that is not 3xx":  {"redirect_to": beta, "redirect_status": 200},
+		"redirect_status without a target": {"redirect_status": 307},
+	} {
+		if resp, _ := post(t, alpha+"/faults", map[string]any{"faults": faults}); resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: expected 400, got %d", name, resp.StatusCode)
+		}
+	}
+
+	// A client that follows the redirect lands on beta, which records the headers it was sent.
+	post(t, alpha+"/faults", map[string]any{"faults": map[string]any{"redirect_to": beta}})
+	if got := postInitialize(t, http.DefaultClient, fleet.ServerURL("alpha"), "followed-key"); got.StatusCode != http.StatusOK {
+		t.Fatalf("expected the followed redirect to reach beta with 200, got %d", got.StatusCode)
+	}
+	if seen := headersSeen(t, fleet, "beta")["X-Api-Key"]; len(seen) != 1 || seen[0] != "followed-key" {
+		t.Errorf("expected beta to have seen X-Api-Key [followed-key], got %v", seen)
+	}
+	if seen := headersSeen(t, fleet, "alpha")["X-Api-Key"]; len(seen) != 2 || seen[0] != "alpha-key" || seen[1] != "followed-key" {
+		t.Errorf("expected alpha to have seen X-Api-Key [alpha-key followed-key], got %v", seen)
+	}
+
+	post(t, fleet.URL()+"/control/beta/counters/reset", nil)
+	if seen := headersSeen(t, fleet, "beta"); len(seen) != 0 {
+		t.Errorf("expected counters/reset to clear headers_seen, got %v", seen)
+	}
+}
+
+// TestSSERedirectFaultAnswersTheStreamAndMessagePosts pins the redirect fault on the legacy SSE
+// transport: both the stream GET and a message POST answer with the redirect, so a harness case
+// can move an SSE client off its registered origin at either step.
+func TestSSERedirectFaultAnswersTheStreamAndMessagePosts(t *testing.T) {
+	fleet := controlFleet(t)
+	fleet.Add("beta").Tools().Set([]chaosmock.Tool{{Name: "beta_tool"}})
+	beta := fleet.SSEURL("beta")
+	post(t, fleet.URL()+"/control/alpha/faults", map[string]any{"faults": map[string]any{"redirect_to": beta}})
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	stream, err := noFollow.Get(fleet.SSEURL("alpha"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = stream.Body.Close()
+	if stream.StatusCode != http.StatusTemporaryRedirect || stream.Header.Get("Location") != beta {
+		t.Errorf("stream GET: expected 307 to %q, got %d to %q", beta, stream.StatusCode, stream.Header.Get("Location"))
+	}
+
+	msg, err := noFollow.Post(fleet.SSEURL("alpha")+"/message?session=any", "application/json",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = msg.Body.Close()
+	if msg.StatusCode != http.StatusTemporaryRedirect || msg.Header.Get("Location") != beta {
+		t.Errorf("message POST: expected 307 to %q, got %d to %q", beta, msg.StatusCode, msg.Header.Get("Location"))
+	}
+}
+
+// TestSeedValidateAppliesTheControlAPIFaultChecks: a seed installs its faults directly, so it
+// must refuse the same fault sets the control API refuses, server-wide or for one identity.
+func TestSeedValidateAppliesTheControlAPIFaultChecks(t *testing.T) {
+	for name, seed := range map[string]chaosmock.Seed{
+		"redirect_status that is not 3xx":           {Faults: &chaosmock.Faults{RedirectTo: "http://x", RedirectStatus: 200}},
+		"redirect_status without a target":          {Faults: &chaosmock.Faults{RedirectStatus: 307}},
+		"an identity's redirect_status that is 200": {IdentityFaults: map[string]chaosmock.Faults{"bob": {RedirectTo: "http://x", RedirectStatus: 200}}},
+	} {
+		if err := seed.Validate(); err == nil {
+			t.Errorf("%s: expected the seed to be refused", name)
+		}
+	}
+	valid := chaosmock.Seed{Faults: &chaosmock.Faults{RedirectTo: "http://x"}, IdentityFaults: map[string]chaosmock.Faults{"bob": {RedirectTo: "http://x", RedirectStatus: 308}}}
+	if err := valid.Validate(); err != nil {
+		t.Errorf("a valid redirect seed was refused: %v", err)
+	}
+}

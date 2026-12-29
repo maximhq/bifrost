@@ -36,7 +36,7 @@ describe("logsExport", () => {
 		session_id: "sess-abc",
 		service_tier: "priority",
 		virtual_key_name: "prod-key",
-		routing_rule_name: "rule-primary",
+		model_router_name: "router-primary",
 		team_name: "Engineering",
 		customer_name: "Acme Corp",
 		user_name: "Ada Lovelace",
@@ -86,7 +86,7 @@ describe("logsExport", () => {
 		expect(row[15]).toBe("sess-abc");
 		expect(row[16]).toBe("priority");
 		expect(row[17]).toBe("prod-key");
-		expect(row[18]).toBe("rule-primary");
+		expect(row[18]).toBe("router-primary");
 		expect(row[19]).toBe("Engineering");
 		expect(row[20]).toBe("Acme Corp");
 		expect(row[21]).toBe("Ada Lovelace");

@@ -1,6 +1,8 @@
 package chaosmock
 
 import (
+	"net/http"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -51,6 +53,10 @@ type CountersSnapshot struct {
 	// sent it, identity first, so a test can prove which credential a
 	// discovery used. Requests from no identity are only in Methods.
 	MethodsByIdentity map[string]map[string]int64 `json:"methods_by_identity"`
+	// HeadersSeen lists, by canonical header name, every distinct value the
+	// server received on an MCP request, sorted, so a test can prove which
+	// credentials reached this server and that a header never did.
+	HeadersSeen map[string][]string `json:"headers_seen"`
 }
 
 // TotalCalls sums Calls across every tool.
@@ -94,14 +100,23 @@ func newSnapshot() CountersSnapshot {
 		SessionRequests:   map[string]int64{},
 		MethodsByIdentity: map[string]map[string]int64{},
 		Handshakes:        []Handshake{},
+		HeadersSeen:       map[string][]string{},
 	}
 }
 
-// request counts one request received.
-func (c *Counters) request() {
+// request counts one request received and records the header values it carried.
+func (c *Counters) request(h http.Header) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.d.Requests++
-	c.mu.Unlock()
+	for name, values := range h {
+		for _, v := range values {
+			seen := c.d.HeadersSeen[name]
+			if i, found := slices.BinarySearch(seen, v); !found {
+				c.d.HeadersSeen[name] = slices.Insert(seen, i, v)
+			}
+		}
+	}
 }
 
 // initialize counts one successful initialize.
@@ -210,6 +225,10 @@ func (c *Counters) Snapshot() CountersSnapshot {
 	out.Methods = copyCounts(c.d.Methods)
 	out.SessionRequests = copyCounts(c.d.SessionRequests)
 	out.Handshakes = append([]Handshake{}, c.d.Handshakes...)
+	out.HeadersSeen = make(map[string][]string, len(c.d.HeadersSeen))
+	for name, values := range c.d.HeadersSeen {
+		out.HeadersSeen[name] = slices.Clone(values)
+	}
 	out.MethodsByIdentity = make(map[string]map[string]int64, len(c.d.MethodsByIdentity))
 	for identity, methods := range c.d.MethodsByIdentity {
 		out.MethodsByIdentity[identity] = copyCounts(methods)

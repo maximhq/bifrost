@@ -17,6 +17,7 @@ const (
 	VectorStoreTypeQdrant   VectorStoreType = "qdrant"
 	VectorStoreTypePinecone VectorStoreType = "pinecone"
 	VectorStoreTypeChromem  VectorStoreType = "chromem"
+	VectorStoreTypePgVector VectorStoreType = "pgvector"
 )
 
 // Query represents a query to the vector store.
@@ -72,6 +73,25 @@ type VectorStoreProperties struct {
 	Description string                  `json:"description"`
 	// Filterable marks a property used in Query filters; stores may encode it.
 	Filterable bool `json:"filterable,omitempty"`
+}
+
+// hasFilterableProperties reports whether a schema annotates any Filterable
+// field. Stores use it to index only those fields, and keep index-all
+// behavior for unannotated legacy schemas.
+func hasFilterableProperties(properties map[string]VectorStoreProperties) bool {
+	for _, prop := range properties {
+		if prop.Filterable {
+			return true
+		}
+	}
+	return false
+}
+
+// isIndexedField reports whether a store indexes a property: every property
+// of an unannotated schema, only the Filterable ones of an annotated schema
+// (selectiveIndexing, from hasFilterableProperties).
+func isIndexedField(prop VectorStoreProperties, selectiveIndexing bool) bool {
+	return !selectiveIndexing || prop.Filterable
 }
 
 type VectorStorePropertyType string
@@ -270,6 +290,12 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 			}
 		}
 		c.Config = chromemConfig
+	case VectorStoreTypePgVector:
+		var pgVectorConfig PgVectorConfig
+		if err := json.Unmarshal(temp.Config, &pgVectorConfig); err != nil {
+			return fmt.Errorf("failed to unmarshal pgvector config: %w", err)
+		}
+		c.Config = pgVectorConfig
 	default:
 		return fmt.Errorf("unknown vector store type: %s", temp.Type)
 	}
@@ -331,6 +357,15 @@ func NewVectorStore(ctx context.Context, config *Config, logger schemas.Logger) 
 			return nil, fmt.Errorf("invalid chromem config")
 		}
 		return newChromemStore(ctx, &chromemConfig, logger)
+	case VectorStoreTypePgVector:
+		if config.Config == nil {
+			return nil, fmt.Errorf("pgvector config is required")
+		}
+		pgVectorConfig, ok := config.Config.(PgVectorConfig)
+		if !ok {
+			return nil, fmt.Errorf("invalid pgvector config")
+		}
+		return newPgVectorStore(ctx, &pgVectorConfig, logger)
 	}
 	return nil, fmt.Errorf("invalid vector store type: %s", config.Type)
 }

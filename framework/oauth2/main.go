@@ -72,7 +72,7 @@ type OAuth2Provider struct {
 	refreshLocks *configstore.DistributedLockManager
 	bindGroup    singleflight.Group // one authorization server check per oauth config at a time
 
-	// tempTokens, when non-nil and enabled in client config, is used by
+	// tempTokens, when non-nil and enabled by mcpTempTokenAuthEnabled, is used by
 	// InitiateUserOAuthFlow to mint a short-lived mcp_auth temp token and
 	// embed it in the returned auth-page URL as a fragment. Optional — when
 	// nil or disabled, the URL is returned without a fragment and the page
@@ -84,8 +84,11 @@ type OAuth2Provider struct {
 	// reads behind unrelated revoke traffic.
 	tempTokens atomic.Pointer[temptoken.Service]
 
+	clientSettings *livestore.Singleton[configstore.ClientConfig]
+
 	clientMetadataPaths  atomic.Pointer[clientMetadataPaths]                           // set once at startup; see SetClientMetadataDocumentPaths
 	hostedClientMetadata atomic.Pointer[func() string]                                 // see SetHostedClientMetadataDocumentURL
+	clientIdentity       atomic.Pointer[func() ClientIdentity]                         // see SetClientIdentity
 	credentialsRotated   atomic.Pointer[func(ctx context.Context, mcpClientID string)] // see SetCredentialsRotatedHook
 
 	// userTokens caches per-user access-token lookups keyed by
@@ -134,19 +137,19 @@ func NewOAuth2Provider(configStore configstore.ConfigStore, live *livestore.Stor
 		logger = bifrost.NewDefaultLogger(schemas.LogLevelInfo)
 	}
 	SetLogger(logger)
-	tokens, err := newUserTokenCache(live)
-	if err != nil {
+	p := &OAuth2Provider{configStore: configStore, clientSettings: live.Singletons.ClientSettings, retryBaseDelay: time.Second}
+	var err error
+	if p.userTokens, err = newUserTokenCache(live, p.loadUserToken); err != nil {
 		return nil, err
 	}
-	grants, err := newIDJAGGrantCache(live)
-	if err != nil {
+	if p.idjagGrants, err = newIDJAGGrantCache(live, func(ctx context.Context, req idjagGrantRequest) (*idjagGrant, error) {
+		return p.issueIDJAG(ctx, req.config, req.subject)
+	}); err != nil {
 		return nil, err
 	}
-	endpoints, err := live.NewTable[string, *resourceEndpoint](context.Background(), resourceEndpointsTable, livestore.KeyedBy(livestore.KindMCPClient), livestore.WithTTL(resourceEndpointTTL))
-	if err != nil {
+	if p.resourceEndpoints, err = live.NewTable[string, *resourceEndpoint](context.Background(), resourceEndpointsTable, livestore.KeyedBy(livestore.KindMCPClient), livestore.WithTTL(resourceEndpointTTL)); err != nil {
 		return nil, err
 	}
-	p := &OAuth2Provider{configStore: configStore, retryBaseDelay: time.Second, userTokens: tokens, idjagGrants: grants, resourceEndpoints: endpoints}
 	if configStore != nil {
 		p.refreshLocks = configstore.NewDistributedLockManager(
 			configStore,
@@ -176,17 +179,12 @@ func (p *OAuth2Provider) tempTokenService() *temptoken.Service {
 	return p.tempTokens.Load()
 }
 
-// mcpTempTokenAuthEnabled reports whether MCP per-user OAuth links may include temp-token auth.
-func (p *OAuth2Provider) mcpTempTokenAuthEnabled(ctx context.Context) bool {
-	if p.configStore == nil {
-		return false
-	}
-	clientConfig, err := p.configStore.GetClientConfig(ctx)
-	if err != nil {
-		logger.Warn("Failed to read MCP temp-token auth setting: %v", err)
-		return false
-	}
-	return clientConfig != nil && clientConfig.MCPEnableTempTokenAuth
+// mcpTempTokenAuthEnabled reports whether MCP per-user OAuth links may include temp-token auth, read
+// from the client settings on each call. The provider is built before they load, so it checks for them
+// here; without any the links include none.
+func (p *OAuth2Provider) mcpTempTokenAuthEnabled() bool {
+	settings := p.clientSettings.Get()
+	return settings != nil && settings.MCPEnableTempTokenAuth
 }
 
 // cleanupFlow deletes the flow row and any temp tokens minted for it. Called
@@ -306,9 +304,89 @@ func (p *OAuth2Provider) GetAdminAccessToken(ctx context.Context, mcpClientID st
 		return "", fmt.Errorf("failed to load admin oauth token: %w", err)
 	}
 	if token == nil {
-		return "", fmt.Errorf("no admin token retained for this MCP client")
+		return "", fmt.Errorf("no admin token retained for this MCP client: %w", schemas.ErrOAuth2TokenNotFound)
 	}
 	return p.resolveAccessToken(ctx, token)
+}
+
+// lastUserTokenCandidates bounds how many sign-ins GetLastUserAccessToken tries.
+const lastUserTokenCandidates = 5
+
+// standInMarkInterval is how stale a stand-in mark may get before it is rewritten.
+const standInMarkInterval = time.Minute
+
+// mcpLastUserCredentialEnabled reports the global last_user_credential setting MCP clients inherit, read
+// from the client settings on each call. The provider is built before they load, so it checks for them
+// here; without any the setting is off.
+func (p *OAuth2Provider) mcpLastUserCredentialEnabled() bool {
+	settings := p.clientSettings.Get()
+	return settings != nil && settings.MCPLastUserCredential
+}
+
+// markStandIn records token as the sign-in standing in for the client's admin
+// credential (nil: none is), so the dashboard can name it. Best effort.
+func (p *OAuth2Provider) markStandIn(ctx context.Context, mcpClientID string, token *tables.TableMCPOauthToken) {
+	tokenID := ""
+	if token != nil {
+		if token.StoodInAt != nil && time.Since(*token.StoodInAt) < standInMarkInterval {
+			return
+		}
+		tokenID = token.ID
+	}
+	if err := p.configStore.SetOauthStandInToken(ctx, mcpClientID, tokenID, time.Now()); err != nil {
+		logger.Debug("failed to record the oauth stand-in token: mcp_client_id=%s err=%v", mcpClientID, err)
+	}
+}
+
+// GetLastUserAccessToken resolves the token of the caller who signed in to the
+// MCP client most recently, refreshing it when expired. A sign-in that can no
+// longer be used is skipped for the one before it, up to lastUserTokenCandidates.
+// skip passes over that many usable sign-ins, newest first. The sign-in it
+// settles on is recorded as the client's stand-in.
+func (p *OAuth2Provider) GetLastUserAccessToken(ctx context.Context, mcpClientID string, mode schemas.MCPLastUserCredential, skip int) (string, error) {
+	// The global setting is only read for a client that inherits it.
+	if !mode.On(mode == schemas.MCPLastUserCredentialInherit && p.mcpLastUserCredentialEnabled()) {
+		return "", schemas.ErrOAuth2TokenNotFound
+	}
+	tokens, err := p.configStore.GetLastSignedInOauthUserTokens(ctx, mcpClientID, lastUserTokenCandidates)
+	if err != nil {
+		return "", fmt.Errorf("failed to load the last signed-in oauth tokens: %w", err)
+	}
+	expired := func(t *tables.TableMCPOauthToken) bool {
+		return t.ExpiresAt != nil && time.Now().After(*t.ExpiresAt)
+	}
+	for i := range tokens {
+		token := &tokens[i]
+		if expired(token) {
+			if strings.TrimSpace(token.RefreshToken) == "" {
+				continue
+			}
+			if err := p.RefreshAccessToken(ctx, token.ID); err != nil {
+				// The caller stopped waiting: do not start on the next sign-in.
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return "", ctxErr
+				}
+				logger.Debug("skipping a signed-in oauth token that could not be refreshed: token_id=%s err=%v", token.ID, err)
+				continue
+			}
+			token, err = p.configStore.GetOauthTokenByID(ctx, token.ID)
+			if err != nil || token == nil || token.Status != "active" || expired(token) {
+				continue
+			}
+		}
+		accessToken := strings.TrimSpace(token.AccessToken)
+		if accessToken == "" {
+			continue
+		}
+		if skip > 0 {
+			skip--
+			continue
+		}
+		p.markStandIn(ctx, mcpClientID, token)
+		return accessToken, nil
+	}
+	p.markStandIn(ctx, mcpClientID, nil)
+	return "", schemas.ErrOAuth2TokenNotFound
 }
 
 // RefreshAccessToken refreshes any MCP OAuth token row — the single shared
@@ -810,7 +888,17 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 
 		logger.Debug("Performing OAuth discovery for missing endpoints", "server_url", config.ServerURL)
 
-		metadata, err := DiscoverOAuthMetadata(ctx, config.ServerURL)
+		// A supplied authorize URL overrides the discovered one, so only the token
+		// endpoint has to be usable; the authorization endpoint is checked only when
+		// discovery provides it.
+		discover := DiscoverOAuthMetadata
+		if authorizeURL != "" {
+			discover = DiscoverTokenEndpointMetadata
+		}
+		metadata, err := discover(ctx, config.ServerURL)
+		if errors.Is(err, ErrProxiedLookupUnavailable) { // a retry may succeed: no manual endpoints asked for
+			return nil, fmt.Errorf("OAuth discovery did not start: %w", err)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w. Please provide authorize_url, token_url, and registration_url manually", ErrOAuthDiscoveryFailed, err)
 		}
@@ -856,6 +944,9 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 	if authorizeURL == "" {
 		return nil, fmt.Errorf("authorize_url is required (provide manually or ensure server supports OAuth discovery)")
 	}
+	if err := ValidateAuthorizeURL(authorizeURL); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidAuthorizeURL, err)
+	}
 	if tokenURL == "" {
 		return nil, fmt.Errorf("token_url is required (provide manually or ensure server supports OAuth discovery)")
 	}
@@ -891,7 +982,7 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 		logger.Debug("client_id not provided, attempting dynamic client registration (RFC 7591)")
 
 		var err error
-		clientID, clientSecret, err = registerDynamicClient(ctx, *registrationURL, config.RedirectURI, scopes)
+		clientID, clientSecret, err = registerDynamicClient(ctx, *registrationURL, config.RedirectURI, scopes, p.ClientIdentity())
 		if err != nil {
 			return nil, fmt.Errorf("dynamic client registration failed: %w. Please provide client_id manually", err)
 		}
@@ -966,6 +1057,7 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 		FlowMode:      "admin",
 		Status:        "pending",
 		ExpiresAt:     expiresAt,
+		ReturnURL:     config.ReturnURL,
 
 		Issuer:                oauthConfigRecord.Issuer,
 		IssParameterSupported: oauthConfigRecord.IssParameterSupported,
@@ -1273,6 +1365,9 @@ func (p *OAuth2Provider) buildUpstreamAuthorizeURLForFlow(ctx context.Context, f
 	if err != nil {
 		return "", fmt.Errorf("failed to parse oauth scopes for flow %s: %w", flow.ID, err)
 	}
+	if err := ValidateAuthorizeURL(templateConfig.AuthorizeURL); err != nil {
+		return "", fmt.Errorf("oauth flow %s: %w: %w", flow.ID, ErrInvalidAuthorizeURL, err)
+	}
 	return p.buildAuthorizeURLWithPKCE(
 		templateConfig.AuthorizeURL,
 		templateConfig.GetResolvedClientID(),
@@ -1527,7 +1622,7 @@ func sleepIfNotLastAttempt(ctx context.Context, attempt int, baseDelay time.Dura
 // Anything unresolvable is public-only.
 func (p *OAuth2Provider) requirePublicTargetFor(ctx context.Context, mcpClientID string, oauthConfig *tables.TableOauthConfig) bool {
 	if mcpClientID != "" {
-		client, err := p.configStore.GetMCPClientConfigByID(ctx, mcpClientID)
+		client, err := p.configStore.GetMCPClientByID(ctx, mcpClientID)
 		if client != nil && err == nil {
 			return client.RequirePublicTarget
 		}
@@ -1659,17 +1754,29 @@ func generateSecureRandomString(length int) (string, error) {
 
 // ---------- Per-User OAuth Methods ----------
 
+// keepsPendingAttempt reports whether a repeated start hands back the pending attempt as it is,
+// so a sign-in already at the provider's consent page keeps a valid state.
+func keepsPendingAttempt(flow *tables.TableMCPOauthFlow, mode schemas.MCPAuthMode, oauthConfigID, redirectURI string, now time.Time) bool {
+	if flow == nil || mode == schemas.MCPAuthModeAdmin {
+		return false
+	}
+	return flow.Status == "pending" && now.Before(flow.ExpiresAt) &&
+		flow.OauthConfigID == oauthConfigID && flow.RedirectURI == redirectURI
+}
+
 // InitiateUserOAuthFlow creates or refreshes the per-user OAuth flow row for a
 // given (mode, identity, mcp_client) binding and returns the auth landing URL.
 //
-// Determinism: there is exactly one flow row per binding. If one already exists
-// (from a prior auth attempt), it's updated in place — fresh CSRF state, fresh
-// PKCE verifier, status reset to 'pending'. Otherwise a new row is inserted.
-// Reauth never duplicates rows; revoke deletes them.
+// Determinism: there is exactly one flow row per binding. A per-user start that
+// finds an unexpired pending row for the same OAuth config and redirect URI
+// returns it unchanged (same state, PKCE verifier and expiry). Otherwise an
+// existing pending row is updated in place — fresh CSRF state, fresh PKCE
+// verifier, status reset to 'pending' — or a new row is inserted. An admin
+// reauthorize always rotates. Reauth never duplicates rows; revoke deletes them.
 //
 // The function errors out cleanly on any misconfig (missing identity, unknown
 // mode, missing template config) — no fallbacks, no generated identities.
-func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigID string, mcpClientID string, redirectURI string, flowMode schemas.MCPAuthMode, origin string) (*schemas.OAuth2FlowInitiation, string, error) {
+func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigID string, mcpClientID string, redirectURI string, flowMode schemas.MCPAuthMode, origin string, returnURL string) (*schemas.OAuth2FlowInitiation, string, error) {
 	// 1. Load template OAuth config.
 	templateConfig, err := p.configStore.GetOauthConfigByID(ctx, oauthConfigID)
 	if err != nil {
@@ -1717,18 +1824,7 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 		return nil, "", fmt.Errorf("unknown auth mode for flow: %s", flowMode)
 	}
 
-	// 3. Generate fresh CSRF state + PKCE verifier for this attempt.
-	state, err := generateSecureRandomString(32)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to generate state token: %w", err)
-	}
-	codeVerifier, _, err := GeneratePKCEChallenge()
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to generate PKCE challenge: %w", err)
-	}
-	expiresAt := time.Now().Add(15 * time.Minute)
-
-	// 4. Single canonical lookup: one flow row per (mode, identity, mcp_client).
+	// 3. Single canonical lookup: one flow row per (mode, identity, mcp_client).
 	//
 	//    Only treat a 'pending' hit as reusable. A 'claiming' row means an
 	//    upstream callback is mid-flight for this binding — rotating its
@@ -1744,8 +1840,31 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 		existing = found
 	}
 
+	// 4. Fresh CSRF state + PKCE verifier, unless the pending attempt is kept.
+	now := time.Now()
+	keep := keepsPendingAttempt(existing, flowMode, oauthConfigID, redirectURI, now)
+	var state, codeVerifier string
+	expiresAt := now.Add(15 * time.Minute)
+	if !keep {
+		if state, err = generateSecureRandomString(32); err != nil {
+			return nil, "", fmt.Errorf("failed to generate state token: %w", err)
+		}
+		if codeVerifier, _, err = GeneratePKCEChallenge(); err != nil {
+			return nil, "", fmt.Errorf("failed to generate PKCE challenge: %w", err)
+		}
+	}
+
 	var rowID string
-	if existing != nil {
+	if keep {
+		// The latest start still decides where the callback returns to. Only those columns are
+		// written, and only while the row is pending: a callback may have claimed it since the lookup.
+		if existing.Origin != origin || existing.ReturnURL != returnURL {
+			if _, err := p.configStore.RecordOAuthFlowDestination(ctx, existing.ID, existing.State, origin, returnURL); err != nil {
+				return nil, "", fmt.Errorf("failed to update flow row destination: %w", err)
+			}
+		}
+		rowID, state, expiresAt = existing.ID, existing.State, existing.ExpiresAt
+	} else if existing != nil {
 		// Reauth path: update the same row in place. Identity columns already
 		// match (we looked them up); only rotate the OAuth-dance fields.
 		existing.OauthConfigID = oauthConfigID
@@ -1757,6 +1876,7 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 		existing.Issuer, existing.IssParameterSupported = templateConfig.Issuer, templateConfig.IssParameterSupported
 		// This attempt starts where its caller is, not where an earlier one did.
 		existing.Origin = origin
+		existing.ReturnURL = returnURL
 		if err := p.configStore.UpdateOauthUserSession(ctx, existing); err != nil {
 			return nil, "", fmt.Errorf("failed to update flow row for reauth: %w", err)
 		}
@@ -1780,6 +1900,7 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 			Status:        "pending",
 			ExpiresAt:     expiresAt,
 			Origin:        origin,
+			ReturnURL:     returnURL,
 
 			Issuer:                templateConfig.Issuer,
 			IssParameterSupported: templateConfig.IssParameterSupported,
@@ -1820,7 +1941,7 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 	// from an authenticated dashboard session (the MCP client reauthorize
 	// endpoint), never a shareable magic link, there is no
 	// caller-without-a-session case to support here, unlike vk/session-mode.
-	if svc := p.tempTokenService(); svc != nil && p.mcpTempTokenAuthEnabled(ctx) && flowMode != schemas.MCPAuthModeUser && flowMode != schemas.MCPAuthModeAdmin {
+	if svc := p.tempTokenService(); svc != nil && p.mcpTempTokenAuthEnabled() && flowMode != schemas.MCPAuthModeUser && flowMode != schemas.MCPAuthModeAdmin {
 		ttl := time.Until(expiresAt)
 		if ttl > 0 {
 			plaintext, mintErr := svc.Mint(ctx, temptoken.MCPAuthScopeName, sessionID, ttl)
@@ -1877,6 +1998,10 @@ var (
 	// ErrOAuthDiscoveryFailed means the authorization endpoints could not be discovered from the MCP
 	// server, so the caller has to provide them in the OAuth config.
 	ErrOAuthDiscoveryFailed = errors.New("OAuth discovery failed")
+
+	// ErrInvalidAuthorizeURL means the OAuth config's authorize URL is not an absolute http(s) URL
+	// with a host, so a browser cannot be sent to it.
+	ErrInvalidAuthorizeURL = errors.New("invalid authorize_url")
 )
 
 // ReregisterDynamicClient obtains a fresh client_id (and secret, if the
@@ -1940,7 +2065,7 @@ func (p *OAuth2Provider) ReregisterDynamicClient(ctx context.Context, oauthConfi
 	}
 
 	ctx = withRequirePublicTarget(ctx, p.requirePublicTargetFor(ctx, "", templateConfig))
-	clientID, clientSecret, err := registerDynamicClient(ctx, registrationURL, redirectURI, scopes)
+	clientID, clientSecret, err := registerDynamicClient(ctx, registrationURL, redirectURI, scopes, p.ClientIdentity())
 	if err != nil {
 		return "", "", false, fmt.Errorf("dynamic client registration failed: %w", err)
 	}
@@ -2147,20 +2272,14 @@ func (p *OAuth2Provider) CompleteUserOAuthFlow(ctx context.Context, state string
 // lookups are never cached, so a caller completing OAuth (or a token being
 // reactivated) becomes visible on the very next call.
 func (p *OAuth2Provider) GetUserAccessTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (string, error) {
-	key := userTokenCacheKey(mode, identity, mcpClientID, "")
-	if cached, ok := p.userTokens.Get(key); ok {
-		return cached.accessToken, nil
-	}
-	cached, err := p.userTokens.Fill(ctx, key, func() (cachedUserToken, error) {
-		return p.loadUserAccessTokenByMode(ctx, mode, identity, mcpClientID)
-	})
+	cached, err := p.userTokens.Get(ctx, userTokenRequest{source: storedUserToken, mode: mode, identity: identity, mcpClientID: mcpClientID})
 	if err != nil {
 		return "", err
 	}
 	return cached.accessToken, nil
 }
 
-// loadUserAccessTokenByMode is GetUserAccessTokenByMode's cache-miss path:
+// loadUserAccessTokenByMode is GetUserAccessTokenByMode's cache-miss path (see loadUserToken):
 // the full database lookup, including the lazy pre-flight refresh for a
 // known-expired row with a refresh token available.
 func (p *OAuth2Provider) loadUserAccessTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (cachedUserToken, error) {
@@ -2236,6 +2355,34 @@ func (p *OAuth2Provider) SetHostedClientMetadataDocumentURL(hostedURL func() str
 		return
 	}
 	p.hostedClientMetadata.Store(&hostedURL)
+}
+
+// SetClientIdentity installs identity, which returns the admin's client_name, client_uri and logo_uri
+// overrides. nil removes it.
+func (p *OAuth2Provider) SetClientIdentity(identity func() ClientIdentity) {
+	if p == nil {
+		return
+	}
+	if identity == nil {
+		p.clientIdentity.Store(nil)
+		return
+	}
+	p.clientIdentity.Store(&identity)
+}
+
+// ClientIdentity returns how Bifrost presents itself to upstream authorization servers. Name is never
+// empty; URI and LogoURI are empty unless configured.
+func (p *OAuth2Provider) ClientIdentity() ClientIdentity {
+	var identity ClientIdentity
+	if p != nil {
+		if configured := p.clientIdentity.Load(); configured != nil {
+			identity = (*configured)()
+		}
+	}
+	if identity.Name == "" {
+		identity.Name = ClientName
+	}
+	return identity
 }
 
 // ClientMetadataDocumentURL returns Bifrost's Client ID Metadata Document URL for a sign-in presenting
@@ -2377,40 +2524,6 @@ func (p *OAuth2Provider) EvictUserTokensByMCPClient(mcpClientID string) {
 		return
 	}
 	p.userTokens.EvictByMCPClient(mcpClientID)
-	p.evictIDJAGGrants(func(k idjagGrantKey) bool { return k.clientID == mcpClientID })
+	p.idjagGrants.evictByMCPClient(mcpClientID)
 	p.resourceEndpoints.Delete(mcpClientID)
-}
-
-// EvictUserTokensByVirtualKey drops every cached vk-mode access token bound
-// to the given virtual key, across all MCP clients. Used after virtual key
-// mutations that orphan or delete its token rows as a set. Side-effect only
-// and safe to call when the cache is absent.
-func (p *OAuth2Provider) EvictUserTokensByVirtualKey(virtualKeyID string) {
-	if p == nil {
-		return
-	}
-	p.userTokens.EvictByVirtualKey(virtualKeyID)
-}
-
-// EvictUserTokensByUser drops every cached user-mode access token bound to
-// the given user, across all MCP clients. Used after user-level mutations
-// that orphan or delete the user's token rows as a set. Side-effect only
-// and safe to call when the cache is absent.
-func (p *OAuth2Provider) EvictUserTokensByUser(userID string) {
-	if p == nil {
-		return
-	}
-	p.userTokens.EvictByUser(userID)
-	p.evictIDJAGGrants(func(k idjagGrantKey) bool { return k.userID == userID })
-}
-
-// FlushUserTokenCache drops every cached per-user access token. The coarse
-// fallback for mutations whose blast radius cannot be scoped to one client
-// or virtual key. Side-effect only.
-func (p *OAuth2Provider) FlushUserTokenCache() {
-	if p == nil {
-		return
-	}
-	p.userTokens.Flush()
-	p.evictIDJAGGrants(func(idjagGrantKey) bool { return true })
 }

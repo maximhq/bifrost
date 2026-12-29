@@ -62,7 +62,7 @@ func convertFunctionToolToAnthropic(tool schemas.ChatTool) (AnthropicTool, error
 	// tool without input_schema, and requires `"type":"object"` at its root.
 	// Every schema is carried with every key it has, including a root without
 	// `type`: a root oneOf/anyOf/allOf is rewritten into an object schema by
-	// normalizeAnthropicToolInputSchema, and any other typeless root (a bare
+	// NormalizeAnthropicToolInputSchema, and any other typeless root (a bare
 	// `properties`, `description` or `$ref` object, a raw `{}`) gets
 	// `"type":"object"` from withAnthropicObjectRootType. Neither step, nor
 	// Normalized, writes through its input, so the deep copy here is not what
@@ -360,6 +360,13 @@ func decodeThinkingExtraParam(value interface{}) (AnthropicThinking, bool) {
 // ToAnthropicChatRequest converts a Bifrost request to Anthropic format
 // This is the reverse of ConvertChatRequestToBifrost for provider-side usage
 func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostChatRequest) (*AnthropicMessageRequest, error) {
+	return toAnthropicChatRequest(ctx, bifrostReq, false, false)
+}
+
+// toAnthropicChatRequest is ToAnthropicChatRequest; nativeStructuredOutput sends response_format as
+// output_config.format on hosts that otherwise get the synthetic tool, and keeps tool strict there.
+// syntheticFormat forces the synthetic tool for a request Claude rejects beside output_config.format.
+func toAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.BifrostChatRequest, nativeStructuredOutput, syntheticFormat bool) (*AnthropicMessageRequest, error) {
 	if bifrostReq == nil || bifrostReq.Input == nil {
 		return nil, fmt.Errorf("bifrost request is nil or input is nil")
 	}
@@ -429,16 +436,22 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 		// it would send two conflicting thinking objects).
 		reasoningParams := bifrostReq.Params.Reasoning
 		var promotedThinking *AnthropicThinking
-		// thinking.block_binding has no neutral spelling either, and unlike the
-		// thinking mode it is taken even when an explicit Reasoning wins: it only
-		// says what to do with stale signed blocks, so it composes with any mode.
+		// thinking.block_binding: the neutral reasoning.block_binding, else the one in
+		// the thinking extra param. Unlike the thinking mode it is taken even when an
+		// explicit Reasoning wins: it only says what to do with stale signed blocks,
+		// so it composes with any mode.
 		var promotedBlockBinding *AnthropicThinkingBlockBinding
+		if reasoningParams != nil && reasoningParams.BlockBinding != nil {
+			promotedBlockBinding = anthropicThinkingBlockBinding(reasoningParams.BlockBinding)
+		}
 		if passthrough, ok := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool); !ok || !passthrough {
 			if reasoningParams == nil {
 				reasoningParams, promotedThinking = promoteThinkingFromExtraParams(bifrostReq.Params.ExtraParams["thinking"])
 			}
-			if thinking, ok := decodeThinkingExtraParam(bifrostReq.Params.ExtraParams["thinking"]); ok {
-				promotedBlockBinding = copyThinkingBlockBinding(thinking.BlockBinding)
+			if promotedBlockBinding == nil {
+				if thinking, ok := decodeThinkingExtraParam(bifrostReq.Params.ExtraParams["thinking"]); ok {
+					promotedBlockBinding = copyThinkingBlockBinding(thinking.BlockBinding)
+				}
 			}
 		}
 
@@ -639,8 +652,9 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 		}
 		if bifrostReq.Params.ResponseFormat != nil {
 			// Vertex, Bedrock Mantle, and Azure don't accept native structured outputs
-			// (output_config.format), so convert to a tool instead.
-			if ProviderRequiresSyntheticStructuredOutput(bifrostReq.Provider) {
+			// (output_config.format) unless the key opts in, so convert to a tool instead.
+			native := nativeStructuredOutput && !syntheticFormat && useNativeStructuredOutput(ctx, caps, capModel)
+			if ProviderRequiresSyntheticStructuredOutput(bifrostReq.Provider) && !native {
 				responseFormatTool := convertChatResponseFormatToTool(ctx, bifrostReq.Params)
 				if responseFormatTool != nil {
 					anthropicReq.Tools = append(anthropicReq.Tools, *responseFormatTool)
@@ -1111,12 +1125,27 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 				for _, reasoningDetail := range msg.ChatAssistantMessage.ReasoningDetails {
 					// reasoning.encrypted details carrying data hold an anthropic
 					// redacted_thinking payload; replay the block as-is so the API
-					// can decrypt it. Encrypted details without data (e.g. gemini
+					// can decrypt it. A labelled Claude signature (a Bedrock stream's,
+					// bridged from Responses) goes back on a thinking block, which is
+					// where Claude reads it. Encrypted details without data (e.g. gemini
 					// thought signatures) keep the thinking-block mapping below.
 					if reasoningDetail.Type == schemas.BifrostReasoningDetailsTypeEncrypted && reasoningDetail.Data != nil && *reasoningDetail.Data != "" {
+						kind, payload, labelled := schemas.ClaudeReasoningToken(*reasoningDetail.Data)
+						if labelled && kind == schemas.ReasoningTokenKindSignature {
+							content = append(content, AnthropicContentBlock{
+								Type:      AnthropicContentBlockTypeThinking,
+								Signature: new(payload),
+								Thinking:  new(""),
+							})
+							continue
+						}
+						data := reasoningDetail.Data
+						if labelled {
+							data = new(payload)
+						}
 						content = append(content, AnthropicContentBlock{
 							Type: AnthropicContentBlockTypeRedactedThinking,
-							Data: reasoningDetail.Data,
+							Data: data,
 						})
 						continue
 					}
@@ -1256,7 +1285,14 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 	// Strip request- and tool-level fields the target Anthropic-family
 	// provider does not support. Fail-closed tool validation stays in
 	// ValidateToolsForProvider; this is strip-silently for additive fields.
-	stripUnsupportedAnthropicFields(anthropicReq, bifrostReq.Provider, capModel)
+	stripUnsupportedAnthropicFields(anthropicReq, bifrostReq.Provider, capModel, nativeStructuredOutput)
+
+	// An opted-in request whose messages Claude rejects beside output_config.format is built
+	// again with the synthetic tool.
+	if nativeStructuredOutput && !syntheticFormat && anthropicReq.OutputConfig != nil && anthropicReq.OutputConfig.Format != nil &&
+		!nativeStructuredOutputAccepted(anthropicReq.Messages) {
+		return toAnthropicChatRequest(ctx, bifrostReq, nativeStructuredOutput, true)
+	}
 
 	// Exceeding the provider's cache-checkpoint cap is a hard rejection, not a degradation, so
 	// trim the earliest markers rather than let the whole request fail. Runs last, after every
@@ -1384,7 +1420,7 @@ func (response *AnthropicMessageResponse) ToBifrostChatResponse(ctx *schemas.Bif
 					reasoningDetails = append(reasoningDetails, schemas.ChatReasoningDetails{
 						Index: len(reasoningDetails),
 						Type:  schemas.BifrostReasoningDetailsTypeEncrypted,
-						Data:  c.Data,
+						Data:  new(providerUtils.LabelClaudeRedactedData(*c.Data)),
 					})
 				}
 			}
@@ -1462,12 +1498,20 @@ func (response *AnthropicMessageResponse) ToBifrostChatResponse(ctx *schemas.Bif
 		ChatAssistantMessage: assistantMessage,
 	}
 
+	// Anthropic only reports a real match when stop_reason is stop_sequence.
+	var stopSequence *string
+	if response.StopReason == AnthropicStopReasonStopSequence {
+		stopSequence = response.StopSequence
+	}
+
 	// Create choice
 	choice := schemas.BifrostResponseChoice{
-		Index: 0,
+		Index:        0,
+		StopSequence: stopSequence,
+		StopDetails:  stopDetailsToBifrost(response.StopDetails),
 		ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
 			Message:    &message,
-			StopString: response.StopSequence,
+			StopString: stopSequence,
 		},
 		FinishReason: func() *string {
 			if response.StopReason != "" {
@@ -1606,13 +1650,14 @@ func ToAnthropicChatResponse(bifrostResp *schemas.BifrostChatResponse) *Anthropi
 	if len(bifrostResp.Choices) > 0 {
 		choice := bifrostResp.Choices[0] // Anthropic typically returns one choice
 
-		var stopString *string
-		if choice.ChatNonStreamResponseChoice != nil {
-			stopString = choice.StopString
+		stopSequence := choice.StopSequence
+		if stopSequence == nil && choice.ChatNonStreamResponseChoice != nil {
+			stopSequence = choice.StopString
 		}
 		if choice.FinishReason != nil {
-			anthropicResp.StopReason, anthropicResp.StopSequence = anthropicStopReasonWithSequence(ConvertBifrostFinishReasonToAnthropic(*choice.FinishReason), stopString)
+			anthropicResp.StopReason, anthropicResp.StopSequence = anthropicStopReasonWithSequence(ConvertBifrostFinishReasonToAnthropic(*choice.FinishReason), stopSequence)
 		}
+		anthropicResp.StopDetails = stopDetailsToAnthropic(choice.StopDetails)
 
 		// Add reasoning content
 		if choice.ChatNonStreamResponseChoice != nil && choice.Message != nil && choice.Message.ChatAssistantMessage != nil && choice.Message.ChatAssistantMessage.ReasoningDetails != nil {
@@ -1895,7 +1940,7 @@ func (chunk *AnthropicStreamEvent) ToBifrostChatCompletionStream(ctx *schemas.Bi
 										{
 											Index: state.reasoningDetailIndex(*chunk.Index),
 											Type:  schemas.BifrostReasoningDetailsTypeEncrypted,
-											Data:  chunk.ContentBlock.Data,
+											Data:  new(providerUtils.LabelClaudeRedactedData(*chunk.ContentBlock.Data)),
 										},
 									},
 								},
@@ -2209,11 +2254,13 @@ func ToAnthropicChatStreamResponse(bifrostResp *schemas.BifrostChatResponse) str
 				}
 			} else if choice.FinishReason != nil && *choice.FinishReason != "" {
 				// Handle finish reason - map back to Anthropic format
-				stopReason := ConvertBifrostFinishReasonToAnthropic(*choice.FinishReason)
+				stopReason, stopSequence := anthropicStopReasonWithSequence(ConvertBifrostFinishReasonToAnthropic(*choice.FinishReason), choice.StopSequence)
 				streamResp.Type = "message_delta"
 				streamResp.Delta = &AnthropicStreamDelta{
-					Type:       "message_delta",
-					StopReason: &stopReason,
+					Type:         "message_delta",
+					StopReason:   &stopReason,
+					StopSequence: stopSequence,
+					StopDetails:  stopDetailsToAnthropic(choice.StopDetails),
 				}
 			}
 

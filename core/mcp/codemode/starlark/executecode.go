@@ -10,6 +10,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/canonical/starlark/starlark"
+	mcpclient "github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/mcp"
 
 	codemcp "github.com/maximhq/bifrost/core/mcp"
@@ -23,6 +24,155 @@ type ExecutionResult struct {
 	Errors          *ExecutionError      `json:"errors,omitempty"`
 	Environment     ExecutionEnvironment `json:"environment"`
 	FailedToolCalls int                  `json:"failed_tool_calls,omitempty"` // nested calls that returned an error result
+	Media           []mcp.Content        `json:"-"`                           // image/audio blocks from nested results
+	DroppedMedia    int                  `json:"-"`                           // media blocks over the forwarding bounds
+	WithheldMedia   int                  `json:"-"`                           // media blocks the script's view of a result could not name
+}
+
+// Media stays out of script values; only a bounded set rides on the gateway reply.
+const (
+	maxForwardedMediaBlocks = 20
+	maxForwardedMediaBytes  = 20 << 20
+)
+
+// A script's nested calls run serially, so the collector needs no lock.
+type mediaCollector struct {
+	blocks   []mcp.Content
+	bytes    int
+	dropped  int
+	withheld int
+	// pending is the media the current nested call's placeholders named before post-hooks,
+	// and pendingWithheld the media its projection could not name. They live here rather
+	// than in locals the pipeline closure assigns, so callMCPTool allocates nothing extra
+	// outside the gateway.
+	pending         []mcp.Content
+	pendingWithheld int
+}
+
+// mediaKind returns an image/audio block's kind and encoded data without boxing the block.
+func mediaKind(block mcp.Content) (kind, data string) {
+	switch content := block.(type) {
+	case mcp.ImageContent:
+		return orKind(content.MIMEType, "image"), content.Data
+	case *mcp.ImageContent:
+		if content != nil {
+			return orKind(content.MIMEType, "image"), content.Data
+		}
+	case mcp.AudioContent:
+		return orKind(content.MIMEType, "audio"), content.Data
+	case *mcp.AudioContent:
+		if content != nil {
+			return orKind(content.MIMEType, "audio"), content.Data
+		}
+	}
+	return "", ""
+}
+
+// add retains image/audio blocks within this run's count and encoded-byte bounds.
+func (c *mediaCollector) add(blocks []mcp.Content) {
+	if c == nil {
+		return
+	}
+	for _, block := range blocks {
+		_, data := mediaKind(block)
+		if len(c.blocks) >= maxForwardedMediaBlocks || len(data) > maxForwardedMediaBytes-c.bytes {
+			c.dropped++
+			continue
+		}
+		c.blocks = append(c.blocks, block)
+		c.bytes += len(data)
+	}
+}
+
+// namedMedia copies the image/audio blocks a result's placeholders name.
+func namedMedia(result *mcp.CallToolResult) []mcp.Content {
+	if result == nil {
+		return nil
+	}
+	var named []mcp.Content
+	for _, block := range result.Content {
+		if _, data := mediaKind(block); data != "" {
+			named = append(named, codemcp.ContentValue(block))
+		}
+	}
+	return named
+}
+
+// stage records, before post-hooks run, the media the script's view of a nested result
+// names. Eligibility is fixed here: a post-hook cannot make media from an upstream error,
+// or media the projection could not name, eligible by clearing a flag or the structured value.
+func (c *mediaCollector) stage(result *mcp.CallToolResult) {
+	c.pending, c.pendingWithheld = nil, 0
+	if result == nil || result.IsError {
+		return
+	}
+	named := namedMedia(result)
+	if result.StructuredContent != nil {
+		if _, ok := structuredMediaObject(result); !ok {
+			c.pendingWithheld = len(named)
+			return
+		}
+	}
+	c.pending = named
+}
+
+// collect adds the staged media of a successful nested result, read after post-hooks, while
+// the post-hook content and native result still match it. Media the script's view could not
+// name is counted as withheld, so the reply can say it existed.
+func (c *mediaCollector) collect(msg *schemas.ChatMessage) {
+	named, withheld := c.pending, c.pendingWithheld
+	c.pending, c.pendingWithheld = nil, 0
+	if msg == nil || msg.ChatToolMessage == nil {
+		return
+	}
+	result := msg.MCPResult(msg.Content)
+	if result == nil || result.IsError {
+		return
+	}
+	if withheld > 0 {
+		c.withheld += withheld
+		return
+	}
+	if result.StructuredContent != nil {
+		if _, ok := structuredMediaObject(result); !ok {
+			c.withheld += len(named)
+			return
+		}
+	}
+	current := namedMedia(result)
+	if len(current) != len(named) {
+		return
+	}
+	for i, block := range current {
+		kind, data := mediaKind(block)
+		namedKind, namedData := mediaKind(named[i])
+		if kind != namedKind || data != namedData {
+			return
+		}
+	}
+	c.add(named)
+}
+
+// attachMedia snapshots the reply text so an outer rewrite withholds its media.
+func attachMedia(message *schemas.ChatMessage, media []mcp.Content) {
+	content := make([]mcp.Content, 0, len(media)+1)
+	content = append(content, mcp.NewTextContent(*message.Content.ContentStr))
+	content = append(content, media...)
+	result := &mcp.CallToolResult{Content: content}
+	if message.IsError != nil {
+		result.IsError = *message.IsError
+	}
+	message.SetMCPResult(result, message.Content)
+}
+
+// attachedMediaLine keeps the attached blocks visible to text-only hooks and logs.
+func attachedMediaLine(media []mcp.Content) string {
+	names := make([]string, 0, len(media))
+	for _, block := range media {
+		kind, data := mediaKind(block)
+		names = append(names, schemas.MediaPlaceholder(kind, len(data)))
+	}
+	return "\nAttached media: " + strings.Join(names, " ")
 }
 
 // ExecutionErrorType represents the type of execution error
@@ -51,11 +201,8 @@ type ExecutionEnvironment struct {
 func (s *StarlarkCodeMode) createExecuteToolCodeTool() schemas.ChatTool {
 	executeToolCodeProps := schemas.NewOrderedMapFromPairs(
 		schemas.KV("code", map[string]interface{}{
-			"type": "string",
-			"description": "Python (Starlark) code to execute. Tool calls are synchronous: result = server.tool(param=\"value\"). " +
-				"Use print() for logging. Assign to 'result' variable to return a value. " +
-				"Retry after fixing syntax or logic errors, especially for read-only flows. Before rerunning code that already made tool calls, inspect prior outputs and avoid replaying stateful operations. " +
-				"Example: items = server.list_items()\nfor item in items:\n    print(item[\"name\"])\nresult = items",
+			"type":        "string",
+			"description": "Starlark code to run. Example:\nissues = github.list_issues(state=\"open\")\nresult = [i[\"title\"] for i in issues]",
 		}),
 	)
 	return schemas.ChatTool{
@@ -63,37 +210,23 @@ func (s *StarlarkCodeMode) createExecuteToolCodeTool() schemas.ChatTool {
 		Function: &schemas.ChatToolFunction{
 			Name: codemcp.ToolTypeExecuteToolCode,
 			Description: schemas.Ptr(
-				"Executes Python code in a sandboxed Starlark interpreter with MCP server tool access. " +
-					"Servers are exposed as global objects: result = serverName.toolName(param=\"value\"). " +
-					"This is the final step of the four-tool code mode workflow: listToolFiles -> readToolFile -> (optional) getToolDocs -> executeToolCode. " +
-					"If you have not already read a tool's .pyi stub in this conversation, do that before writing code. " +
-					"Do NOT guess callable tool names from natural language or stale assumptions; use the exact identifier returned by listToolFiles/readToolFile. " +
+				"Code mode, step 4 of 4. Runs Starlark, a subset of Python, in a sandbox where each code mode server is a global object: " +
+					"r = github.create_issue(title=\"Bug\"). Use only the tool and parameter names you read with readToolFile. " +
+					"Every call starts in a fresh scope; nothing carries over between calls. " +
+					"Return a value by assigning it to result; print() output is returned too. " +
 
-					"STARLARK DIFFERENCES FROM PYTHON — READ BEFORE WRITING CODE: " +
-					"1. NO try/except/finally/raise. A failed tool call returns an error value instead of raising: check hasattr(r, \"error\"), read r.error, and call fail(r.error) to stop the run. A timeout or a lost connection still stops the script. " +
-					"2. NO classes — use dicts and functions. " +
-					"3. NO imports, direct network access, or direct filesystem access — use MCP tools instead. " +
-					"4. NO is operator — use == for comparison. " +
-					"5. NO f-strings — use % formatting: \"Hello %s, count=%d\" % (name, n). " +
-					"6. Each executeToolCode call runs in a FRESH ISOLATED SCOPE — no variables, functions, or state persist between calls. Re-fetch data or store it via MCP tools (e.g., SQLite, FileSystem) if needed across calls. " +
-
-					"SYNTAX NOTES: " +
-					"• Synchronous calls — NO async/await: result = server.tool(arg=\"value\") " +
-					"• Use keyword arguments: server.tool(param=\"value\") NOT server.tool({\"param\": \"value\"}) " +
-					"• Access dict values with brackets: result[\"key\"] NOT result.key (a failed call's r.error is the exception) " +
-					"• Use print() for logging/debugging " +
-					"• List comprehensions: [x for x in items if x[\"active\"]] " +
-					"• String escapes work normally: \"line1\\nline2\" produces a newline " +
-					"• Triple-quoted strings for multiline: \"\"\"multi\\nline\"\"\" " +
-					"• chr(10) for newline character, chr(9) for tab " +
-					"• To return a value, assign to 'result': result = computed_value " +
-					"• MCP tool calls are timeout-limited; avoid long or infinite loops " +
+					"DIFFERENCES FROM PYTHON: " +
+					"1. No try/except/raise. A failed tool call returns an error value: check hasattr(r, \"error\"), read r.error, and call fail(r.error) to stop the run. A timeout or a lost connection still ends the run. " +
+					"2. No classes, imports, async/await, f-strings or the is operator. Use dicts and functions, \"%s\" % value formatting, and ==. " +
+					"3. No direct network or file access; use MCP tools. " +
+					"4. Call tools with keyword arguments, and read results with r[\"key\"], not r.key. Strings work as in Python, including \"\\n\" and triple quotes. " +
+					"5. Tool calls are time-limited; avoid long loops. " +
 
 					"AVAILABLE BUILTINS: print, len, range, enumerate, zip, sorted, reversed, min, max, " +
 					"int, float, str, bool, list, dict, tuple, set, hasattr, getattr, type, chr, ord, any, all, hash, repr, fail. " +
 					"MODULES: json (json.decode(s), json.encode(v)), math (math.floor, math.sqrt and the like); a server named json or math takes that name. " +
 
-					"RETRY POLICY: Retry after fixing syntax or logic errors, especially for read-only flows. Before rerunning code that already made tool calls, inspect prior outputs and avoid replaying stateful operations.",
+					"If the code fails, fix it and run again. Before rerunning code that already called tools, check what those calls changed so you do not repeat a write.",
 			),
 
 			Parameters: &schemas.ToolFunctionParameters{
@@ -145,20 +278,22 @@ func (s *StarlarkCodeMode) handleExecuteToolCode(ctx *schemas.BifrostContext, to
 		}
 
 		responseText = fmt.Sprintf(
-			"Execution %s error:\n\n%s\n\nHints:\n%s%s\n\nEnvironment:\n  Available server keys: %s",
+			"Execution %s error:\n\n%s\n\nHints:\n%s%s",
 			result.Errors.Kind,
 			result.Errors.Message,
 			strings.Join(result.Errors.Hints, "\n"),
 			logsText,
-			strings.Join(result.Environment.ServerKeys, ", "),
 		)
+		responseText += availableServersLine(result.Environment.ServerKeys)
 		s.logger.Debug("%s Error response formatted. Response length: %d chars", codemcp.CodeModeLogPrefix, len(responseText))
 	} else {
 		hasLogs := len(result.Logs) > 0
 		hasResult := result.Result != nil
-		s.logger.Debug("%s Formatting success response. Has logs: %v, Has result: %v", codemcp.CodeModeLogPrefix, hasLogs, hasResult)
+		// Collected media is output: a script that only captures still produced something.
+		hasMedia := len(result.Media) > 0 || result.DroppedMedia > 0 || result.WithheldMedia > 0
+		s.logger.Debug("%s Formatting success response. Has logs: %v, Has result: %v, Has media: %v", codemcp.CodeModeLogPrefix, hasLogs, hasResult, hasMedia)
 
-		if !hasLogs && !hasResult {
+		if !hasLogs && !hasResult && !hasMedia {
 			executionSuccess = false
 			s.logger.Debug("%s Execution completed with no data (no logs, no result), marking as failure", codemcp.CodeModeLogPrefix)
 			hints := []string{
@@ -169,11 +304,10 @@ func (s *StarlarkCodeMode) handleExecuteToolCode(ctx *schemas.BifrostContext, to
 			responseText = fmt.Sprintf(
 				"Execution completed but produced no data:\n\n"+
 					"The code executed without errors but returned no output (no print output and no result variable).\n\n"+
-					"Hints:\n%s\n\n"+
-					"Environment:\n  Available server keys: %s",
+					"Hints:\n%s",
 				strings.Join(hints, "\n"),
-				strings.Join(result.Environment.ServerKeys, ", "),
 			)
+			responseText += availableServersLine(result.Environment.ServerKeys)
 			s.logger.Debug("%s No-data failure response formatted. Response length: %d chars", codemcp.CodeModeLogPrefix, len(responseText))
 		} else {
 			if hasLogs {
@@ -183,13 +317,22 @@ func (s *StarlarkCodeMode) handleExecuteToolCode(ctx *schemas.BifrostContext, to
 				responseText = completionLine(result.FailedToolCalls)
 			}
 			if hasResult {
-				resultJSON, err := schemas.MarshalSortedIndent(result.Result, "", "  ")
+				resultJSON, err := schemas.MarshalSorted(result.Result)
 				if err == nil {
 					responseText += fmt.Sprintf("\nReturn value: %s", string(resultJSON))
 					s.logger.Debug("%s Added return value to response (JSON length: %d chars)", codemcp.CodeModeLogPrefix, len(resultJSON))
 				} else {
 					s.logger.Debug("%s Failed to marshal result to JSON: %v", codemcp.CodeModeLogPrefix, err)
 				}
+			}
+			if len(result.Media) > 0 {
+				responseText += attachedMediaLine(result.Media)
+			}
+			if result.DroppedMedia > 0 {
+				responseText += fmt.Sprintf("\nNote: %d media block(s) from nested tool results exceeded the forwarding limit and were not attached.", result.DroppedMedia)
+			}
+			if result.WithheldMedia > 0 {
+				responseText += fmt.Sprintf("\nNote: %d media block(s) from nested tool results were not attached because the result's structuredContent could not name them under _media.", result.WithheldMedia)
 			}
 			// No environment footer here: the server keys help a failed run recover, while
 			// a successful one would only carry them into every reply.
@@ -200,7 +343,11 @@ func (s *StarlarkCodeMode) handleExecuteToolCode(ctx *schemas.BifrostContext, to
 	s.logger.Debug("%s Returning tool response message. Execution success: %v", codemcp.CodeModeLogPrefix, executionSuccess)
 	// A failed sandbox run already reports the failure in responseText, but without
 	// the marker the model reads that text as an ordinary result.
-	return createToolResponseMessage(toolCall, responseText, !executionSuccess), nil
+	message := createToolResponseMessage(toolCall, responseText, !executionSuccess)
+	if executionSuccess && len(result.Media) > 0 {
+		attachMedia(message, result.Media)
+	}
+	return message, nil
 }
 
 // executeCode executes Python (Starlark) code in a sandboxed interpreter with MCP tool bindings.
@@ -229,10 +376,21 @@ func (s *StarlarkCodeMode) executeCode(ctx *schemas.BifrostContext, code string)
 	defer cancel()
 	// A script's tool calls run one at a time on its thread, so a plain counter is safe.
 	failedCalls := 0
+	// Gateway media lives exactly as long as this run, so the collector is a local the
+	// tool-call closure captures; nothing about it goes on the context.
+	var media *mediaCollector
+	if gateway, _ := ctx.Value(schemas.BifrostContextKeyIsMCPGateway).(bool); gateway {
+		media = &mediaCollector{}
+	}
 	result := runSandbox(timeoutCtx, limits, code, bindings, func(callCtx context.Context, client, tool string, args map[string]interface{}, log func(string)) (interface{}, error) {
-		return s.callMCPTool(schemas.NewBifrostContext(callCtx, schemas.NoDeadline), client, tool, args, log, func() { failedCalls++ })
+		return s.callMCPTool(schemas.NewBifrostContext(callCtx, schemas.NoDeadline), client, tool, args, log, media, func() { failedCalls++ })
 	})
 	result.FailedToolCalls = failedCalls
+	if media != nil {
+		result.Media = media.blocks
+		result.DroppedMedia = media.dropped
+		result.WithheldMedia = media.withheld
+	}
 	return result
 }
 
@@ -249,9 +407,10 @@ func completionLine(failedCalls int) string {
 	}
 }
 
-// callMCPTool calls an MCP tool and returns the result. onToolError is called when the tool
+// callMCPTool calls an MCP tool and returns the result. media, when set, collects the
+// result's image/audio blocks for the gateway reply. onToolError is called when the tool
 // answers with an error result that is handed to the script rather than raised.
-func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, toolName string, args map[string]interface{}, appendLog func(string), onToolError func()) (interface{}, error) {
+func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, toolName string, args map[string]interface{}, appendLog func(string), media *mediaCollector, onToolError func()) (interface{}, error) {
 	// Get available tools per client
 	availableToolsPerClient := s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx))
 
@@ -261,11 +420,12 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 		return nil, fmt.Errorf("client not found for server name: %s", clientName)
 	}
 
-	// Get client using a tool from this client
+	// Get client and discovery using a tool from this client
 	var client *schemas.MCPClientState
+	var discovery *schemas.MCPDiscovery
 	for _, tool := range tools {
 		if tool.Function != nil && tool.Function.Name != "" {
-			client, _ = s.clientManager.GetClientForTool(ctx, tool.Function.Name)
+			client, discovery = s.clientManager.GetClientForTool(ctx, tool.Function.Name)
 			if client != nil {
 				break
 			}
@@ -371,6 +531,10 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 	// Whether the server flagged the result with isError. The message's own flag also covers
 	// text that only opens with "Error: ", so it cannot tell the two apart after the pipeline.
 	wireIsError := false
+	if media != nil {
+		// A pre-hook short circuit skips the op below; it must not inherit an earlier call's names.
+		media.stage(nil)
+	}
 	finalResp, finalErr := s.clientManager.RunWithPluginPipeline(nestedCtx, mcpRequest, func(preReq *schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
 		// Honor any pre-hook mutation of tool name + arguments before the wire
 		// call. Mirrors ToolsManager.executeToolInternal (toolmanager.go:648–670):
@@ -379,14 +543,16 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 		// empty mutated args become an empty map, and a parse failure is a hard
 		// error rather than a silent fallback.
 		effectiveToolName := originalToolName
+		effectivePrefixedName := toolName
 		effectiveArgs := args
 		if preReq != nil && preReq.ChatAssistantMessageToolCall != nil {
 			toolCallReq = *preReq.ChatAssistantMessageToolCall
 			if toolCallReq.Function.Name != nil && *toolCallReq.Function.Name != "" {
-				effectiveToolName = stripClientPrefix(*toolCallReq.Function.Name, clientName)
+				effectivePrefixedName = *toolCallReq.Function.Name
+				effectiveToolName = stripClientPrefix(effectivePrefixedName, clientName)
 				// The pre-hook may have rewritten the name: authorize the tool that
 				// CallTool will actually invoke, not only the one the code asked for.
-				if err := codemcp.AuthorizeCodeModeToolCall(nestedCtx, *toolCallReq.Function.Name, client.ExecutionConfig); err != nil {
+				if err := codemcp.AuthorizeCodeModeToolCall(nestedCtx, effectivePrefixedName, client.ExecutionConfig); err != nil {
 					return nil, err
 				}
 			}
@@ -418,6 +584,18 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 				Arguments: effectiveArgs,
 			},
 		}
+		var resolvedTool *schemas.ChatTool
+		if discovery != nil {
+			if t, ok := discovery.GetTools()[effectivePrefixedName]; ok {
+				resolvedTool = &t
+			}
+		}
+		if resolvedTool == nil && s.clientManager != nil && client.ExecutionConfig != nil {
+			if t, ok := s.clientManager.GetToolsForClient(nestedCtx, client.ExecutionConfig.ID)[effectivePrefixedName]; ok {
+				resolvedTool = &t
+			}
+		}
+		codemcp.ApplyParamHeaders(conn, &callRequest, resolvedTool)
 
 		// The socket wait is upstream time, as for a direct tool call; overlapping calls count once.
 		toolWait := schemas.BeginUpstreamWait(nestedCtx)
@@ -425,6 +603,15 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 		toolWait.End()
 		if callErr != nil && toolCtx.Err() == context.DeadlineExceeded {
 			callErr = fmt.Errorf("MCP tool call timed out after %v: %s", toolExecutionTimeout, effectiveToolName)
+		} else if callErr != nil && s.recoverToolCall != nil {
+			// A dead session or an auth rejection: reconnect and retry once, as a direct
+			// tool call does, inside what is left of this call's budget.
+			retryResponse, budgetExhausted := s.recoverFailedToolCall(toolCtx, client, conn, effectivePrefixedName, callErr, callRequest)
+			if retryResponse != nil {
+				toolResponse, callErr = retryResponse, nil
+			} else if budgetExhausted {
+				callErr = fmt.Errorf("MCP tool call for %s ran out of time during recovery: %v", effectiveToolName, callErr)
+			}
 		}
 		latency := time.Since(startTime).Milliseconds()
 
@@ -452,8 +639,13 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 		}
 		logToolName = strings.ReplaceAll(effectiveToolName, "-", "_")
 
+		message := createToolResponseMessage(toolCallReq, rawResult, isErrorResult)
+		if media != nil {
+			media.stage(toolResponse)
+			message.SetMCPResult(toolResponse, message.Content)
+		}
 		return &schemas.BifrostMCPResponse{
-			ChatMessage: createToolResponseMessage(toolCallReq, rawResult, isErrorResult),
+			ChatMessage: message,
 			ExtraFields: schemas.BifrostMCPResponseExtraFields{
 				ClientName: clientName,
 				ToolName:   effectiveToolName,
@@ -506,6 +698,9 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 		// A successful result goes to the script, not the model: the model sees only what
 		// the script prints or returns. The payload itself is in the MCP tool log.
 		s.logger.Debug("%s Tool returned %d bytes: %s.%s", codemcp.CodeModeLogPrefix, len(text), clientName, logToolName)
+		if media != nil {
+			media.collect(msg)
+		}
 		return extractResultFromChatMessage(msg), nil
 	}
 
@@ -537,6 +732,28 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 	}
 
 	return nil, fmt.Errorf("plugin post-hooks returned invalid response")
+}
+
+// recoverFailedToolCall runs the dead-session and auth recovery for a nested tool call that
+// failed with callErr, within what is left of toolCtx. It returns the retried call's response,
+// nil when nothing was recovered, and whether recovery ran out of the call's budget. Kept out
+// of callMCPTool so the retry closure, and what it captures, is only built after a failure.
+func (s *StarlarkCodeMode) recoverFailedToolCall(toolCtx context.Context, client *schemas.MCPClientState, conn *mcpclient.Client, toolName string, callErr error, callRequest mcp.CallToolRequest) (*mcp.CallToolResult, bool) {
+	var retryResponse *mcp.CallToolResult
+	recoveryCtx := schemas.NewBifrostContext(toolCtx, schemas.NoDeadline)
+	recovered, budgetExhausted := s.recoverToolCall(recoveryCtx, client, conn, toolName, callErr, func(retryCtx context.Context, retryConn *mcpclient.Client, retryTool *schemas.ChatTool) error {
+		// Use the bindings published by the reconnect, as the direct recovery path does.
+		codemcp.ApplyParamHeaders(retryConn, &callRequest, retryTool)
+		response, err := codemcp.CallUpstreamTool(retryCtx, retryConn, callRequest, false)
+		if err == nil {
+			retryResponse = response
+		}
+		return err
+	})
+	if !recovered {
+		return nil, budgetExhausted
+	}
+	return retryResponse, false
 }
 
 // Bound response decoding before constructing generic JSON containers. The

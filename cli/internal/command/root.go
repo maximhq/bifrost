@@ -857,7 +857,6 @@ Commands:
   roles                Manage Enterprise RBAC roles
   model-configs        Manage governance model configurations
   pricing-overrides    Manage model pricing overrides
-  routing-rules        Manage model routing rules
   prompts, skills      Manage reusable gateway content
   plugins, webhooks    Manage gateway extensions
   mcp-clients          Manage MCP gateway connections

@@ -604,7 +604,7 @@ func (s *RDBLogStore) BucketWarpTopicAssignments(ctx context.Context, filter War
 	}
 	var buckets []WarpTopicBucket
 	err := s.warpTopicAssignments(ctx, filter).
-		Select(unixBucketExpr(s.db.Dialector.Name(), bucketSizeSeconds) + " AS bucket_start, topic_id, " + warpTopicSumColumns).
+		Select(newBucketGrid(ctx, filter.StartTime, filter.EndTime, bucketSizeSeconds).expr(s.db.Dialector.Name(), "timestamp") + " AS bucket_start, topic_id, " + warpTopicSumColumns).
 		Group("bucket_start, topic_id").
 		Order("bucket_start ASC, topic_id ASC").
 		Scan(&buckets).Error

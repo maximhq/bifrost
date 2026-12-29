@@ -5,6 +5,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 )
 
 // credentialCache is the credential cache's name in the live store.
@@ -30,7 +31,19 @@ type cachedHeaderCredential struct {
 // header credentials never expire, so explicit eviction is the only
 // invalidation.
 type headerCredentialCache struct {
-	cache *livestore.Cache[cachedHeaderCredential]
+	cache *livestore.Cache[headerCredentialRequest, cachedHeaderCredential]
+}
+
+// headerCredentialRequest names the (mode, identity, mcp client) binding a credential lookup reads.
+type headerCredentialRequest struct {
+	mode        schemas.MCPAuthMode
+	identity    string
+	mcpClientID string
+}
+
+// key is the cache key of the request's binding.
+func (r headerCredentialRequest) key() string {
+	return headerCredentialCacheKey(r.mode, r.identity, r.mcpClientID)
 }
 
 // headerCredentialCacheKey builds the cache key for a (mode, identity,
@@ -54,37 +67,49 @@ func splitHeaderCredentialCacheKey(key string) (mode, identity, clientID string,
 	return parts[0], parts[1], parts[2], true
 }
 
-// newHeaderCredentialCache creates the credential cache in live. Session-mode identities are
+// newHeaderCredentialCache creates the credential cache in live, whose misses load answers. Each
+// credential is registered under its row ID, for EvictByCredentialID. Session-mode identities are
 // caller-asserted strings, but only credentials that exist are cached: a lookup that finds none is an
 // error, and errors are not cached. So the cache holds at most one entry per stored credential,
 // whatever identities callers present.
-func newHeaderCredentialCache(live *livestore.Store) (*headerCredentialCache, error) {
-	// Concurrent lookups of one credential share one load and its result or error, as the
-	// singleflight this cache replaced did.
-	cache, err := live.NewCache[cachedHeaderCredential](context.Background(), credentialCache, livestore.WithSharedFills[cachedHeaderCredential]())
+func newHeaderCredentialCache(live *livestore.Store, load func(ctx context.Context, req headerCredentialRequest) (cachedHeaderCredential, error)) (*headerCredentialCache, error) {
+	// caller-keyed: header credentials
+	cache, err := live.NewCache[headerCredentialRequest, cachedHeaderCredential](context.Background(), credentialCache, headerCredentialRequest.key,
+		func(ctx context.Context, req headerCredentialRequest) (cachedHeaderCredential, string, error) {
+			value, err := load(ctx, req)
+			return value, value.credentialID, err
+		},
+		// Concurrent lookups of one credential share one load and its result or error.
+		livestore.WithSharedFills[cachedHeaderCredential](),
+		livestore.WithCacheLabels(headerCredentialLabels))
 	if err != nil {
 		return nil, err
 	}
 	return &headerCredentialCache{cache: cache}, nil
 }
 
-// Get returns the cached value for key. Header credentials have no expiry,
-// so a hit is served as-is until an eviction removes it.
-func (c *headerCredentialCache) Get(key string) (cachedHeaderCredential, bool) {
-	return c.cache.Get(key)
+// headerCredentialLabels files a cached credential under its MCP client and, when the key names one,
+// its caller, read from its key, so the caller's removal (Store.DeleteByLabel with
+// registry.CallerLabel) and a client-level change (EvictByMCPClient) drop it without a sweep.
+func headerCredentialLabels(key string, _ cachedHeaderCredential) []string {
+	mode, identity, clientID, ok := splitHeaderCredentialCacheKey(key)
+	if !ok {
+		return nil
+	}
+	labels := []string{livestore.EncodeKey("mcp_header_client", clientID)}
+	if identity != "" {
+		labels = append(labels, registry.CallerLabel(schemas.MCPAuthMode(mode), identity))
+	}
+	return labels
 }
 
-// Fill runs fill for key with single-flight deduplication: concurrent
-// callers for the same key wait for one leader and share its result and
-// error, so a tool-call burst for one identity performs a single database
-// read instead of a stampede. A successful result is cached under both the
-// binding key and its credential row ID; errors are propagated but never
-// cached.
-func (c *headerCredentialCache) Fill(ctx context.Context, key string, fill func() (cachedHeaderCredential, error)) (cachedHeaderCredential, error) {
-	return c.cache.Fill(ctx, key, func() (cachedHeaderCredential, string, error) {
-		value, err := fill()
-		return value, value.credentialID, err
-	})
+// Get returns the credential for req's binding: a held one, or else the one the cache's loader reads
+// for req. Header credentials have no expiry, so a held one is served as-is until an eviction removes
+// it. Concurrent misses for one binding share one load and its result and error, so a tool-call
+// burst for one identity performs a single database read instead of a stampede. A loaded credential
+// is held under the binding's key and its credential row ID; errors are returned but never cached.
+func (c *headerCredentialCache) Get(ctx context.Context, req headerCredentialRequest) (cachedHeaderCredential, error) {
+	return c.cache.Get(ctx, req)
 }
 
 // Evict removes the entry for an exact binding key, if present.
@@ -102,47 +127,12 @@ func (c *headerCredentialCache) EvictByCredentialID(credentialID string) {
 // across all auth modes and identities, including the admin-mode binding
 // (whose identity component is empty). Used when a client-level change
 // invalidates its credential rows as a set, such as a header schema change
-// or client deletion. A linear sweep is fine here: these are rare admin
-// operations and the cache is bounded.
+// or client deletion.
 func (c *headerCredentialCache) EvictByMCPClient(mcpClientID string) {
 	if mcpClientID == "" {
 		return
 	}
-	c.cache.EvictWhere(func(key string) bool {
-		_, _, clientID, ok := splitHeaderCredentialCacheKey(key)
-		return ok && clientID == mcpClientID
-	})
-}
-
-// EvictByVirtualKey removes every cached vk-mode entry bound to the given
-// virtual key, across all MCP clients. Used when a virtual key change
-// orphans or deletes its credential rows as a set.
-func (c *headerCredentialCache) EvictByVirtualKey(virtualKeyID string) {
-	if virtualKeyID == "" {
-		return
-	}
-	c.cache.EvictWhere(func(key string) bool {
-		mode, identity, _, ok := splitHeaderCredentialCacheKey(key)
-		return ok && mode == string(schemas.MCPAuthModeVK) && identity == virtualKeyID
-	})
-}
-
-// EvictByUser removes every cached user-mode entry bound to the given user,
-// across all MCP clients. Used when a user-level change orphans or deletes
-// the user's credential rows as a set.
-func (c *headerCredentialCache) EvictByUser(userID string) {
-	if userID == "" {
-		return
-	}
-	c.cache.EvictWhere(func(key string) bool {
-		mode, identity, _, ok := splitHeaderCredentialCacheKey(key)
-		return ok && mode == string(schemas.MCPAuthModeUser) && identity == userID
-	})
-}
-
-// Flush drops every cached entry.
-func (c *headerCredentialCache) Flush() {
-	c.cache.Flush()
+	c.cache.EvictByLabel(livestore.EncodeKey("mcp_header_client", mcpClientID))
 }
 
 // Len reports the number of cached entries.

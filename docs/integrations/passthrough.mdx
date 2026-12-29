@@ -51,6 +51,63 @@ Claude Code OAuth sign-in (`Authorization: Bearer sk-ant-oat…`) is handled sep
 
 ---
 
+## Routes Virtual Keys Reach
+
+A provider's `passthrough` policy sets which routes its passthrough endpoint forwards. When a built-in provider has no policy:
+
+- Callers without a virtual key reach every route.
+- Callers with a virtual key reach only the provider's inference routes:
+  - model calls: chat, completions, Responses, Messages, embeddings, moderations, audio, images, video generation, Gemini and Vertex model calls (a deployed Vertex endpoint such as a tuned model included), ElevenLabs generation and transcription, Runware inference tasks, its OpenAI- and Anthropic-compatible routes and its decision models
+  - token counting: `count_tokens`, `countTokens`, `/v1/responses/input_tokens`
+  - the model list
+  - the routes that continue a run: Responses reads, cancels and deletes, Interactions reads, cancels and deletes, video reads, edits, extensions and remixes, and Veo operation polls. Video deletion is refused. Interactions carry no virtual-key ownership, so any virtual key that knows an interaction id can read, cancel or delete it.
+  - Gemini routes are classified under the API version of the provider's base URL (`v1beta` by default), the version Bifrost sends the request to, whatever version the caller puts in the path.
+- Bifrost refuses any other route a virtual key calls with `403` and the code `passthrough_route_not_allowed`. Governance runs first and can refuse some of these routes earlier with its own error, for example a file list. This covers files, uploads, fine-tuning, batches, vector stores, assistants, cached contents, voices, organization and account routes, and any route Bifrost cannot classify. A request that carries a method override header (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) is refused the same way, so the provider runs the operation Bifrost checked. So is a request that names its own upstream host. The error names the route, or what to remove from the request when the route itself is allowed.
+
+The two Codex routes (`POST /backend-api/codex/responses` and `GET /backend-api/codex/models` on chatgpt.com), sent on the caller's own ChatGPT sign-in token over HTTP or the Codex WebSocket, use no Bifrost key, so neither the default nor a policy changes them. Every other request with a virtual key gets the default, whatever credential it carries: a Claude Code OAuth token still reaches Messages and token counting, but not management routes. Bedrock and SageMaker forward only runtime operations and are not changed either. A custom provider forwards nothing until you give it a policy.
+
+### Allow Other Routes
+
+Give the provider a `passthrough` policy with `allowed_routes`. A policy replaces the default for every caller, with or without a virtual key, so list the inference routes your clients use as well as the management routes you want to open.
+
+Each rule has:
+
+- `path`: matched one segment at a time. `*` matches one segment. A final `/**` matches the path and everything below it. For `/genai_passthrough`, start the path with the version, for example `/v1beta/files/**`.
+- `methods` (optional): `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD` or `OPTIONS`. Leave it out to match any method.
+
+`"allowed_routes": [{ "path": "/**" }]` forwards every route to everyone. `"allowed_routes": []` forwards nothing, except the two ChatGPT Codex routes sent on the caller's own ChatGPT token, which no policy governs.
+
+Under a policy, a virtual key still cannot send a path that does not start with `/`, name its own upstream host or send a method override header, because an override would widen a rule limited by `methods`. Callers without a virtual key keep these.
+
+This lets OpenAI passthrough callers, including virtual keys, use chat and Responses and manage files and batches:
+
+```json
+{
+  "providers": {
+    "openai": {
+      "keys": [{ "name": "openai-main", "value": "env.OPENAI_API_KEY", "models": ["*"], "weight": 1.0 }],
+      "passthrough": {
+        "allowed_routes": [
+          { "methods": ["POST"], "path": "/v1/chat/completions" },
+          { "methods": ["POST"], "path": "/v1/responses" },
+          { "methods": ["GET", "DELETE"], "path": "/v1/responses/*" },
+          { "path": "/v1/files/**" },
+          { "path": "/v1/batches/**" }
+        ]
+      }
+    }
+  }
+}
+```
+
+In the dashboard, open the provider, go to the Passthrough tab, choose Custom and add the same rules.
+
+<Note>
+An allowed route still passes governance's object ownership checks: a virtual key cannot list files through passthrough or read another key's batch, whatever the policy lists. During a rolling upgrade, nodes on an older version keep forwarding every route to virtual keys until they are upgraded.
+</Note>
+
+---
+
 ## Provider Selection Rules
 
 ### OpenAI Passthrough

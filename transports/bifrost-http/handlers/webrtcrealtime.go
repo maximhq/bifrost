@@ -28,17 +28,13 @@ type WebRTCRealtimeHandler struct {
 	legacyRoutes map[string]schemas.ModelProvider // path → default provider (legacy raw-SDP routes)
 }
 
-// NewWebRTCRealtimeHandler creates the realtime WebRTC handler. client and config, with its client
-// config, are required.
+// NewWebRTCRealtimeHandler creates the realtime WebRTC handler. client and config are required.
 func NewWebRTCRealtimeHandler(client *bifrost.Bifrost, config *lib.Config) (*WebRTCRealtimeHandler, error) {
 	if client == nil {
 		return nil, MissingDependency("webrtc realtime", "client")
 	}
 	if config == nil {
 		return nil, MissingDependency("webrtc realtime", "config")
-	}
-	if config.ClientConfig == nil {
-		return nil, MissingDependency("webrtc realtime", "config.ClientConfig")
 	}
 	return &WebRTCRealtimeHandler{
 		client:       client,
@@ -289,7 +285,7 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 	// SelectKeyForProviderRequestType and hands the relay the operator's provider key. Covers
 	// both the GA /realtime/calls and the legacy raw-SDP routes, which funnel through here.
 	if authErr := refuseUnauthenticatedRealtime(
-		h.config.ClientConfig.EnforceAuthOnInference,
+		h.config.ClientSettings().EnforceAuthOnInference,
 		bifrostCtx,
 		string(ctx.Request.Header.Peek("Authorization")),
 	); authErr != nil {
@@ -322,12 +318,18 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 	// revoked sk-bf-*) is refused before any key is selected and before the SDP exchange
 	// reaches the provider.
 	if authErr := refuseUnresolvedRealtimeCredential(
-		h.config.ClientConfig.EnforceAuthOnInference,
+		h.config.ClientSettings().EnforceAuthOnInference,
 		bifrostCtx,
 		inboundToken,
 		mapped && mapping.VirtualKey != "",
 	); authErr != nil {
 		SendBifrostError(ctx, authErr)
+		return
+	}
+	// Third admission question: a key not granted this provider or model is refused before a
+	// provider key is selected and before the SDP exchange reaches the provider.
+	if modelErr := refuseUngrantedRealtimeModel(bifrostCtx, h.config, providerKey, model); modelErr != nil {
+		SendBifrostError(ctx, modelErr)
 		return
 	}
 
@@ -361,12 +363,15 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 	// Normal inference computes this inside bifrost.executeRequest, which is bypassed
 	// for realtime WebRTC connections.
 	applyRealtimeRawStorageContext(bifrostCtx, h.client.ComputeRawStorageForProvider(bifrostCtx, providerKey))
+	applyRealtimeRawModeContext(bifrostCtx, h.client.RawErrorsOnlyForProvider(providerKey))
 
 	boundExchange := func(rCtx *schemas.BifrostContext, upstreamOffer string) (string, *schemas.BifrostError) {
 		return exchangeSDP(rCtx, authKey, upstreamOffer, sessionJSON)
 	}
 
 	relayCtx, relayCancel := newRealtimeRelayContext(bifrostCtx)
+	// The relay exchanges its SDP through rtProvider, and every turn derives from relayCtx.
+	recordUpstreamProcessingRegion(relayCtx, rtProvider)
 	session := bfws.NewSession(nil)
 	browserAnswer, relayErr := h.establishRelay(relayCtx, relayCancel, session, rtProvider, providerKey, model, selectedKey, sdpOffer, transcriptionSession, boundExchange)
 	if relayErr != nil {
@@ -433,7 +438,9 @@ func lookupRealtimeEphemeralKeyMapping(keys *livestore.Table[string, lib.Realtim
 }
 
 // applyRealtimeEphemeralKeyMapping puts the key and virtual key an ephemeral token maps to on the
-// request's context, so the session runs as the client that minted the token.
+// request's context, so the session runs as the client that minted the token. The token stands for
+// the key it was minted on, so it is a direct key only when a direct key minted it, whatever header it
+// arrives with; the marker would otherwise pass a configured key off as the caller's own.
 func applyRealtimeEphemeralKeyMapping(bifrostCtx *schemas.BifrostContext, mapping lib.RealtimeKeyMapping) {
 	if bifrostCtx == nil {
 		return
@@ -443,6 +450,9 @@ func applyRealtimeEphemeralKeyMapping(bifrostCtx *schemas.BifrostContext, mappin
 		// The ephemeral key stood in for the virtual key it was minted from, so the request is
 		// that key's.
 		lib.RecordCredential(bifrostCtx, grant.NewCredential(grant.CredentialVirtualKey, mapping.VirtualKey))
+	}
+	if direct, ok := bifrostCtx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); ok && direct.ID != mapping.KeyID {
+		bifrostCtx.ClearValue(schemas.BifrostContextKeyDirectKey)
 	}
 	if mapping.KeyID != "" {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyAPIKeyID, mapping.KeyID)
@@ -734,6 +744,7 @@ func newRealtimeRelayContext(requestCtx *schemas.BifrostContext) (*schemas.Bifro
 		schemas.BifrostContextKeyVirtualKey,
 		schemas.BifrostContextKeyAPIKeyName,
 		schemas.BifrostContextKeyAPIKeyID,
+		schemas.BifrostContextKeyDirectKey,
 		schemas.BifrostContextKeyExtraHeaders,
 		schemas.BifrostContextKeyRequestHeaders,
 		schemas.BifrostContextKeyUserAgent,
@@ -742,8 +753,8 @@ func newRealtimeRelayContext(requestCtx *schemas.BifrostContext) (*schemas.Bifro
 		schemas.BifrostContextKeyGovernanceVirtualKeyName,
 		schemas.BifrostContextKeyGovernanceDisableContentLogging,
 		governanceVirtualKeyMetadataContextKey,
-		schemas.BifrostContextKeyGovernanceRoutingRuleID,
-		schemas.BifrostContextKeyGovernanceRoutingRuleName,
+		schemas.BifrostContextKeyModelRouterID,
+		schemas.BifrostContextKeyModelRouterName,
 		schemas.BifrostContextKeyGovernanceCustomerID,
 		schemas.BifrostContextKeyGovernanceCustomerName,
 		schemas.BifrostContextKeyGovernanceTeamID,
@@ -768,6 +779,7 @@ func newRealtimeRelayContext(requestCtx *schemas.BifrostContext) (*schemas.Bifro
 		schemas.BifrostContextKeyDisableContentLogging,
 		schemas.BifrostContextKeyCaptureRawRequest,
 		schemas.BifrostContextKeyCaptureRawResponse,
+		schemas.BifrostContextKeyCaptureRawErrorsOnly,
 		schemas.BifrostContextKeyDropRawRequestFromClient,
 		schemas.BifrostContextKeyDropRawResponseFromClient,
 	} {

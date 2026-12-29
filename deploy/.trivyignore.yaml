@@ -1,0 +1,11 @@
+# Accepted misconfiguration findings for the files under deploy/. Paths are
+# relative to the scan target, so scan with: trivy config deploy --ignorefile
+# deploy/.trivyignore.yaml
+misconfigurations:
+  - id: DS-0002
+    paths:
+      - "heroku/Dockerfile"
+    statement: >-
+      The Heroku image derives from maximhq/bifrost, whose final stage sets a
+      non-root USER that this Dockerfile inherits; deploy/templates.test.sh
+      checks it. Dockerfiles do not honor inline ignore comments.

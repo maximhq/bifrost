@@ -122,6 +122,7 @@ func reconcileVirtualMCPDeclarations(ctx context.Context, store configstore.Conf
 				logger.Warn("skipping virtual MCP %q: failed to create: %v", fileVMCP.Name, err)
 				continue
 			}
+			markConfigFileApplied()
 			reconcileVirtualMCPVirtualKeys(ctx, store, target.ID, fileVMCP.Name, fileVMCP.VirtualKeyIDs)
 			recordVirtualMCPConfigIssues(ctx, store, target.ID, fileVMCP.Name, nil, issues)
 			written = append(written, target.ID)
@@ -145,6 +146,7 @@ func reconcileVirtualMCPDeclarations(ctx context.Context, store configstore.Conf
 			logger.Warn("skipping virtual MCP %q: failed to update: %v", fileVMCP.Name, err)
 			continue
 		}
+		markConfigFileApplied()
 		reconcileVirtualMCPVirtualKeys(ctx, store, target.ID, fileVMCP.Name, fileVMCP.VirtualKeyIDs)
 		recordVirtualMCPConfigIssues(ctx, store, target.ID, fileVMCP.Name, dbVMCP.ConfigIssues, issues)
 		written = append(written, target.ID)
@@ -351,7 +353,8 @@ func pruneVirtualMCPsConfigToFile(ctx context.Context, store configstore.ConfigS
 	}
 	for _, dbVMCP := range toDelete {
 		logger.Info("removing virtual MCP %q absent from config.json source of truth", dbVMCP.Name)
-		if err := store.DeleteVirtualMCP(ctx, dbVMCP.ID); err != nil {
+		// A row deleted since the listing is already what the prune wants.
+		if err := store.DeleteVirtualMCP(ctx, dbVMCP.ID); err != nil && !errors.Is(err, configstore.ErrNotFound) {
 			return fmt.Errorf("failed to delete virtual MCP %q: %w", dbVMCP.Name, err)
 		}
 	}

@@ -1,0 +1,168 @@
+{
+  "framework": {
+    "pricing": {
+      "pricing_url": "http://127.0.0.1:8801/pricing.json",
+      "model_parameters_url": "http://127.0.0.1:8801/model-parameters.json",
+      "mcp_library_sync_interval": 0
+    }
+  },
+  "providers": {
+    "anthropic": {
+      "keys": [
+        {
+          "name": "local-cached-read-fixture",
+          "value": "test-key",
+          "models": ["claude-sonnet-5"],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "http://127.0.0.1:8801",
+        "max_retries": 0,
+        "default_request_timeout_in_seconds": 10,
+        "stream_idle_timeout_in_seconds": 5
+      }
+    },
+    "bedrock": {
+      "keys": [
+        {
+          "name": "local-cached-read-bedrock-fixture",
+          "models": ["*"],
+          "weight": 1,
+          "bedrock_key_config": {
+            "access_key": "AKIAFIXTUREEXAMPLE0",
+            "secret_key": "fixture-secret-key-not-real",
+            "region": "us-west-2",
+            "endpoints": {
+              "runtime": "localhost:8804",
+              "control_plane": "localhost:8804",
+              "mantle": "localhost:8804",
+              "agent_runtime": "localhost:8804",
+              "s3": "bucket.localhost:8804"
+            }
+          }
+        }
+      ],
+      "network_config": {
+        "max_retries": 0,
+        "default_request_timeout_in_seconds": 10,
+        "stream_idle_timeout_in_seconds": 5,
+        "allow_private_network": true,
+        "ca_cert_pem": ""
+      }
+    }
+  },
+  "governance": {
+    "rate_limits": [
+      {
+        "id": "rl-cached-read-default",
+        "token_max_limit": 100000000,
+        "token_reset_duration": "1d",
+        "request_max_limit": 100000,
+        "request_reset_duration": "1d"
+      },
+      {
+        "id": "rl-cached-read-excluded-a",
+        "token_max_limit": 100000000,
+        "token_reset_duration": "1d",
+        "request_max_limit": 100000,
+        "request_reset_duration": "1d",
+        "exclude_cached_read_tokens": true
+      },
+      {
+        "id": "rl-cached-read-explicit-false",
+        "token_max_limit": 100000000,
+        "token_reset_duration": "1d",
+        "request_max_limit": 100000,
+        "request_reset_duration": "1d",
+        "exclude_cached_read_tokens": false
+      },
+      {
+        "id": "rl-cached-read-excluded-b",
+        "token_max_limit": 100000000,
+        "token_reset_duration": "1d",
+        "request_max_limit": 100000,
+        "request_reset_duration": "1d",
+        "exclude_cached_read_tokens": true
+      },
+      {
+        "id": "rl-cached-read-cap-excluded",
+        "token_max_limit": 2000,
+        "token_reset_duration": "1d",
+        "exclude_cached_read_tokens": true
+      },
+      {
+        "id": "rl-cached-read-cap-counted",
+        "token_max_limit": 2000,
+        "token_reset_duration": "1d"
+      },
+      {
+        "id": "rl-cached-read-bedrock-default",
+        "token_max_limit": 100000000,
+        "token_reset_duration": "1d",
+        "request_max_limit": 100000,
+        "request_reset_duration": "1d"
+      },
+      {
+        "id": "rl-cached-read-bedrock-excluded",
+        "token_max_limit": 100000000,
+        "token_reset_duration": "1d",
+        "request_max_limit": 100000,
+        "request_reset_duration": "1d",
+        "exclude_cached_read_tokens": true
+      }
+    ],
+    "virtual_keys": [
+      {
+        "id": "vk-cached-read-default",
+        "name": "cached read: default and excluded",
+        "value": "sk-bf-cached-read-default",
+        "is_active": true,
+        "rate_limit_id": "rl-cached-read-default",
+        "provider_configs": [
+          { "provider": "anthropic", "allowed_models": ["*"], "weight": 1, "key_ids": ["*"], "rate_limit_id": "rl-cached-read-excluded-a" }
+        ]
+      },
+      {
+        "id": "vk-cached-read-explicit-false",
+        "name": "cached read: explicit false and excluded",
+        "value": "sk-bf-cached-read-explicit-false",
+        "is_active": true,
+        "rate_limit_id": "rl-cached-read-explicit-false",
+        "provider_configs": [
+          { "provider": "anthropic", "allowed_models": ["*"], "weight": 1, "key_ids": ["*"], "rate_limit_id": "rl-cached-read-excluded-b" }
+        ]
+      },
+      {
+        "id": "vk-cached-read-cap-excluded",
+        "name": "cached read: small cap, reads left out",
+        "value": "sk-bf-cached-read-cap-excluded",
+        "is_active": true,
+        "rate_limit_id": "rl-cached-read-cap-excluded",
+        "provider_configs": [
+          { "provider": "anthropic", "allowed_models": ["*"], "weight": 1, "key_ids": ["*"] }
+        ]
+      },
+      {
+        "id": "vk-cached-read-cap-counted",
+        "name": "cached read: small cap, reads counted",
+        "value": "sk-bf-cached-read-cap-counted",
+        "is_active": true,
+        "rate_limit_id": "rl-cached-read-cap-counted",
+        "provider_configs": [
+          { "provider": "anthropic", "allowed_models": ["*"], "weight": 1, "key_ids": ["*"] }
+        ]
+      },
+      {
+        "id": "vk-cached-read-bedrock",
+        "name": "cached read: Bedrock, default and excluded",
+        "value": "sk-bf-cached-read-bedrock",
+        "is_active": true,
+        "rate_limit_id": "rl-cached-read-bedrock-default",
+        "provider_configs": [
+          { "provider": "bedrock", "allowed_models": ["*"], "weight": 1, "key_ids": ["*"], "rate_limit_id": "rl-cached-read-bedrock-excluded" }
+        ]
+      }
+    ]
+  }
+}

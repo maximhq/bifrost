@@ -12,7 +12,7 @@ type MockGovernance struct {
 	*rules.MockGovernanceStore
 
 	// Access is what ResolveAccess answers with. Nil stands for a request nothing granted anything,
-	// which routing rules see as unscoped.
+	// which routers see as unscoped.
 	Access schemas.Access
 
 	// AllowlistModels records the model passed to each PublishRoutingAllowlist call, in order.
@@ -35,6 +35,12 @@ func NewMockGovernance() *MockGovernance {
 }
 
 func (m *MockGovernance) ResolveAccess(_ *schemas.BifrostContext) (schemas.Access, error) {
+	return m.Access, nil
+}
+
+// ResolveFallbackAccess answers with Access too: which credential serves a fallback is governance's
+// to know.
+func (m *MockGovernance) ResolveFallbackAccess(_ *schemas.BifrostContext, _ schemas.ModelProvider, _ schemas.RequestType) (schemas.Access, error) {
 	return m.Access, nil
 }
 

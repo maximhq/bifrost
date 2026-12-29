@@ -32,6 +32,12 @@ type Config struct {
 	URL                string
 	ModelParametersURL string
 	SyncInterval       time.Duration
+	// URLPublicOnly and ModelParametersURLPublicOnly are set for a URL that was
+	// saved through the API. Such a URL was accepted under the public-address
+	// rule, so every sync fetches it under that rule too. False is the
+	// config.json rule: private-network hosts and file:// are allowed.
+	URLPublicOnly                bool
+	ModelParametersURLPublicOnly bool
 }
 
 func (c Config) resolved() Config {
@@ -66,7 +72,8 @@ type Store struct {
 	familyKeys             *livestore.Table[string, string]                              // EncodeKey(base model, provider) → key a family lookup picks
 	supportedResponseTypes *livestore.Table[string, []string]                            // model → [chat_completion, responses, …]
 	supportedParams        *livestore.Table[string, []string]                            // model → [temperature, top_p, …]
-	modelParameterKeys     slot[[]string]                                                // usable parameter rows, including empty allowlists
+	parameterRows          slot[map[string]parameterRow]                                 // usable rows, including empty allowlists
+	qualifiedParameterKeys slot[map[string][]string]                                     // final path component → sorted qualified keys
 	modelParamsSyncMu      sync.Mutex                                                    // serialize DB snapshot, write, and publication
 
 	// onModelParametersApplied fires after a model-parameters reload lands, so
@@ -114,6 +121,9 @@ type Store struct {
 	modelParametersURL string
 	syncInterval       time.Duration
 	lastSyncedAt       time.Time
+	// Whether url / modelParametersURL was saved through the API (see Config).
+	urlPublicOnly       bool
+	paramsURLPublicOnly bool
 
 	// ownedStore is the live store a test store made for itself; Close closes it.
 	ownedStore *livestore.Store
@@ -128,11 +138,13 @@ func New(configStore configstore.ConfigStore, live *livestore.Store, logger sche
 	}
 	cfg = cfg.resolved()
 	s := &Store{
-		configStore:        configStore,
-		logger:             logger,
-		url:                cfg.URL,
-		modelParametersURL: cfg.ModelParametersURL,
-		syncInterval:       cfg.SyncInterval,
+		configStore:         configStore,
+		logger:              logger,
+		url:                 cfg.URL,
+		modelParametersURL:  cfg.ModelParametersURL,
+		syncInterval:        cfg.SyncInterval,
+		urlPublicOnly:       cfg.URLPublicOnly,
+		paramsURLPublicOnly: cfg.ModelParametersURLPublicOnly,
 	}
 	if err := s.createTables(live); err != nil {
 		return nil, err
@@ -148,6 +160,8 @@ func (s *Store) UpdateSyncConfig(cfg Config) {
 	s.url = cfg.URL
 	s.modelParametersURL = cfg.ModelParametersURL
 	s.syncInterval = cfg.SyncInterval
+	s.urlPublicOnly = cfg.URLPublicOnly
+	s.paramsURLPublicOnly = cfg.ModelParametersURLPublicOnly
 	s.syncCfgMu.Unlock()
 }
 
@@ -163,6 +177,21 @@ func (s *Store) ModelParametersURL() string {
 	s.syncCfgMu.RLock()
 	defer s.syncCfgMu.RUnlock()
 	return s.modelParametersURL
+}
+
+// URLPublicOnly reports whether the pricing URL was saved through the API and
+// is therefore fetched under the public-address rule.
+func (s *Store) URLPublicOnly() bool {
+	s.syncCfgMu.RLock()
+	defer s.syncCfgMu.RUnlock()
+	return s.urlPublicOnly
+}
+
+// ModelParametersURLPublicOnly is URLPublicOnly for the model-parameters URL.
+func (s *Store) ModelParametersURLPublicOnly() bool {
+	s.syncCfgMu.RLock()
+	defer s.syncCfgMu.RUnlock()
+	return s.paramsURLPublicOnly
 }
 
 // SyncInterval returns the minimum elapsed time between background syncs.

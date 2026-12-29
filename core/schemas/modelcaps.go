@@ -6,21 +6,30 @@ import (
 	"sync/atomic"
 )
 
-// capabilityResolver answers capability lookups. The catalog that owns the
-// datasheet lives above core and installs it at startup, so core holds a
-// function pointer rather than a cache: everything about how records are keyed,
-// loaded, cached and invalidated belongs next to the data.
-var capabilityResolver atomic.Pointer[func(ModelProvider, string) *ModelCapabilities]
+// The catalog lives above core. Publish both lookups together so a reload or
+// teardown never leaves one pointing at a discarded catalog.
+type capabilityLookups struct {
+	record        func(ModelProvider, string) *ModelCapabilities
+	listReasoning func(ModelProvider, string) (bool, bool)
+}
+
+var capabilityResolver atomic.Pointer[capabilityLookups]
 
 // SetCapabilityResolver installs the lookup backing CapabilitiesFor. Passing nil
 // clears it, after which every capability check falls back to the hardcoded
 // per-provider helpers.
 func SetCapabilityResolver(fn func(provider ModelProvider, model string) *ModelCapabilities) {
+	SetCapabilityResolvers(fn, nil)
+}
+
+// SetCapabilityResolvers also supplies an optional in-memory lookup for model
+// lists. The second result distinguishes an explicit false from a missing flag.
+func SetCapabilityResolvers(fn func(ModelProvider, string) *ModelCapabilities, listReasoning func(ModelProvider, string) (bool, bool)) {
 	if fn == nil {
 		capabilityResolver.Store(nil)
 		return
 	}
-	capabilityResolver.Store(&fn)
+	capabilityResolver.Store(&capabilityLookups{record: fn, listReasoning: listReasoning})
 }
 
 // CapabilitiesFor returns the capability record for a (provider, model) pair, or
@@ -35,7 +44,7 @@ func CapabilitiesFor(provider ModelProvider, model string) *ModelCapabilities {
 	if resolve == nil {
 		return nil
 	}
-	return (*resolve)(provider, normalizeCapabilityModel(provider, model))
+	return resolve.record(provider, normalizeCapabilityModel(provider, model))
 }
 
 // normalizeCapabilityModel drops a provider prefix that just repeats the
@@ -112,7 +121,7 @@ func (c ModelCaps) SupportsFastMode(fallback bool) bool {
 // `safeguard_results` response field) on surfaces where the feature is
 // model-gated. Auto mode on Amazon Bedrock, Google Cloud's Agent Platform,
 // Microsoft Foundry, and Claude apps gateway sessions is supported only on
-// Sonnet 5, Opus 4.7 or later, and the Fable models. Anthropic direct uses the
+// Sonnet 5, Opus 4.7 or later, Haiku 5.5, and the Fable models. Anthropic direct uses the
 // same model gate. Payloads are forwarded opaquely after capability filtering.
 //
 // Sources:
@@ -601,6 +610,75 @@ func (c ModelCaps) SupportsMemoryTool(fallback bool) bool {
 	return fallback
 }
 
+// SupportsComputerUse reports whether the model accepts OpenAI's hosted computer
+// (or computer_use_preview) tool.
+func (c ModelCaps) SupportsComputerUse(fallback bool) bool {
+	if c.record != nil && c.record.SupportsComputerUse != nil {
+		return *c.record.SupportsComputerUse
+	}
+	return fallback
+}
+
+// SupportsFileSearch reports whether the model accepts OpenAI's hosted file_search tool.
+func (c ModelCaps) SupportsFileSearch(fallback bool) bool {
+	if c.record != nil && c.record.SupportsFileSearch != nil {
+		return *c.record.SupportsFileSearch
+	}
+	return fallback
+}
+
+// SupportsImageGenTool reports whether the model accepts OpenAI's hosted image_generation tool.
+func (c ModelCaps) SupportsImageGenTool(fallback bool) bool {
+	if c.record != nil && c.record.SupportsImageGenTool != nil {
+		return *c.record.SupportsImageGenTool
+	}
+	return fallback
+}
+
+// SupportsApplyPatch reports whether the model accepts OpenAI's apply_patch tool.
+func (c ModelCaps) SupportsApplyPatch(fallback bool) bool {
+	if c.record != nil && c.record.SupportsApplyPatch != nil {
+		return *c.record.SupportsApplyPatch
+	}
+	return fallback
+}
+
+// SupportsResponsesAudioInput reports whether the model accepts the flat Responses
+// input_audio block (audio_url data URL or file_id, OpenAI gpt-6.3-astra and later).
+func (c ModelCaps) SupportsResponsesAudioInput(fallback bool) bool {
+	if c.record != nil && c.record.SupportsResponsesAudioInput != nil {
+		return *c.record.SupportsResponsesAudioInput
+	}
+	return fallback
+}
+
+// SupportsVideoRead reports whether the model accepts OpenAI's video_read tool and the
+// input_video_reference content block (gpt-6.3-astra and later).
+func (c ModelCaps) SupportsVideoRead(fallback bool) bool {
+	if c.record != nil && c.record.SupportsVideoRead != nil {
+		return *c.record.SupportsVideoRead
+	}
+	return fallback
+}
+
+// SupportsPersistentReasoning reports whether the model accepts OpenAI's persistent reasoning
+// (reasoning.experimental.persistent) and the clock tool it runs with (gpt-6.3-astra and later).
+func (c ModelCaps) SupportsPersistentReasoning(fallback bool) bool {
+	if c.record != nil && c.record.SupportsPersistentReasoning != nil {
+		return *c.record.SupportsPersistentReasoning
+	}
+	return fallback
+}
+
+// SupportsProgrammaticToolCalling reports whether the model accepts OpenAI's
+// programmatic_tool_calling tool.
+func (c ModelCaps) SupportsProgrammaticToolCalling(fallback bool) bool {
+	if c.record != nil && c.record.SupportsProgrammaticToolCalling != nil {
+		return *c.record.SupportsProgrammaticToolCalling
+	}
+	return fallback
+}
+
 // SupportsToolSearch reports whether the model accepts the tool_search server
 // tool and tool.defer_loading.
 func (c ModelCaps) SupportsToolSearch(fallback bool) bool {
@@ -750,6 +828,15 @@ func (c ModelCaps) SupportsInputExamples(fallback bool) bool {
 func (c ModelCaps) SupportsEagerInputStreaming(fallback bool) bool {
 	if c.record != nil && c.record.SupportsEagerInputStreaming != nil {
 		return *c.record.SupportsEagerInputStreaming
+	}
+	return fallback
+}
+
+// SupportsStreamFunctionCallArguments reports whether the model streams function call
+// arguments when asked (Vertex Gemini toolConfig.functionCallingConfig.streamFunctionCallArguments).
+func (c ModelCaps) SupportsStreamFunctionCallArguments(fallback bool) bool {
+	if c.record != nil && c.record.SupportsStreamFunctionCallArgs != nil {
+		return *c.record.SupportsStreamFunctionCallArgs
 	}
 	return fallback
 }

@@ -792,7 +792,8 @@ type BedrockGuardrailTraceDetail struct {
 
 // BedrockCountTokensRequest represents a Bedrock CountTokens API request
 type BedrockCountTokensRequest struct {
-	Input struct {
+	ModelID string `json:"-"` // From URL path
+	Input   struct {
 		Converse    *BedrockConverseRequest             `json:"converse,omitempty"`
 		InvokeModel *BedrockCountTokensInvokeModelInput `json:"invokeModel,omitempty"`
 	} `json:"input"`
@@ -822,6 +823,7 @@ type BedrockInvokeMessagesResponse struct {
 	Model        string                              `json:"model"`
 	StopReason   string                              `json:"stop_reason,omitempty"`
 	StopSequence *string                             `json:"stop_sequence,omitempty"`
+	StopDetails  *schemas.ResponsesStopDetails       `json:"stop_details,omitempty"` // Refusal detail; set only when stop_reason is "refusal"
 	Usage        *BedrockInvokeMessagesUsage         `json:"usage,omitempty"`
 
 	GuardrailAction string          `json:"amazon-bedrock-guardrailAction,omitempty"` // "INTERVENED" or "NONE" when a guardrail applied
@@ -843,6 +845,7 @@ type BedrockInvokeMessagesContentBlock struct {
 	Input     interface{} `json:"input,omitempty"`
 	Thinking  string      `json:"thinking,omitempty"`
 	Signature string      `json:"signature,omitempty"`
+	Data      string      `json:"data,omitempty"` // redacted_thinking
 
 	// tool_search_tool_result: the paired server_tool_use id, plus the nested
 	// tool_search_tool_search_result payload. Typed rather than a map so the two
@@ -1465,6 +1468,28 @@ type BedrockModel struct {
 // BedrockListModelsResponse represents the response from AWS Bedrock's ListFoundationModels API
 type BedrockListModelsResponse struct {
 	ModelSummaries []BedrockModel `json:"modelSummaries"`
+}
+
+// BedrockInferenceProfileModel is one model ARN an inference profile routes to.
+type BedrockInferenceProfileModel struct {
+	ModelArn string `json:"modelArn"`
+}
+
+// BedrockInferenceProfileSummary is one entry of AWS Bedrock's ListInferenceProfiles response.
+type BedrockInferenceProfileSummary struct {
+	InferenceProfileArn  string                         `json:"inferenceProfileArn"`
+	InferenceProfileID   string                         `json:"inferenceProfileId"`
+	InferenceProfileName string                         `json:"inferenceProfileName"`
+	Description          string                         `json:"description,omitempty"`
+	Models               []BedrockInferenceProfileModel `json:"models"`
+	Status               string                         `json:"status"`
+	Type                 string                         `json:"type"`
+}
+
+// BedrockListInferenceProfilesResponse represents the response from AWS Bedrock's ListInferenceProfiles API
+type BedrockListInferenceProfilesResponse struct {
+	InferenceProfileSummaries []BedrockInferenceProfileSummary `json:"inferenceProfileSummaries"`
+	NextToken                 *string                          `json:"nextToken,omitempty"`
 }
 
 // ==================== FILE TYPES (S3 WRAPPER) ====================

@@ -1,12 +1,46 @@
 // Unit tests for logs-db.mjs. Run directly: `node --test logs-db.test.mjs`. The Postgres refresh is
 // driven through a stub client that records its queries; the SQLite path opens a real temp file.
+// CI and `make test-harness-runner-lib` run the Node pinned in .nvmrc, which has node:sqlite. On an
+// older Node the SQLite fixture is written with better-sqlite3 when it is installed, the same
+// fallback logs-db.mjs reads through, and the SQLite test is skipped with a reason when neither can load.
 import assert from "node:assert";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { createRequire } from "node:module";
 import { test } from "node:test";
 import { openLogsDb, refreshPgViews } from "./logs-db.mjs";
+
+// unusableAddon reports whether err means better-sqlite3 cannot run here: the package is not
+// installed, its native addon was never built, or it was built for another Node ABI.
+function unusableAddon(err) {
+	if (err && (err.code === "MODULE_NOT_FOUND" || err.code === "ERR_DLOPEN_FAILED")) return true;
+	return /Could not locate the bindings file|NODE_MODULE_VERSION|was compiled against a different Node\.js version/.test(String(err && err.message));
+}
+
+// sqliteWriter returns { Database, skip }: a constructor for a writable SQLite database
+// (node:sqlite, else better-sqlite3, proven by opening and closing an in-memory database), or a
+// skip reason when this Node can use neither. Any other error is thrown so the file fails.
+async function sqliteWriter() {
+	try {
+		return { Database: (await import("node:sqlite")).DatabaseSync, skip: false };
+	} catch (err) {
+		if (err.code !== "ERR_UNKNOWN_BUILTIN_MODULE") throw err;
+	}
+	try {
+		const Database = createRequire(import.meta.url)("better-sqlite3");
+		new Database(":memory:").close();
+		return { Database, skip: false };
+	} catch (err) {
+		if (!unusableAddon(err)) throw err;
+		return {
+			Database: null,
+			skip: `node:sqlite is missing from Node ${process.version} and better-sqlite3 cannot load (${String(err.message).split("\n")[0]}); run the Node in .nvmrc (nvm use), or npm install / npm rebuild better-sqlite3 in tests/e2e/api`,
+		};
+	}
+}
+
+const { Database: SqliteDatabase, skip: sqliteSkip } = await sqliteWriter();
 
 // stubClient answers the readiness query with ready[view] and records every statement it is sent.
 function stubClient(ready) {
@@ -49,15 +83,15 @@ test("an invalid view name is rejected before any statement is sent", async () =
 	assert.deepStrictEqual(client.sent, []);
 });
 
-test("refreshViews is a no-op on a SQLite logs database", async () => {
+test("refreshViews is a no-op on a SQLite logs database", { skip: sqliteSkip }, async () => {
 	const dir = mkdtempSync(join(tmpdir(), "logs-db-test-"));
-	const file = join(dir, "logs.db");
-	const seed = new DatabaseSync(file);
-	seed.exec("CREATE TABLE logs (id TEXT PRIMARY KEY)");
-	seed.close();
 	const saved = process.env.BIFROST_LOGS_DB_URL;
-	process.env.BIFROST_LOGS_DB_URL = `sqlite://${file}`;
 	try {
+		const file = join(dir, "logs.db");
+		const seed = new SqliteDatabase(file);
+		seed.exec("CREATE TABLE logs (id TEXT PRIMARY KEY)");
+		seed.close();
+		process.env.BIFROST_LOGS_DB_URL = `sqlite://${file}`;
 		const db = await openLogsDb();
 		try {
 			await db.refreshViews(["mv_filter_virtual_keys"]);

@@ -901,10 +901,9 @@ func TestConverseStreamRequiresMessageStop(t *testing.T) {
 					if len(testCase.payloads) > 0 {
 						assert.NotNil(t, streamError.ExtraFields.RawResponse)
 					}
-					if testCase.name == "usage_without_stop" {
-						require.NotNil(t, streamError.ExtraFields.BilledUsage)
-						assert.Equal(t, 2, streamError.ExtraFields.BilledUsage.TotalTokens)
-					}
+					// A stream Bedrock ends before messageStop is a failed turn: usage it
+					// reported earlier is not billed.
+					assert.Nil(t, streamError.ExtraFields.BilledUsage)
 				} else {
 					assert.Nil(t, streamError)
 				}
@@ -1869,28 +1868,6 @@ func TestConverseStreamRecordsEveryUpstreamEventRaw(t *testing.T) {
 					}
 				}
 			})
-		}
-	}
-}
-
-// BenchmarkHeldStreamRawStreamEnd measures what a converse stream with raw responses on now does
-// at its end: hold the three payload-free events (contentBlockStop, messageStop, metadata) and hand
-// them to the four closing chunks. With raw responses off none of this runs.
-func BenchmarkHeldStreamRawStreamEnd(b *testing.B) {
-	events := [][]byte{
-		[]byte(`{"contentBlockIndex":0,"p":"abcdefghij"}`),
-		[]byte(`{"additionalModelResponseFields":{"stop_sequence":"three"},"p":"abcdefghijklmnop","stopReason":"stop_sequence"}`),
-		[]byte(`{"metrics":{"latencyMs":760},"p":"abcdefghijklmnopqrstuvwxyzABCDEF","usage":{"inputTokens":32,"outputTokens":5,"totalTokens":37}}`),
-	}
-	b.ReportAllocs()
-	for b.Loop() {
-		var held heldStreamRaw
-		for _, e := range events {
-			held.hold(e)
-		}
-		for i := 0; i < 4; i++ {
-			var extra schemas.BifrostResponseExtraFields
-			held.attach(&extra, i == 3)
 		}
 	}
 }

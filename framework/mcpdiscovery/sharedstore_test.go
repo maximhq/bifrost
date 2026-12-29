@@ -12,6 +12,7 @@ import (
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -435,24 +436,24 @@ func newTestSharedStore(tb testing.TB, configStore configstore.ConfigStore) *Sha
 	return store
 }
 
-// rowsConfigStore is a fakeConfigStore whose MCP client rows are clients.
+// rowsConfigStore is a fakeConfigStore whose MCP client rows are rows.
 type rowsConfigStore struct {
 	*fakeConfigStore
-	clients   []*schemas.MCPClientConfig
+	rows      []tables.TableMCPClient
 	byIDReads atomic.Int32
 }
 
-// GetMCPClientConfigs returns the fake's client rows.
-func (r *rowsConfigStore) GetMCPClientConfigs(context.Context) ([]*schemas.MCPClientConfig, error) {
-	return r.clients, nil
+// GetMCPClients returns the fake's client rows.
+func (r *rowsConfigStore) GetMCPClients(context.Context) ([]tables.TableMCPClient, error) {
+	return r.rows, nil
 }
 
-// GetMCPClientConfigByID returns the fake's client row with this ID, and counts the read.
-func (r *rowsConfigStore) GetMCPClientConfigByID(_ context.Context, id string) (*schemas.MCPClientConfig, error) {
+// GetMCPClientByID returns the fake's client row with this ID, and counts the read.
+func (r *rowsConfigStore) GetMCPClientByID(_ context.Context, id string) (*tables.TableMCPClient, error) {
 	r.byIDReads.Add(1)
-	for _, client := range r.clients {
-		if client.ID == id {
-			return client, nil
+	for i := range r.rows {
+		if r.rows[i].ClientID == id {
+			return &r.rows[i], nil
 		}
 	}
 	return nil, configstore.ErrNotFound
@@ -464,10 +465,10 @@ func (r *rowsConfigStore) GetMCPClientConfigByID(_ context.Context, id string) (
 func TestSharedStore_LoadServesTheRowsDiscoveries(t *testing.T) {
 	ctx := context.Background()
 	wiki := wikiDiscovery("search")
-	db := &rowsConfigStore{fakeConfigStore: newFakeConfigStore(), clients: []*schemas.MCPClientConfig{
-		{ID: "client-wiki", Name: "wiki", DiscoveredTools: wiki.Tools, DiscoveredInstructions: "Read before you write."},
-		{ID: "client-notes", Name: "notes", PerUserDiscovery: schemas.Ptr(true), DiscoveredTools: wikiDiscovery("export").Tools},
-		{ID: "client-empty", Name: "empty"},
+	db := &rowsConfigStore{fakeConfigStore: newFakeConfigStore(), rows: []tables.TableMCPClient{
+		{ClientID: "client-wiki", Name: "wiki", DiscoveredTools: wiki.Tools, DiscoveredInstructions: "Read before you write."},
+		{ClientID: "client-notes", Name: "notes", PerUserDiscovery: schemas.Ptr(true), DiscoveredTools: wikiDiscovery("export").Tools},
+		{ClientID: "client-empty", Name: "empty", DiscoveredTools: map[string]schemas.ChatTool{}},
 	}}
 	store := newTestSharedStore(t, db)
 	require.NoError(t, store.Load(ctx))
@@ -489,9 +490,9 @@ func TestSharedStore_LoadServesTheRowsDiscoveries(t *testing.T) {
 func TestSharedStore_LoadClientServesTheRowWhenTheStoreHasNone(t *testing.T) {
 	ctx := context.Background()
 	wiki := wikiDiscovery("search")
-	db := &rowsConfigStore{fakeConfigStore: newFakeConfigStore(), clients: []*schemas.MCPClientConfig{
-		{ID: "client-wiki", Name: "wiki", DiscoveredTools: wiki.Tools, DiscoveredInstructions: "Read before you write."},
-		{ID: "client-notes", Name: "notes", PerUserDiscovery: schemas.Ptr(true), DiscoveredTools: wikiDiscovery("export").Tools},
+	db := &rowsConfigStore{fakeConfigStore: newFakeConfigStore(), rows: []tables.TableMCPClient{
+		{ClientID: "client-wiki", Name: "wiki", DiscoveredTools: wiki.Tools, DiscoveredInstructions: "Read before you write."},
+		{ClientID: "client-notes", Name: "notes", PerUserDiscovery: schemas.Ptr(true), DiscoveredTools: wikiDiscovery("export").Tools},
 	}}
 	store := newTestSharedStore(t, db)
 

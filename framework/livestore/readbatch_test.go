@@ -211,9 +211,8 @@ func TestReadInBatchesSplitsEveryReadByID(t *testing.T) {
 	requireBatched(t, "refresh", f.reads(), size)
 
 	missing := append(all[:1:1], Ref{Kind: "item", ID: "m1"}, Ref{Kind: "item", ID: "m2"}, Ref{Kind: "item", ID: "m3"})
-	var missErr *MissingError
-	if err := f.s.Refresh(ctx, missing, RetryMissing(1, time.Millisecond)); !errors.As(err, &missErr) || len(missErr.Refs) != 3 {
-		t.Fatalf("Refresh of missing rows = %v, want a MissingError naming three", err)
+	if err := f.s.Refresh(ctx, missing, RetryMissing(1, time.Millisecond)); err != nil {
+		t.Fatalf("Refresh of missing rows = %v, want them read again and left out", err)
 	}
 	calls := f.reads()
 	requireBatched(t, "RetryMissing", calls, size)

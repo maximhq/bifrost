@@ -6,10 +6,11 @@ import { parseAsSafeString } from "@/lib/queryParamsParser";
 import { getErrorMessage, useGetCustomersQuery } from "@/lib/store";
 import { showLoadError } from "@/lib/utils/loadError";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import { parseAsInteger, useQueryStates } from "nuqs";
+import { parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const POLLING_INTERVAL = 5000;
 const PAGE_SIZE = 25;
@@ -28,6 +29,8 @@ export default function GovernanceCustomersPage() {
 		{
 			search: parseAsSafeString.withDefault(""),
 			offset: parseAsInteger.withDefault(0),
+			sort_by: parseAsString.withDefault(""),
+			order: parseAsString.withDefault(""),
 		},
 		{ history: "push" },
 	);
@@ -44,11 +47,12 @@ export default function GovernanceCustomersPage() {
 			limit: PAGE_SIZE,
 			offset: urlState.offset,
 			search: debouncedSearch || undefined,
+			sort_by: urlState.sort_by || undefined,
+			order: urlState.order === "desc" ? "desc" : urlState.order === "asc" ? "asc" : undefined,
 		},
 		{
 			skip: !hasCustomersAccess,
-			pollingInterval: isSheetOpen ? 0 : POLLING_INTERVAL,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(isSheetOpen ? 0 : POLLING_INTERVAL),
 		},
 	);
 
@@ -102,6 +106,9 @@ export default function GovernanceCustomersPage() {
 				offset={urlState.offset}
 				limit={PAGE_SIZE}
 				onOffsetChange={(newOffset) => setUrlState({ offset: newOffset })}
+				sortBy={urlState.sort_by}
+				order={urlState.order}
+				onSortChange={(sortBy, order) => setUrlState({ sort_by: sortBy || null, order: order || null, offset: 0 })}
 				onSheetOpenChange={setIsSheetOpen}
 			/>
 		</div>

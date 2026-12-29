@@ -64,6 +64,7 @@ import {
 	warpSavedSpaceKey,
 	type RetainedWarpBackfill,
 } from "./warpView.utils";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 /**
  * Sentinel for "any key". Radix rejects an empty-string SelectItem value, so the
@@ -241,7 +242,7 @@ export default function WarpView() {
 		// and cancel endpoints need admin access and the backfill stores, not a
 		// currently-configured Warp.
 		skip: !hasWarpUpdateAccess,
-		pollingInterval: activeBackfillID ? 2000 : 10000,
+		...pollWhileVisible(activeBackfillID ? 2000 : 10000),
 	});
 	const isBackfillActive =
 		backfillStatus?.status === "pending" || backfillStatus?.status === "running" || backfillStatus?.status === "cancelling";
@@ -632,7 +633,7 @@ export default function WarpView() {
 							    loading and from a failed query. Without this the selector is
 							    simply blank, missingRequired blocks the save, and nothing on
 							    the page says the deployment has no providers yet or where to
-							    add one. Same treatment the complexity router uses. */}
+							    add one. Same treatment the model router forms use. */}
 							{!isProvidersLoading && !isProvidersError && providers.length === 0 && (
 								<Alert variant="warning" data-testid="warp-no-providers">
 									<TriangleAlert className="h-4 w-4" />

@@ -500,17 +500,18 @@ func (h *MCPPerUserHeadersHandler) loadMCPClientConfig(ctx context.Context, mcpC
 	if h.store.ConfigStore == nil {
 		return nil, fmt.Errorf("config store is not configured")
 	}
-	row, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, mcpClientID)
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, mcpClientID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load mcp client: %w", err)
 	}
 	if row == nil {
 		return nil, fmt.Errorf("mcp client %s not found", mcpClientID)
 	}
-	if row.AuthType != schemas.MCPAuthTypePerUserHeaders {
+	if schemas.MCPAuthType(row.AuthType) != schemas.MCPAuthTypePerUserHeaders {
 		return nil, fmt.Errorf("mcp client %s is not configured for per-user headers auth", mcpClientID)
 	}
-	return row, nil
+	config := configstore.MCPClientConfigFromTable(row)
+	return &config, nil
 }
 
 // missingPerUserHeaderValues returns the names of any required key whose

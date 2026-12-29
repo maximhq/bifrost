@@ -31,13 +31,13 @@ func (h *WSRealtimeHandler) handleGeminiLiveUpgrade(ctx *fasthttp.RequestCtx) {
 	preReqCtx, preReqCancel := createBifrostContextFromHeaders(h.handlerStore, setupHeaders)
 	preReqCtx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.RealtimeRequest)
 	preReqCtx.SetValue(schemas.BifrostContextKeyIntegrationType, geminiLiveProtocol.integration)
-	if authErr := refuseUnauthenticatedRealtime(h.config.ClientConfig.EnforceAuthOnInference, preReqCtx, setupHeaders.authorization); authErr != nil {
+	if authErr := refuseUnauthenticatedRealtime(h.config.ClientSettings().EnforceAuthOnInference, preReqCtx, setupHeaders.authorization); authErr != nil {
 		preReqCancel()
 		SendBifrostError(ctx, authErr)
 		return
 	}
 	populateRealtimeRequestContext(ctx, preReqCtx)
-	// The query feeds routing rules, which have no use for the credential.
+	// The query feeds model router conditions, which have no use for the credential.
 	if query, ok := preReqCtx.Value(schemas.BifrostContextKeyRequestQuery).(map[string]string); ok {
 		delete(query, "key")
 	}

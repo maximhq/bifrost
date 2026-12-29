@@ -95,6 +95,7 @@ type KeyPayload = Record<string, unknown> & {
 	value?: { value?: string; ref?: string };
 	oauth_key_config?: OAuthKeyConfigForm;
 	anthropic_key_config?: AnthropicKeyConfigForm;
+	coreweave_forge_key_config?: { project?: string } | null;
 };
 
 // The auth tab of each provider block whose method is the static key value. Every other tab of
@@ -145,6 +146,17 @@ export const applyAuthMethod = (key: KeyPayload, isEditing: boolean): Record<str
 			if (stripped.workload_identity) usesStaticKey = false;
 		} else if (isEditing) {
 			out.anthropic_key_config = null;
+		}
+	}
+	// The CoreWeave Forge project is optional, and the update API keeps a block the payload omits,
+	// so clearing it on an edit has to send an explicit null.
+	if ("coreweave_forge_key_config" in key) {
+		const project = key.coreweave_forge_key_config?.project?.trim();
+		delete out.coreweave_forge_key_config;
+		if (project) {
+			out.coreweave_forge_key_config = { project };
+		} else if (isEditing) {
+			out.coreweave_forge_key_config = null;
 		}
 	}
 	if (!usesStaticKey && !isSet(key.value)) {

@@ -32,9 +32,7 @@ func newPluginForConnectionHook(t *testing.T, config *configstore.GovernanceConf
 	store, err := newTestGovernanceStore(t, logger, config, nil, nil)
 	require.NoError(t, err)
 
-	plugin, err := InitFromStore(context.Background(), &Config{
-		IsVkMandatory: boolPtr(false),
-	}, logger, store, nil, nil, nil, store.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	return plugin

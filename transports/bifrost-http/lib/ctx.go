@@ -7,9 +7,11 @@
 package lib
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -83,7 +85,7 @@ func DirectKeyFromHeaders(store HandlerStore, directKey, authorization, xAPIKey,
 		ID:     "header-provided",
 		Name:   "header-provided",
 		Value:  schemas.SecretVar{Val: apiKey},
-		Models: []string{},
+		Models: schemas.WhiteList{"*"}, // the caller's key carries no model restriction; an empty list would list no models
 		Weight: 1.0,
 	}, true
 }
@@ -193,6 +195,43 @@ func ResolveSessionIDFromHeaders(headers map[string]string) string {
 	return ResolveHarnessSessionID(headers)
 }
 
+// ApplySessionTTLHeader applies an x-bf-session-ttl value to ctx: a Go
+// duration or a whole number of seconds. A value that is neither, is not
+// positive, or is more seconds than a duration holds is ignored so the default
+// session TTL applies. HTTP requests and WebSocket session setup both read the
+// header through this function.
+func ApplySessionTTLHeader(ctx *schemas.BifrostContext, value string) {
+	value = strings.TrimSpace(value)
+	ttl, err := time.ParseDuration(value)
+	if err != nil {
+		seconds, parseErr := strconv.ParseInt(value, 10, 64)
+		if parseErr != nil || seconds <= 0 || seconds > int64(math.MaxInt64/time.Second) {
+			return
+		}
+		ttl = time.Duration(seconds) * time.Second
+	}
+	if ttl > 0 {
+		ctx.SetValue(schemas.BifrostContextKeySessionTTL, ttl)
+	}
+}
+
+// ApplySessionAffinityHeader applies an x-bf-session-affinity value to ctx:
+// on/true/1 or off/false/0 in any case. Off keeps the session id for logs
+// without letting it pin the request; anything else is ignored. HTTP requests
+// and WebSocket session setup both read the header through this function.
+func ApplySessionAffinityHeader(ctx *schemas.BifrostContext, value string) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "on", "true", "1":
+		ctx.SetValue(schemas.BifrostContextKeySessionAffinity, true)
+	case "off", "false", "0":
+		ctx.SetValue(schemas.BifrostContextKeySessionAffinity, false)
+	default:
+		if logger != nil {
+			logger.Warn("x-bf-session-affinity is not on or off, ignoring")
+		}
+	}
+}
+
 // ResolveSessionIDFromRequest is ResolveSessionIDFromHeaders for callers that
 // hold a fasthttp header rather than the lowercased header map
 // ConvertToBifrostContext builds, notably the tracing middleware, which runs
@@ -282,6 +321,11 @@ func ExtraFieldsInHeaders(ctx *fasthttp.RequestCtx) bool {
 //   - x-bf-prompt-cache-auto-inject: override prompt_cache.auto_inject for this request
 //   - x-bf-send-back-raw-response: include raw provider response in the BifrostResponse returned to the caller
 //   - x-bf-store-raw-request-response: capture raw request/response for logging only (stripped from client response)
+//
+// 10. File Store Header:
+//   - x-bf-file-store: anthropic or openai, the file store a file operation addresses on a provider
+//     that keeps more than one. On Azure, anthropic picks Microsoft Foundry's Claude files; the
+//     default is the Azure OpenAI files. Any other value is ignored.
 
 // Parameters:
 //   - ctx: The FastHTTP request context containing the original headers
@@ -310,6 +354,21 @@ func ClientForwardedIP(ctx *fasthttp.RequestCtx) string {
 		return xff
 	}
 	return strings.TrimSpace(string(ctx.Request.Header.Peek("X-Real-IP")))
+}
+
+// matchMCPHeaderAllowlist reports how the MCP clients' combined allowed_extra_headers covers
+// header: named when an entry other than "*" matches it, allowed when any entry does.
+func matchMCPHeaderAllowlist(allowlist schemas.WhiteList, header string) (named, allowed bool) {
+	for _, entry := range allowlist {
+		if entry == "*" {
+			allowed = true
+			continue
+		}
+		if schemas.MatchEntry(entry, header) {
+			return true, true
+		}
+	}
+	return false, allowed
 }
 
 func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*schemas.BifrostContext, context.CancelFunc) {
@@ -351,7 +410,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 			// path, so the client socket is watched here too; the branch above, where a
 			// cancel func already exists, means a watcher is already running.
 			bifrostCtx, cancel = schemas.NewBifrostContextWithCancel(existing)
-			startClientDisconnectWatcher(ctx.Conn(), bifrostCtx, cancel)
+			startClientDisconnectWatcher(ctx.Conn(), bifrostCtx)
 			ctx.SetUserValue(FastHTTPUserValueBifrostContext, bifrostCtx)
 			ctx.SetUserValue(FastHTTPUserValueBifrostCancel, cancel)
 		}
@@ -371,7 +430,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		bifrostCtx, cancel = schemas.NewBifrostContextWithCancel(parent)
 		// Cancel the request when the client closes its socket while the handler
 		// is still waiting on core; fasthttp offers no per-request Done (#7035).
-		startClientDisconnectWatcher(ctx.Conn(), bifrostCtx, cancel)
+		startClientDisconnectWatcher(ctx.Conn(), bifrostCtx)
 		ctx.SetUserValue(FastHTTPUserValueBifrostContext, bifrostCtx)
 		ctx.SetUserValue(FastHTTPUserValueBifrostCancel, cancel)
 	}
@@ -642,30 +701,26 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		}
 		// Session stickiness: per-request TTL override (duration string or seconds integer)
 		if keyStr == "x-bf-session-ttl" {
-			valueStr := strings.TrimSpace(string(value))
-			var ttlDuration time.Duration
-			var err error
-			if ttlDuration, err = time.ParseDuration(valueStr); err != nil {
-				if seconds, parseErr := strconv.Atoi(valueStr); parseErr == nil && seconds > 0 {
-					ttlDuration = time.Duration(seconds) * time.Second
-					err = nil
-				}
-			}
-			if err == nil && ttlDuration > 0 {
-				bifrostCtx.SetValue(schemas.BifrostContextKeySessionTTL, ttlDuration)
-			}
+			ApplySessionTTLHeader(bifrostCtx, string(value))
 			return true
 		}
 		// Session affinity: whether this request lets its session decide where it goes.
 		if keyStr == "x-bf-session-affinity" {
-			switch strings.ToLower(strings.TrimSpace(string(value))) {
-			case "on", "true", "1":
-				bifrostCtx.SetValue(schemas.BifrostContextKeySessionAffinity, true)
-			case "off", "false", "0":
-				bifrostCtx.SetValue(schemas.BifrostContextKeySessionAffinity, false)
+			ApplySessionAffinityHeader(bifrostCtx, string(value))
+			return true
+		}
+		// File store: which of a provider's file stores a file operation addresses. Azure keeps
+		// Claude files apart from Azure OpenAI files; any other value leaves the default store.
+		if keyStr == "x-bf-file-store" {
+			// Compared in place and stored as the constants, so the header adds no allocation.
+			switch store := bytes.TrimSpace(value); {
+			case bytes.EqualFold(store, []byte(schemas.FileStoreAnthropic)):
+				bifrostCtx.SetValue(schemas.BifrostContextKeyFileStore, schemas.FileStoreAnthropic)
+			case bytes.EqualFold(store, []byte(schemas.FileStoreOpenAI)):
+				bifrostCtx.SetValue(schemas.BifrostContextKeyFileStore, schemas.FileStoreOpenAI)
 			default:
 				if logger != nil {
-					logger.Warn("x-bf-session-affinity is not on or off, ignoring")
+					logger.Warn("x-bf-file-store is not anthropic or openai, ignoring")
 				}
 			}
 			return true
@@ -701,6 +756,15 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 			}
 			return true
 		}
+		mcpNamed, mcpAllowed := matchMCPHeaderAllowlist(mcpHeaderCombinedAllowlist, keyStr)
+		// A header an MCP client names always goes to MCP servers, and to providers
+		// only when the global allowlist names it too and the global filter passes it.
+		if mcpNamed {
+			mcpExtraHeaders[keyStr] = append(mcpExtraHeaders[keyStr], string(value))
+			if !matcher.NamesAllow(keyStr) {
+				return true
+			}
+		}
 		// Direct header forwarding: when allowlist is configured, any header explicitly
 		// in the allowlist can be forwarded directly without the x-bf-eh- prefix.
 		// This enables forwarding arbitrary headers like "anthropic-beta" directly.
@@ -724,11 +788,14 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 					logger.Debug("forwarding header via allowlist: %s", keyStr)
 				}
 				extraHeaders[keyStr] = append(extraHeaders[keyStr], string(value))
+				if mcpAllowed && !mcpNamed {
+					mcpExtraHeaders[keyStr] = append(mcpExtraHeaders[keyStr], string(value))
+				}
 				return true
 			}
 		}
 		// Handle MCP extra headers
-		if mcpHeaderCombinedAllowlist.IsAllowed(keyStr) {
+		if mcpAllowed {
 			mcpExtraHeaders[keyStr] = append(mcpExtraHeaders[keyStr], string(value))
 			return true
 		}

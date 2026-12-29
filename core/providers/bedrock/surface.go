@@ -119,6 +119,22 @@ func hasBedrockCrossRegionPrefix(model string) bool {
 	return false
 }
 
+// bedrockFoundationModelID strips a cross-region inference-profile prefix, leaving the
+// foundation-model id the profile routes to ("global.anthropic.claude-sonnet-4-6" becomes
+// "anthropic.claude-sonnet-4-6"). A region prefix is kept; any other id is returned as is.
+func bedrockFoundationModelID(model string) string {
+	region, bare := parseBedrockRegionAndModel(model)
+	for _, prefix := range bedrockCrossRegionPrefixes {
+		if foundation, ok := strings.CutPrefix(bare, prefix+"."); ok {
+			if region != "" {
+				return region + "/" + foundation
+			}
+			return foundation
+		}
+	}
+	return model
+}
+
 // bedrockDatasheetAPIs returns the APIs the datasheet publishes for the model on
 // each endpoint. Rows are provider-scoped, so the mantle row and the runtime row
 // are separate lookups and either may be absent.
@@ -218,6 +234,26 @@ func (provider *BedrockProvider) resolveSurface(ctx *schemas.BifrostContext, key
 		provider.logger.Debug("bedrock: model %q routed to %s (%s)", model, surface.host, surface.reason)
 	}
 	return surface
+}
+
+// SupportsCustomTools mirrors dispatch. Converse requires a toolSpec even for
+// models that support freeform inputs on the OpenAI-compatible endpoints.
+// CountTokens uses Converse for OpenAI models.
+func (*BedrockProvider) SupportsCustomTools(ctx *schemas.BifrostContext, key schemas.Key, model string, requestType schemas.RequestType) bool {
+	var api schemas.BedrockAPI
+	switch requestType {
+	case schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest:
+		api = schemas.BedrockAPIChatCompletions
+	case schemas.ResponsesRequest, schemas.ResponsesStreamRequest:
+		api = schemas.BedrockAPIResponses
+	default:
+		return false
+	}
+	surface := resolveBedrockSurface(ctx, key, model)
+	if surface.isMantle() {
+		return !schemas.IsAnthropicModelFamily(ctx, model)
+	}
+	return runtimeServesOpenAIAPI(ctx, key, surface, model, api)
 }
 
 // SupportsResponsesNamespaceTools implements schemas.ResponsesNamespaceToolProvider.

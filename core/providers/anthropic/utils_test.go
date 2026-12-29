@@ -899,13 +899,40 @@ func TestAddMissingBetaHeadersToContext_PerProvider(t *testing.T) {
 			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
 		},
 		{
-			name:     "Vertex skips thinking binding controls header",
+			name:     "Azure gets thinking binding controls header",
+			provider: schemas.Azure,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-sonnet-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Vertex gets thinking binding controls header",
 			provider: schemas.Vertex,
 			req: &AnthropicMessageRequest{
 				Model:    "claude-opus-5-5",
 				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
 			},
-			unexpectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Bedrock Mantle gets thinking binding controls header",
+			provider: schemas.BedrockMantle,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Bedrock gets thinking binding controls header",
+			provider: schemas.Bedrock,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
 		},
 		{
 			name:     "Anthropic skips thinking binding controls header when thinking is disabled",
@@ -1606,7 +1633,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		// keeps it; every other provider strips it fail-closed via Diagnostics=false.
 		const body = `{"model":"claude-opus-4-7","diagnostics":{"previous_message_id":null}}`
 		// Anthropic keeps it.
-		result, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Anthropic, "claude-opus-4-7")
+		result, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Anthropic, "claude-opus-4-7", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1615,7 +1642,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		}
 		// Azure, Bedrock, Vertex strip it.
 		for _, provider := range []schemas.ModelProvider{schemas.Azure, schemas.Bedrock, schemas.Vertex} {
-			result, err := StripUnsupportedFieldsFromRawBody([]byte(body), provider, "claude-opus-4-7")
+			result, err := StripUnsupportedFieldsFromRawBody([]byte(body), provider, "claude-opus-4-7", false)
 			if err != nil {
 				t.Fatalf("unexpected error for %s: %v", provider, err)
 			}
@@ -1630,7 +1657,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		// supported providers retain it for Sonnet 5 / Opus 4.7+ / Fable only.
 		const body = `{"model":"claude-opus-4-8","safeguards":{"check":"auto_mode"}}`
 		const haikuBody = `{"model":"claude-haiku-4-5","safeguards":{"check":"auto_mode"}}`
-		result, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Anthropic, "claude-opus-4-8")
+		result, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Anthropic, "claude-opus-4-8", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1638,7 +1665,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			t.Errorf("expected safeguards to be kept for Anthropic, got: %s", string(result))
 		}
 		// Anthropic direct is model-gated too: haiku is outside the auto-mode set.
-		result, err = StripUnsupportedFieldsFromRawBody([]byte(haikuBody), schemas.Anthropic, "claude-haiku-4-5")
+		result, err = StripUnsupportedFieldsFromRawBody([]byte(haikuBody), schemas.Anthropic, "claude-haiku-4-5", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1648,7 +1675,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		// Cloud surfaces retain safeguards on supported models with the required beta.
 		for _, provider := range []schemas.ModelProvider{schemas.Azure, schemas.Bedrock, schemas.BedrockMantle, schemas.Vertex} {
 			for _, b := range []string{body, haikuBody} {
-				result, err := StripUnsupportedFieldsFromRawBody([]byte(b), provider, "")
+				result, err := StripUnsupportedFieldsFromRawBody([]byte(b), provider, "", false)
 				if err != nil {
 					t.Fatalf("unexpected error for %s: %v", provider, err)
 				}
@@ -1673,7 +1700,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			"cache_control":{"type":"ephemeral","ttl":"5m","scope":"user"},
 			"output_config":{"task_budget":{"type":"tokens","total":20000}}
 		}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1693,7 +1720,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		// clear_tool_uses/clear_thinking (ContextEditing:true) edits. Re-enabled
 		// 2026-05-01 (see core/providers/anthropic/types.go:153-168).
 		input := []byte(`{"model":"claude-sonnet-4-6","context_management":{"edits":[{"type":"` + string(ContextManagementEditTypeCompact) + `"},{"type":"` + string(ContextManagementEditTypeClearToolUses) + `"}]}}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Vertex, "claude-sonnet-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Vertex, "claude-sonnet-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1705,7 +1732,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 	t.Run("anthropic_keeps_context_management_per_edit_type", func(t *testing.T) {
 		// Anthropic supports context_management; compact edits are kept, clear edits are also kept.
 		input := []byte(`{"model":"claude-sonnet-4-6","context_management":{"edits":[{"type":"` + string(ContextManagementEditTypeCompact) + `"},{"type":"` + string(ContextManagementEditTypeClearToolUses) + `"}]}}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1723,7 +1750,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			"mcp_servers":[{"type":"url","url":"u","name":"n"}],
 			"tools":[{"name":"t1","strict":true,"input_examples":[{"input":{"a":1}}],"cache_control":{"type":"ephemeral","scope":"user"}}]
 		}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Vertex, "claude-sonnet-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Vertex, "claude-sonnet-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1737,6 +1764,31 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		}
 	})
 
+	t.Run("vertex_keeps_strict_on_a_key_opted_in_to_structured_outputs", func(t *testing.T) {
+		// Vertex serves strict tool use under the structured_outputs partner feature, for Claude 4.5+.
+		input := []byte(`{"tools":[{"name":"t1","strict":true,"input_examples":[{"input":{"a":1}}]}]}`)
+		for model, want := range map[string]bool{"claude-sonnet-4-6": true, "claude-haiku-5-5": true, "claude-opus-4-1": false} {
+			result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Vertex, model, true)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := providerUtils.JSONFieldExists(result, "tools.0.strict"); got != want {
+				t.Errorf("%s: tools.0.strict kept = %v, want %v; got %s", model, got, want, string(result))
+			}
+			if providerUtils.JSONFieldExists(result, "tools.0.input_examples") {
+				t.Errorf("%s: the opt-in must not keep other unsupported tool fields; got %s", model, string(result))
+			}
+		}
+		// The opt-in exists only on Vertex keys; Mantle never serves strict.
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.BedrockMantle, "claude-opus-4-8", false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if providerUtils.JSONFieldExists(result, "tools.0.strict") {
+			t.Errorf("expected strict stripped on Bedrock Mantle, got %s", string(result))
+		}
+	})
+
 	t.Run("bedrock_mantle_strips_strict_keeps_input_examples", func(t *testing.T) {
 		// Mantle's native Anthropic surface rejects the structured-outputs beta:
 		// tools[].strict 400s with "tools.0.custom.strict: Extra inputs are not
@@ -1745,7 +1797,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			"model":"claude-opus-4-8",
 			"tools":[{"name":"t1","strict":false,"input_examples":[{"input":{"a":1}}]}]
 		}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.BedrockMantle, "claude-opus-4-8")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.BedrockMantle, "claude-opus-4-8", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1766,7 +1818,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			"model":"claude-opus-4-6",
 			"tools":[{"name":"t1","input_examples":[{"input":{"a":1}}],"defer_loading":true,"allowed_callers":["direct"]}]
 		}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1784,7 +1836,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		// Model gate: fast-mode is Opus 4.6 only per docs. Even on Anthropic
 		// direct where FastMode=true, targeting a different model must strip.
 		input := []byte(`{"model":"claude-sonnet-4-6","speed":"fast"}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1796,7 +1848,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 	t.Run("anthropic_direct_is_noop", func(t *testing.T) {
 		// Anthropic supports everything — body should survive untouched.
 		input := []byte(`{"model":"claude-opus-4-6","speed":"fast","mcp_servers":[{"type":"url","url":"u","name":"n"}],"container":{"id":"c"},"tools":[{"name":"t","defer_loading":true,"input_examples":[{"input":{"a":1}}]}]}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-opus-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-opus-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1815,7 +1867,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			"system":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","scope":"user"}}],
 			"messages":[{"role":"user","content":[{"type":"text","text":"q","cache_control":{"type":"ephemeral","scope":"global"}}]}]
 		}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1828,7 +1880,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 
 	t.Run("unknown_provider_is_safe_noop", func(t *testing.T) {
 		input := []byte(`{"model":"claude-opus-4-6","speed":"fast"}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.ModelProvider("custom"), "claude-opus-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.ModelProvider("custom"), "claude-opus-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1841,7 +1893,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		// Skills=false provider (Bedrock), ContainerBasic=true.
 		// skills:[] is a caller oversight — strip the empty key, preserve container.
 		input := []byte(`{"model":"claude-opus-4-6","container":{"id":"c-1","skills":[]}}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1856,7 +1908,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 	t.Run("container_nonempty_skills_drops_whole_container", func(t *testing.T) {
 		// Non-empty skills signals caller intent; provider doesn't support — drop container.
 		input := []byte(`{"model":"claude-opus-4-6","container":{"id":"c-1","skills":[{"skill_id":"s","type":"anthropic"}]}}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1869,7 +1921,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		// On Anthropic direct (Skills=true), the empty skills array must be preserved
 		// as-is — our strip logic only fires when !features.Skills.
 		input := []byte(`{"model":"claude-opus-4-6","container":{"id":"c-1","skills":[]}}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-opus-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-opus-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1890,7 +1942,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 				{"type":"advisor_20260301","name":"advisor","model":"anthropic/claude-opus-4-7"}
 			]
 		}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1910,7 +1962,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			"model":"claude-sonnet-4-6",
 			"tools":[{"type":"advisor_20260301","name":"advisor","model":"claude-opus-4-7"}]
 		}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1927,7 +1979,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			"model":"claude-sonnet-4-6",
 			"tools":[{"type":"advisor_20260301","name":"advisor","model":"some-namespace/custom-model"}]
 		}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1949,7 +2001,7 @@ func TestStripUnsupportedAnthropicFields_DiagnosticsGating(t *testing.T) {
 			Model:       "claude-opus-4-7",
 			Diagnostics: &AnthropicDiagnostics{PreviousMessageID: nil},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-7")
+		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-7", false)
 		if req.Diagnostics == nil {
 			t.Error("expected diagnostics preserved for Anthropic")
 		}
@@ -1961,7 +2013,7 @@ func TestStripUnsupportedAnthropicFields_DiagnosticsGating(t *testing.T) {
 				Model:       "claude-opus-4-7",
 				Diagnostics: &AnthropicDiagnostics{PreviousMessageID: nil},
 			}
-			stripUnsupportedAnthropicFields(req, provider, "claude-opus-4-7")
+			stripUnsupportedAnthropicFields(req, provider, "claude-opus-4-7", false)
 			if req.Diagnostics != nil {
 				t.Errorf("expected diagnostics stripped for %s", provider)
 			}
@@ -1983,7 +2035,7 @@ func TestStripUnsupportedAnthropicFields_ContainerSkillsGating(t *testing.T) {
 				},
 			},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Bedrock, "claude-opus-4-6")
+		stripUnsupportedAnthropicFields(req, schemas.Bedrock, "claude-opus-4-6", false)
 		if req.Container == nil {
 			t.Fatalf("expected container preserved (bare form valid with empty skills), got nil")
 		}
@@ -2002,7 +2054,7 @@ func TestStripUnsupportedAnthropicFields_ContainerSkillsGating(t *testing.T) {
 				},
 			},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Bedrock, "claude-opus-4-6")
+		stripUnsupportedAnthropicFields(req, schemas.Bedrock, "claude-opus-4-6", false)
 		if req.Container != nil {
 			t.Errorf("expected whole container dropped for non-empty skills on Skills=false, got %v", req.Container)
 		}
@@ -2018,7 +2070,7 @@ func TestStripUnsupportedAnthropicFields_ContainerSkillsGating(t *testing.T) {
 				},
 			},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-6")
+		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-6", false)
 		if req.Container == nil || req.Container.ContainerObject == nil {
 			t.Fatalf("expected container preserved on Skills=true provider, got %v", req.Container)
 		}
@@ -2041,7 +2093,7 @@ func TestStripUnsupportedAnthropicFields_ToolSearchGating(t *testing.T) {
 				{Name: "search", DeferLoading: schemas.Ptr(true)},
 			},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Vertex, "claude-sonnet-4-5")
+		stripUnsupportedAnthropicFields(req, schemas.Vertex, "claude-sonnet-4-5", false)
 		if req.Tools[0].DeferLoading == nil || !*req.Tools[0].DeferLoading {
 			t.Errorf("expected defer_loading to survive for Vertex (ToolSearch=true), got %v", req.Tools[0].DeferLoading)
 		}
@@ -2056,7 +2108,7 @@ func TestStripUnsupportedAnthropicFields_ToolSearchGating(t *testing.T) {
 				{Name: "search", DeferLoading: schemas.Ptr(true)},
 			},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Bedrock, "claude-sonnet-4-5")
+		stripUnsupportedAnthropicFields(req, schemas.Bedrock, "claude-sonnet-4-5", false)
 		if req.Tools[0].DeferLoading == nil || !*req.Tools[0].DeferLoading {
 			t.Errorf("expected defer_loading to survive for Bedrock (ToolSearch=true via InvokeModel routing), got %v", req.Tools[0].DeferLoading)
 		}
@@ -2068,7 +2120,7 @@ func TestStripUnsupportedAnthropicFields_ToolSearchGating(t *testing.T) {
 			Model: "claude-opus-5.5",
 			Tools: []AnthropicTool{{Name: "search", DeferLoading: schemas.Ptr(true)}},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.GithubCopilot, "claude-opus-5.5")
+		stripUnsupportedAnthropicFields(req, schemas.GithubCopilot, "claude-opus-5.5", false)
 		if req.Tools[0].DeferLoading == nil || !*req.Tools[0].DeferLoading {
 			t.Errorf("expected defer_loading to survive for GitHub Copilot, got %v", req.Tools[0].DeferLoading)
 		}
@@ -2120,7 +2172,7 @@ func TestStripUnsupportedAnthropicFields_StrictGating(t *testing.T) {
 				Model: "claude-opus-4-8",
 				Tools: []AnthropicTool{{Name: "t1", Strict: schemas.Ptr(strict)}},
 			}
-			stripUnsupportedAnthropicFields(req, schemas.BedrockMantle, "claude-opus-4-8")
+			stripUnsupportedAnthropicFields(req, schemas.BedrockMantle, "claude-opus-4-8", false)
 			if req.Tools[0].Strict != nil {
 				t.Errorf("expected strict cleared for Bedrock Mantle, got %v", *req.Tools[0].Strict)
 			}
@@ -2135,7 +2187,7 @@ func TestStripUnsupportedAnthropicFields_StrictGating(t *testing.T) {
 			Model: "claude-opus-4-8",
 			Tools: []AnthropicTool{{Name: "t1", Strict: schemas.Ptr(true)}},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-8")
+		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-8", false)
 		if req.Tools[0].Strict == nil || !*req.Tools[0].Strict {
 			t.Errorf("expected strict preserved on StructuredOutputs=true provider, got %v", req.Tools[0].Strict)
 		}
@@ -3363,7 +3415,7 @@ func TestStripUnsupportedAnthropicFields_EffortGating(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stripUnsupportedAnthropicFields(tt.req, schemas.Anthropic, tt.model)
+			stripUnsupportedAnthropicFields(tt.req, schemas.Anthropic, tt.model, false)
 			if tt.wantOCNil {
 				if tt.req.OutputConfig != nil {
 					t.Fatalf("expected OutputConfig nil, got %+v", tt.req.OutputConfig)
@@ -3443,7 +3495,7 @@ func TestStripUnsupportedFieldsFromRawBody_EffortGating(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, err := StripUnsupportedFieldsFromRawBody([]byte(tt.body), schemas.Anthropic, tt.model)
+			out, err := StripUnsupportedFieldsFromRawBody([]byte(tt.body), schemas.Anthropic, tt.model, false)
 			if err != nil {
 				t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
 			}
@@ -3480,7 +3532,7 @@ func TestStripUnsupportedFields_EffortLevelClamp(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.model+"/"+tt.effort+"/raw", func(t *testing.T) {
 			body := []byte(`{"model":"` + tt.model + `","output_config":{"effort":"` + tt.effort + `"}}`)
-			out, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, tt.model)
+			out, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, tt.model, false)
 			if err != nil {
 				t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
 			}
@@ -3490,7 +3542,7 @@ func TestStripUnsupportedFields_EffortLevelClamp(t *testing.T) {
 		})
 		t.Run(tt.model+"/"+tt.effort+"/typed", func(t *testing.T) {
 			req := &AnthropicMessageRequest{Model: tt.model, OutputConfig: &AnthropicOutputConfig{Effort: new(tt.effort)}}
-			stripUnsupportedAnthropicFields(req, schemas.Anthropic, tt.model)
+			stripUnsupportedAnthropicFields(req, schemas.Anthropic, tt.model, false)
 			if req.OutputConfig == nil || req.OutputConfig.Effort == nil || *req.OutputConfig.Effort != tt.want {
 				t.Errorf("OutputConfig = %+v, want effort %q", req.OutputConfig, tt.want)
 			}
@@ -3501,7 +3553,7 @@ func TestStripUnsupportedFields_EffortLevelClamp(t *testing.T) {
 		model := "claude-opus-4-5-ladder-override"
 		setOverride(t, model, schemas.ModelCapabilities{ReasoningEffortLevels: []string{"low", "medium", "high", "xhigh"}})
 		body := []byte(`{"model":"` + model + `","output_config":{"effort":"xhigh"}}`)
-		out, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model)
+		out, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model, false)
 		if err != nil {
 			t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
 		}
@@ -3534,6 +3586,18 @@ func TestStripUnsupportedFieldsFromRawBody_PerMessageOutputConfig(t *testing.T) 
 			`{"role":"system","content":"","output_config":{"effort":"low"}},` +
 			`{"role":"user","content":[{"type":"text","text":"go on"}]}]}`
 	}
+	// piBody is Pi's shape: the top level pinned to "low" for caching, the active level in a
+	// trailing effort-only message after the newest user turn.
+	piBody := func(model, thinking string, tail string) string {
+		return `{"model":"` + model + `","max_tokens":1024,"thinking":` + thinking + `,"output_config":{"effort":"low"},"messages":[` +
+			`{"role":"user","content":"Review this diff."}` + tail + `]}`
+	}
+	const adaptive = `{"type":"adaptive"}`
+	const xhighMarker = `,{"role":"system","content":[],"output_config":{"effort":"xhigh"}}`
+	const toolLoop = `,{"role":"system","content":[],"output_config":{"effort":"high"}}` +
+		`,{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read","input":{}}]}` +
+		`,{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}`
+	const userOnly = `[{"role":"user","content":"Review this diff."}]`
 
 	tests := []struct {
 		name         string
@@ -3542,26 +3606,20 @@ func TestStripUnsupportedFieldsFromRawBody_PerMessageOutputConfig(t *testing.T) 
 		body         string
 		wantKept     bool   // messages[].output_config forwarded verbatim
 		wantMessages string // expected messages array when stripped
+		wantTop      string // expected top-level effort; "" means unchanged
 	}{
 		{
-			name: "vertex opus 5.5 claude code shape", provider: schemas.Vertex, model: "claude-opus-5-5", body: claudeCodeBody("claude-opus-5-5"),
+			name: "bedrock opus 5 claude code shape", provider: schemas.Bedrock, model: "global.anthropic.claude-opus-5", body: claudeCodeBody("global.anthropic.claude-opus-5"),
 			wantMessages: `[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"system","content":[{"type":"text","text":"reminder"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]`,
 		},
 		{
-			name: "vertex fable 5.1 claude code shape", provider: schemas.Vertex, model: "claude-fable-5-1", body: claudeCodeBody("claude-fable-5-1"),
+			name: "mantle opus 5 claude code shape", provider: schemas.BedrockMantle, model: "anthropic.claude-opus-5", body: claudeCodeBody("anthropic.claude-opus-5"),
 			wantMessages: `[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"system","content":[{"type":"text","text":"reminder"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]`,
 		},
 		{
-			name: "vertex sonnet 5.5 claude code shape", provider: schemas.Vertex, model: "claude-sonnet-5-5", body: claudeCodeBody("claude-sonnet-5-5"),
-			wantMessages: `[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"system","content":[{"type":"text","text":"reminder"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]`,
-		},
-		{
-			name: "bedrock opus 5.5 claude code shape", provider: schemas.Bedrock, model: "claude-opus-5-5", body: claudeCodeBody("claude-opus-5-5"),
-			wantMessages: `[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"system","content":[{"type":"text","text":"reminder"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]`,
-		},
-		{
-			name: "vertex effort-only system messages dropped whole", provider: schemas.Vertex, model: "claude-opus-5-5", body: effortOnlyBody("claude-opus-5-5"),
+			name: "vertex sonnet 5 effort-only system messages dropped whole, level moves up", provider: schemas.Vertex, model: "claude-sonnet-5", body: effortOnlyBody("claude-sonnet-5"),
 			wantMessages: `[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"assistant","content":[{"type":"text","text":"ok"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]`,
+			wantTop:      "low",
 		},
 		{
 			name: "anthropic opus 4.8 lacks per-turn effort", provider: schemas.Anthropic, model: "claude-opus-4-8", body: claudeCodeBody("claude-opus-4-8"),
@@ -3569,15 +3627,66 @@ func TestStripUnsupportedFieldsFromRawBody_PerMessageOutputConfig(t *testing.T) 
 		},
 		{name: "anthropic opus 5.5 keeps per-message effort", provider: schemas.Anthropic, model: "claude-opus-5-5", body: claudeCodeBody("claude-opus-5-5"), wantKept: true},
 		{name: "anthropic opus 5.5 keeps effort-only system message", provider: schemas.Anthropic, model: "claude-opus-5-5", body: effortOnlyBody("claude-opus-5-5"), wantKept: true},
+		{name: "vertex opus 5.5 keeps per-message effort", provider: schemas.Vertex, model: "claude-opus-5-5", body: claudeCodeBody("claude-opus-5-5"), wantKept: true},
+		{name: "vertex fable 5.1 keeps per-message effort", provider: schemas.Vertex, model: "claude-fable-5-1", body: claudeCodeBody("claude-fable-5-1"), wantKept: true},
+		{name: "azure sonnet 5.5 keeps effort-only system message", provider: schemas.Azure, model: "claude-sonnet-5-5", body: effortOnlyBody("claude-sonnet-5-5"), wantKept: true},
+		{name: "bedrock invoke opus 5.5 keeps per-message effort", provider: schemas.Bedrock, model: "global.anthropic.claude-opus-5-5", body: claudeCodeBody("global.anthropic.claude-opus-5-5"), wantKept: true},
+		{name: "mantle opus 5.5 keeps per-message effort", provider: schemas.BedrockMantle, model: "anthropic.claude-opus-5-5", body: claudeCodeBody("anthropic.claude-opus-5-5"), wantKept: true},
+		{name: "anthropic haiku 5.5 keeps pi marker", provider: schemas.Anthropic, model: "claude-haiku-5-5", body: piBody("claude-haiku-5-5", adaptive, xhighMarker), wantKept: true},
+		{name: "anthropic fable 5.2 keeps pi marker", provider: schemas.Anthropic, model: "claude-fable-5-2", body: piBody("claude-fable-5-2", adaptive, xhighMarker), wantKept: true},
+		{name: "anthropic mythos 5.2 keeps pi marker", provider: schemas.Anthropic, model: "claude-mythos-5-2", body: piBody("claude-mythos-5-2", adaptive, xhighMarker), wantKept: true},
+		{name: "vertex opus 5.5 keeps pi marker and the pinned top level", provider: schemas.Vertex, model: "claude-opus-5-5", body: piBody("claude-opus-5-5", adaptive, xhighMarker), wantKept: true},
+		{
+			name: "bedrock opus 5 pi marker after the newest user turn sets the reply's effort", provider: schemas.Bedrock, model: "global.anthropic.claude-opus-5",
+			body: piBody("global.anthropic.claude-opus-5", adaptive, xhighMarker), wantMessages: userOnly, wantTop: "xhigh",
+		},
+		{
+			name: "anthropic fable 5 pi marker sets the reply's effort", provider: schemas.Anthropic, model: "claude-fable-5",
+			body: piBody("claude-fable-5", adaptive, xhighMarker), wantMessages: userOnly, wantTop: "xhigh",
+		},
+		{
+			name: "opus 4.6 has no xhigh, so the moved level snaps onto its ladder", provider: schemas.Anthropic, model: "claude-opus-4-6",
+			body: piBody("claude-opus-4-6", adaptive, xhighMarker), wantMessages: userOnly, wantTop: "max",
+		},
+		{
+			name: "marker after an assistant turn waits for the next user turn", provider: schemas.Bedrock, model: "global.anthropic.claude-opus-5",
+			body:         piBody("global.anthropic.claude-opus-5", adaptive, `,{"role":"assistant","content":"ok"},{"role":"system","content":[],"output_config":{"effort":"xhigh"}}`),
+			wantMessages: `[{"role":"user","content":"Review this diff."},{"role":"assistant","content":"ok"}]`,
+		},
+		{
+			name: "tool loop keeps the level set before the loop", provider: schemas.Bedrock, model: "global.anthropic.claude-opus-5",
+			body:         piBody("global.anthropic.claude-opus-5", adaptive, toolLoop+xhighMarker),
+			wantMessages: `[{"role":"user","content":"Review this diff."},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]`,
+			wantTop:      "high",
+		},
+		{
+			name: "tool result with new text counts as a user turn", provider: schemas.Bedrock, model: "global.anthropic.claude-opus-5",
+			body: piBody("global.anthropic.claude-opus-5", adaptive, `,{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read","input":{}}]}`+
+				`,{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"},{"type":"text","text":"also check tests"}]}`+xhighMarker),
+			wantMessages: `[{"role":"user","content":"Review this diff."},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"},{"type":"text","text":"also check tests"}]}]`,
+			wantTop:      "xhigh",
+		},
+		{
+			name: "thinking disabled keeps the top level", provider: schemas.Bedrock, model: "global.anthropic.claude-opus-5",
+			body: piBody("global.anthropic.claude-opus-5", `{"type":"disabled"}`, xhighMarker), wantMessages: userOnly,
+		},
+		{
+			name: "model without top-level effort gets none", provider: schemas.Anthropic, model: "claude-haiku-4-5",
+			body:         `{"model":"claude-haiku-4-5","max_tokens":1024,"messages":[{"role":"user","content":"Review this diff."}` + xhighMarker + `]}`,
+			wantMessages: userOnly,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, err := StripUnsupportedFieldsFromRawBody([]byte(tt.body), tt.provider, tt.model)
+			out, err := StripUnsupportedFieldsFromRawBody([]byte(tt.body), tt.provider, tt.model, false)
 			if err != nil {
 				t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
 			}
-			wantTop := providerUtils.GetJSONField([]byte(tt.body), "output_config.effort").String()
+			wantTop := tt.wantTop
+			if wantTop == "" {
+				wantTop = providerUtils.GetJSONField([]byte(tt.body), "output_config.effort").String()
+			}
 			if got := providerUtils.GetJSONField(out, "output_config.effort").String(); got != wantTop {
 				t.Errorf("top-level output_config.effort = %q, want %q; body=%s", got, wantTop, out)
 			}
@@ -3593,6 +3702,26 @@ func TestStripUnsupportedFieldsFromRawBody_PerMessageOutputConfig(t *testing.T) 
 			}
 		})
 	}
+
+	t.Run("hoist creates output_config and keeps its other fields", func(t *testing.T) {
+		body := `{"model":"claude-fable-5","max_tokens":64,"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}},"messages":[` +
+			`{"role":"user","content":"hi"},{"role":"system","content":[],"output_config":{"effort":"max"}}]}`
+		out, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Anthropic, "claude-fable-5", false)
+		if err != nil {
+			t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
+		}
+		if got := providerUtils.GetJSONField(out, "output_config").Raw; got != `{"format":{"type":"json_schema","schema":{"type":"object"}},"effort":"max"}` {
+			t.Errorf("output_config = %s", got)
+		}
+		noTop := `{"model":"claude-fable-5","max_tokens":64,"messages":[{"role":"user","content":"hi"},{"role":"system","content":[],"output_config":{"effort":"medium"}}]}`
+		out, err = StripUnsupportedFieldsFromRawBody([]byte(noTop), schemas.Anthropic, "claude-fable-5", false)
+		if err != nil {
+			t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
+		}
+		if got := providerUtils.GetJSONField(out, "output_config").Raw; got != `{"effort":"medium"}` {
+			t.Errorf("output_config = %s, want the hoisted effort", got)
+		}
+	})
 }
 
 // TestStripUnsupportedFieldsFromRawBody_NoPerMessageWorkWithoutCandidates pins the hot
@@ -3616,7 +3745,7 @@ func TestStripUnsupportedFieldsFromRawBody_NoPerMessageWorkWithoutCandidates(t *
 	}
 	strip := func(body []byte) func() {
 		return func() {
-			if _, err := StripUnsupportedFieldsFromRawBody(body, schemas.Vertex, "claude-opus-5-5"); err != nil {
+			if _, err := StripUnsupportedFieldsFromRawBody(body, schemas.Vertex, "claude-opus-5-5", false); err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 		}
@@ -3740,7 +3869,7 @@ func TestStripUnsupportedFieldsFromRawBody_ToolChangeBlocks(t *testing.T) {
 	} {
 		for _, tt := range tests {
 			t.Run(string(p.provider)+"/"+tt.name, func(t *testing.T) {
-				out, err := StripUnsupportedFieldsFromRawBody([]byte(tt.body), p.provider, "claude-opus-5-5")
+				out, err := StripUnsupportedFieldsFromRawBody([]byte(tt.body), p.provider, "claude-opus-5-5", false)
 				if err != nil {
 					t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
 				}
@@ -3788,7 +3917,7 @@ func BenchmarkStripUnsupportedFieldsFromRawBody_ToolChangeBlocks(b *testing.B) {
 		b.Run(bc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := StripUnsupportedFieldsFromRawBody(bc.body, schemas.DeepSeek, "claude-opus-5-5"); err != nil {
+				if _, err := StripUnsupportedFieldsFromRawBody(bc.body, schemas.DeepSeek, "claude-opus-5-5", false); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -3828,7 +3957,7 @@ func TestStripUnsupportedFieldsFromRawBody_ScopeTokenWithoutCacheControlScope(t 
 	body := `{"model":"claude-opus-5-5","max_tokens":64,"messages":[` +
 		`{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"auth","input":{"scope":"repo"}}]},` +
 		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok","cache_control":{"type":"ephemeral"}}]}]}`
-	out, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Vertex, "claude-opus-5-5")
+	out, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Vertex, "claude-opus-5-5", false)
 	if err != nil {
 		t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
 	}
@@ -4048,6 +4177,47 @@ func TestDiagnostics_ResponseRoundTrip(t *testing.T) {
 	}
 	if got := back.Diagnostics.CacheMissReason.CacheMissedInputTokens; got == nil || *got != 41850 {
 		t.Errorf("cache_missed_input_tokens not preserved: %+v", back.Diagnostics.CacheMissReason)
+	}
+}
+
+// input_transformations (thinking-binding-controls-2026-08-01) lists the thinking blocks the
+// API dropped or let through. It survives the typed round trip: entries as sent, an empty
+// array as an empty array (the API's "nothing dropped", which clients check for), and an
+// absent field stays absent.
+func TestInputTransformations_ResponseRoundTrip(t *testing.T) {
+	cases := map[string]string{
+		"entries": `[{"type":"thinking_dropped","path":"messages.3.content.0","reason":"prefix_binding_mismatch"}]`,
+		"empty":   `[]`,
+		"absent":  ``,
+	}
+	for name, field := range cases {
+		t.Run(name, func(t *testing.T) {
+			raw := `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"hi"}]`
+			if field != "" {
+				raw += `,"input_transformations":` + field
+			}
+			raw += `}`
+			var resp AnthropicMessageResponse
+			if err := sonic.Unmarshal([]byte(raw), &resp); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			back := ToAnthropicResponsesResponse(ctx, resp.ToBifrostResponsesResponse(ctx))
+			out, err := sonic.Marshal(back)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			got := gjson.GetBytes(out, "input_transformations")
+			if field == "" {
+				if got.Exists() {
+					t.Fatalf("input_transformations = %s, want it absent; body=%s", got.Raw, out)
+				}
+				return
+			}
+			if got.Raw != field {
+				t.Fatalf("input_transformations = %q, want %q; body=%s", got.Raw, field, out)
+			}
+		})
 	}
 }
 
@@ -4789,7 +4959,7 @@ func TestStripUnsupportedFieldsFromRawBody_AllocationScaling(t *testing.T) {
 		return b.Bytes()
 	}, func(body []byte) {
 		// Bedrock gates PromptCachingScope off, which is what makes the strip run.
-		if _, err := StripUnsupportedFieldsFromRawBody(body, schemas.Bedrock, "claude-sonnet-4-5"); err != nil {
+		if _, err := StripUnsupportedFieldsFromRawBody(body, schemas.Bedrock, "claude-sonnet-4-5", false); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
@@ -5382,7 +5552,7 @@ func TestHandleAnthropicResponsesStream_PreservesEncodedPath(t *testing.T) {
 	}
 	requestURL := server.URL + "/model/" + url.PathEscape(encodedARNModel) + "/invoke-with-response-stream"
 
-	stream, bifrostErr := HandleAnthropicResponsesStream(ctx, &fasthttp.Client{DisablePathNormalizing: true}, requestURL, jsonData,
+	stream, bifrostErr := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{DisablePathNormalizing: true}), requestURL, jsonData,
 		map[string]string{}, nil, 30, nil, false, false, schemas.Bedrock,
 		truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
 	if bifrostErr != nil {
@@ -5411,7 +5581,7 @@ func TestHandleAnthropicChatCompletionStreaming_PreservesEncodedPath(t *testing.
 	}
 	requestURL := server.URL + "/model/" + url.PathEscape(encodedARNModel) + "/invoke-with-response-stream"
 
-	stream, bifrostErr := HandleAnthropicChatCompletionStreaming(ctx, &fasthttp.Client{DisablePathNormalizing: true}, requestURL, jsonData,
+	stream, bifrostErr := HandleAnthropicChatCompletionStreaming(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{DisablePathNormalizing: true}), requestURL, jsonData,
 		map[string]string{}, nil, 30, nil, false, false, schemas.Bedrock,
 		truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
 	if bifrostErr != nil {
@@ -5431,7 +5601,7 @@ func TestSafeguardsBetaGatesAndOverrides(t *testing.T) {
 				if present {
 					req.Safeguards = json.RawMessage(`{}`)
 				}
-				stripUnsupportedAnthropicFields(req, provider, model)
+				stripUnsupportedAnthropicFields(req, provider, model, false)
 				if err := AddMissingBetaHeadersToContext(ctx, req, provider); err != nil {
 					t.Fatal(err)
 				}
@@ -5483,7 +5653,7 @@ func TestSafeguardsStreamHandler(t *testing.T) {
 		if buildErr != nil {
 			t.Fatal(buildErr)
 		}
-		stream, err := HandleAnthropicResponsesStream(ctx, &fasthttp.Client{}, server.URL, body, nil, nil, 30, nil, false, raw, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+		stream, err := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{}), server.URL, body, nil, nil, 30, nil, false, raw, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -5516,6 +5686,154 @@ func TestSafeguardsStreamHandler(t *testing.T) {
 	}
 }
 
+// TestResponsesStreamRawKeepsEveryUpstreamEvent: with raw capture on, the raw record (each chunk's
+// raw in chunk order, a blank line apart, as the stream accumulator joins it for the log) holds every
+// upstream event. Off the Anthropic routes message_delta makes no chunk of its own, so its frame,
+// which carries stop_reason, usage and safeguard_results, rides ahead of message_stop; every held
+// frame here comes right before message_stop, so this record is in upstream order
+// (TestResponsesStreamRawHeldFrameOrder covers a held frame followed by a chunk with its own). On them
+// a chunk's raw is echoed to the client as one SSE event, so every chunk keeps exactly one frame and a
+// frame that makes no chunk (an event Bifrost does not know) stays out of the record.
+func TestResponsesStreamRawKeepsEveryUpstreamEvent(t *testing.T) {
+	const unknown = `{"type":"future_unknown_event"}`
+	frames := []string{
+		`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":4,"output_tokens":1}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		unknown,
+		`{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"safeguard_results":[{"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{"toolu_1":{"type":"evaluated","outcome":"not_flagged"}}}}]},"usage":{"output_tokens":20}}`,
+		`{"type":"message_stop"}`,
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, frame := range frames {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", gjson.Get(frame, "type").String(), frame)
+		}
+	}))
+	defer server.Close()
+	body := []byte(`{"model":"claude-sonnet-5-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+
+	for _, tc := range []struct {
+		name, integration string
+		raw               bool
+	}{
+		{"go sdk", "", true},
+		{"bedrock route", "bedrock", true},
+		{"anthropic route", "anthropic", true},
+		{"capture off", "bedrock", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if tc.integration != "" {
+				ctx.SetValue(schemas.BifrostContextKeyIntegrationType, tc.integration)
+			}
+			stream, err := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{}), server.URL, body, nil, nil, 30, nil, false, tc.raw, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record []string
+			for _, chunk := range collectTruncationChunks(t, stream) {
+				if chunk.BifrostError != nil {
+					t.Fatal(chunk.BifrostError)
+				}
+				response := chunk.BifrostResponsesStreamResponse
+				if response == nil || response.ExtraFields.RawResponse == nil {
+					continue
+				}
+				raw, ok := response.ExtraFields.RawResponse.(string)
+				if !ok {
+					t.Fatalf("raw is %T, want string", response.ExtraFields.RawResponse)
+				}
+				// A single event declares its format; several in one chunk declare none.
+				several := strings.Contains(raw, "\n\n")
+				if several == (response.ExtraFields.RawResponseFormat != "") {
+					t.Fatalf("format %q on raw %s", response.ExtraFields.RawResponseFormat, raw)
+				}
+				if several && tc.integration == "anthropic" {
+					t.Fatalf("an Anthropic route chunk carries several frames: %s", raw)
+				}
+				record = append(record, raw)
+			}
+			if !tc.raw {
+				if len(record) != 0 {
+					t.Fatalf("raw captured with capture off: %v", record)
+				}
+				return
+			}
+			want := frames
+			if tc.integration == "anthropic" {
+				want = slices.DeleteFunc(slices.Clone(frames), func(f string) bool { return f == unknown })
+			}
+			if got, wantRecord := strings.Join(record, "\n\n"), strings.Join(want, "\n\n"); got != wantRecord {
+				t.Fatalf("raw record:\n%s\nwant:\n%s", got, wantRecord)
+			}
+		})
+	}
+}
+
+// TestResponsesStreamRawHeldFrameOrder pins where a held frame goes when a chunk with its own frame
+// arrives first. A chunk keeps exactly its own frame so raw text plugins can edit it, so off the
+// Anthropic routes an event Bifrost does not know is held past the ping that follows it and goes
+// out on the closing chunk. On the Anthropic routes nothing is held and the event stays out.
+func TestResponsesStreamRawHeldFrameOrder(t *testing.T) {
+	const (
+		start   = `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":4,"output_tokens":1}}}`
+		unknown = `{"type":"future_unknown_event"}`
+		ping    = `{"type":"ping"}`
+		delta   = `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}`
+		stop    = `{"type":"message_stop"}`
+	)
+	frames := []string{start, unknown, ping, delta, stop}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, frame := range frames {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", gjson.Get(frame, "type").String(), frame)
+		}
+	}))
+	defer server.Close()
+	body := []byte(`{"model":"claude-sonnet-5-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+
+	for _, tc := range []struct {
+		name, integration string
+		want              []string
+	}{
+		{"go sdk", "", []string{start, ping, unknown, delta, stop}},
+		{"bedrock route", "bedrock", []string{start, ping, unknown, delta, stop}},
+		{"anthropic route", "anthropic", []string{start, ping, delta, stop}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if tc.integration != "" {
+				ctx.SetValue(schemas.BifrostContextKeyIntegrationType, tc.integration)
+			}
+			stream, err := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{}), server.URL, body, nil, nil, 30, nil, false, true, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record []string
+			for _, chunk := range collectTruncationChunks(t, stream) {
+				if chunk.BifrostError != nil {
+					t.Fatal(chunk.BifrostError)
+				}
+				response := chunk.BifrostResponsesStreamResponse
+				if response == nil || response.ExtraFields.RawResponse == nil {
+					continue
+				}
+				raw := response.ExtraFields.RawResponse.(string)
+				// A chunk with its own frame keeps exactly that frame, so raw text plugins can edit it.
+				if raw == ping && response.ExtraFields.RawResponseFormat == "" {
+					t.Fatalf("the ping chunk lost its single-frame format")
+				}
+				record = append(record, raw)
+			}
+			if got, want := strings.Join(record, "\n\n"), strings.Join(tc.want, "\n\n"); got != want {
+				t.Fatalf("raw record:\n%s\nwant:\n%s", got, want)
+			}
+		})
+	}
+}
+
 func TestStripUnsupportedAnthropicFieldsSafeguards(t *testing.T) {
 	mk := func(model string) *AnthropicMessageRequest {
 		var req AnthropicMessageRequest
@@ -5526,7 +5844,7 @@ func TestStripUnsupportedAnthropicFieldsSafeguards(t *testing.T) {
 	}
 
 	req := mk("claude-opus-4-8")
-	stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-8")
+	stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-8", false)
 	out, err := sonic.Marshal(req)
 	if err != nil {
 		t.Fatalf("marshal request: %v", err)
@@ -5538,7 +5856,7 @@ func TestStripUnsupportedAnthropicFieldsSafeguards(t *testing.T) {
 	// Anthropic direct is still model-gated: Haiku is outside the auto-mode model
 	// set, so the field is stripped rather than sent to a model that refuses it.
 	req = mk("claude-haiku-4-5")
-	stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-haiku-4-5")
+	stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-haiku-4-5", false)
 	out, err = sonic.Marshal(req)
 	if err != nil {
 		t.Fatalf("marshal request: %v", err)
@@ -5550,7 +5868,7 @@ func TestStripUnsupportedAnthropicFieldsSafeguards(t *testing.T) {
 	for _, provider := range []schemas.ModelProvider{schemas.Azure, schemas.Bedrock, schemas.BedrockMantle, schemas.Vertex} {
 		for _, model := range []string{"claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5"} {
 			req := mk(model)
-			stripUnsupportedAnthropicFields(req, provider, model)
+			stripUnsupportedAnthropicFields(req, provider, model, false)
 			out, err := sonic.Marshal(req)
 			if err != nil {
 				t.Fatalf("marshal request for %s/%s: %v", provider, model, err)
@@ -6225,7 +6543,7 @@ func TestHandleAnthropicResponsesStream_KeepsBedrockInvokeGuardrailOutcome(t *te
 		if bifrostErr != nil {
 			t.Fatalf("build: %s", bifrostErr.Error.Message)
 		}
-		stream, bifrostErr := HandleAnthropicResponsesStream(ctx, &fasthttp.Client{}, server.URL+"/model/m/invoke-with-response-stream"+plain, jsonData,
+		stream, bifrostErr := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{}), server.URL+"/model/m/invoke-with-response-stream"+plain, jsonData,
 			map[string]string{}, nil, 30, nil, false, false, schemas.Bedrock,
 			truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
 		if bifrostErr != nil {

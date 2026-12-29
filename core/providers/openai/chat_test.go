@@ -113,8 +113,10 @@ func assertCompletionUsage(t *testing.T, response any, want string) {
 // lookups needed only by zero/unknown counts are included in the measured cost.
 func BenchmarkCompletionUsageDecodeAndMarshal(b *testing.B) {
 	for _, tc := range []struct{ name, usage string }{
-		{"nil", `null`}, {"nonzero", `{"prompt_tokens":204,"completion_tokens":2,"total_tokens":206}`},
-		{"zero", `{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}`}, {"missing", `{"total_tokens":12}`},
+		{"nil", `null`},
+		{"nonzero", `{"prompt_tokens":204,"completion_tokens":2,"total_tokens":206}`},
+		{"zero", `{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}`},
+		{"missing", `{"total_tokens":12}`},
 	} {
 		body := []byte(`{"id":"bench","object":"chat.completion","model":"fixture","choices":[{"index":0,"message":{"role":"assistant","content":"hello"}}],"usage":` + tc.usage + `}`)
 		for _, preserve := range []bool{false, true} {
@@ -1444,23 +1446,30 @@ func TestToOpenAIChatRequest_StripsAssistantReasoningContentForCompatibleProvide
 // Groq rejects reasoning_content on assistant messages ("property 'reasoning_content'
 // is unsupported") but accepts the OpenRouter-style "reasoning" spelling, so replayed
 // reasoning has to move to that key rather than be dropped.
-func TestToOpenAIChatRequest_MovesAssistantReasoningToAliasForGroq(t *testing.T) {
+func TestToOpenAIChatRequest_MovesAssistantReasoningToAlias(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
 		provider schemas.ModelProvider
+		base     schemas.ModelProvider
 		model    string
 	}{
 		{name: "groq", provider: schemas.Groq, model: "qwen/qwen3.8-27b"},
 		{name: "cerebras", provider: schemas.Cerebras, model: "gpt-oss-120b"},
+		{name: "vllm", provider: schemas.VLLM, model: "Qwen/Qwen3-8B"},
+		{name: "custom provider on a vllm base", provider: "my-vllm", base: schemas.VLLM, model: "Qwen/Qwen3-8B"},
 	} {
-		t.Run(tt.name, func(t *testing.T) { assertMovesAssistantReasoningToAlias(t, tt.provider, tt.model) })
+		t.Run(tt.name, func(t *testing.T) { assertMovesAssistantReasoningToAlias(t, tt.provider, tt.base, tt.model) })
 	}
 }
 
-func assertMovesAssistantReasoningToAlias(t *testing.T, provider schemas.ModelProvider, model string) {
+func assertMovesAssistantReasoningToAlias(t *testing.T, provider, base schemas.ModelProvider, model string) {
 	t.Helper()
 	ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
 	defer cancel()
+	if base != "" {
+		ctx.SetValue(schemas.BifrostContextKeyIsCustomProvider, true)
+		ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, base)
+	}
 
 	reasoning := "step by step"
 	assistantContent := "The weather in Paris is mild today."
@@ -2222,6 +2231,41 @@ func TestToOpenAIChatRequest_ToolCallCacheControl_OpenRouterOnly(t *testing.T) {
 			}
 			require.Contains(t, string(wire), `"call_paris"`)
 			require.NotNil(t, req.Input[1].ChatAssistantMessage.ToolCalls[0].CacheControl, "strip must copy, not mutate the caller's request")
+		})
+	}
+}
+
+func TestToOpenAIChatRequest_ToolCallThoughtSignature_DatabricksOnly(t *testing.T) {
+	// thoughtSignature is Databricks' field for a Gemini signature on a tool call: forwarded to
+	// Databricks, which rejects a replayed Gemini call without it, and stripped for every other
+	// OpenAI-shaped target.
+	makeReq := func(t *testing.T, provider schemas.ModelProvider) *schemas.BifrostChatRequest {
+		var openaiReq OpenAIChatRequest
+		body := `{"model":"m","messages":[{"role":"user","content":"weather in paris?"},` +
+			`{"role":"assistant","tool_calls":[{"id":"get_weather","type":"function","thoughtSignature":"c2ln","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},` +
+			`{"role":"tool","tool_call_id":"get_weather","content":"18C"}]}`
+		require.NoError(t, json.Unmarshal([]byte(body), &openaiReq))
+		return &schemas.BifrostChatRequest{Provider: provider, Model: "gemini-3-8-flash", Input: ConvertOpenAIMessagesToBifrostMessages(openaiReq.Messages)}
+	}
+	for _, tt := range []struct {
+		provider schemas.ModelProvider
+		wantKept bool
+	}{{schemas.Databricks, true}, {schemas.OpenAI, false}, {schemas.OpenRouter, false}, {schemas.Groq, false}} {
+		t.Run(string(tt.provider), func(t *testing.T) {
+			ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+			defer cancel()
+			req := makeReq(t, tt.provider)
+			wire, err := json.Marshal(ToOpenAIChatRequest(ctx, req))
+			require.NoError(t, err)
+			if tt.wantKept {
+				require.Equal(t, "c2ln", gjson.GetBytes(wire, "messages.1.tool_calls.0.thoughtSignature").String(), "Databricks must receive thoughtSignature: %s", wire)
+			} else {
+				require.NotContains(t, string(wire), "thoughtSignature", "%s must not receive thoughtSignature: %s", tt.provider, wire)
+			}
+			require.Contains(t, string(wire), `"get_weather"`)
+			replayed, err := json.Marshal(req.Input[1].ChatAssistantMessage.ToolCalls[0])
+			require.NoError(t, err)
+			require.Contains(t, string(replayed), "thoughtSignature", "strip must copy, not mutate the caller's request")
 		})
 	}
 }
@@ -4134,4 +4178,57 @@ func TestOpenRouterReasoningDetails_HoistedToolImages(t *testing.T) {
 		}
 		require.True(t, assistantFound, "expected at least one assistant message in the output")
 	})
+}
+
+// TestToOpenAIChatRequest_AlchemyCompatibility verifies that Alchemy preserves prompt_cache_key,
+// developer role, and reasoning_effort levels none..max, strips unsupported OpenAI/Anthropic fields,
+// and never emits both max_tokens and max_completion_tokens.
+func TestToOpenAIChatRequest_AlchemyCompatibility(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	for _, effort := range []string{
+		schemas.ReasoningEffortNone,
+		schemas.ReasoningEffortMinimal,
+		schemas.ReasoningEffortLow,
+		schemas.ReasoningEffortMedium,
+		schemas.ReasoningEffortHigh,
+		schemas.ReasoningEffortXHigh,
+		schemas.ReasoningEffortMax,
+	} {
+		t.Run("effort_"+effort, func(t *testing.T) {
+			req := &schemas.BifrostChatRequest{
+				Provider: schemas.Alchemy,
+				Model:    "zai-org/GLM-5.3",
+				Input: []schemas.ChatMessage{
+					{Role: schemas.ChatMessageRoleDeveloper, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Be concise.")}},
+					{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}},
+				},
+				Params: &schemas.ChatParameters{
+					MaxCompletionTokens: schemas.Ptr(512),
+					PromptCacheKey:      schemas.Ptr("conv_1"),
+					Reasoning:           &schemas.ChatReasoning{Effort: schemas.Ptr(effort)},
+					Store:               schemas.Ptr(true),
+					ServiceTier:         schemas.Ptr(schemas.BifrostServiceTier("default")),
+					Verbosity:           schemas.Ptr("low"),
+					Metadata:            &map[string]any{"k": "v"},
+					ExtraParams:         map[string]any{"max_tokens": 128, "chat_template_kwargs": map[string]any{"thinking": true}},
+				},
+			}
+			got := ToOpenAIChatRequest(ctx, req)
+			require.NotNil(t, got)
+			require.Equal(t, schemas.ChatMessageRoleDeveloper, got.Messages[0].Role, "developer role must be kept for Alchemy")
+			require.Equal(t, schemas.Ptr("conv_1"), got.PromptCacheKey, "prompt_cache_key must be preserved for Alchemy")
+			require.NotNil(t, got.Reasoning)
+			require.Equal(t, schemas.Ptr(effort), got.Reasoning.Effort, "effort %q must not be clamped for Alchemy", effort)
+			require.Equal(t, schemas.Ptr(512), got.MaxCompletionTokens)
+			require.Nil(t, got.MaxTokens)
+			_, hasExtraMaxTokens := got.ExtraParams["max_tokens"]
+			require.False(t, hasExtraMaxTokens, "duplicate max_tokens in extra_params must be dropped when max_completion_tokens is set")
+			require.Contains(t, got.ExtraParams, "chat_template_kwargs")
+			require.Nil(t, got.Store)
+			require.Nil(t, got.ServiceTier)
+			require.Nil(t, got.Verbosity)
+			require.Nil(t, got.Metadata)
+		})
+	}
 }

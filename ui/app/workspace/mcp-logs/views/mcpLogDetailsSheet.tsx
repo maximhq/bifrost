@@ -31,9 +31,10 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
+import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import { useSheetNavigation } from "@/hooks/useSheetNavigation";
 import { mapAppToClientApp, mapUserAgentToApp } from "@/lib/constants/logs";
-import { useGetMCPLogByIdQuery, useGetMCPLogsStatsQuery, useGetUserAgentMappingsQuery } from "@/lib/store";
+import { useGetMCPLogByIdQuery, useGetMCPLogsStatsQuery } from "@/lib/store";
 import type { MCPToolLogEntry } from "@/lib/types/logs";
 import { cn } from "@/lib/utils";
 import { downloadAsJson } from "@/lib/utils/browser-download";
@@ -59,6 +60,7 @@ import type { TFunction } from "i18next";
 import { toast } from "sonner";
 import { dateFnsLocale } from "@/lib/i18n/dateLocale";
 import { getLocale } from "@/lib/i18n";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 interface MCPLogDetailSheetProps {
 	log: MCPToolLogEntry | null;
@@ -249,7 +251,7 @@ export function MCPLogDetailView({
 	const { t } = useTranslation("observability");
 	const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
 	const [dropdownOpen, setDropdownOpen] = useState(false);
-	const { data: userAgentMappings } = useGetUserAgentMappingsQuery();
+	const customAppIcons = useCustomAppIcons();
 	const [showRevealedValues, setShowRevealedValues] = useState(false);
 	const {
 		data: fullLog,
@@ -286,7 +288,11 @@ export function MCPLogDetailView({
 	const roundsPolling = open && displayLog?.status === "input_required" ? 10000 : 0;
 	const { data: roundsStats } = useGetMCPLogsStatsQuery(
 		{ filters: roundsCorrelation ?? {} },
-		{ skip: !open || !roundsCorrelation, pollingInterval: roundsPolling, refetchOnMountOrArgChange: true },
+		{
+			skip: !open || !roundsCorrelation,
+			...pollWhileVisible(roundsPolling),
+			refetchOnMountOrArgChange: true,
+		},
 	);
 	const roundsCount = roundsStats?.total_executions ?? 0;
 	const [activeTab, setActiveTab] = useState("execution");
@@ -311,8 +317,7 @@ export function MCPLogDetailView({
 
 	const appKey = displayLog.app || displayLog.app_key;
 	const app = appKey ? mapAppToClientApp(appKey) : mapUserAgentToApp(displayLog.user_agent);
-	const mapping = userAgentMappings?.mappings.find((item) => item.app === appKey && item.logo && item.logo_mime);
-	const appIcon = mapping ? `data:${mapping.logo_mime};base64,${mapping.logo}` : app.icon;
+	const appIcon = (appKey && customAppIcons[appKey]) || app.icon;
 	const displayedArguments = applyRedactionMappingToValue(displayLog.arguments, inputRevealMapping);
 	const displayedResult = applyRedactionMappingToValue(displayLog.result, outputRevealMapping);
 	const displayedErrorDetails = applyRedactionMappingToValue(displayLog.error_details, mixedRevealMapping);
@@ -852,6 +857,14 @@ export function MCPLogDetailView({
 					</TabsList>
 
 					<TabsContent value="execution" className="space-y-4">
+						{displayLog.content_withheld && (
+							<div
+								data-testid="mcplogdetails-content-withheld"
+								className="text-muted-foreground rounded-sm border border-dashed p-5 text-center text-sm"
+							>
+								{t("logs.detail.mcpContentWithheldForYourRole")}
+							</div>
+						)}
 						{/* Arguments */}
 						{displayedArguments && (
 							<div className="w-full rounded-sm border">

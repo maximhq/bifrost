@@ -1,5 +1,5 @@
 # --- UI Build Stage: Build the React + Vite frontend ---
-  FROM node:25-alpine3.23@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4 AS ui-builder
+  FROM node:26-alpine3.23@sha256:b8c56f4bf34a261b6f580d6b0bc56cee3bd0271208a8457935d47d5778b411cc AS ui-builder
   WORKDIR /app
 
   # Apply latest alpine security patches before installing packages
@@ -16,8 +16,11 @@
   RUN npm run build-enterprise
   # Skip the copy-build step since we'll copy the files in the Go build stage
 
+  # License inventory of the UI packages; the Go build stage merges it into THIRD_PARTY_LICENSES.txt
+  RUN node scripts/thirdPartyLicenses.mjs /tmp/third-party-licenses-ui.txt
+
   # --- Go Build Stage: Compile the Go binary ---
-  FROM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
+  FROM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS builder
   WORKDIR /app
 
   # Install dependencies including gcc for CGO and sqlite (with latest security patches)
@@ -50,6 +53,11 @@
   # Verify build succeeded
   RUN test -f /app/main || (echo "Build failed" && exit 1)
 
+  # License inventory of everything linked into the binary; the runtime stage ships it under /licenses
+  COPY --from=ui-builder /tmp/third-party-licenses-ui.txt /tmp/third-party-licenses-ui.txt
+  RUN LICENSE_BUILD_TAGS=sqlite_static LICENSE_STATIC_LIBC=musl \
+    sh ./third-party-licenses.sh ./bifrost-http /app/THIRD_PARTY_LICENSES.txt /tmp/third-party-licenses-ui.txt
+
   # --- Runtime Stage: Minimal runtime image ---
   FROM alpine:3.23.7@sha256:ff7f0c727dd796aa36787bfcd9a64bf35a6ce72a73451b3359fde849b6703d63
   WORKDIR /app
@@ -64,6 +72,10 @@
   # Create data directory and set up user
   COPY --from=builder /app/main .
   COPY --from=builder /app/docker-entrypoint.sh .
+
+  # Bifrost's license, the notices file and the generated third-party license inventory
+  COPY LICENSE THIRD_PARTY_NOTICES.md /licenses/
+  COPY --from=builder /app/THIRD_PARTY_LICENSES.txt /licenses/
 
   # Getting arguments
   ARG ARG_APP_PORT=8080
@@ -113,8 +125,9 @@
   # Health check for container status monitoring
   # Uses busybox wget (built into alpine) instead of the standalone wget package
   # to avoid CVE-2025-69194; busybox wget supports -q/-O but not --no-verbose/--tries.
+  # The entrypoint records the port it listens on (after PORT and --port) in /tmp/bifrost.port; probe that, falling back to PORT then APP_PORT.
   HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD wget -q -O /dev/null http://127.0.0.1:${APP_PORT}/health || exit 1
+    CMD wget -q -O /dev/null "http://127.0.0.1:$(cat "${BIFROST_PORT_FILE:-/tmp/bifrost.port}" 2>/dev/null || echo "${PORT:-${APP_PORT}}")/health" || exit 1
 
   # Use entrypoint script that handles volume permissions and argument processing
   ENTRYPOINT ["/app/docker-entrypoint.sh"]

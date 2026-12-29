@@ -314,11 +314,13 @@ Under **Automatic key rotation**, pick **Every 7 / 30 / 90 days** or **Custom** 
 	<img src="/media/access-profiles/access-profile-relay-access.png" alt="Relays picker in the access profile form with two granted relays" />
 </Frame>
 
-Under **Relays**, pick each [relay](/relays/overview) that holders of the profile may call at `/relay/<name>/...`. A profile with no relays allows none. Each call's cost is charged to the profile's budgets, like model usage — unless the call is scoped to an Enterprise [project](/enterprise/projects) with `accounting_mode: project_only`, in which case the project's budget answers for the call and the profile's budgets are not touched.
+Under **Relays**, pick each [relay](/relays/overview) that holders of the profile may call at `/relay/<name>/...`, then keep **All routes** or pick only the [routes](/relays/routes#route-ids) they may call. A profile with no relays allows none. Each call's cost is charged to the profile's budgets, like model usage — unless the call is scoped to an Enterprise [project](/enterprise/projects) with `accounting_mode: project_only`, in which case the project's budget answers for the call and the profile's budgets are not touched.
 
 A virtual key governed by the profile takes its relays from here, so the key's own relay grants are not used. A call the profile does not allow is refused with `403`, naming the profile: `Relay 'web-search' is not allowed for access profile 'contractors'`.
 
-Through the API, `relay_grants` on [Update access profile](/api-reference/access-profiles/update-access-profile) replaces the list; leave it out to keep the current grants, or send `[]` to remove them all. See [relay_grants in config.json and Helm](#declaring-profiles-in-config-json-and-helm).
+Through the API, `relay_configs` on [Update access profile](/api-reference/access-profiles/update-access-profile) replaces the list; leave it out to keep the current access, or send `[]` to remove it all. Each entry names a relay and its `routes`, which work as on a [virtual key](/features/governance/virtual-keys#relay-access): `["*"]` for every route, route IDs for only those, and omitted or `[]` for none. To push a change to the users' copies, include `relay_configs` in the propagation fields. See [relay_configs in config.json and Helm](#declaring-profiles-in-config-json-and-helm).
+
+`relay_grants` is deprecated but still accepted: each relay it names is granted on every route, and it is ignored when `relay_configs` is also sent. Responses still list `relay_grants`, with only the relays the profile allows on every route.
 
 ### Assign the profile to users
 
@@ -416,7 +418,10 @@ Profiles are declared under `access_profiles`, and a team, business unit, or cus
 			"name": "Engineering",
 			"provider_configs": [{ "provider_name": "openai", "all_models_allowed": true }],
 			"budgets": [{ "id": "budget-engineering", "max_limit": 5000, "reset_duration": "1M" }],
-			"relay_grants": [{ "relay_name": "web-search" }, { "relay_name": "translate" }]
+			"relay_configs": [
+				{ "relay_name": "web-search", "routes": ["*"] },
+				{ "relay_name": "translate", "routes": ["*"] }
+			]
 		}
 	],
 	"governance": {
@@ -440,9 +445,11 @@ bifrost:
         - id: budget-engineering
           max_limit: 5000
           reset_duration: 1M
-      relay_grants:
+      relay_configs:
         - relay_name: web-search
+          routes: ["*"]
         - relay_name: translate
+          routes: ["*"]
   governance:
     teams:
       - id: team-platform
@@ -450,7 +457,7 @@ bifrost:
         access_profile: Engineering
 ```
 
-`relay_grants` lists the [relays](#configure-relay-access) the profile allows. A profile that names a relay that does not exist is skipped as a whole, with a warning in the server log.
+`relay_configs` lists the [relays](#configure-relay-access) the profile allows and which of their routes; a profile still using the deprecated `relay_grants` keeps working and is not re-applied because of the new name. A profile that names a relay that does not exist is skipped as a whole, with a warning in the server log.
 
 How the file is applied depends on your [source of truth](/deployment-guides/config-json/source-of-truth):
 

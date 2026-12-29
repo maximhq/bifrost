@@ -284,7 +284,7 @@ func TestPostMCPHook_RecordsAccountedLimitIDs(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, store, nil, nil, nil, store.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	defer plugin.Cleanup()
 
@@ -319,7 +319,7 @@ func TestPostMCPHook_AccountsPromptAndResourceReads(t *testing.T) {
 				RateLimits:  []configstoreTables.TableRateLimit{*rateLimit},
 			}, nil, nil)
 			require.NoError(t, err)
-			plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, store, nil, nil, nil, store.live)
+			plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 			require.NoError(t, err)
 			defer plugin.Cleanup()
 

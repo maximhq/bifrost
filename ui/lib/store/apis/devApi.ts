@@ -83,21 +83,65 @@ export interface GoroutineProfile {
 	summary: GoroutineSummary;
 }
 
-export const devApi = baseApi.injectEndpoints({
-	endpoints: (builder) => ({
-		// Get dev pprof data - polls every 10 seconds
-		getDevPprof: builder.query<PprofData, void>({
-			query: () => ({
-				url: "/dev/pprof",
+function injectDevEndpoints() {
+	return baseApi.injectEndpoints({
+		endpoints: (builder) => ({
+			// Get dev pprof data - polls every 10 seconds
+			getDevPprof: builder.query<PprofData, void>({
+				query: () => ({
+					url: "/dev/pprof",
+				}),
+			}),
+			// Get goroutine profile for leak detection
+			getDevGoroutines: builder.query<GoroutineProfile, void>({
+				query: () => ({
+					url: "/dev/pprof/goroutines",
+				}),
 			}),
 		}),
-		// Get goroutine profile for leak detection
-		getDevGoroutines: builder.query<GoroutineProfile, void>({
-			query: () => ({
-				url: "/dev/pprof/goroutines",
-			}),
-		}),
-	}),
-});
+	});
+}
 
-export const { useGetDevPprofQuery, useLazyGetDevPprofQuery, useGetDevGoroutinesQuery, useLazyGetDevGoroutinesQuery } = devApi;
+type DevApi = ReturnType<typeof injectDevEndpoints>;
+
+// Safe production fallback so dev-only routes/components never crash if imported
+// when endpoints are omitted from production builds.
+const noopQueryResult = {
+	data: undefined,
+	currentData: undefined,
+	error: undefined,
+	isUninitialized: true,
+	isLoading: false,
+	isFetching: false,
+	isSuccess: false,
+	isError: false,
+	refetch: () => ({}) as ReturnType<ReturnType<DevApi["useGetDevPprofQuery"]>["refetch"]>,
+};
+
+// Only inject /dev/pprof endpoints in development builds; Vite statically folds
+// `import.meta.env.DEV` to `false` in production builds and tree-shakes them out.
+export const devApi: DevApi | null = import.meta.env.DEV ? injectDevEndpoints() : null;
+
+export const useGetDevPprofQuery: DevApi["useGetDevPprofQuery"] = devApi
+	? devApi.useGetDevPprofQuery
+	: ((() => noopQueryResult) as unknown as DevApi["useGetDevPprofQuery"]);
+
+export const useLazyGetDevPprofQuery: DevApi["useLazyGetDevPprofQuery"] = devApi
+	? devApi.useLazyGetDevPprofQuery
+	: ((() => [
+			() => Promise.resolve(noopQueryResult),
+			noopQueryResult,
+			{ lastArg: undefined },
+		]) as unknown as DevApi["useLazyGetDevPprofQuery"]);
+
+export const useGetDevGoroutinesQuery: DevApi["useGetDevGoroutinesQuery"] = devApi
+	? devApi.useGetDevGoroutinesQuery
+	: ((() => noopQueryResult) as unknown as DevApi["useGetDevGoroutinesQuery"]);
+
+export const useLazyGetDevGoroutinesQuery: DevApi["useLazyGetDevGoroutinesQuery"] = devApi
+	? devApi.useLazyGetDevGoroutinesQuery
+	: ((() => [
+			() => Promise.resolve(noopQueryResult),
+			noopQueryResult,
+			{ lastArg: undefined },
+		]) as unknown as DevApi["useLazyGetDevGoroutinesQuery"]);

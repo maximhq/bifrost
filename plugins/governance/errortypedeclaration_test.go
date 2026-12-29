@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 )
 
 // Every Decision that refuses a request. Hand-kept: Go cannot enumerate constants.
@@ -57,9 +58,7 @@ func TestEveryRefusalDeclaresAnErrorType(t *testing.T) {
 // that is the only place it is built.
 func TestCredentialRequiredRefusalDeclaresAnErrorType(t *testing.T) {
 	plugin := newAccessTestPlugin(t, buildVKForMCPStamping([]string{"read_file"}), nil)
-	plugin.cfgMutex.Lock()
-	plugin.isVkMandatory = new(true)
-	plugin.cfgMutex.Unlock()
+	saveClientSettings(t, plugin.live, configstore.ClientConfig{EnforceAuthOnInference: true})
 
 	_, bifrostErr := plugin.Evaluate(emptyCtx(), &EvaluationRequest{
 		RequestType: schemas.ChatCompletionRequest,

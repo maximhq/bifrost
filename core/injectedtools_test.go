@@ -1051,6 +1051,30 @@ func TestWithGatewayToolSearch(t *testing.T) {
 	assert.Equal(t, 7, combined.maxDepth, "the configured agent depth is kept")
 }
 
+// GPT-6 on Vertex has no tool search of its own, so its deferred tools are held back by the
+// gateway search: the first request carries the eager tools and the gateway search, never the
+// deferred tool.
+func TestWithGatewayToolSearch_VertexOpenAIPublisher(t *testing.T) {
+	req := deferredToolsResponsesRequest(schemas.Vertex, "gpt-6.2-sol")
+	set := withGatewayToolSearch(nil, req, schemas.Vertex, "gpt-6.2-sol")
+	require.NotNil(t, set)
+	require.NotNil(t, set.search)
+
+	first := applyInjectedToolsResponses(req.ResponsesRequest, set)
+	var names []string
+	for _, tool := range first.Params.Tools {
+		if tool.Name != nil {
+			names = append(names, *tool.Name)
+		} else {
+			names = append(names, string(tool.Type))
+		}
+		assert.Nil(t, tool.DeferLoading, "no tool reaches Vertex marked deferred")
+	}
+	assert.NotContains(t, names, "get_weather", "the deferred tool is held back")
+	assert.Contains(t, names, "lookup_city")
+	assert.Contains(t, names, toolsearch.ToolName)
+}
+
 // The loop loads what the search found into the next turn, and the caller sees one
 // response without the search call.
 func TestRunInjectedResponsesLoop_GatewayToolSearchLoadsTools(t *testing.T) {
@@ -1319,7 +1343,7 @@ func BenchmarkWithGatewayToolSearch_NoDeferredTools(b *testing.B) {
 func vertexDeclarations(t *testing.T, turn *schemas.BifrostResponsesRequest) []string {
 	t.Helper()
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Vertex}, schemas.Key{}, turn)
+	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Vertex}, schemas.Key{}, turn, schemas.ResponsesRequest)
 	require.Nil(t, bifrostErr)
 	geminiReq, err := gemini.ToGeminiResponsesRequest(ctx, prepared)
 	require.NoError(t, err)
@@ -1470,7 +1494,7 @@ func TestGatewayToolSearch_CodexDeferredNamespaceOnVertex(t *testing.T) {
 
 	toGemini := func(turn *schemas.BifrostResponsesRequest) *gemini.GeminiGenerationRequest {
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-		prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Vertex}, schemas.Key{}, turn)
+		prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Vertex}, schemas.Key{}, turn, schemas.ResponsesRequest)
 		require.Nil(t, bifrostErr)
 		geminiReq, err := gemini.ToGeminiResponsesRequest(ctx, prepared)
 		require.NoError(t, err)

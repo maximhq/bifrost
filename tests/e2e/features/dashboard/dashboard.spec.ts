@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import type { Page } from '@playwright/test'
 import { featureFlagsApi } from '../../core/actions/api'
 import { expect, test } from '../../core/fixtures/base.fixture'
@@ -565,6 +566,76 @@ test.describe('Dashboard', () => {
     })
   })
 
+})
+
+test.describe('Model rankings grouping', () => {
+  const trend = { has_previous_period: false, requests_trend: 0, tokens_trend: null, cost_trend: null, latency_trend: 0, throughput_trend: 0 }
+  const row = (fields: Record<string, unknown>) => ({
+    success_count: fields.total_requests,
+    success_rate: 100,
+    total_tokens: 1000,
+    total_cost: 0.01,
+    input_cost: 0,
+    output_cost: 0,
+    additional_cost: 0,
+    avg_latency: 500,
+    throughput: 50,
+    trend,
+    ...fields,
+  })
+  const perProvider = [
+    row({ model: 'gpt-6-luna', provider: 'openai', total_requests: 3 }),
+    row({ model: 'gpt-6-luna-paygo', canonical_model_name: 'gpt-6-luna', provider: 'azure', total_requests: 2 }),
+  ]
+  const merged = [row({ model: 'gpt-6-luna', canonical_model_name: 'gpt-6-luna', provider: '', providers: ['azure', 'openai'], total_requests: 5 })]
+
+  // Stubs the rankings and model histogram so the test does not depend on traffic through two providers.
+  async function stubRankings(page: Page): Promise<string[]> {
+    const groupBys: string[] = []
+    await page.route(
+      (url) => url.pathname.endsWith('/api/logs/rankings'),
+      async (route) => {
+        const groupBy = new URL(route.request().url()).searchParams.get('group_by') ?? ''
+        groupBys.push(groupBy)
+        await route.fulfill({ json: { rankings: groupBy === 'model' ? merged : perProvider } })
+      },
+    )
+    await page.route(
+      (url) => url.pathname.endsWith('/api/logs/histogram/models'),
+      (route) => route.fulfill({ json: { buckets: [], bucket_size_seconds: 3600, models: [] } }),
+    )
+    return groupBys
+  }
+
+  const rows = (page: Page) => page.getByTestId('dashboard-model-rankings-table').locator('tbody tr')
+
+  test('merges rows across providers, keeps the choice on reload and exports the providers', async ({ page }) => {
+    const groupBys = await stubRankings(page)
+    await page.goto('/workspace/dashboard?tab=rankings')
+
+    await expect(page.getByTestId('dashboard-model-group-by-model_provider')).toHaveAttribute('aria-pressed', 'true')
+    await expect(rows(page)).toHaveCount(2)
+    await expect(page.getByTestId('dashboard-model-rankings-providers')).toHaveCount(0)
+
+    await page.getByTestId('dashboard-model-group-by-model').click()
+    await expect(page).toHaveURL(/model_group_by=model/)
+    await expect(rows(page)).toHaveCount(1)
+    await expect(rows(page).first()).toContainText('gpt-6-luna')
+    await expect(page.getByTestId('dashboard-model-rankings-providers')).toHaveAttribute('aria-label', /Azure.*OpenAI/)
+    expect(groupBys).toContain('model')
+
+    await page.reload()
+    await expect(page.getByTestId('dashboard-model-group-by-model')).toHaveAttribute('aria-pressed', 'true')
+    await expect(rows(page)).toHaveCount(1)
+
+    const download = page.waitForEvent('download')
+    await page.getByTestId('dashboard-export-trigger').click()
+    await page.getByTestId('export-csv-item').hover()
+    await page.getByTestId('export-csv-current-tab').click()
+    const csv = readFileSync(await (await download).path(), 'utf8')
+    expect(csv).toContain('Providers')
+    expect(csv).toContain('azure; openai')
+  })
 })
 
 // Bifrost running from config.json alone has no config store. Pages served entirely by the logs

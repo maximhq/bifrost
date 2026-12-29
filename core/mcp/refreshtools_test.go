@@ -432,12 +432,11 @@ func TestRefreshClientTools_StaleWriteBack_ReportsInstalledCount(t *testing.T) {
 // the UI showed as healthy. The sequence that produced it was refresh (worked),
 // edit the server, refresh again (refused, and refused from then on).
 //
-// The refusal reads awaitsAdminVerification off the manager's in-memory config,
-// which for this auth type is "DiscoveredTools is nil". UpdateClient rebuilt
-// that config without DiscoveredTools, so an edit left a verified client
-// reading as never verified, while State and the tool map, which the edit does
-// not rebuild, went on saying healthy. The fix lives in UpdateClient; this pins
-// what it bought on the route that reported it.
+// The refusal reads awaitsAdminVerification off the client's entry, which
+// takes the record of the admin step from the client's record when it is
+// added. An edit must not make a verified client read as never verified while
+// State and the tool map, which the edit does not rebuild, go on saying
+// healthy.
 func TestRefreshClientTools_EditedVerifiedClient_StillRefreshes(t *testing.T) {
 	ts, addTool := buildRefreshMCPServer(t)
 
@@ -450,17 +449,16 @@ func TestRefreshClientTools_EditedVerifiedClient_StillRefreshes(t *testing.T) {
 	config.AuthType = schemas.MCPAuthTypePerUserHeaders
 	config.PerUserHeaderKeys = []string{"X-Api-Key"}
 	// Already verified: exactly what a restart loads for a server whose admin
-	// verification ran in an earlier process.
-	config.DiscoveredTools = map[string]schemas.ChatTool{"edited-echo": {}}
+	// verification ran in an earlier process, with its tools in the store.
+	require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{"edited-echo": {}}}))
 	require.NoError(t, addClient(context.Background(), m, config))
 
 	_, err := m.RefreshClientTools(context.Background(), config.ID)
 	require.NoError(t, err, "precondition: a verified client refreshes before it is edited")
 
 	// An ordinary edit, shaped the way the update handler shapes it: the
-	// editable fields, and no DiscoveredTools.
+	// editable fields only.
 	require.NoError(t, editClient(m, config.ID, func(edit *schemas.MCPClientConfig) {
-		edit.DiscoveredTools = nil
 		edit.ToolsToAutoExecute = []string{"echo"}
 	}))
 

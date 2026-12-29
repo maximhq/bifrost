@@ -1,6 +1,6 @@
 module github.com/maximhq/bifrost/examples/plugins/secretvar-config
 
-go 1.26.5
+go 1.27.5
 
 require github.com/maximhq/bifrost/core v1.7.10
 
@@ -14,7 +14,7 @@ require (
 	github.com/cloudwego/base64x v0.1.6 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/invopop/jsonschema v0.13.0 // indirect
-	github.com/klauspost/compress v1.20.0 // indirect
+	github.com/klauspost/compress v1.20.3 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
 	github.com/mailru/easyjson v0.9.1 // indirect
 	github.com/mark3labs/mcp-go v0.43.2 // indirect

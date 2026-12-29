@@ -155,7 +155,14 @@ func (p *LoggerPlugin) liveUnitCost(ctx *schemas.BifrostContext, pending *Pendin
 		if resolvedModel == "" {
 			resolvedModel = requestedModel
 		}
-		return p.pricingManager.CalculateCostForUsage(bifrostErr.ExtraFields.BilledUsage, provider, resolvedModel, requestType, scopes)
+		routingInfo := bifrostErr.ExtraFields.RoutingInfo
+		if routingInfo.Provider == "" {
+			routingInfo.Provider = provider
+		}
+		if routingInfo.Model == "" {
+			routingInfo.Model = resolvedModel
+		}
+		return p.pricingManager.CalculateCostForUsage(bifrostErr.ExtraFields.BilledUsage, routingInfo, requestType, scopes)
 	}
 	return 0
 }
@@ -311,7 +318,6 @@ func (p *LoggerPlugin) applyLiveContextFields(ctx *schemas.BifrostContext, entry
 	applyOutputFieldsToEntry(entry,
 		get(schemas.BifrostContextKeySelectedKeyID), get(schemas.BifrostContextKeySelectedKeyName),
 		get(schemas.BifrostContextKeyGovernanceVirtualKeyID), get(schemas.BifrostContextKeyGovernanceVirtualKeyName),
-		get(schemas.BifrostContextKeyGovernanceRoutingRuleID), get(schemas.BifrostContextKeyGovernanceRoutingRuleName),
 		get(schemas.BifrostContextKeySelectedPromptID), get(schemas.BifrostContextKeySelectedPromptName), get(schemas.BifrostContextKeySelectedPromptVersion),
 		get(schemas.BifrostContextKeyGovernanceTeamID), get(schemas.BifrostContextKeyGovernanceTeamName),
 		get(schemas.BifrostContextKeyGovernanceCustomerID), get(schemas.BifrostContextKeyGovernanceCustomerName),
@@ -319,6 +325,7 @@ func (p *LoggerPlugin) applyLiveContextFields(ctx *schemas.BifrostContext, entry
 		get(schemas.BifrostContextKeyGovernanceBusinessUnitID), get(schemas.BifrostContextKeyGovernanceBusinessUnitName),
 		get(schemas.BifrostContextKeyGovernanceProjectID), get(schemas.BifrostContextKeyGovernanceProjectName),
 		0, latency, nil, nil, nil)
+	applyModelRoutingFields(ctx, entry)
 	applyUserEmail(ctx, entry)
 	if sessionID := get(schemas.BifrostContextKeySessionID); sessionID != "" {
 		entry.SessionID = &sessionID

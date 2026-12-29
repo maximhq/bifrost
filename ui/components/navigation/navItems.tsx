@@ -19,7 +19,6 @@ import {
 	Flag,
 	FolderGit,
 	Gavel,
-	GitCompareArrows,
 	Globe,
 	HeartPulse,
 	Hexagon,
@@ -63,7 +62,7 @@ import {
 	Webhook,
 } from "lucide-react";
 
-import { WarpIcon } from "@/components/ui/icons";
+import { WarpIcon } from "@/components/ui/warpIcon";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { FEATURE_FLAGS } from "@/lib/constants/featureFlags";
@@ -151,7 +150,6 @@ export function useNavItems(): NavItem[] {
 	const hasRbacAccess = useRbac(RbacResource.RBAC, RbacOperation.View);
 	const hasVirtualKeysAccess = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
 	const hasGovernanceLegacyAccess = useRbac(RbacResource.Governance, RbacOperation.View);
-	const hasRoutingRulesAccess = useRbac(RbacResource.RoutingRules, RbacOperation.View);
 	const hasRoutersAccess = useRbac(RbacResource.Routers, RbacOperation.View);
 	const hasGuardrailsProvidersAccess = useRbac(RbacResource.GuardrailsProviders, RbacOperation.View);
 	const hasGuardrailsConfigAccess = useRbac(RbacResource.GuardrailsConfig, RbacOperation.View);
@@ -294,21 +292,6 @@ export function useNavItems(): NavItem[] {
 						title: t("nav.budgetsLimits"),
 						url: "/workspace/model-limits",
 						icon: Wallet,
-						hasAccess: hasGovernanceLegacyAccess,
-					},
-					{
-						id: "models.routing-rules",
-						title: t("nav.routingRules"),
-						url: "/workspace/routing-rules",
-						icon: Network,
-						hasAccess: hasRoutingRulesAccess,
-					},
-					{
-						id: "models.complexity-router",
-						title: t("nav.complexityRouter"),
-						url: "/workspace/complexity-router",
-						icon: GitCompareArrows,
-						// The Complexity Router APIs are gated on Governance.
 						hasAccess: hasGovernanceLegacyAccess,
 					},
 					{
@@ -962,7 +945,6 @@ export function useNavItems(): NavItem[] {
 			hasVirtualKeysAccess,
 			hasGovernanceLegacyAccess,
 			hasAnyGovernanceAccess,
-			hasRoutingRulesAccess,
 			hasRoutersAccess,
 			hasGuardrailsProvidersAccess,
 			hasGuardrailsConfigAccess,

@@ -32,7 +32,7 @@ func TestVirtualKeysPageAndRecord(t *testing.T) {
 		schemas.OpenAI: {key("k1"), key("k2"), key("k3")},
 	})
 	db := store.DB()
-	require.NoError(t, store.CreateMCPClientConfig(ctx, mcpClient("c1")))
+	require.NoError(t, store.CreateMCPClientConfig(ctx, mcpClient("c1"), nil))
 
 	now := time.Now().Truncate(time.Millisecond)
 	expired, graceUntil := now.Add(-time.Hour), now.Add(time.Hour)
@@ -118,7 +118,7 @@ func TestVirtualKeysPageAndRecord(t *testing.T) {
 		"a config's budgets and rate limit are named by ID")
 
 	require.Len(t, grants.MCP, 1)
-	require.Equal(t, MCPGrant{ClientRowID: client.ID, ClientID: "c1", ClientName: "c1", Tools: schemas.WhiteList{"search"}}, grants.MCP[0])
+	require.Equal(t, MCPGrant{ClientRowID: client.ID, ClientID: "c1", Tools: schemas.WhiteList{"search"}}, grants.MCP[0])
 
 	require.False(t, rotating.Active)
 	require.Equal(t, "cust-1", VirtualKeyCustomerID(rotating))
@@ -205,10 +205,10 @@ func grantSetBase() *GrantSet {
 	return &GrantSet{
 		Providers: []ProviderGrant{{Provider: "openai", Weight: &w, AllowedModels: schemas.WhiteList{"gpt-4o"},
 			KeyIDs: schemas.WhiteList{"key-1"}}},
-		MCP:           []MCPGrant{{ClientRowID: 3, ClientID: "c1", ClientName: "search", Tools: schemas.WhiteList{"find"}}},
+		MCP:           []MCPGrant{{ClientRowID: 3, ClientID: "c1", Tools: schemas.WhiteList{"find"}}},
 		VirtualMCPIDs: []uint{2},
 		Agents:        []string{"agent"},
-		Relays:        []string{"relay"},
+		Relays:        []schemas.RelayPermit{{Relay: "relay", Routes: schemas.WhiteList{"*"}}},
 	}
 }
 
@@ -228,12 +228,12 @@ func grantSetChanges() map[string]func(*GrantSet) {
 		"no keys":             func(g *GrantSet) { g.Providers[0].KeyIDs = schemas.WhiteList{} },
 		"mcp client row":      func(g *GrantSet) { g.MCP[0].ClientRowID = 4 },
 		"mcp client":          func(g *GrantSet) { g.MCP[0].ClientID = "c2" },
-		"mcp client name":     func(g *GrantSet) { g.MCP[0].ClientName = "other" },
 		"mcp tools":           func(g *GrantSet) { g.MCP[0].Tools = schemas.WhiteList{"*"} },
 		"virtual mcp":         func(g *GrantSet) { g.VirtualMCPIDs = []uint{3} },
 		"agents":              func(g *GrantSet) { g.Agents = nil },
-		"relays":              func(g *GrantSet) { g.Relays = []string{"relay", "other"} },
-		"string boundary":     func(g *GrantSet) { g.Agents, g.Relays = []string{"agentrel"}, []string{"ay"} },
+		"relays":              func(g *GrantSet) { g.Relays = append(g.Relays, schemas.RelayPermit{Relay: "other"}) },
+		"relay routes":        func(g *GrantSet) { g.Relays[0].Routes = schemas.WhiteList{"route-1"} },
+		"string boundary":     func(g *GrantSet) { g.Agents, g.Relays[0].Relay = []string{"agentrel"}, "ay" },
 	}
 }
 

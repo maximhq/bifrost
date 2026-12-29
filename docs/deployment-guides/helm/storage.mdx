@@ -710,7 +710,7 @@ helm upgrade bifrost bifrost/bifrost \
 
 ## Vector Store
 
-A vector store is required for [semantic caching](/deployment-guides/helm/plugins). Choose from Weaviate, Redis, or Qdrant (embedded or external), or Pinecone (external only).
+A vector store is required for [semantic caching](/deployment-guides/helm/plugins). Choose from Weaviate, Redis, or Qdrant (embedded or external), Pinecone (external only), pgvector (the chart's PostgreSQL or an external one), or Chromem (in-process).
 
 ### Weaviate
 
@@ -882,6 +882,70 @@ vectorStore:
       existingSecret: "pinecone-credentials"
       apiKeyKey: "api-key"
 ```
+
+### pgvector
+
+pgvector keeps vectors in a PostgreSQL database with the pgvector extension, 0.8.0 or later, and opens its own connection pool. By default it connects to the chart's PostgreSQL, the database the config store uses: `postgresql.external` when it is enabled, otherwise the bundled one when `storage.mode` is `postgres` and `postgresql.enabled` is true. The chart refuses to render pgvector with neither.
+
+The bundled PostgreSQL image, `postgres:16-alpine`, does not include pgvector. On a new install, switch it to the pgvector image:
+
+```yaml
+storage:
+  mode: postgres
+postgresql:
+  enabled: true
+  image:
+    repository: pgvector/pgvector
+    tag: "0.8.0-pg16"
+vectorStore:
+  enabled: true
+  type: pgvector
+```
+
+<Warning>
+Do not switch the image of an existing bundled install with a plain `helm upgrade`. The pgvector image is Debian-based and sorts text differently from the alpine image, so every index has to be rebuilt first. Follow the [migration guide in the chart README](https://github.com/maximhq/bifrost/blob/main/helm-charts/bifrost/README.md#migration-guide-for-existing-bundled-postgresql), or use an external PostgreSQL.
+</Warning>
+
+**External PostgreSQL** (a separate database for vectors):
+
+```bash
+kubectl create secret generic pgvector-credentials \
+  --from-literal=password='your-password'
+```
+
+```yaml
+vectorStore:
+  enabled: true
+  type: pgvector
+  pgvector:
+    external:
+      enabled: true
+      host: "vectors.example.com"
+      port: 5432
+      user: "bifrost"
+      database: "vectors"
+      sslMode: require
+      existingSecret: "pgvector-credentials"
+      passwordKey: "password"
+    maxOpenConns: 20
+```
+
+`vectorStore.pgvector.external` also takes `password` or `passwordCommand` instead of a secret, and `connMaxLifetime`. `maxIdleConns`, `maxOpenConns`, `connMaxIdleTime`, `statementTimeout` and `idleInTransactionSessionTimeout` apply with or without `external`. See [pgvector](/integrations/vector-databases/pgvector) for the extension requirements.
+
+### Chromem
+
+Chromem runs inside the Bifrost process, with no external service. Its data stays on one pod and is never shared between replicas.
+
+```yaml
+vectorStore:
+  enabled: true
+  type: chromem
+  chromem:
+    path: "/app/data/chromem"   # empty for a memory-only store
+    compress: false
+```
+
+A `path` survives pod restarts only when it is under `bifrost.appDir` (`/app/data` by default) and that directory is on a persistent volume: SQLite mode with `storage.persistence.enabled: true`, the default. With persistence off the chart mounts an `emptyDir` there, and in PostgreSQL mode it mounts nothing, so leave `path` empty: the store re-populates after a restart.
 
 Apply any of the vector store options above with:
 

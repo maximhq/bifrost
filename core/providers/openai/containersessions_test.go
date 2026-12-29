@@ -340,3 +340,110 @@ func BenchmarkRecordImageGenToolModel_WithImages(b *testing.B) {
 		recordImageGenToolModel(u, req)
 	}
 }
+
+// A background response is priced from a later read, which carries no request. The create keeps
+// the part of its request that pricing reads, and that part prices the finished response exactly
+// as the whole request would. It holds tool settings and container ids, never the prompt.
+func TestResponsesToolPricingContext(t *testing.T) {
+	record := func(t *testing.T, responseBody string, reqBody []byte) *schemas.ToolUsage {
+		t.Helper()
+		var resp schemas.BifrostResponsesResponse
+		require.NoError(t, sonic.Unmarshal([]byte(responseBody), &resp))
+		RecordResponsesServerToolUsage(&resp, reqBody)
+		return resp.Usage.ToolUsage
+	}
+	replayed := `{"model":"gpt-6.1-sol","input":[{"role":"user","content":"a private prompt"},{"type":"code_interpreter_call","container_id":"cntr_new"}],"tools":[{"type":"code_interpreter","container":{"memory_limit":"1g","type":"auto"}}]}`
+	for name, tc := range map[string]struct{ request, response string }{
+		"auto container":             {autoContainerRequest, codeInterpreterResponse},
+		"image tool model":           {imageToolRequest, imageToolResponse},
+		"container already in input": {replayed, codeInterpreterResponse},
+		"stored context":             {`{"previous_response_id":"resp_0","input":"go on","tools":[{"type":"code_interpreter","container":{"type":"auto"}}]}`, codeInterpreterResponse},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kept := ResponsesToolPricingContext([]byte(tc.request))
+			require.NotEmpty(t, kept)
+			assert.Equal(t, record(t, tc.response, []byte(tc.request)), record(t, tc.response, kept))
+			assert.NotContains(t, string(kept), "private prompt")
+			assert.NotContains(t, string(kept), "compute")
+			assert.NotContains(t, string(kept), "draw")
+		})
+	}
+	// A tool's settings can hold credentials and content: a shell environment carries domain
+	// secrets and inline skills, a code container names files. Only what pricing reads is kept,
+	// which is the container kind and its memory tier.
+	t.Run("only the fields pricing reads are kept", func(t *testing.T) {
+		request := `{"model":"gpt-6.1-sol","input":"run","tools":[` +
+			`{"type":"shell","environment":{"type":"container_auto","memory_limit":"4g","network_policy":{"type":"allowlist","domain_secrets":[{"domain":"api.example.com","name":"TOKEN","value":"sk-domain-secret"}]},"skills":[{"type":"inline","source":"a private skill body"}]}},` +
+			`{"type":"code_interpreter","container":{"type":"auto","memory_limit":"1g","file_ids":["file-private"]}},` +
+			`{"type":"image_generation","model":"gpt-image-1-mini","input_image_mask":{"image_url":"data:image/png;base64,PRIVATEMASK"}}]}`
+		kept := string(ResponsesToolPricingContext([]byte(request)))
+		for _, private := range []string{"sk-domain-secret", "api.example.com", "TOKEN", "a private skill body", "file-private", "PRIVATEMASK", "network_policy", "skills"} {
+			assert.NotContains(t, kept, private)
+		}
+		assert.JSONEq(t, `{"tools":[`+
+			`{"type":"shell","environment":{"type":"container_auto","memory_limit":"4g"}},`+
+			`{"type":"code_interpreter","container":{"type":"auto","memory_limit":"1g"}},`+
+			`{"type":"image_generation","model":"gpt-image-1-mini"}]}`, kept)
+	})
+	assert.Nil(t, ResponsesToolPricingContext([]byte(`{"model":"gpt-6.1-sol","input":"hello","tools":[{"type":"function","name":"f"}]}`)), "a request with no priced tool keeps nothing")
+	assert.Nil(t, ResponsesToolPricingContext([]byte(`{"model":"gpt-6.1-sol","input":"hello"}`)))
+	assert.Nil(t, ResponsesToolPricingContext([]byte(`not json`)))
+}
+
+// backgroundToolRequest is a background create with an auto code interpreter container and an image tool.
+func backgroundToolRequest() *schemas.BifrostResponsesRequest {
+	req := containerSessionsRequest4g()
+	req.Params.Background = schemas.Ptr(true)
+	req.Params.Tools = append(req.Params.Tools, schemas.ResponsesTool{
+		Type:                         schemas.ResponsesToolTypeImageGeneration,
+		ResponsesToolImageGeneration: &schemas.ResponsesToolImageGeneration{Model: schemas.Ptr("gpt-image-1-mini")},
+	})
+	return req
+}
+
+// A background stream that breaks leaves its response running, and the response is priced later
+// from a read that carries no request. The stream hands the response over and keeps the same tool
+// settings a unary background create keeps, and those settings price the finished response's new
+// container and its image tool as the whole request would.
+func TestResponsesStream_BackgroundRunCarriesServerToolInputs(t *testing.T) {
+	const queued = `{"id":"resp_bg","object":"response","created_at":1,"status":"queued","background":true,"output":[]}`
+	unary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(queued))
+	}))
+	defer unary.Close()
+	unaryCtx := newStreamTestContext()
+	unaryCtx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
+	_, bifrostErr := newStreamTestProvider(unary.URL).Responses(unaryCtx, testKey(), backgroundToolRequest())
+	require.Nil(t, bifrostErr)
+	unaryKept, _ := unaryCtx.Value(schemas.BifrostContextKeyResponsesToolPricingContext).(string)
+	require.NotEmpty(t, unaryKept, "a unary background create keeps its tool settings")
+
+	server := truncatingSSEServer(t, "event: response.created\n"+
+		`data: {"type":"response.created","sequence_number":0,"response":`+queued+`}`+"\n\n")
+	defer server.Close()
+	ctx := newStreamTestContext()
+	ctx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
+
+	stream, bifrostErr := newStreamTestProvider(server.URL).ResponsesStream(ctx, passthroughPostHook, nil, testKey(), backgroundToolRequest())
+	require.Nil(t, bifrostErr)
+	chunks := collectChunks(t, stream)
+	require.NotEmpty(t, chunks)
+	last := chunks[len(chunks)-1].BifrostError
+	require.NotNil(t, last)
+	require.NotNil(t, last.ExtraFields.ProviderJob, "the error that ends the stream reports the response it started")
+	kept, _ := ctx.Value(schemas.BifrostContextKeyResponsesToolPricingContext).(string)
+	assert.Equal(t, unaryKept, kept, "the stream keeps the tool settings a unary background create keeps")
+
+	var code schemas.BifrostResponsesResponse
+	require.NoError(t, sonic.Unmarshal([]byte(codeInterpreterResponse), &code))
+	RecordResponsesServerToolUsage(&code, []byte(kept))
+	require.NotNil(t, code.Usage.ToolUsage)
+	assert.Equal(t, map[string]int{"4g": 1}, code.Usage.ToolUsage.ContainerSessions)
+
+	var image schemas.BifrostResponsesResponse
+	require.NoError(t, sonic.Unmarshal([]byte(imageToolResponse), &image))
+	RecordResponsesServerToolUsage(&image, []byte(kept))
+	require.NotNil(t, image.Usage.ToolUsage)
+	assert.Equal(t, "gpt-image-1-mini", image.Usage.ToolUsage.ImageGenModel)
+}

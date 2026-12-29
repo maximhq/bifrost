@@ -1665,8 +1665,12 @@ func (provider *AzureProvider) VideoRemix(_ *schemas.BifrostContext, _ schemas.K
 // (schemas.FileSourceUploader), so Bifrost does not read the upload into memory first.
 func (provider *AzureProvider) UploadsFileSource() {}
 
-// FileUpload uploads a file to Azure OpenAI.
+// FileUpload uploads a file to Azure OpenAI, or to Foundry's Claude store when the caller picks it
+// with x-bf-file-store: anthropic (see claudeFileStoreCall).
 func (provider *AzureProvider) FileUpload(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostFileUploadRequest) (*schemas.BifrostFileUploadResponse, *schemas.BifrostError) {
+	if store, _ := ctx.Value(schemas.BifrostContextKeyFileStore).(schemas.FileStore); store == schemas.FileStoreAnthropic {
+		return provider.claudeFileUpload(ctx, key, request)
+	}
 	endpoint := resolveAzureEndpoint(ctx, key)
 	if endpoint == "" {
 		return nil, providerUtils.NewConfigurationError("endpoint not set")
@@ -1746,7 +1750,11 @@ func (provider *AzureProvider) FileUpload(ctx *schemas.BifrostContext, key schem
 // FileList lists files from all provided Azure keys and aggregates results.
 // FileList lists files using serial pagination across keys.
 // Exhausts all pages from one key before moving to the next.
+// x-bf-file-store: anthropic lists Foundry's Claude store instead of Azure OpenAI's.
 func (provider *AzureProvider) FileList(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostFileListRequest) (*schemas.BifrostFileListResponse, *schemas.BifrostError) {
+	if store, _ := ctx.Value(schemas.BifrostContextKeyFileStore).(schemas.FileStore); store == schemas.FileStoreAnthropic {
+		return provider.claudeFileList(ctx, keys, request)
+	}
 	if len(keys) == 0 {
 		return nil, providerUtils.NewConfigurationError("no Azure keys available for file list operation")
 	}
@@ -1867,8 +1875,12 @@ func (provider *AzureProvider) FileList(ctx *schemas.BifrostContext, keys []sche
 	return bifrostResp, nil
 }
 
-// FileRetrieve retrieves file metadata from Azure OpenAI by trying each key until found.
+// FileRetrieve retrieves file metadata from Azure OpenAI by trying each key until found, or from
+// Foundry's Claude store when the caller picks it with x-bf-file-store: anthropic.
 func (provider *AzureProvider) FileRetrieve(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostFileRetrieveRequest) (*schemas.BifrostFileRetrieveResponse, *schemas.BifrostError) {
+	if store, _ := ctx.Value(schemas.BifrostContextKeyFileStore).(schemas.FileStore); store == schemas.FileStoreAnthropic {
+		return provider.claudeFileRetrieve(ctx, keys, request)
+	}
 	providerName := provider.GetProviderKey()
 
 	if request.FileID == "" {
@@ -1958,8 +1970,12 @@ func (provider *AzureProvider) FileRetrieve(ctx *schemas.BifrostContext, keys []
 	return nil, lastErr
 }
 
-// FileDelete deletes a file from Azure OpenAI by trying each key until successful.
+// FileDelete deletes a file from Azure OpenAI by trying each key until successful, or from
+// Foundry's Claude store when the caller picks it with x-bf-file-store: anthropic.
 func (provider *AzureProvider) FileDelete(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostFileDeleteRequest) (*schemas.BifrostFileDeleteResponse, *schemas.BifrostError) {
+	if store, _ := ctx.Value(schemas.BifrostContextKeyFileStore).(schemas.FileStore); store == schemas.FileStoreAnthropic {
+		return provider.claudeFileDelete(ctx, keys, request)
+	}
 	if request.FileID == "" {
 		return nil, providerUtils.NewBifrostOperationError("file_id is required", nil)
 	}
@@ -2082,8 +2098,12 @@ func (provider *AzureProvider) FileDelete(ctx *schemas.BifrostContext, keys []sc
 	return nil, lastErr
 }
 
-// FileContent downloads file content from Azure OpenAI by trying each key until found.
+// FileContent downloads file content from Azure OpenAI by trying each key until found, or from
+// Foundry's Claude store when the caller picks it with x-bf-file-store: anthropic.
 func (provider *AzureProvider) FileContent(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostFileContentRequest) (*schemas.BifrostFileContentResponse, *schemas.BifrostError) {
+	if store, _ := ctx.Value(schemas.BifrostContextKeyFileStore).(schemas.FileStore); store == schemas.FileStoreAnthropic {
+		return provider.claudeFileContent(ctx, keys, request)
+	}
 	if request.FileID == "" {
 		return nil, providerUtils.NewBifrostOperationError("file_id is required", nil)
 	}
@@ -2822,9 +2842,39 @@ func (provider *AzureProvider) BatchResults(ctx *schemas.BifrostContext, keys []
 	return batchResultsResp, nil
 }
 
-// CountTokens is not supported by the Azure provider.
-func (provider *AzureProvider) CountTokens(_ *schemas.BifrostContext, _ schemas.Key, _ *schemas.BifrostResponsesRequest) (*schemas.BifrostCountTokensResponse, *schemas.BifrostError) {
-	return nil, providerUtils.NewUnsupportedOperationError(schemas.CountTokensRequest, provider.GetProviderKey())
+// CountTokens uses Azure's Anthropic endpoint for Claude deployments.
+func (provider *AzureProvider) CountTokens(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostCountTokensResponse, *schemas.BifrostError) {
+	if !schemas.IsAnthropicModelFamily(ctx, request.Model) {
+		return nil, providerUtils.NewUnsupportedOperationError(schemas.CountTokensRequest, provider.GetProviderKey())
+	}
+	endpoint := resolveAzureEndpoint(ctx, key)
+	if endpoint == "" {
+		return nil, providerUtils.NewConfigurationError("endpoint not set")
+	}
+
+	authHeader, bifrostErr := provider.getAzureAuthHeaders(ctx, key, true)
+	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	authHeader["anthropic-version"] = resolveAnthropicVersion(ctx)
+	return anthropic.HandleAnthropicCountTokensRequest(
+		ctx,
+		provider.client,
+		fmt.Sprintf("%s/anthropic/v1/messages/count_tokens", endpoint),
+		request,
+		anthropic.AnthropicRequestBuildConfig{
+			Provider:                  schemas.Azure,
+			Model:                     request.Model,
+			IsCountTokens:             true,
+			BetaHeaderOverrides:       provider.networkConfig.BetaHeaderOverrides,
+			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
+			ShouldSendBackRawResponse: provider.sendBackRawResponse,
+		},
+		authHeader,
+		provider.networkConfig.ExtraHeaders,
+		nil,
+		provider.logger,
+	)
 }
 
 // ModelRetrieve is not supported by the Azure provider.
@@ -2856,6 +2906,7 @@ func (provider *AzureProvider) Compaction(ctx *schemas.BifrostContext, key schem
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
 		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
 		provider.GetProviderKey(),
+		nil,
 		provider.logger,
 	)
 }
@@ -3773,7 +3824,8 @@ func (provider *AzureProvider) Passthrough(
 		fasthttpReq.Header.Set(k, v)
 	}
 
-	authHeaders, bifrostErr := provider.getAzureAuthHeaders(ctx, key, schemas.IsAnthropicModelFamily(ctx, req.Model))
+	// Foundry's Claude surface takes x-api-key, and its file calls carry no model, so an /anthropic/ path selects it too.
+	authHeaders, bifrostErr := provider.getAzureAuthHeaders(ctx, key, strings.HasPrefix(req.Path, "/anthropic/") || schemas.IsAnthropicModelFamily(ctx, req.Model))
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
@@ -3849,7 +3901,8 @@ func (provider *AzureProvider) PassthroughStream(
 
 	fasthttpReq.Header.Set("Connection", "close")
 
-	authHeaders, bifrostErr := provider.getAzureAuthHeaders(ctx, key, schemas.IsAnthropicModelFamily(ctx, req.Model))
+	// Foundry's Claude surface takes x-api-key, and its file calls carry no model, so an /anthropic/ path selects it too.
+	authHeaders, bifrostErr := provider.getAzureAuthHeaders(ctx, key, strings.HasPrefix(req.Path, "/anthropic/") || schemas.IsAnthropicModelFamily(ctx, req.Model))
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
@@ -3857,6 +3910,9 @@ func (provider *AzureProvider) PassthroughStream(
 		fasthttpReq.Header.Set(k, v)
 	}
 
+	if azurePassthroughAcceptsStreamOptions(url) {
+		req = openai.WithPassthroughStreamUsage(req)
+	}
 	if err := providerUtils.SetPassthroughRequestBody(fasthttpReq, req); err != nil {
 		return nil, providerUtils.NewBifrostOperationError(err.Error(), err)
 	}
@@ -3928,6 +3984,40 @@ func (provider *AzureProvider) PassthroughStream(
 			},
 		},
 	), nil
+}
+
+// azurePassthroughAcceptsStreamOptions reports whether the built upstream URL addresses an Azure
+// surface that accepts stream_options. The versionless /openai/v1/ route does; a dated route
+// does only from the api-version that added it (see azureSupportsStreamOptions). Older versions
+// answer an unrecognized argument with 400, so their bodies must go upstream as written.
+func azurePassthroughAcceptsStreamOptions(upstreamURL string) bool {
+	parsed, err := url.Parse(upstreamURL)
+	if err != nil {
+		return false
+	}
+	if strings.Contains(parsed.Path, "/openai/v1/") {
+		return true
+	}
+	return azureSupportsStreamOptions(parsed.Query().Get("api-version"))
+}
+
+// azureSupportsStreamOptions reports whether an Azure OpenAI api-version accepts stream_options.
+// Azure's REST specs add it in 2024-09-01-preview and the 2024-10-21 GA; 2024-02-01, 2024-06-01
+// and 2024-08-01-preview lack it. "preview" and "latest" track the newest surface. An empty or
+// unparsable version is treated as unsupported.
+func azureSupportsStreamOptions(apiVersion string) bool {
+	switch apiVersion {
+	case "preview", "latest":
+		return true
+	}
+	if len(apiVersion) < len(time.DateOnly) {
+		return false
+	}
+	date, err := time.Parse(time.DateOnly, apiVersion[:len(time.DateOnly)])
+	if err != nil {
+		return false
+	}
+	return !date.Before(time.Date(2024, time.September, 1, 0, 0, 0, 0, time.UTC))
 }
 
 // buildPassthroughURL constructs the full Azure URL for a passthrough request.

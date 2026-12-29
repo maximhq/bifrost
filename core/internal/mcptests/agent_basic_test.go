@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -651,7 +652,7 @@ func TestAgent_WithRealLLM_Simple(t *testing.T) {
 
 	// Setup bifrost with real LLM
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Create context with timeout for real API call
 	ctx, cancel := createTestContextWithTimeout(30 * time.Second)
@@ -709,7 +710,7 @@ func TestAgent_WithRealLLM_MultiStep(t *testing.T) {
 	require.NoError(t, err, "should set auto-execute for internal client")
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Create context with timeout for real API call
 	ctx, cancel := createTestContextWithTimeout(30 * time.Second)

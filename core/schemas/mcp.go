@@ -5,6 +5,7 @@ package schemas
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,7 +15,6 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,6 +53,9 @@ var (
 	// each user manages their own auth and there is no shared upstream
 	// connection to "reconnect". Distinct from "not implemented".
 	ErrMCPReconnectNotApplicable = errors.New("reconnect is not applicable for this client type")
+	// ErrMCPStdioCommandUnavailable signals that a stdio client's configured command is not found,
+	// so its process cannot be started.
+	ErrMCPStdioCommandUnavailable = errors.New("the stdio command cannot be started")
 	// ErrMCPClientNotFound signals that no MCP client is registered under the
 	// given ID. Callers that surface this to an operator should map it to a
 	// 404 rather than a generic failure.
@@ -245,6 +248,13 @@ type MCPCredentialStore interface {
 	// other resolver type errors: there's no separate "admin" credential
 	// distinct from the shared one for those auth types.
 	AdminConnectionHeaders(ctx context.Context, config *MCPClientConfig) (http.Header, error)
+
+	// TryAdminConnectionHeaders hands try the headers AdminConnectionHeaders
+	// resolves and returns try's error, or the error resolving them when try
+	// never ran. A per_user_oauth client whose admin credential a caller's
+	// sign-in stands in for has more than one to offer: a sign-in try reports
+	// rejected is followed by the one before it.
+	TryAdminConnectionHeaders(ctx context.Context, config *MCPClientConfig, try func(http.Header) (rejected bool, err error)) error
 }
 
 // MCPConfig represents the configuration for MCP integration in Bifrost.
@@ -326,7 +336,7 @@ type MCPDiscovery struct {
 	// DiscoveredAt is when this discovery's tools were produced by an
 	// upstream tools/list. The manager compares it against a client's tool
 	// sync interval to decide when a refresh is due. Zero means unknown (e.g.
-	// restored from persisted config), which reads as "not due".
+	// restored from a store), which reads as "not due".
 	DiscoveredAt time.Time
 }
 
@@ -347,6 +357,15 @@ func (d *MCPDiscovery) GetInstructions() string {
 		return ""
 	}
 	return d.Instructions
+}
+
+// IsEmpty reports whether the discovery holds no tools, instructions,
+// resources, resource templates or prompts; nil-safe like GetTools. An empty
+// tool map counts as no tools, so a discovery that found nothing at all is
+// empty.
+func (d *MCPDiscovery) IsEmpty() bool {
+	return d == nil || (len(d.Tools) == 0 && d.Instructions == "" && len(d.Resources) == 0 &&
+		len(d.ResourceTemplates) == 0 && len(d.Prompts) == 0)
 }
 
 // MCPDiscoveryStore holds the discovery results of MCP clients. It is a plain
@@ -595,14 +614,21 @@ func (c *MCPToolManagerConfig) UnmarshalJSON(data []byte) error {
 }
 
 const (
-	DefaultMaxAgentDepth        = 10
-	DefaultToolExecutionTimeout = 30 * time.Second
+	DefaultMaxAgentDepth = 10
+	// DefaultToolExecutionTimeout bounds one MCP tool call when neither tool_manager_config nor
+	// the client sets a timeout. Tools backed by mail, SSH or remote build servers routinely run
+	// past 30s; 3 minutes still bounds a hung server.
+	DefaultToolExecutionTimeout = 180 * time.Second
 
 	// Byte bounds on forwarded instructions. A gateway aggregating tens of upstreams can
 	// otherwise hand every caller an unbounded prefix, which on the inference path is billed
 	// on every request.
 	DefaultMaxInstructionsPerClient = 4096
 	DefaultMaxInstructionsTotal     = 16384
+
+	// MaxMCPClientDescriptionLength bounds an MCP client's description in characters (runes), as JSON Schema's maxLength counts. It is sent to the
+	// model in the code mode catalogue on every request that reaches the client, so it stays one line.
+	MaxMCPClientDescriptionLength = 200
 
 	DefaultCodeModeMaxSourceBytes  = 64 << 10
 	DefaultCodeModeMaxSteps        = 1_000_000
@@ -937,6 +963,7 @@ type MCPClientCredentialsConfig struct {
 	AssertionAudience string     `json:"assertion_audience,omitempty"` // aud of the client assertion; empty: token_url
 	Scopes            []string   `json:"scopes,omitempty"`
 	Resource          *string    `json:"resource,omitempty"` // RFC 8707 resource indicator; nil: the server URL, "": omitted
+	Audience          string     `json:"audience,omitempty"` // non-standard audience parameter (Auth0); empty: not sent
 }
 
 // ClientAuth returns how Bifrost authenticates at the token endpoint.
@@ -1035,7 +1062,7 @@ func (c *MCPClientCredentialsConfig) Equal(o *MCPClientCredentialsConfig) bool {
 	return c.TokenURL == o.TokenURL && c.ClientID.Equals(o.ClientID) && c.ClientSecret.Equals(o.ClientSecret) &&
 		c.AuthMethod == o.AuthMethod && c.PrivateKey.Equals(o.PrivateKey) && c.KeyID == o.KeyID &&
 		c.SigningAlgorithm == o.SigningAlgorithm && c.AssertionAudience == o.AssertionAudience &&
-		slices.Equal(c.Scopes, o.Scopes) && resource(c.Resource) == resource(o.Resource)
+		slices.Equal(c.Scopes, o.Scopes) && resource(c.Resource) == resource(o.Resource) && c.Audience == o.Audience
 }
 
 // TargetChangedFrom reports whether c sends the credential somewhere other than
@@ -1047,143 +1074,6 @@ func (c *MCPClientCredentialsConfig) TargetChangedFrom(existing *MCPClientCreden
 	}
 	return strings.TrimSpace(c.TokenURL) != strings.TrimSpace(existing.TokenURL) ||
 		strings.TrimSpace(c.AssertionAudience) != strings.TrimSpace(existing.AssertionAudience)
-}
-
-// DefaultAWSSigV4Service is the SigV4 signing name of Amazon Bedrock AgentCore, used
-// when an aws_sigv4 block names no service.
-const DefaultAWSSigV4Service = "bedrock-agentcore"
-
-// AllowedAWSSigV4Services are the signing names an aws_sigv4 MCP client may sign for:
-// the AWS services that host MCP servers or HTTP APIs. Any other service would let
-// whoever registers an MCP client call that AWS API as Bifrost's own identity.
-var AllowedAWSSigV4Services = []string{DefaultAWSSigV4Service, "aws-mcp", "lambda", "execute-api"}
-
-var (
-	awsRegionPattern      = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`)
-	awsRoleARNPattern     = regexp.MustCompile(`^arn:aws[a-z-]*:iam::[0-9]{12}:role/[\w+=,.@/-]+$`)
-	awsSessionNamePattern = regexp.MustCompile(`^[\w+=,.@-]{2,64}$`)
-)
-
-// MCPAWSSigV4Config configures auth_type aws_sigv4: Bifrost signs every request to
-// the MCP server with SigV4, using the AWS identity it runs as (environment, Pod
-// Identity, IRSA, instance profile), optionally assuming RoleARN first.
-type MCPAWSSigV4Config struct {
-	Region      *SecretVar `json:"region"`                 // signing region, required
-	Service     string     `json:"service,omitempty"`      // signing name; empty: bedrock-agentcore
-	RoleARN     *SecretVar `json:"role_arn,omitempty"`     // role to assume before signing
-	ExternalID  *SecretVar `json:"external_id,omitempty"`  // sts:ExternalId of the AssumeRole call
-	SessionName *SecretVar `json:"session_name,omitempty"` // role session name; empty: bifrost-session
-}
-
-// SigningService returns the service requests are signed for.
-func (c *MCPAWSSigV4Config) SigningService() string {
-	if service := strings.TrimSpace(c.Service); service != "" {
-		return service
-	}
-	return DefaultAWSSigV4Service
-}
-
-// Validate checks the block without network access. A value held in a secret reference
-// is checked as it resolves.
-func (c *MCPAWSSigV4Config) Validate() error {
-	if c == nil {
-		return fmt.Errorf("aws_sigv4 is required for aws_sigv4 auth type")
-	}
-	if !awsRegionPattern.MatchString(strings.TrimSpace(c.Region.GetValue())) {
-		if c.Region.IsFromSecret() {
-			return fmt.Errorf("aws_sigv4.region references %s, which does not resolve to an AWS region", c.Region.GetRawRef())
-		}
-		return fmt.Errorf("aws_sigv4.region must be an AWS region such as us-east-1")
-	}
-	if !slices.Contains(AllowedAWSSigV4Services, c.SigningService()) {
-		return fmt.Errorf("aws_sigv4.service must be one of %s", strings.Join(AllowedAWSSigV4Services, ", "))
-	}
-	hasRole := c.RoleARN.IsSet()
-	if hasRole && !awsRoleARNPattern.MatchString(strings.TrimSpace(c.RoleARN.GetValue())) {
-		if c.RoleARN.IsFromSecret() {
-			return fmt.Errorf("aws_sigv4.role_arn references %s, which does not resolve to an IAM role ARN", c.RoleARN.GetRawRef())
-		}
-		return fmt.Errorf("aws_sigv4.role_arn must be an IAM role ARN such as arn:aws:iam::123456789012:role/name")
-	}
-	if c.ExternalID.IsSet() && !hasRole {
-		return fmt.Errorf("aws_sigv4.external_id requires role_arn")
-	}
-	if c.SessionName.IsSet() {
-		if !hasRole {
-			return fmt.Errorf("aws_sigv4.session_name requires role_arn")
-		}
-		if !awsSessionNamePattern.MatchString(strings.TrimSpace(c.SessionName.GetValue())) {
-			return fmt.Errorf("aws_sigv4.session_name must be 2 to 64 letters, digits or +=,.@_- characters")
-		}
-	}
-	return nil
-}
-
-// Equal reports whether c and o hold the same settings.
-func (c *MCPAWSSigV4Config) Equal(o *MCPAWSSigV4Config) bool {
-	if c == nil || o == nil {
-		return c == o
-	}
-	return c.Region.Equals(o.Region) && c.SigningService() == o.SigningService() && c.RoleARN.Equals(o.RoleARN) &&
-		c.ExternalID.Equals(o.ExternalID) && c.SessionName.Equals(o.SessionName)
-}
-
-// Redacted returns a copy for an API response. The external ID is always masked; the
-// other fields are identifiers and read back as set unless held in an env or vault
-// reference.
-func (c *MCPAWSSigV4Config) Redacted() *MCPAWSSigV4Config {
-	if c == nil {
-		return nil
-	}
-	cfg := *c
-	cfg.Region = c.Region.RedactedIfSecret()
-	cfg.RoleARN = c.RoleARN.RedactedIfSecret()
-	cfg.ExternalID = c.ExternalID.Redacted()
-	cfg.SessionName = c.SessionName.RedactedIfSecret()
-	return &cfg
-}
-
-// KeepMaskedFrom replaces each masked value in c with existing's stored one, so an
-// update that sends back what a read returned keeps the stored references.
-func (c *MCPAWSSigV4Config) KeepMaskedFrom(existing *MCPAWSSigV4Config) {
-	if c == nil || existing == nil {
-		return
-	}
-	if c.Region.IsMaskedPlaceholder() {
-		c.Region = existing.Region
-	}
-	if c.RoleARN.IsMaskedPlaceholder() {
-		c.RoleARN = existing.RoleARN
-	}
-	if c.ExternalID.IsMaskedPlaceholder() {
-		c.ExternalID = existing.ExternalID
-	}
-	if c.SessionName.IsMaskedPlaceholder() {
-		c.SessionName = existing.SessionName
-	}
-}
-
-// CheckAWSSigV4Headers refuses a configured header, or a header callers may
-// forward, that the SigV4 signer sets on an aws_sigv4 client.
-func CheckAWSSigV4Headers(headers map[string]SecretVar, allowedExtraHeaders WhiteList) error {
-	for name := range headers {
-		if IsAWSSigV4ReservedHeader(name) {
-			return fmt.Errorf("header %q is set by the SigV4 signer and cannot be configured", name)
-		}
-	}
-	for _, name := range allowedExtraHeaders {
-		if IsAWSSigV4ReservedHeader(name) {
-			return fmt.Errorf("allowed_extra_headers cannot include %q: it is set by the SigV4 signer", name)
-		}
-	}
-	return nil
-}
-
-// IsAWSSigV4ReservedHeader reports whether a header is set by the SigV4 signer, so an
-// aws_sigv4 client may neither configure it nor accept it from a caller.
-func IsAWSSigV4ReservedHeader(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	return lower == "authorization" || strings.HasPrefix(lower, "x-amz-")
 }
 
 // IsHTTPSOrLoopbackURL reports whether raw is an https URL, or plain http on a
@@ -1259,6 +1149,7 @@ func (c *MCPTokenExchangeConfig) DiffersFrom(resolved *MCPTokenExchangeConfig) b
 type MCPClientConfig struct {
 	ID                string            `json:"client_id"`                     // Client ID
 	Name              string            `json:"name"`                          // Client name
+	Description       string            `json:"description,omitempty"`         // What the server is for, shown to models in the code mode catalogue
 	EndpointSlug      string            `json:"endpoint_slug"`                 // URL-safe, immutable; serves /mcp/<slug>
 	IsCodeModeClient  bool              `json:"is_code_mode_client"`           // Whether the client is a code mode client
 	ConnectionType    MCPConnectionType `json:"connection_type"`               // How to connect (HTTP, STDIO, SSE, or InProcess)
@@ -1296,10 +1187,10 @@ type MCPClientConfig struct {
 	ClientCredentials *MCPClientCredentialsConfig `json:"client_credentials,omitempty"`
 	// AWSSigV4 configures SigV4 request signing. Required when AuthType ==
 	// aws_sigv4; ignored otherwise.
-	AWSSigV4            *MCPAWSSigV4Config `json:"aws_sigv4,omitempty"`
-	AllowedExtraHeaders WhiteList          `json:"allowed_extra_headers,omitempty"` // Allowlist of request-level headers that callers may forward to this MCP server at execution time
-	InProcessServer     *server.MCPServer  `json:"-"`                               // MCP server instance for in-process connections (Go package only)
-	ToolsToExecute      WhiteList          `json:"tools_to_execute,omitempty"`      // Include-only list.
+	AWSSigV4            *AWSSigV4Config   `json:"aws_sigv4,omitempty"`
+	AllowedExtraHeaders WhiteList         `json:"allowed_extra_headers,omitempty"` // Allowlist of request-level headers that callers may forward to this MCP server at execution time
+	InProcessServer     *server.MCPServer `json:"-"`                               // MCP server instance for in-process connections (Go package only)
+	ToolsToExecute      WhiteList         `json:"tools_to_execute,omitempty"`      // Include-only list.
 	// ToolsToExecute semantics:
 	// - ["*"] => all tools are included
 	// - []    => no tools are included (deny-by-default)
@@ -1359,17 +1250,10 @@ type MCPClientConfig struct {
 	// config.json entry that omits it can keep the stored value.
 	PerUserDiscovery *bool `json:"per_user_discovery,omitempty"`
 
-	PendingVerification bool `json:"-"` // Server-set: the client still needs its one-time admin sign-in or verification
+	// LastUserCredential lets a caller's sign-in stand in for a dead admin discovery credential (per_user_oauth); empty inherits the global setting.
+	LastUserCredential MCPLastUserCredential `json:"last_user_credential"`
 
-	// Discovered tools for per-user OAuth clients (persisted so they survive restart)
-	DiscoveredTools map[string]ChatTool `json:"-"` // Discovered tool schemas keyed by prefixed name
-	// DiscoveredInstructions is the upstream's initialize `instructions`, persisted for the
-	// same reason DiscoveredTools is: per-call clients hold no connection to re-read it from.
-	DiscoveredInstructions string `json:"-"`
-	// The upstream's resources, resource templates and prompts, persisted for the same reason.
-	DiscoveredResources         []mcp.Resource         `json:"-"`
-	DiscoveredResourceTemplates []mcp.ResourceTemplate `json:"-"`
-	DiscoveredPrompts           []mcp.Prompt           `json:"-"` // names prefixed like tools
+	PendingVerification bool `json:"-"` // Server-set: the client still needs its one-time admin sign-in or verification
 
 	// PendingOAuthConfig holds the inline `oauth_config` block declared in
 	// config.json for shared-OAuth MCP clients (auth_type == "oauth").
@@ -1473,24 +1357,80 @@ const (
 	MCPServerTypeOnSlugDisabled MCPServerTypeOnSlug = "disabled"
 )
 
-// mcpServerTypeOnSlugInheritWire is the wire value of MCPServerTypeOnSlugInherit.
-const mcpServerTypeOnSlugInheritWire = "inherit"
+// MCPLastUserCredential is a client's last_user_credential setting. The empty value inherits the
+// global mcp_last_user_credential and is written as "inherit" on the wire.
+type MCPLastUserCredential string
 
-// ParseMCPServerTypeOnSlug converts a server_type_on_slug wire value, refusing an unknown one.
-func ParseMCPServerTypeOnSlug(value string) (MCPServerTypeOnSlug, error) {
-	switch mode := MCPServerTypeOnSlug(value); mode {
-	case mcpServerTypeOnSlugInheritWire:
-		return MCPServerTypeOnSlugInherit, nil
-	case MCPServerTypeOnSlugEnabled, MCPServerTypeOnSlugDisabled:
-		return mode, nil
+const (
+	MCPLastUserCredentialInherit  MCPLastUserCredential = ""
+	MCPLastUserCredentialEnabled  MCPLastUserCredential = "enabled"
+	MCPLastUserCredentialDisabled MCPLastUserCredential = "disabled"
+)
+
+// mcpInheritWire is the wire value of an inherit/enabled/disabled setting's empty (inherit) value.
+const mcpInheritWire = "inherit"
+
+// validateMCPInheritableSetting refuses a value that is not inherit, enabled or disabled.
+func validateMCPInheritableSetting(field, value string) error {
+	switch value {
+	case "", "enabled", "disabled":
+		return nil
 	}
-	return MCPServerTypeOnSlugInherit, fmt.Errorf("invalid server_type_on_slug %q: must be one of %q, %q, %q", value, mcpServerTypeOnSlugInheritWire, MCPServerTypeOnSlugEnabled, MCPServerTypeOnSlugDisabled)
+	return fmt.Errorf("invalid %s %q: must be one of %q, %q, %q", field, value, mcpInheritWire, "enabled", "disabled")
+}
+
+// unmarshalMCPInheritableSetting reads an inherit/enabled/disabled wire value; Validate checks it.
+func unmarshalMCPInheritableSetting[T ~string](data []byte, field string) (T, error) {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return "", fmt.Errorf("invalid %s: %w", field, err)
+	}
+	if value == mcpInheritWire {
+		return "", nil
+	}
+	return T(value), nil
+}
+
+// String returns the wire value.
+func (m MCPLastUserCredential) String() string {
+	if m == MCPLastUserCredentialInherit {
+		return mcpInheritWire
+	}
+	return string(m)
+}
+
+// On reports whether the setting is on for a client, given the global setting it inherits.
+func (m MCPLastUserCredential) On(global bool) bool {
+	if m == MCPLastUserCredentialInherit {
+		return global
+	}
+	return m == MCPLastUserCredentialEnabled
+}
+
+// MarshalJSON writes the wire value.
+func (m MCPLastUserCredential) MarshalJSON() ([]byte, error) {
+	return json.Marshal(m.String())
+}
+
+// Validate refuses an unknown value.
+func (m MCPLastUserCredential) Validate() error {
+	return validateMCPInheritableSetting("last_user_credential", string(m))
+}
+
+// UnmarshalJSON reads a wire value.
+func (m *MCPLastUserCredential) UnmarshalJSON(data []byte) error {
+	mode, err := unmarshalMCPInheritableSetting[MCPLastUserCredential](data, "last_user_credential")
+	if err != nil {
+		return err
+	}
+	*m = mode
+	return nil
 }
 
 // String returns the wire value.
 func (m MCPServerTypeOnSlug) String() string {
 	if m == MCPServerTypeOnSlugInherit {
-		return mcpServerTypeOnSlugInheritWire
+		return mcpInheritWire
 	}
 	return string(m)
 }
@@ -1505,13 +1445,14 @@ func (m MCPServerTypeOnSlug) MarshalJSON() ([]byte, error) {
 	return json.Marshal(m.String())
 }
 
-// UnmarshalJSON reads a wire value, refusing an unknown one.
+// Validate refuses an unknown value.
+func (m MCPServerTypeOnSlug) Validate() error {
+	return validateMCPInheritableSetting("server_type_on_slug", string(m))
+}
+
+// UnmarshalJSON reads a wire value.
 func (m *MCPServerTypeOnSlug) UnmarshalJSON(data []byte) error {
-	var value string
-	if err := json.Unmarshal(data, &value); err != nil {
-		return fmt.Errorf("invalid server_type_on_slug: %w", err)
-	}
-	mode, err := ParseMCPServerTypeOnSlug(value)
+	mode, err := unmarshalMCPInheritableSetting[MCPServerTypeOnSlug](data, "server_type_on_slug")
 	if err != nil {
 		return err
 	}
@@ -1913,7 +1854,7 @@ type MCPClientState struct {
 	CancelFunc        context.CancelFunc       `json:"-"`               // Cancel function for SSE connections (not serialized)
 	State             MCPConnectionState       // Connection state (healthy, unstable, needs_reauth, ...)
 	LastFailure       *MCPConnectionFailure    `json:"last_failure,omitempty"` // Why State is not Healthy; nil while Healthy (see MCPConnectionFailure)
-	ConnGeneration    uint64                   `json:"-"`                      // Counts connection swaps; late writers bound to an older Conn compare against it to detect staleness (not serialized)
+	ConnGeneration    uint64                   `json:"-"`                      // Counts connection and per-call credential swaps; late writers compare against it to detect staleness (not serialized)
 	LastDiscoveryHash string                   `json:"-"`                      // Content hash of the last discovery (tools, instructions, resources, prompts) the change callback fired for; gates it to genuine changes (not serialized)
 }
 
@@ -2009,12 +1950,14 @@ type MCPClientTool struct {
 // MCPToolMetadata is what an MCP tool declares besides its function definition and annotations.
 // Bifrost-internal: never sent to providers.
 type MCPToolMetadata struct {
-	Title         string          `json:"title,omitempty"`
-	Icons         []mcp.Icon      `json:"icons,omitempty"`
-	OutputSchema  json.RawMessage `json:"output_schema,omitempty"`
-	Meta          json.RawMessage `json:"meta,omitempty"`            // the tool's _meta, as sent
-	UIResourceURI string          `json:"ui_resource_uri,omitempty"` // MCP Apps: ui:// resource rendering the tool
-	Visibility    []string        `json:"visibility,omitempty"`      // MCP Apps: empty means model and app
+	Title               string                   `json:"title,omitempty"`
+	Icons               []mcp.Icon               `json:"icons,omitempty"`
+	OutputSchema        json.RawMessage          `json:"output_schema,omitempty"`
+	Meta                json.RawMessage          `json:"meta,omitempty"`                  // the tool's _meta, as sent
+	UIResourceURI       string                   `json:"ui_resource_uri,omitempty"`       // MCP Apps: ui:// resource rendering the tool
+	Visibility          []string                 `json:"visibility,omitempty"`            // MCP Apps: empty means model and app
+	HasParamHeaders     *bool                    `json:"has_param_headers,omitempty"`     // true when validated x-mcp-header bindings exist; false when discovery checked and found none; nil when unchecked (legacy record)
+	ParamHeaderBindings []mcp.ParamHeaderBinding `json:"param_header_bindings,omitempty"` // Validated x-mcp-header bindings extracted once at discovery
 }
 
 // MCP Apps (SEP-1865) extension id, resource mime type and _meta.ui.visibility values.
@@ -2036,6 +1979,38 @@ func (m *MCPToolMetadata) ModelVisible() bool {
 // AppVisible reports whether an MCP App may call the tool.
 func (m *MCPToolMetadata) AppVisible() bool {
 	return m == nil || len(m.Visibility) == 0 || slices.Contains(m.Visibility, MCPToolVisibilityApp)
+}
+
+// Clone returns an independent deep copy of m, or nil when m is nil.
+func (m *MCPToolMetadata) Clone() *MCPToolMetadata {
+	if m == nil {
+		return nil
+	}
+	var hasParamHeaders *bool
+	if m.HasParamHeaders != nil {
+		v := *m.HasParamHeaders
+		hasParamHeaders = &v
+	}
+	var bindings []mcp.ParamHeaderBinding
+	if len(m.ParamHeaderBindings) > 0 {
+		bindings = make([]mcp.ParamHeaderBinding, len(m.ParamHeaderBindings))
+		for i, b := range m.ParamHeaderBindings {
+			bindings[i] = mcp.ParamHeaderBinding{
+				Path:   slices.Clone(b.Path),
+				Header: b.Header,
+			}
+		}
+	}
+	return &MCPToolMetadata{
+		Title:               m.Title,
+		Icons:               slices.Clone(m.Icons),
+		OutputSchema:        slices.Clone(m.OutputSchema),
+		Meta:                slices.Clone(m.Meta),
+		UIResourceURI:       m.UIResourceURI,
+		Visibility:          slices.Clone(m.Visibility),
+		HasParamHeaders:     hasParamHeaders,
+		ParamHeaderBindings: bindings,
+	}
 }
 
 // MCPToolDetails is a discovered tool's annotations and metadata, persisted beside the tool because
@@ -2064,8 +2039,197 @@ func ToolDetails(tools map[string]ChatTool) map[string]MCPToolDetails {
 func ApplyToolDetails(tools map[string]ChatTool, details map[string]MCPToolDetails) {
 	for name, detail := range details {
 		if tool, ok := tools[name]; ok {
-			tool.Annotations, tool.MCP = detail.Annotations, detail.Metadata
+			meta := detail.Metadata
+			if meta != nil && (meta.HasParamHeaders == nil || (*meta.HasParamHeaders && len(meta.ParamHeaderBindings) == 0)) {
+				metaCopy := *meta
+				bindings := ExtractChatToolParamHeaderBindings(&tool)
+				metaCopy.HasParamHeaders = Ptr(len(bindings) > 0)
+				metaCopy.ParamHeaderBindings = bindings
+				meta = &metaCopy
+			}
+			tool.Annotations, tool.MCP = detail.Annotations, meta
 			tools[name] = tool
 		}
 	}
+}
+
+// ToolHasMCPHeader reports whether tool's input schema declares a non-empty
+// x-mcp-header annotation without copying maps or marshaling JSON.
+func ToolHasMCPHeader(tool *ChatTool) bool {
+	if tool == nil || tool.Function == nil || tool.Function.Parameters == nil {
+		return false
+	}
+	return OrderedMapHasMCPHeader(tool.Function.Parameters.Properties)
+}
+
+// MapHasMCPHeader reports whether props or any nested schema object inside it
+// declares a non-empty x-mcp-header binding without copying maps or marshaling JSON.
+func MapHasMCPHeader(props map[string]any) bool {
+	for _, prop := range props {
+		if valueHasMCPHeader(prop) {
+			return true
+		}
+	}
+	return false
+}
+
+// OrderedMapHasMCPHeader reports whether om or any nested schema object inside it
+// declares a non-empty x-mcp-header binding without copying maps or marshaling JSON.
+func OrderedMapHasMCPHeader(om *OrderedMap) bool {
+	if om == nil || om.Len() == 0 {
+		return false
+	}
+	found := false
+	om.Range(func(k string, v interface{}) bool {
+		if k == "x-mcp-header" {
+			if headerName, ok := v.(string); ok && strings.TrimSpace(headerName) != "" {
+				found = true
+				return false
+			}
+		}
+		if valueHasMCPHeader(v) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// ExtractMCPParamHeaderBindings extracts and validates SEP-2243 x-mcp-header bindings
+// from mcpTool's input schema. Returns nil when no valid bindings are declared.
+func ExtractMCPParamHeaderBindings(mcpTool *mcp.Tool) []mcp.ParamHeaderBinding {
+	if mcpTool == nil || !MapHasMCPHeader(mcpTool.InputSchema.Properties) {
+		return nil
+	}
+	return extractValidatedParamHeaderBindings(mcpTool.Name, mcpTool.InputSchema.Type, mcpTool.InputSchema.Properties)
+}
+
+// ExtractChatToolParamHeaderBindings extracts and validates SEP-2243 x-mcp-header bindings
+// from tool's input schema. Returns nil when no valid bindings are declared.
+func ExtractChatToolParamHeaderBindings(tool *ChatTool) []mcp.ParamHeaderBinding {
+	if !ToolHasMCPHeader(tool) {
+		return nil
+	}
+	name := ""
+	if tool.Function != nil {
+		name = tool.Function.Name
+	}
+	return extractValidatedParamHeaderBindings(name, tool.Function.Parameters.Type, tool.Function.Parameters.Properties.ToMap())
+}
+
+func extractValidatedParamHeaderBindings(toolName, schemaType string, rawProps map[string]any) []mcp.ParamHeaderBinding {
+	props := sanitizeParamHeaderProperties(rawProps)
+	if len(props) == 0 {
+		return nil
+	}
+	tmpTool := &mcp.Tool{
+		Name: toolName,
+		InputSchema: mcp.ToolInputSchema{
+			Type:       schemaType,
+			Properties: props,
+		},
+	}
+	if err := mcp.ValidateParamHeaderAnnotations(tmpTool); err != nil {
+		return nil
+	}
+	bindings := mcp.ExtractParamHeaderBindings(tmpTool)
+	if len(bindings) == 0 {
+		return nil
+	}
+	slices.SortFunc(bindings, func(a, b mcp.ParamHeaderBinding) int {
+		if c := cmp.Compare(strings.ToLower(a.Header), strings.ToLower(b.Header)); c != 0 {
+			return c
+		}
+		return slices.Compare(a.Path, b.Path)
+	})
+	return bindings
+}
+
+func sanitizeParamHeaderProperties(props map[string]any) map[string]any {
+	sanitized := make(map[string]any, len(props))
+	for key, val := range props {
+		if clean, keep := sanitizeParamHeaderSchema(val); keep {
+			sanitized[key] = clean
+		}
+	}
+	return sanitized
+}
+
+func sanitizeParamHeaderSchema(schema any) (any, bool) {
+	switch typed := schema.(type) {
+	case bool:
+		return nil, false
+	case *OrderedMap:
+		if typed == nil {
+			return nil, false
+		}
+		return sanitizeParamHeaderSchemaMap(typed.ToMap()), true
+	case OrderedMap:
+		return sanitizeParamHeaderSchemaMap(typed.ToMap()), true
+	case map[string]any:
+		return sanitizeParamHeaderSchemaMap(typed), true
+	default:
+		return schema, true
+	}
+}
+
+func sanitizeParamHeaderSchemaMap(schema map[string]any) map[string]any {
+	copyMap := make(map[string]any, len(schema))
+	for key, val := range schema {
+		if key == "properties" {
+			switch props := val.(type) {
+			case map[string]any:
+				copyMap[key] = sanitizeParamHeaderProperties(props)
+			case *OrderedMap:
+				if props != nil {
+					copyMap[key] = sanitizeParamHeaderProperties(props.ToMap())
+				}
+			case OrderedMap:
+				copyMap[key] = sanitizeParamHeaderProperties(props.ToMap())
+			default:
+				copyMap[key] = val
+			}
+			continue
+		}
+		copyMap[key] = val
+	}
+	return copyMap
+}
+
+func valueHasMCPHeader(v any) bool {
+	switch typed := v.(type) {
+	case map[string]any:
+		if headerName, ok := typed["x-mcp-header"].(string); ok && strings.TrimSpace(headerName) != "" {
+			return true
+		}
+		for _, nested := range typed {
+			if valueHasMCPHeader(nested) {
+				return true
+			}
+		}
+	case *OrderedMap:
+		return OrderedMapHasMCPHeader(typed)
+	case OrderedMap:
+		return OrderedMapHasMCPHeader(&typed)
+	case []any:
+		for _, item := range typed {
+			if valueHasMCPHeader(item) {
+				return true
+			}
+		}
+	case []OrderedMap:
+		for i := range typed {
+			if OrderedMapHasMCPHeader(&typed[i]) {
+				return true
+			}
+		}
+	case []map[string]any:
+		for _, item := range typed {
+			if valueHasMCPHeader(item) {
+				return true
+			}
+		}
+	}
+	return false
 }

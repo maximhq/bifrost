@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 // Ptr creates a pointer to any value.
@@ -111,14 +112,9 @@ func IsKnownProvider(provider string) bool {
 // Only splits on "/" when the prefix is a known Bifrost provider, so model
 // namespaces like "meta-llama/Llama-3.1-8B" are preserved as-is.
 func ParseModelString(model string, defaultProvider ModelProvider) (ModelProvider, string) {
-	// Check if model contains a provider prefix (only split on first "/" to preserve model names with "/")
-	if strings.Contains(model, "/") {
-		parts := strings.SplitN(model, "/", 2)
-		if len(parts) == 2 && IsKnownProvider(parts[0]) {
-			return ModelProvider(parts[0]), parts[1]
-		}
+	if provider, bare, ok := strings.Cut(model, "/"); ok && IsKnownProvider(provider) {
+		return ModelProvider(provider), bare
 	}
-	// No known provider prefix found, return default provider and the original model
 	return defaultProvider, model
 }
 
@@ -1051,14 +1047,7 @@ func DeepCopyChatTool(original ChatTool) ChatTool {
 	}
 
 	if original.MCP != nil {
-		copyTool.MCP = &MCPToolMetadata{
-			Title:         original.MCP.Title,
-			Icons:         slices.Clone(original.MCP.Icons),
-			OutputSchema:  slices.Clone(original.MCP.OutputSchema),
-			Meta:          slices.Clone(original.MCP.Meta),
-			UIResourceURI: original.MCP.UIResourceURI,
-			Visibility:    slices.Clone(original.MCP.Visibility),
-		}
+		copyTool.MCP = original.MCP.Clone()
 	}
 
 	// Deep copy Custom if present
@@ -1255,7 +1244,7 @@ func DeepCopyToolFunctionParameters(original *ToolFunctionParameters) *ToolFunct
 		copyParams.Description = &copyParamDesc
 	}
 	if original.Required != nil {
-		copyParams.Required = append([]string(nil), original.Required...)
+		copyParams.Required = append(make([]string, 0, len(original.Required)), original.Required...)
 	}
 	if original.Properties != nil {
 		copyParams.Properties = deepCopyOrderedMap(original.Properties)
@@ -1421,6 +1410,7 @@ func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
 		copyID := *original.ID
 		copy.ID = &copyID
 	}
+	copy.RecoveredID = original.RecoveredID
 
 	if original.Type != nil {
 		copyType := *original.Type
@@ -1523,6 +1513,10 @@ func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
 		if original.ResponsesToolMessage.Namespace != nil {
 			copyNamespace := *original.ResponsesToolMessage.Namespace
 			copy.ResponsesToolMessage.Namespace = &copyNamespace
+		}
+
+		if original.ResponsesToolMessage.EncryptedFunctionArgs != nil {
+			copy.ResponsesToolMessage.EncryptedFunctionArgs = new(slices.Clone(*original.ResponsesToolMessage.EncryptedFunctionArgs))
 		}
 
 		if original.ResponsesToolMessage.Execution != nil {
@@ -2157,6 +2151,20 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 		copy.MediaResolution = copyMediaResolution
 	}
 
+	if vm := original.VideoMetadata; vm != nil {
+		copyVideoMetadata := &VideoMetadata{}
+		if vm.FPS != nil {
+			copyVideoMetadata.FPS = new(*vm.FPS)
+		}
+		if vm.StartOffset != nil {
+			copyVideoMetadata.StartOffset = new(*vm.StartOffset)
+		}
+		if vm.EndOffset != nil {
+			copyVideoMetadata.EndOffset = new(*vm.EndOffset)
+		}
+		copy.VideoMetadata = copyVideoMetadata
+	}
+
 	// The guard marker is replayed to Bedrock verbatim; copy the qualifiers slice so the
 	// two blocks never share backing storage.
 	if original.GuardContent != nil {
@@ -2212,6 +2220,23 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 			Data:   original.Audio.Data,
 		}
 		copy.Audio = copyAudio
+	}
+	if original.AudioURL != nil {
+		copyAudioURL := *original.AudioURL
+		copy.AudioURL = &copyAudioURL
+	}
+	if original.AudioFormat != nil {
+		copyAudioFormat := *original.AudioFormat
+		if original.AudioFormat.SampleRate != nil {
+			copyAudioFormat.SampleRate = new(*original.AudioFormat.SampleRate)
+		}
+		copy.AudioFormat = &copyAudioFormat
+	}
+	if original.VideoID != nil {
+		copy.VideoID = new(*original.VideoID)
+	}
+	if original.Execution != nil {
+		copy.Execution = new(*original.Execution)
 	}
 
 	// Deep copy ResponsesOutputMessageContentText
@@ -2330,6 +2355,11 @@ func IsNovaModel(model string) bool {
 	return strings.Contains(model, "nova")
 }
 
+// IsAmazonErgoModel checks if the model is Amazon Ergo, with or without a region prefix.
+func IsAmazonErgoModel(model string) bool {
+	return strings.Contains(strings.ToLower(model), "amazon.ergo")
+}
+
 func IsNova2Model(model string) bool {
 	return strings.Contains(model, "nova-2") && (strings.Contains(model, "lite") || strings.Contains(model, "sonic"))
 }
@@ -2375,6 +2405,18 @@ func IsMoonshotModel(model string) bool {
 		start = end
 	}
 	return false
+}
+
+// IsGPT63AstraModel reports whether the model is OpenAI's gpt-6.3-astra (dated snapshots and
+// provider-prefixed names included). It is the name-based fallback for the Responses features
+// that model introduced (flat input_audio, video_read, persistent reasoning) until the
+// datasheet row says otherwise.
+func IsGPT63AstraModel(model string) bool {
+	const needle = "gpt-6.3-astra"
+	if len(model) < len(needle) {
+		return false
+	}
+	return strings.Contains(strings.ToLower(model), needle)
 }
 
 // IsGPT56Model reports whether the model belongs to the gpt-5.6 family, which is the
@@ -2517,6 +2559,17 @@ func IsClefModel(model string) bool {
 // snapshots share the prefix.
 func IsPerplexityDeciderModel(model string) bool {
 	return strings.HasPrefix(strings.ToLower(model), "pplx-decider")
+}
+
+// IsFireworksDecisionModel checks if the model is one of Fireworks' decision models
+// ("accounts/fireworks/models/rune"), served on its systemone endpoint rather than
+// chat. Fireworks also accepts the short forms "rune" and "fireworks/rune". Later
+// variants share the name ("rune-...").
+func IsFireworksDecisionModel(model string) bool {
+	model = strings.ToLower(model)
+	model = strings.TrimPrefix(model, "accounts/fireworks/models/")
+	model = strings.TrimPrefix(model, "fireworks/")
+	return model == "rune" || strings.HasPrefix(model, "rune-")
 }
 
 // IsBasetenDecisionModel checks if the model is one of Baseten's decision models
@@ -2945,35 +2998,17 @@ var (
 //	"text-embedding-3-large-beta"     -> ("text-embedding-3-large", "beta")
 //	"claude-sonnet-4.5"               -> ("claude-sonnet-4.5", "")
 func SplitModelAndVersion(id string) (base, version string) {
-	if id == "" {
-		return "", ""
+	// A date occupies exactly the last ten bytes and must be a complete
+	// suffix. Avoid splitting and rejoining every ID during model listings.
+	if start := len(id) - len("2006-01-02"); start >= 0 && (start == 0 || id[start-1] == '-') && openAIDateRe.MatchString(id[start:]) {
+		return id[:max(0, start-1)], id[start:]
 	}
-
-	parts := strings.Split(id, "-")
-	n := len(parts)
-	if n == 0 {
-		return "", ""
-	}
-
-	// 1. Try OpenAI-style date: last 3 parts, e.g. "2024-09-12".
-	if n >= 3 {
-		last3 := strings.Join(parts[n-3:], "-")
-		if openAIDateRe.MatchString(last3) {
-			base := strings.Join(parts[:n-3], "-")
-			return base, last3
-		}
-	}
-
-	// 2. Try Anthropic-style date (20250514) or tagged versions (v1, beta, etc.) in last part.
-	if n >= 2 {
-		last := parts[n-1]
+	if i := strings.LastIndexByte(id, '-'); i >= 0 {
+		last := id[i+1:]
 		if anthropicDateRe.MatchString(last) || taggedVersionRe.MatchString(last) {
-			base := strings.Join(parts[:n-1], "-")
-			return base, last
+			return id[:i], last
 		}
 	}
-
-	// 3. No recognized version suffix.
 	return id, ""
 }
 
@@ -3067,4 +3102,67 @@ func SameBaseModel(a, b string) bool {
 
 	// Compare normalized base names.
 	return BaseModelName(a) == BaseModelName(b)
+}
+
+// ProviderModel identifies a model on a configured provider. Model is the full upstream ID.
+type ProviderModel struct {
+	Provider ModelProvider `json:"provider"`
+	Model    string        `json:"model"`
+}
+
+// ParseQualifiedModel reads a provider/model header.
+func ParseQualifiedModel(value string) ProviderModel {
+	provider, model, _ := strings.Cut(value, "/")
+	return ProviderModel{Provider: ModelProvider(provider), Model: model}
+}
+
+// Valid matches the config schema: no whitespace anywhere and no slash in the provider.
+func (m ProviderModel) Valid() bool {
+	return m.Provider != "" && m.Model != "" && !strings.Contains(string(m.Provider), "/") &&
+		!strings.ContainsFunc(string(m.Provider), unicode.IsSpace) && !strings.ContainsFunc(m.Model, unicode.IsSpace)
+}
+
+func (m ProviderModel) QualifiedName() string {
+	return string(m.Provider) + "/" + m.Model
+}
+
+// SafeguardsClassifier configures both roles of gateway tool-use review. Every released version
+// decodes a stored pair with unknown fields refused, so a field added here would stop an older
+// node from reading the client config or any provider: review settings that are not the models go
+// beside the pair, as the client config's safeguard thresholds do.
+type SafeguardsClassifier struct {
+	Classifier ProviderModel `json:"classifier"`
+	Reviewer   ProviderModel `json:"reviewer"`
+}
+
+const (
+	// DefaultSafeguardThreshold is the severity both review stages act on when none is set.
+	DefaultSafeguardThreshold = 50
+	// MaxSafeguardThreshold is the highest severity a stage scores, and so the highest threshold.
+	MaxSafeguardThreshold = 100
+)
+
+// ValidSafeguardThreshold reports whether n is a threshold a stage can act on.
+func ValidSafeguardThreshold(n int) bool { return n >= 1 && n <= MaxSafeguardThreshold }
+
+// Valid reports whether both roles name a model; nil is valid.
+func (c *SafeguardsClassifier) Valid() bool {
+	return c == nil || c.Classifier.Valid() && c.Reviewer.Valid()
+}
+
+// UnmarshalJSON requires a complete model selection for both roles.
+func (c *SafeguardsClassifier) UnmarshalJSON(data []byte) error {
+	type fields SafeguardsClassifier
+	var decoded fields
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	pair := SafeguardsClassifier(decoded)
+	if !pair.Valid() {
+		return fmt.Errorf("classifier and reviewer each require a provider and model")
+	}
+	*c = pair
+	return nil
 }

@@ -98,13 +98,13 @@ func TestSnapshotCountsEveryStructureOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	view.Put("a", []string{"x", "y"})
-	cache, err := s.NewCache[string](ctx, "tokens")
+	cache, err := s.NewCache[string, string](ctx, "tokens", func(key string) string { return key },
+		func(_ context.Context, key string) (string, string, error) { return "value-" + key, "row-" + key, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := range 5 {
-		key := fmt.Sprintf("t%d", i)
-		if _, err := cache.Fill(ctx, key, func() (string, string, error) { return "value-" + key, "row-" + key, nil }); err != nil {
+		if _, err := cache.Get(ctx, fmt.Sprintf("t%d", i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -240,6 +240,39 @@ func TestSnapshotSizeGrowsWithEntries(t *testing.T) {
 	ratio := float64(got["large"].Bytes) / float64(got["small"].Bytes)
 	if ratio < 7 || ratio > 13 {
 		t.Fatalf("large/small = %.1f (%d / %d bytes), want about 10", ratio, got["large"].Bytes, got["small"].Bytes)
+	}
+}
+
+// TestSnapshotCountsALabeledTablesLabelIndex checks that a table's estimate includes its label
+// index: two tables hold the same entries and differ only by their labels, and the labeled one
+// reports the same count and at least the label strings' memory more.
+func TestSnapshotCountsALabeledTablesLabelIndex(t *testing.T) {
+	ctx := context.Background()
+	s := newStore()
+	t.Cleanup(s.Close)
+	plain, err := s.NewTable[string, string](ctx, "plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	labeled, err := s.NewTable[string, string](ctx, "labeled", WithLabels(func(k, _ string) []string {
+		return []string{"caller=" + k, "client=" + k[:2]}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 1000 {
+		key := fmt.Sprintf("k%06d", i)
+		plain.Put(key, "v")
+		labeled.Put(key, "v")
+	}
+	got := snapshotByName(t, s)
+	if got["labeled"].Entries != got["plain"].Entries {
+		t.Fatalf("labeled table reports %d entries, want %d: labels add none", got["labeled"].Entries, got["plain"].Entries)
+	}
+	// Each entry has a label of its own, so the index holds at least those 1000 strings.
+	atLeast := int64(1000) * int64(stringHeader+uintptr(len("caller=k000000")))
+	if extra := got["labeled"].Bytes - got["plain"].Bytes; extra < atLeast {
+		t.Fatalf("labeled table reports %d bytes more than plain, want at least %d: the label index is not counted", extra, atLeast)
 	}
 }
 

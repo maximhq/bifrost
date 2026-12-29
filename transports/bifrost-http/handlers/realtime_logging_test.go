@@ -10,6 +10,8 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/logging"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -27,8 +29,8 @@ func (sessionLoggingStore) ListUserAgentMappings(context.Context, bool) ([]logst
 }
 
 func TestSessionLoggingHeaders(t *testing.T) {
-	loggingHeaders := []string{"x-custom-*", "x-exact"}
-	plugin, err := logging.Init(context.Background(), &logging.Config{LoggingHeaders: &loggingHeaders}, &mockLogger{}, sessionLoggingStore{}, nil, nil, nil)
+	live := livestoretest.WithClientSettings(t, configstore.ClientConfig{LoggingHeaders: []string{"x-custom-*", "x-exact"}})
+	plugin, err := logging.Init(context.Background(), &logging.Config{}, &mockLogger{}, sessionLoggingStore{}, nil, live, nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	var entries []*logstore.Log

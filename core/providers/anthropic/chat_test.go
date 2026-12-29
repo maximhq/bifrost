@@ -11,6 +11,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestToAnthropicChatRequest_PreservesPropertyOrder(t *testing.T) {
@@ -1774,6 +1775,127 @@ func TestToAnthropicChatRequest_StructuredOutput_NativeOutputConfig_Anthropic(t 
 	}
 }
 
+// requireStructuredOutputShape checks how body carries the schema: "native" as output_config.format,
+// "tool" as the named synthetic tool, "none" as neither.
+func requireStructuredOutputShape(t *testing.T, body []byte, toolName, want string) {
+	t.Helper()
+	var got struct {
+		OutputConfig *struct {
+			Format json.RawMessage `json:"format"`
+		} `json:"output_config"`
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+		ToolChoice json.RawMessage `json:"tool_choice"`
+	}
+	require.NoError(t, json.Unmarshal(body, &got), string(body))
+	hasFormat := got.OutputConfig != nil && len(got.OutputConfig.Format) > 0
+	hasTool := false
+	for _, tool := range got.Tools {
+		hasTool = hasTool || tool.Name == toolName
+	}
+	switch want {
+	case "native":
+		assert.True(t, hasFormat && !hasTool && len(got.ToolChoice) == 0, "want output_config.format only; body %s", body)
+	case "tool":
+		assert.True(t, hasTool && !hasFormat, "want the %s tool only; body %s", toolName, body)
+	default:
+		assert.True(t, !hasTool && !hasFormat, "want no structured output; body %s", body)
+	}
+}
+
+// TestBuildAnthropicChatRequestBody_VertexNativeStructuredOutput pins the Vertex key opt-in on the chat
+// path: Claude 4.5 and later get output_config.format, older models and keys without it keep the tool,
+// and the datasheet's supports_native_structured_output outranks the name fallback. A body that ends with
+// an assistant prefill or enables citations, and core's re-send after a schema rejection, also keep the
+// tool, since Claude rejects those natively. An opted-in request that keeps the tool is built exactly as
+// it is without the opt-in.
+func TestBuildAnthropicChatRequestBody_VertexNativeStructuredOutput(t *testing.T) {
+	citedFile := schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+		{Type: schemas.ChatContentBlockTypeText, Text: new("Summarise the budget.")},
+		{Type: schemas.ChatContentBlockTypeFile, File: &schemas.ChatInputFile{FileData: new("Budget: $4.2M."), Filename: new("budget.txt"), FileType: new("text/plain")}, Citations: &schemas.Citations{Enabled: new(true)}},
+	}}}
+	for _, tc := range []struct {
+		name          string
+		model         string
+		optIn         bool
+		override      *bool
+		lastAssistant bool
+		tail          []schemas.ChatMessage
+		noPrefill     bool
+		forceTool     bool
+		effort        string
+		want          string
+	}{
+		{name: "sonnet 5.5", model: "claude-sonnet-5-5", optIn: true, want: "native"},
+		{name: "native keeps the reasoning effort", model: "claude-opus-4-7", optIn: true, effort: "high", want: "native"},
+		{name: "dated sonnet 4.5", model: "claude-sonnet-4-5@20250929", optIn: true, want: "native"},
+		{name: "haiku 4.5", model: "claude-haiku-4-5", optIn: true, want: "native"},
+		{name: "opus 4.7", model: "claude-opus-4-7", optIn: true, want: "native"},
+		{name: "fable 5.2", model: "claude-fable-5-2", optIn: true, want: "native"},
+		{name: "opus 4.1 keeps the tool", model: "claude-opus-4-1", optIn: true, want: "tool"},
+		{name: "sonnet 4 keeps the tool", model: "claude-sonnet-4@20250514", optIn: true, want: "tool"},
+		{name: "haiku 3.5 keeps the tool", model: "claude-3-5-haiku@20241022", optIn: true, want: "tool"},
+		{name: "datasheet false outranks the name", model: "claude-sonnet-5-5", optIn: true, override: new(false), want: "tool"},
+		{name: "datasheet true outranks the name", model: "claude-opus-4-1", optIn: true, override: new(true), want: "native"},
+		{name: "key without the opt-in", model: "claude-sonnet-5-5", want: "tool"},
+		{name: "assistant prefill keeps the tool", model: "claude-sonnet-4-5", optIn: true, lastAssistant: true, want: "tool"},
+		{name: "prefill the model trims goes native", model: "claude-sonnet-5-5", optIn: true, lastAssistant: true, noPrefill: true, want: "native"},
+		{name: "re-send after a schema rejection keeps the tool", model: "claude-sonnet-5-5", optIn: true, forceTool: true, want: "tool"},
+		{name: "a file with citations keeps the tool", model: "claude-sonnet-5-5", optIn: true, tail: []schemas.ChatMessage{citedFile}, want: "tool"},
+		{name: "a file without the opt-in keeps the tool", model: "claude-sonnet-5-5", tail: []schemas.ChatMessage{citedFile}, want: "tool"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.override != nil {
+				setProviderOverride(t, schemas.Vertex, tc.model, schemas.ModelCapabilities{SupportsNativeStructuredOutput: tc.override})
+			}
+			build := func(optIn bool) []byte {
+				rf := makeSOResponseFormat("my_schema")
+				req := &schemas.BifrostChatRequest{
+					Provider: schemas.Vertex,
+					Model:    tc.model,
+					Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("Hello")}}},
+					Params:   &schemas.ChatParameters{ResponseFormat: &rf},
+				}
+				if tc.lastAssistant {
+					req.Input = append(req.Input, schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: new("{")}})
+				}
+				req.Input = append(req.Input, tc.tail...)
+				if tc.effort != "" {
+					req.Params.Reasoning = &schemas.ChatReasoning{Effort: new(tc.effort)}
+				}
+				ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+				defer cancel()
+				if tc.noPrefill {
+					ctx.SetValue(schemas.BifrostContextKeySupportsAssistantPrefill, false)
+				}
+				if tc.forceTool {
+					ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputForceTool)
+				}
+				body, bifrostErr := BuildAnthropicChatRequestBody(ctx, req, AnthropicRequestBuildConfig{
+					Provider: schemas.Vertex, Model: tc.model, NativeStructuredOutput: optIn,
+				})
+				require.Nil(t, bifrostErr)
+				return body
+			}
+			body := build(tc.optIn)
+			requireStructuredOutputShape(t, body, "bf_so_my_schema", tc.want)
+			if tc.optIn && tc.want == "tool" {
+				assert.Equal(t, string(build(false)), string(body), "an opted-in request that keeps the tool must be built as it is without the opt-in")
+			}
+			if tc.effort != "" {
+				var got struct {
+					OutputConfig struct {
+						Effort string `json:"effort"`
+					} `json:"output_config"`
+				}
+				require.NoError(t, json.Unmarshal(body, &got))
+				assert.Equal(t, tc.effort, got.OutputConfig.Effort, "output_config.effort lost beside the format; body %s", body)
+			}
+		})
+	}
+}
+
 // TestToBifrostChatResponse_StructuredOutput_FinishReasonStop verifies that when
 // the model responds with only the synthetic SO tool (no real tool calls), the
 // finish_reason is mapped to "stop", not "tool_calls".
@@ -2852,19 +2974,25 @@ func TestToAnthropicChatRequest_AllowedToolsNoneNameableStillMeansNone(t *testin
 	assert.Len(t, filtered, 2, "both server tools are still there")
 }
 
-// TestStopSequence_ChatResponseEgress verifies that a chat response's StopString becomes
-// stop_reason "stop_sequence" with the matched string, while a plain stop maps to end_turn.
+// TestStopSequence_ChatResponseEgress verifies that a chat choice's matched sequence becomes
+// stop_reason "stop_sequence", preferring StopSequence over the deprecated StopString.
 func TestStopSequence_ChatResponseEgress(t *testing.T) {
 	t.Parallel()
 
+	refusal := &schemas.ResponsesStopDetails{Type: "refusal", Category: schemas.Ptr("cyber")}
 	tests := []struct {
-		name       string
-		stopString *string
-		wantReason AnthropicStopReason
-		wantSeq    *string
+		name         string
+		stopSequence *string
+		stopString   *string
+		stopDetails  *schemas.ResponsesStopDetails
+		wantReason   AnthropicStopReason
+		wantSeq      *string
 	}{
-		{"matched sequence", schemas.Ptr("###"), AnthropicStopReasonStopSequence, schemas.Ptr("###")},
-		{"plain stop", nil, AnthropicStopReasonEndTurn, nil},
+		{"matched sequence", schemas.Ptr("###"), nil, nil, AnthropicStopReasonStopSequence, schemas.Ptr("###")},
+		{"deprecated stop string fallback", nil, schemas.Ptr("###"), nil, AnthropicStopReasonStopSequence, schemas.Ptr("###")},
+		{"stop sequence wins over stop string", schemas.Ptr("5"), schemas.Ptr("###"), nil, AnthropicStopReasonStopSequence, schemas.Ptr("5")},
+		{"plain stop", nil, nil, nil, AnthropicStopReasonEndTurn, nil},
+		{"stop details carried", nil, nil, refusal, AnthropicStopReasonEndTurn, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2873,6 +3001,8 @@ func TestStopSequence_ChatResponseEgress(t *testing.T) {
 				Model: "claude-sonnet-4-5",
 				Choices: []schemas.BifrostResponseChoice{{
 					FinishReason: schemas.Ptr(string(schemas.BifrostFinishReasonStop)),
+					StopSequence: tt.stopSequence,
+					StopDetails:  tt.stopDetails,
 					ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{
 						Message: &schemas.ChatMessage{
 							Role:    schemas.ChatMessageRoleAssistant,
@@ -2883,8 +3013,129 @@ func TestStopSequence_ChatResponseEgress(t *testing.T) {
 				}},
 			})
 			assertStopFields(t, result.StopReason, result.StopSequence, tt.wantReason, tt.wantSeq)
+			if tt.stopDetails == nil {
+				assert.Nil(t, result.StopDetails)
+			} else {
+				require.NotNil(t, result.StopDetails)
+				assert.Equal(t, "refusal", result.StopDetails.Type)
+				assert.Equal(t, "cyber", *result.StopDetails.Category)
+			}
 		})
 	}
+}
+
+// Anthropic's stop_sequence and stop_details must land on the chat choice, with the
+// deprecated "stop" key mirroring the sequence for one release.
+func TestStopSequence_ChatResponseIngress(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		stopReason  AnthropicStopReason
+		stopSeq     *string
+		stopDetails *AnthropicStopDetails
+		wantSeq     *string
+		wantDetails bool
+	}{
+		{"matched sequence", AnthropicStopReasonStopSequence, schemas.Ptr("5"), nil, schemas.Ptr("5"), false},
+		{"natural end ignores a stray sequence", AnthropicStopReasonEndTurn, schemas.Ptr("5"), nil, nil, false},
+		{"refusal carries stop details", AnthropicStopReasonRefusal, nil, &AnthropicStopDetails{Type: "refusal", Category: schemas.Ptr("cyber"), Explanation: schemas.Ptr("declined")}, nil, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			resp := (&AnthropicMessageResponse{
+				ID:           "msg_1",
+				Model:        "claude-haiku-4-5",
+				Role:         "assistant",
+				Content:      []AnthropicContentBlock{{Type: AnthropicContentBlockTypeText, Text: schemas.Ptr("1 2 3 4 ")}},
+				StopReason:   tt.stopReason,
+				StopSequence: tt.stopSeq,
+				StopDetails:  tt.stopDetails,
+			}).ToBifrostChatResponse(ctx)
+			require.Len(t, resp.Choices, 1)
+			choice := resp.Choices[0]
+			assert.Equal(t, tt.wantSeq, choice.StopSequence)
+			require.NotNil(t, choice.ChatNonStreamResponseChoice)
+			assert.Equal(t, tt.wantSeq, choice.StopString, "deprecated stop mirrors stop_sequence")
+			if tt.wantDetails {
+				require.NotNil(t, choice.StopDetails)
+				assert.Equal(t, "refusal", choice.StopDetails.Type)
+				assert.Equal(t, "cyber", *choice.StopDetails.Category)
+				assert.Equal(t, "declined", *choice.StopDetails.Explanation)
+			} else {
+				assert.Nil(t, choice.StopDetails)
+			}
+		})
+	}
+}
+
+// The streamed terminal chunk must carry the matched sequence and refusal detail from
+// message_delta, the same way the non-stream choice does.
+func TestStopSequence_ChatStreamIngress(t *testing.T) {
+	tests := []struct {
+		name        string
+		delta       string
+		wantSeq     *string
+		wantDetails bool
+	}{
+		{"matched sequence", `{"stop_reason":"stop_sequence","stop_sequence":"5"}`, schemas.Ptr("5"), false},
+		{"refusal", `{"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"cyber"}}`, nil, true},
+		{"natural end", `{"stop_reason":"end_turn","stop_sequence":null}`, nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stop := "event: content_block_stop\n" +
+				`data: {"type":"content_block_stop","index":0}` + "\n\n" +
+				"event: message_delta\n" +
+				`data: {"type":"message_delta","delta":` + tt.delta + `,"usage":{"output_tokens":3}}` + "\n\n" +
+				"event: message_stop\n" +
+				`data: {"type":"message_stop"}` + "\n\n"
+			server := anthropicSSEServer(t, anthropicMessageStart+anthropicTextDelta+stop, false)
+			defer server.Close()
+
+			provider := newTruncationTestProvider(server.URL)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			stream, bifrostErr := provider.ChatCompletionStream(ctx, truncationPassthroughPostHook, nil,
+				schemas.Key{Value: *schemas.NewSecretVar("test-key")}, truncationChatRequest())
+			require.Nil(t, bifrostErr)
+
+			chunks := collectTruncationChunks(t, stream)
+			require.NotEmpty(t, chunks)
+			final := chunks[len(chunks)-1].BifrostChatResponse
+			require.NotNil(t, final)
+			require.Len(t, final.Choices, 1)
+			choice := final.Choices[0]
+			assert.Equal(t, tt.wantSeq, choice.StopSequence)
+			if tt.wantDetails {
+				require.NotNil(t, choice.StopDetails)
+				assert.Equal(t, "cyber", *choice.StopDetails.Category)
+			} else {
+				assert.Nil(t, choice.StopDetails)
+			}
+		})
+	}
+}
+
+// A chat terminal chunk rendered as an Anthropic message_delta must report stop_sequence and
+// stop_details instead of a bare end_turn.
+func TestStopSequence_ChatStreamEgress(t *testing.T) {
+	t.Parallel()
+
+	out := ToAnthropicChatStreamResponse(&schemas.BifrostChatResponse{
+		Choices: []schemas.BifrostResponseChoice{{
+			FinishReason:             schemas.Ptr(string(schemas.BifrostFinishReasonStop)),
+			StopSequence:             schemas.Ptr("5"),
+			StopDetails:              &schemas.ResponsesStopDetails{Type: "refusal", Category: schemas.Ptr("cyber")},
+			ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{}},
+		}},
+	})
+	data := out[strings.Index(out, "{"):]
+	assert.Equal(t, "message_delta", gjson.Get(data, "type").String(), out)
+	assert.Equal(t, "stop_sequence", gjson.Get(data, "delta.stop_reason").String(), out)
+	assert.Equal(t, "5", gjson.Get(data, "delta.stop_sequence").String(), out)
+	assert.Equal(t, "cyber", gjson.Get(data, "delta.stop_details.category").String(), out)
 }
 
 // Anthropic takes images in a tool_result; audio a tool returned becomes a placeholder beside them.
@@ -3165,4 +3416,35 @@ func TestBuildAnthropicChatRequestBody_InvalidToolArgumentsReplayAsEmptyObject(t
 			})
 		}
 	}
+}
+
+// TestToAnthropicChatRequest_PreservesExplicitEmptyRequired checks that an explicit
+// required: [] survives the chat route, which deep-copies the tool schema before
+// normalizing it.
+func TestToAnthropicChatRequest_PreservesExplicitEmptyRequired(t *testing.T) {
+	var params schemas.ToolFunctionParameters
+	require.NoError(t, schemas.Unmarshal([]byte(`{"type":"object","properties":{},"required":[],"additionalProperties":false}`), &params))
+
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	result, err := ToAnthropicChatRequest(ctx, &schemas.BifrostChatRequest{
+		Provider: schemas.Anthropic,
+		Model:    "claude-sonnet-4-20250514",
+		Input: []schemas.ChatMessage{{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Take a screenshot.")},
+		}},
+		Params: &schemas.ChatParameters{
+			Tools: []schemas.ChatTool{{
+				Type:     schemas.ChatToolTypeFunction,
+				Function: &schemas.ChatToolFunction{Name: "take_screenshot", Parameters: &params, Strict: schemas.Ptr(true)},
+			}},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, result.Tools, 1)
+
+	out, err := schemas.MarshalSorted(result.Tools[0].InputSchema)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `"required":[]`)
 }
