@@ -155,7 +155,7 @@ func ReasoningDetailsWithTokenPayloads(details []schemas.ChatReasoningDetails) [
 func WithoutClaudeReasoningItems(ctx *schemas.BifrostContext, model string, input []schemas.ResponsesMessage) []schemas.ResponsesMessage {
 	first := -1
 	for i := range input {
-		if isClaudeReasoningItem(&input[i]) {
+		if IsClaudeReasoningItem(&input[i]) {
 			first = i
 			break
 		}
@@ -166,16 +166,16 @@ func WithoutClaudeReasoningItems(ctx *schemas.BifrostContext, model string, inpu
 	kept := make([]schemas.ResponsesMessage, first, len(input)-1)
 	copy(kept, input[:first])
 	for i := first + 1; i < len(input); i++ {
-		if !isClaudeReasoningItem(&input[i]) {
+		if !IsClaudeReasoningItem(&input[i]) {
 			kept = append(kept, input[i])
 		}
 	}
 	return kept
 }
 
-// isClaudeReasoningItem reports whether item is a reasoning item whose encrypted_content
+// IsClaudeReasoningItem reports whether item is a reasoning item whose encrypted_content
 // is a labelled Claude token.
-func isClaudeReasoningItem(item *schemas.ResponsesMessage) bool {
+func IsClaudeReasoningItem(item *schemas.ResponsesMessage) bool {
 	if item.ResponsesReasoning == nil || item.ResponsesReasoning.EncryptedContent == nil ||
 		(item.Type != nil && *item.Type != schemas.ResponsesMessageTypeReasoning) {
 		return false

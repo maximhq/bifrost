@@ -3567,6 +3567,39 @@ func TestResolveInteractionsAudioURLsSkipsSystemAndDeveloperAudio(t *testing.T) 
 	}
 }
 
+// Claude-signed reasoning is removed before conversion even without a type, so its audio must not be fetched.
+func TestResolveAudioURLsSkipsUntypedClaudeReasoning(t *testing.T) {
+	userRole := schemas.ResponsesInputMessageRoleUser
+	audio := &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{responsesAudioBlock(refusedAudioURL)}}
+	for name, resolve := range map[string]func(*schemas.BifrostContext, *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, error){
+		"generateContent": ResolveResponsesAudioURLs,
+		"interactions":    resolveInteractionsAudioURLs,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			request := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Gemini,
+				Model:    "gemini-2.5-flash",
+				Input: []schemas.ResponsesMessage{
+					{
+						ResponsesReasoning: &schemas.ResponsesReasoning{
+							EncryptedContent: schemas.Ptr(schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, "c2ln")),
+						},
+						Content: audio,
+					},
+					{Role: &userRole, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")}},
+				},
+			}
+
+			resolved, err := resolve(ctx, request)
+			require.NoError(t, err)
+			require.Same(t, request, resolved)
+			require.Zero(t, fetches.Load())
+		})
+	}
+}
+
 // Interactions builds a function_call step from its call fields, so audio in its content must not be fetched.
 func TestResolveInteractionsAudioURLsSkipsFunctionCallContent(t *testing.T) {
 	fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))

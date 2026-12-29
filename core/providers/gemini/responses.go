@@ -5620,7 +5620,8 @@ func convertResponsesToolChoiceToGemini(toolChoice *schemas.ResponsesToolChoice)
 // these messages so a dead or untypeable URL never fails a request that would
 // not send it.
 func ResponsesMessageDropsContentAudio(msg *schemas.ResponsesMessage, interactions bool) bool {
-	if msg == nil {
+	// Both converters remove Claude-signed reasoning first, including items with no type.
+	if msg == nil || providerUtils.IsClaudeReasoningItem(msg) {
 		return true
 	}
 	if interactions {
