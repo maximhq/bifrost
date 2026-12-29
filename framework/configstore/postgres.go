@@ -38,7 +38,7 @@ func newPostgresConfigStore(ctx context.Context, config *PostgresConfig, logger 
 	// Throwaway pool for schema migrations. Closing it before the runtime pool
 	// opens guarantees no cached prepared-plan survives the DDL.
 	logger.Info("configstore: opening migration connection pool (if this step hangs, the database host/port is likely unreachable)")
-	mDb, err := postgresconn.Open(migrationDSN, config, newGormLogger(logger))
+	mDb, err := postgresconn.Open(ctx, migrationDSN, config, newGormLogger(logger))
 	if err != nil {
 		logger.Error("configstore: failed to open migration connection pool: %v", err)
 		return nil, err
@@ -66,7 +66,7 @@ func newPostgresConfigStore(ctx context.Context, config *PostgresConfig, logger 
 
 	// Runtime pool. Opens against post-migration schema.
 	logger.Info("configstore: opening runtime connection pool")
-	db, err := postgresconn.Open(dsn, config, newGormLogger(logger))
+	db, err := postgresconn.Open(ctx, dsn, config, newGormLogger(logger))
 	if err != nil {
 		logger.Error("configstore: failed to open runtime connection pool: %v", err)
 		return nil, err
@@ -89,7 +89,7 @@ func newPostgresConfigStore(ctx context.Context, config *PostgresConfig, logger 
 	// migrateOnFreshFn: downstream consumers (e.g. bifrost-enterprise) run
 	// their migrations via this hook on a throwaway pool that closes after fn.
 	d.migrateOnFreshFn = func(ctx context.Context, fn func(context.Context, *gorm.DB) error) error {
-		tempDB, err := postgresconn.Open(migrationDSN, config, newGormLogger(logger))
+		tempDB, err := postgresconn.Open(ctx, migrationDSN, config, newGormLogger(logger))
 		if err != nil {
 			return err
 		}
@@ -107,7 +107,7 @@ func newPostgresConfigStore(ctx context.Context, config *PostgresConfig, logger 
 	// sql.DB.Close blocks until in-flight queries finish, so callers already
 	// using the old pool complete safely.
 	d.refreshPoolFn = func(ctx context.Context) error {
-		newDB, err := postgresconn.Open(dsn, config, newGormLogger(logger))
+		newDB, err := postgresconn.Open(ctx, dsn, config, newGormLogger(logger))
 		if err != nil {
 			return fmt.Errorf("failed to open fresh runtime pool: %w", err)
 		}
