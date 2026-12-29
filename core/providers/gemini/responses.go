@@ -5624,11 +5624,9 @@ func ResponsesMessageDropsContentAudio(msg *schemas.ResponsesMessage, interactio
 		return true
 	}
 	if interactions {
-		if interactionsKeepsOnlyText(msg) {
-			return true
-		}
-		return msg.Type != nil && (*msg.Type == schemas.ResponsesMessageTypeReasoning ||
-			*msg.Type == schemas.ResponsesMessageTypeFunctionCallOutput)
+		// Only ordinary messages send msg.Content as blocks. Every other item, such as a
+		// function_call, is built from its own fields.
+		return interactionsKeepsOnlyText(msg) || (msg.Type != nil && *msg.Type != schemas.ResponsesMessageTypeMessage)
 	}
 	// generateContent handles reasoning (with ResponsesReasoning != nil) before
 	// system/developer, and system/developer before tool outputs. A reasoning item

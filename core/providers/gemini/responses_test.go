@@ -3567,6 +3567,35 @@ func TestResolveInteractionsAudioURLsSkipsSystemAndDeveloperAudio(t *testing.T) 
 	}
 }
 
+// Interactions builds a function_call step from its call fields, so audio in its content must not be fetched.
+func TestResolveInteractionsAudioURLsSkipsFunctionCallContent(t *testing.T) {
+	fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	request := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Gemini,
+		Model:    "gemini-2.5-flash",
+		Input: []schemas.ResponsesMessage{{
+			Type:    schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{responsesAudioBlock(refusedAudioURL)}},
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID:    schemas.Ptr("call_1"),
+				Name:      schemas.Ptr("transcribe"),
+				Arguments: schemas.Ptr("{}"),
+			},
+		}},
+	}
+
+	resolved, err := resolveInteractionsAudioURLs(ctx, request)
+	require.NoError(t, err)
+	require.Same(t, request, resolved)
+	require.Zero(t, fetches.Load())
+
+	converted, err := ToGeminiInteractionsRequest(resolved)
+	require.NoError(t, err)
+	require.Len(t, converted.Input.Items, 1)
+	require.Equal(t, GeminiInteractionsStepFunctionCall, converted.Input.Items[0].Type)
+}
+
 func TestResolveInteractionsAudioURLsStillResolvesUserAudio(t *testing.T) {
 	fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
 

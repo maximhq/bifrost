@@ -5377,6 +5377,30 @@ func TestForwardGCSAudioResponsesSkipsTrimmedTrailingReasoning(t *testing.T) {
 	}
 }
 
+// Interactions ignores a function_call item's content, so its gs:// audio must not be typed.
+func TestForwardGCSAudioResponsesSkipsInteractionsFunctionCallContent(t *testing.T) {
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Vertex,
+		Model:    "gemini-2.5-flash",
+		Input: []schemas.ResponsesMessage{{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+				Type:  schemas.ResponsesInputMessageContentBlockTypeAudio,
+				Audio: &schemas.ResponsesInputMessageContentBlockAudio{URL: "gs://bucket/audio/clip"},
+			}}},
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call_1"), Name: schemas.Ptr("transcribe")},
+		}},
+	}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	if _, err := forwardGCSAudioResponses(ctx, req, true); err != nil {
+		t.Fatalf("interactions: want no error, got %v", err)
+	}
+	if _, err := forwardGCSAudioResponses(ctx, req, false); err == nil || !strings.Contains(err.Error(), "input[0].content[0]") {
+		t.Fatalf("generateContent: want 400 naming input[0].content[0], got %v", err)
+	}
+}
+
 func TestForwardGCSAudioChatSkipsTrailingAssistantPrefill(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	const untypeableGCS = "gs://bucket/audio/clip"
