@@ -7322,7 +7322,7 @@
       ]
     },
     "routing_fallback": {
-      "description": "A fallback in a model router's chain. Either the 'provider/model' string ('provider/' keeps the incoming model), or an object that additionally pins a provider key. Either form must name a provider Bifrost knows, built in or configured: a router with a fallback that names none is skipped at load with an error.",
+      "description": "A fallback in a model router's chain. Either the 'provider/model' string ('provider/' keeps the incoming model), or an object that additionally pins a provider key or sets skip_fallback_on_caller_fault. Either form must name a provider Bifrost knows, built in or configured: a router with a fallback that names none is skipped at load with an error.",
       "oneOf": [
         {
           "type": "string",
@@ -7351,6 +7351,11 @@
               "type": "string",
               "minLength": 1,
               "description": "Optional provider key ID to pin for this fallback. Not together with provider_key_name."
+            },
+            "skip_fallback_on_caller_fault": {
+              "type": "boolean",
+              "default": false,
+              "description": "When true, skip this fallback if the previous attempt failed with a caller fault (4xx request error or content_filter)."
             }
           },
           "required": [
@@ -7937,6 +7942,11 @@
           "minimum": 1,
           "maximum": 300000,
           "description": "Time-to-first-token (TTFT) deadline in milliseconds for streaming requests routed to this target. It takes effect only when the request has fallbacks. Omit for no deadline."
+        },
+        "skip_fallback_on_caller_fault": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, caller-fault failures (4xx request errors or content_filter) do not try fallbacks for requests routed to this target."
         },
         "fallbacks": {
           "type": "array",
