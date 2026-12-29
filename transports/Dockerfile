@@ -43,12 +43,20 @@
   # Build the binary with CGO enabled and static SQLite linking
   ENV GOWORK=off
   ARG VERSION=unknown
-  RUN go build \
-    -ldflags="-w -s -X main.Version=v${VERSION} -extldflags '-static'" \
-    -a -trimpath \
-    -tags "sqlite_static" \
-    -o /app/main \
-    ./bifrost-http
+  RUN set -e; \
+    if [ "$(go env GOARCH)" = "amd64" ]; then \
+      base_cflags="$(go env CGO_CFLAGS)"; \
+      base_cxxflags="$(go env CGO_CXXFLAGS)"; \
+      export GOAMD64=v1; \
+      export CGO_CFLAGS="${base_cflags:+${base_cflags} }-march=x86-64 -mtune=generic"; \
+      export CGO_CXXFLAGS="${base_cxxflags:+${base_cxxflags} }-march=x86-64 -mtune=generic"; \
+    fi; \
+    go build \
+      -ldflags="-w -s -X main.Version=v${VERSION} -extldflags '-static'" \
+      -a -trimpath \
+      -tags "sqlite_static" \
+      -o /app/main \
+      ./bifrost-http
 
   # Verify build succeeded
   RUN test -f /app/main || (echo "Build failed" && exit 1)

@@ -102,7 +102,27 @@ for platform in "${platforms[@]}"; do
       CXX_COMPILER="aarch64-linux-musl-g++"
     fi
 
-    env GOWORK=off CGO_ENABLED=1 GOOS="$GOOS" GOARCH="$GOARCH" CC="$CC_COMPILER" CXX="$CXX_COMPILER" \
+    BUILD_ENV=(
+      GOWORK=off
+      CGO_ENABLED=1
+      GOOS="$GOOS"
+      GOARCH="$GOARCH"
+      CC="$CC_COMPILER"
+      CXX="$CXX_COMPILER"
+    )
+    if [[ "$GOARCH" = "amd64" ]]; then
+      # Pin the x86-64-v1 ISA baseline so GCC on newer builders does not emit
+      # BMI2/AVX/etc. instructions into statically linked cgo objects (#11816).
+      BASE_CGO_CFLAGS="$(GOWORK=off GOOS="$GOOS" GOARCH="$GOARCH" go env CGO_CFLAGS)"
+      BASE_CGO_CXXFLAGS="$(GOWORK=off GOOS="$GOOS" GOARCH="$GOARCH" go env CGO_CXXFLAGS)"
+      BUILD_ENV+=(
+        GOAMD64=v1
+        "CGO_CFLAGS=${BASE_CGO_CFLAGS:+${BASE_CGO_CFLAGS} }-march=x86-64 -mtune=generic"
+        "CGO_CXXFLAGS=${BASE_CGO_CXXFLAGS:+${BASE_CGO_CXXFLAGS} }-march=x86-64 -mtune=generic"
+      )
+    fi
+
+    env "${BUILD_ENV[@]}" \
       go build -trimpath -tags "$BUILD_TAGS" \
       -ldflags "-s -w -buildid= -extldflags '-static' -X main.Version=v${VERSION}" \
       -o "$PROJECT_ROOT/dist/$PLATFORM_DIR/$GOARCH/$output_name" .
