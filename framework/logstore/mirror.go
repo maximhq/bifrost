@@ -461,9 +461,10 @@ func storeService(cfg *objectstore.Config) string {
 		return ""
 	}
 	endpoint := cfg.Endpoint.GetValue()
-	if cfg.Type == objectstore.StoreTypeS3 && isAWSS3Endpoint(endpoint) {
+	if storeAPI(cfg) == objectstore.StoreTypeS3 && isAWSS3Endpoint(endpoint) {
 		// AWS bucket names are unique across its regions and endpoint kinds, so
-		// every AWS S3 endpoint, like no endpoint at all, is the one service.
+		// every AWS S3 endpoint, like no endpoint at all, is the one service. An
+		// r2 store pointed at one writes to that same service.
 		return ""
 	}
 	return normalizeEndpoint(endpoint)
