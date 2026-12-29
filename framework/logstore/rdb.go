@@ -880,26 +880,34 @@ func metadataValueCondition(dialect, key, value string) (string, []interface{}) 
 	switch dialect {
 	case "postgres":
 		// Use @> containment operator to leverage GIN index on metadata::jsonb.
-		// Metadata values always originate from HTTP headers and are stored as JSON
-		// strings — always match as a string to avoid type mismatch with jsonb.
-		return "metadata::jsonb @> ?::jsonb", []interface{}{fmt.Sprintf(`{%q: %q}`, key, value)}
+		// Caller metadata comes from HTTP headers and is stored as JSON strings, so
+		// match as a string to avoid a type mismatch with jsonb. "true" and "false"
+		// also match the JSON booleans that Bifrost itself writes (usage_not_charged).
+		stringFragment := fmt.Sprintf(`{%q: %q}`, key, value)
+		if isMetadataBoolValue(value) {
+			return "(metadata::jsonb @> ?::jsonb OR metadata::jsonb @> ?::jsonb)",
+				[]interface{}{stringFragment, fmt.Sprintf(`{%q: %s}`, key, value)}
+		}
+		return "metadata::jsonb @> ?::jsonb", []interface{}{stringFragment}
 	case "clickhouse":
-		// Metadata values are stored as JSON strings (see postgres note);
-		// match them as strings via JSONExtractString.
+		// Match as strings via JSONExtractString (see postgres note). JSONExtractString
+		// returns "" for a JSON boolean, so "true" and "false" also check the raw value.
+		if isMetadataBoolValue(value) {
+			return "(JSONExtractString(metadata, ?) = ? OR JSONExtractRaw(metadata, ?) = ?)",
+				[]interface{}{key, value, key, value}
+		}
 		return "JSONExtractString(metadata, ?) = ?", []interface{}{key, value}
 	default:
 		// SQLite: quote the member name so dots/hyphens stay part of the key
 		path := `$."` + key + `"`
-		switch value {
-		case "true":
-			// json_extract returns 1 for true, but json_type returns 'true'
-			return "json_type(metadata, ?) = 'true'", []interface{}{path}
-		case "false":
-			return "json_type(metadata, ?) = 'false'", []interface{}{path}
-		default:
-			// Numeric and string values: compare both as-is and as text
-			return "(json_extract(metadata, ?) = ? OR CAST(json_extract(metadata, ?) AS TEXT) = ?)", []interface{}{path, value, path, value}
+		if isMetadataBoolValue(value) {
+			// json_extract returns 1 for a JSON true, so the boolean is matched by
+			// json_type; the string form by json_extract, which returns it as text.
+			return "(json_type(metadata, ?) = ? OR json_extract(metadata, ?) = ?)",
+				[]interface{}{path, value, path, value}
 		}
+		// Numeric and string values: compare both as-is and as text
+		return "(json_extract(metadata, ?) = ? OR CAST(json_extract(metadata, ?) AS TEXT) = ?)", []interface{}{path, value, path, value}
 	}
 }
 
@@ -1290,7 +1298,8 @@ func (s *RDBLogStore) BulkUpdateCost(ctx context.Context, updates map[string]Cos
 // resource and dimension before aggregation; excluded rows still advance the cursor.
 // A rate limit windows.ExcludeCachedReadTokens names takes each row's total minus
 // its cached read tokens, never below zero; the cached read column is selected only
-// when that set is non-empty.
+// when that set is non-empty. A row the gateway cache answered counts a request and
+// its cost but no tokens, as in the usage sync.
 func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor, windows NodeUsageWindows) (*NodeUsageAggregate, error) {
 	type logRow struct {
 		ID           string    `gorm:"column:id"`
@@ -1318,7 +1327,8 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		Where("cluster_node_id = ?", nodeID).
 		Where("status = ?", "success")
 	orderBy := "timestamp ASC, id ASC"
-	clickhouse := s.db.Dialector.Name() == "clickhouse"
+	dialect := s.db.Dialector.Name()
+	clickhouse := dialect == "clickhouse"
 	if clickhouse {
 		// inc_number on ClickHouse is a snowflake taken when the insert block is built, so a row with a lower
 		// number can become visible after one with a higher number, on another replica most of all. Rows
@@ -1425,7 +1435,8 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 	if len(windows.ExcludeCachedReadTokens) > 0 {
 		var withReads []cachedReadLogRow
 		if err := query.
-			Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, COALESCE(cached_read_tokens, 0) as cached_read_tokens, budget_ids, rate_limit_ids").
+			Select(fmt.Sprintf("id, timestamp, inc_number, COALESCE(cost, 0) as cost, %s as total_tokens, %s as cached_read_tokens, budget_ids, rate_limit_ids",
+				tokensUnlessCacheHit(dialect, "total_tokens"), tokensUnlessCacheHit(dialect, "cached_read_tokens"))).
 			Order(orderBy).
 			Find(&withReads).Error; err != nil {
 			return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
@@ -1439,7 +1450,8 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 	} else {
 		var rows []logRow
 		if err := query.
-			Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, budget_ids, rate_limit_ids").
+			Select(fmt.Sprintf("id, timestamp, inc_number, COALESCE(cost, 0) as cost, %s as total_tokens, budget_ids, rate_limit_ids",
+				tokensUnlessCacheHit(dialect, "total_tokens"))).
 			Order(orderBy).
 			Find(&rows).Error; err != nil {
 			return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
@@ -5552,6 +5564,12 @@ func (s *RDBLogStore) ListUserAgentMappings(ctx context.Context, activeOnly bool
 		return nil, fmt.Errorf("failed to list user agent mappings: %w", err)
 	}
 	return mappings, nil
+}
+
+// isMetadataBoolValue reports whether a metadata filter value is one of the JSON boolean
+// literals. Such values match both the JSON boolean and the string a header would carry.
+func isMetadataBoolValue(value string) bool {
+	return value == "true" || value == "false"
 }
 
 // metadataSystemKeys are metadata keys added by the system that should be excluded from filter data.

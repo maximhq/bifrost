@@ -453,7 +453,7 @@ func TestSafeguardLargeResponseThreshold(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 		ctx.SetValue(schemas.BifrostContextKeyLargeResponseThreshold, int64(128))
-		_, err := prepareResponsesRequest(ctx, nil, stubProvider{key: schemas.OpenAI}, schemas.Key{}, &schemas.BifrostResponsesRequest{Model: "generator", GatewaySafeguardReview: enabled})
+		_, err := prepareResponsesRequest(ctx, nil, stubProvider{key: schemas.OpenAI}, schemas.Key{}, &schemas.BifrostResponsesRequest{Model: "generator", GatewaySafeguardReview: enabled}, schemas.ResponsesRequest)
 		if err != nil {
 			t.Fatal(err)
 		}

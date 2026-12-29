@@ -653,6 +653,77 @@ func TestUsageTotalsRulesPerTable(t *testing.T) {
 	}
 }
 
+// TestUsageTotalsLeaveCachedReadsOutPerCounter checks that a counter with ExcludeCachedReads adds each row's
+// tokens less its cached reads, never below zero, while a counter without it, named by the same rows, adds
+// them all. A row written before the numbering existed follows the same rule, and a row marked
+// MetadataSkipTokens adds nothing to either.
+func TestUsageTotalsLeaveCachedReadsOutPerCounter(t *testing.T) {
+	now := time.Now().UTC()
+	for name, store := range usageTestStores(t) {
+		t.Run(name, func(t *testing.T) {
+			write := func(id string, tokens, cached int, skipTokens bool) {
+				t.Helper()
+				cost := 1.0
+				require.NoError(t, store.Create(context.Background(), &Log{
+					ID: id, Timestamp: now, Object: "chat.completion", Provider: "openai", Model: "m", Status: "success", Cost: &cost,
+					TotalTokens: tokens, CachedReadTokens: cached, BudgetIDsParsed: []string{"b1"}, RateLimitIDsParsed: []string{"r1", "r2"}, GovernanceSkipTokens: skipTokens,
+				}))
+			}
+			write("cached", 100, 60, false)
+			write("uncached", 10, 0, false)
+			write("all cached", 30, 30, false)
+			write("more cached than used", 5, 9, false)
+			write("stored run read", 70, 40, true)
+			write("unnumbered", 200, 150, false)
+			if name == "postgres" {
+				require.NoError(t, store.db.Exec("UPDATE logs SET inc_number = NULL WHERE id = 'unnumbered'").Error)
+			}
+			totals := NewUsageTotals(store, append(usageTestCounters(now.Add(-24*time.Hour)),
+				UsageCounter{Kind: UsageRateLimitTokens, ID: "r2", Since: now.Add(-24 * time.Hour), ExcludeCachedReads: true},
+				UsageCounter{Kind: UsageRateLimitRequests, ID: "r2", Since: now.Add(-24 * time.Hour)}))
+			_, err := totals.CatchUp(context.Background())
+			require.NoError(t, err)
+			requireTotals(t, totals, 6, 100+10+30+5+200, 6, "a counter that counts cached reads")
+			tokens, _, _ := totals.Value(UsageRateLimitTokens, "r2")
+			require.EqualValues(t, 40+10+0+0+50, tokens, "a counter that leaves cached reads out")
+			requests, _, _ := totals.Value(UsageRateLimitRequests, "r2")
+			require.EqualValues(t, 6, requests, "the requests of the counter that leaves cached reads out")
+		})
+	}
+}
+
+// TestLateSweepLeavesCachedReadsOutPerCounter checks that a row found after its counters were retired is
+// returned for each by that counter's own rule: less its cached reads for one with ExcludeCachedReads, in full
+// for the other. The numbers are milliseconds of a 30ms window and 5ms skew.
+func TestLateSweepLeavesCachedReadsOutPerCounter(t *testing.T) {
+	oldWindow, oldSkew := ClickHouseLateWindow, ClickHouseMaxClockSkew
+	ClickHouseLateWindow, ClickHouseMaxClockSkew = 30*time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() { ClickHouseLateWindow, ClickHouseMaxClockSkew = oldWindow, oldSkew })
+	now := time.Now().UTC()
+	reader := &scriptedSparseReader{
+		cuts:   []int64{100 << 22},
+		rows:   []UsageRow{{Table: "logs", ID: "late", Timestamp: now.Add(-time.Minute), Tokens: 100, CachedReads: 60, RateLimitIDs: []string{"r1", "r2"}, Number: 98 << 22}},
+		hidden: map[string]bool{"late": true},
+	}
+	since := now.Add(-48 * time.Hour)
+	totals := NewUsageTotals(reader, []UsageCounter{
+		{Kind: UsageRateLimitTokens, ID: "r1", Since: since},
+		{Kind: UsageRateLimitTokens, ID: "r2", Since: since, ExcludeCachedReads: true},
+	})
+	_, err := totals.CatchUp(context.Background())
+	require.NoError(t, err)
+	totals.Retire(UsageRateLimitTokens, "r1")
+	totals.Retire(UsageRateLimitTokens, "r2")
+	reader.hidden = nil
+	late, err := totals.SweepLate(context.Background(), true)
+	require.NoError(t, err)
+	charged := make(map[string]float64, len(late))
+	for _, usage := range late {
+		charged[usage.ID] += usage.Value
+	}
+	require.Equal(t, map[string]float64{"r1": 100, "r2": 40}, charged)
+}
+
 // TestUsageTotalsCacheHitRowsCountNoTokens checks that a row the gateway cache answered counts a request and its
 // cost but no tokens, since no provider ran, and that a row only looks like a hit when cache_debug is a JSON
 // object whose own cache_hit is true: a miss that carries the embedding call's metadata, a hit type without a
@@ -667,7 +738,7 @@ func TestUsageTotalsCacheHitRowsCountNoTokens(t *testing.T) {
 				cost := 0.5
 				require.NoError(t, store.Create(context.Background(), &Log{
 					ID: id, Timestamp: now, Object: "chat.completion", Provider: "openai", Model: "m", Status: "success",
-					Cost: &cost, TotalTokens: 100, BudgetIDsParsed: []string{"b1"}, RateLimitIDsParsed: []string{"r1"}, CacheDebugParsed: cacheDebug,
+					Cost: &cost, TotalTokens: 100, CachedReadTokens: 60, BudgetIDsParsed: []string{"b1"}, RateLimitIDsParsed: []string{"r1"}, CacheDebugParsed: cacheDebug,
 				}))
 			}
 			embedding := schemas.BifrostCacheMetadata{ProviderUsed: schemas.Ptr("openai"), ModelUsed: schemas.Ptr("text-embedding-3-small"), InputTokens: schemas.Ptr(42)}
@@ -721,6 +792,14 @@ func TestUsageTotalsCacheHitRowsCountNoTokens(t *testing.T) {
 				"hit beside nul":         {1, 0},
 				"spaced hit":             {1, 0},
 			}, perRow, "requests and tokens per row")
+			for _, row := range usage {
+				switch row.ID {
+				case "direct hit", "semantic hit":
+					require.Zero(t, row.CachedReads, "a hit adds no cached reads either, so no counter reads tokens less reads from it")
+				case "miss":
+					require.EqualValues(t, 60, row.CachedReads)
+				}
+			}
 			require.InDelta(t, 12*0.5, cost, 1e-9, "a hit keeps its cost")
 			requireTotals(t, totals, 12*0.5, 8*100, 12, "hits count requests and cost, no tokens")
 		})

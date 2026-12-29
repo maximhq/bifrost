@@ -122,6 +122,8 @@ type BaseGovernancePlugin interface {
 	// request context concretely because resolution reads request-scoped values off it, which a
 	// plain context.Context carrying the same request cannot provide.
 	ResolveAccess(ctx *schemas.BifrostContext) (schemas.Access, error)
+	// ResolveFallbackAccess is the access a fallback on provider will be matched against.
+	ResolveFallbackAccess(ctx *schemas.BifrostContext, provider schemas.ModelProvider, requestType schemas.RequestType) (schemas.Access, error)
 	GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, budgetBaselines map[string]float64, tokenBaselines map[string]int64, requestBaselines map[string]int64) *BudgetAndRateLimitStatus
 	PublishRoutingAllowlist(ctx *schemas.BifrostContext, modelStr string)
 	LoadBalanceProvider(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error
@@ -690,7 +692,7 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 		}
 		access := g.Access()
 		if access != nil && runsAsWritten(ctx) {
-			access = literalAccessFor(access, p.modelCatalog, p.live)
+			access = literalAccessFor(access, p.modelCatalog, p.live, isCallerCredentialUsed(ctx, p.live, evaluationRequest.Provider, evaluationRequest.RequestType))
 		}
 		return resolveLimitsWith(ctx, p.store, access, evaluationRequest.Provider, evaluationRequest.Model)
 	}()
@@ -922,6 +924,27 @@ func (p *GovernancePlugin) ResolveAccess(ctx *schemas.BifrostContext) (schemas.A
 	return access, nil
 }
 
+// ResolveFallbackAccess is the access a fallback on provider will be matched against, asked before
+// the chain runs. Core drops the first attempt's direct key and key pins before any fallback, so none
+// of them counts; a token that skips key selection stays (see isCallerCredentialUsed). A key the fallback
+// itself pins is not known here, so an alias is judged over every key the permit allows.
+func (p *GovernancePlugin) ResolveFallbackAccess(ctx *schemas.BifrostContext, provider schemas.ModelProvider, requestType schemas.RequestType) (schemas.Access, error) {
+	access, err := p.ResolveAccess(ctx)
+	if err != nil || access == nil {
+		return access, err
+	}
+	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipKeySelection) {
+		return literalAccessFor(access, p.modelCatalog, p.live, bifrost.IsKeySkippingAllowed(configuredBaseProvider(p.live, provider), requestType)), nil
+	}
+	full, ok := access.(*grant.Access)
+	if !ok {
+		return access, nil
+	}
+	// WithModelMatcher copies, so the request's own access is left as it is. Without a context the
+	// matcher and the alias targets see no direct key and no pin.
+	return full.WithModelMatcher(nil).WithKeyScopedMatcher(p.modelMatcher(nil)).WithAliasTargets(p.aliasTargets(nil)), nil
+}
+
 // PreRequestHook is the per-request governance phase: it resolves the request's access, completes
 // its identity on the grant for downstream plugins, and narrows the MCP tool list to what the
 // access allows.
@@ -1146,6 +1169,9 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	// call that has already happened, and resolving now would answer for whatever configuration has
 	// become in the meantime.
 	access := ctx.Grant().Access()
+	if access != nil && (requestType == schemas.ListModelsRequest || requestType == schemas.PassthroughRequest) && runsAsWritten(ctx) {
+		access = literalAccessFor(access, p.modelCatalog, p.live, isCallerCredentialUsed(ctx, p.live, provider, requestType))
+	}
 
 	// A request that presented something sees only the models it may use, and a credential that
 	// resolved to nothing lists nothing. A request that presented nothing is unrestricted and its
@@ -1176,7 +1202,12 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	// would make polling consume a caller's request allowance for nothing. Charging what was measured
 	// keeps the two apart without this having to know one provider's route shapes from another's.
 	chargeablePassthrough := result != nil && result.PassthroughResponse != nil && result.PassthroughResponse.PassthroughUsage != nil
-	if requestedModel != "" || chargeablePassthrough {
+	// A request the transport marked as paid outside the gateway (a ChatGPT sign-in passthrough call
+	// on a deployment that leaves those out of limits) is charged to nothing, and no budget or rate
+	// limit id is recorded for it, so the usage sync never rebuilds a counter from its log row. Its
+	// cost is still logged: the logging plugin prices it on its own.
+	usageNotCharged := bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeyUsageNotCharged)
+	if (requestedModel != "" || chargeablePassthrough) && !usageNotCharged {
 		// Collect the affected budget and rate-limit IDs synchronously (fast in-memory
 		// lookups) and attach them to the context. The logging plugin reads these keys
 		// when building the log entry, enabling ghost-node usage reconciliation to
@@ -1696,7 +1727,14 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifro
 			tokensUsed, cachedReadTokens = llmUsageTokens(billedUsage)
 			billedReason = "partial_usage_on_error"
 			if p.modelCatalog != nil {
-				cost = p.modelCatalog.CalculateCostForUsage(billedUsage, provider, model, requestType, pricingScopes)
+				routingInfo := bifrostErr.ExtraFields.RoutingInfo
+				if routingInfo.Provider == "" {
+					routingInfo.Provider = provider
+				}
+				if routingInfo.Model == "" {
+					routingInfo.Model = model
+				}
+				cost = p.modelCatalog.CalculateCostForUsage(billedUsage, routingInfo, requestType, pricingScopes)
 			}
 		}
 		if result != nil {
