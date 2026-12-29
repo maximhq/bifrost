@@ -2704,3 +2704,40 @@ func TestCustomInputAsDelta(t *testing.T) {
 		require.Same(t, done, repeated)
 	}
 }
+
+func TestValidateKeyRapidMLX(t *testing.T) {
+	t.Setenv("BIFROST_TEST_RAPIDMLX_URL", "http://localhost:8000")
+
+	tests := []struct {
+		name      string
+		key       schemas.Key
+		wantError string
+	}{
+		{name: "missing config", key: schemas.Key{}, wantError: "rapidmlx_key_config is required"},
+		{name: "empty url", key: schemas.Key{RapidMLXKeyConfig: &schemas.RapidMLXKeyConfig{URL: *schemas.NewSecretVar("")}}, wantError: "rapidmlx_key_config.url is required"},
+		{name: "unset environment reference", key: schemas.Key{RapidMLXKeyConfig: &schemas.RapidMLXKeyConfig{URL: *schemas.NewSecretVar("env.BIFROST_TEST_RAPIDMLX_URL_UNSET")}}, wantError: "rapidmlx_key_config.url is required"},
+		{name: "literal url without an api key", key: schemas.Key{RapidMLXKeyConfig: &schemas.RapidMLXKeyConfig{URL: *schemas.NewSecretVar("http://localhost:8000")}}},
+		{name: "resolved environment url without an api key", key: schemas.Key{RapidMLXKeyConfig: &schemas.RapidMLXKeyConfig{URL: *schemas.NewSecretVar("env.BIFROST_TEST_RAPIDMLX_URL")}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			key := tt.key
+			err := validateKey(schemas.RapidMLX, &key)
+			if tt.wantError == "" {
+				assert.NoError(t, err)
+				assert.True(t, keyValueMayBeEmpty(schemas.RapidMLX, &key), "a Rapid-MLX key needs no API key value")
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantError)
+		})
+	}
+
+	t.Run("existing keyless providers keep their behavior", func(t *testing.T) {
+		for _, provider := range []schemas.ModelProvider{schemas.Ollama, schemas.VLLM, schemas.SGL} {
+			assert.True(t, keyValueMayBeEmpty(provider, &schemas.Key{}), "%s", provider)
+		}
+		assert.False(t, keyValueMayBeEmpty(schemas.OpenAI, &schemas.Key{}))
+	})
+}
