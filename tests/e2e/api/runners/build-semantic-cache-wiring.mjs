@@ -243,6 +243,7 @@ const ROUTES = {
   image: ["v1", "images", "generations"],
   inputTokens: ["v1", "responses", "input_tokens"],
   openai: ["openai", "v1", "chat", "completions"],
+  openaiTranscribe: ["openai", "v1", "audio", "transcriptions"],
   anthropic: ["anthropic", "v1", "messages"],
   genai: ["genai", "v1beta", "models", "gemini-2.5-flash:generateContent"],
   cohere: ["cohere", "v2", "chat"],
@@ -678,6 +679,7 @@ function folderX() {
     ...extra,
   ];
   const temperature = (value) => [{ key: "temperature", value, type: "text" }];
+  const x16o = { source: "headers", noBodyCacheDebug: true };
   const speech = { model: "openai/tts-1", input: "Semantic cache wiring.", voice: "alloy" };
   const x17g = (extra = {}) => responses("X17: reply with one word: ready.", { model: SEARCH_MODEL, max_output_tokens: 256, ...extra });
   const x17a = (extra = {}) => responses("X17: reply with one word: ready.", { model: ANTHROPIC_MODEL, max_output_tokens: 64, ...extra });
@@ -792,6 +794,13 @@ function folderX() {
     infer("X16 the same request hits", "transcribe", null, [H.key("x16"), H.noStore()], { outcome: "direct", poll: true, same: "x16", fields: [{ path: "text", equals: "x16text" }] }, { formdata: transcribe("en") }),
     infer("X16 temperature 0 misses", "transcribe", null, [H.key("x16"), H.noStore()], { outcome: "miss", distinct: ["x16"], save: "x16z" }, { formdata: transcribe("en", temperature("0")) }),
     infer("X16 temperature 0.4 misses", "transcribe", null, [H.key("x16"), H.noStore()], { outcome: "miss", distinct: ["x16", "x16z"] }, { formdata: transcribe("en", temperature("0.4")) }),
+    // /v1 passes temperature on as an extra param, which was already keyed, so only the OpenAI SDK route,
+    // which sets the typed field, goes red without it. That route returns OpenAI's own body.
+    write("X16 OpenAI SDK transcription write without temperature", "openaiTranscribe", null, [H.key("x16o")], { ...x16o, save: "x16o", fields: [{ path: "text", save: "x16otext" }] }, { formdata: transcribe("en") }),
+    hit("X16 the same OpenAI SDK request hits", "openaiTranscribe", null, [H.key("x16o")], { ...x16o, same: "x16o", fields: [{ path: "text", equals: "x16otext" }] }, { formdata: transcribe("en") }),
+    write("X16 OpenAI SDK temperature 0 writes its own entry", "openaiTranscribe", null, [H.key("x16o")], { ...x16o, distinct: ["x16o"], save: "x16oz" }, { formdata: transcribe("en", temperature("0")) }),
+    hit("X16 the same OpenAI SDK temperature 0 hits", "openaiTranscribe", null, [H.key("x16o")], { ...x16o, same: "x16oz" }, { formdata: transcribe("en", temperature("0")) }),
+    miss("X16 OpenAI SDK temperature 0.4 misses", "openaiTranscribe", null, [H.key("x16o")], { ...x16o, distinct: ["x16o", "x16oz"] }, { formdata: transcribe("en", temperature("0.4")) }),
     // X17: Responses include_server_side_tool_invocations and context_management are part of the cache
     // key, on the providers that read them. access_programs is OpenAI's trusted-access program and
     // gpt-4o-mini does not take it, so it has no live row; the unit tests cover it.
