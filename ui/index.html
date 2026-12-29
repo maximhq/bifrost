@@ -24,6 +24,25 @@
 			})();
 		</script>
 		<script>
+			// Start the requests the first page waits for now: once the page's scripts are queued, these would wait behind
+			// them for a free connection. lib/store/bootRequests.ts hands each response to the API layer.
+			!(function () {
+				var b = typeof window.__BIFROST_BASE_PATH__ == "string" ? window.__BIFROST_BASE_PATH__ : "",
+					p = location.pathname.slice(b.length),
+					r = {};
+				// These workspace pages are also open to visitors without a session and may not need the config.
+				if (!/^\/workspace(\/|$)/.test(p) || /^\/workspace\/(mcp-sessions\/auth|mcp-registry\/oauth-callback)/.test(p)) return;
+				function get(u) {
+					r[b + u] = fetch(b + u, { credentials: "include" });
+					// The API layer handles a failure. This only keeps it from being reported as unhandled before then.
+					r[b + u].catch(function () {});
+				}
+				get("/api/config?from_db=false");
+				if (/^\/workspace\/(providers|model-catalog)\/?$/.test(p)) get("/api/providers");
+				window.__bifrostBootRequests = r;
+			})();
+		</script>
+		<script>
 			// Pre-boot fallback for a shell whose own chunks fail to load. Mirrors lib/utils/versionSkew.ts: the failed
 			// asset is re-requested, and only Bifrost's own missing-asset 404 is treated as an upgrade. Anything else
 			// (proxy, firewall, extension, network) gets a neutral message and no auto-reload.

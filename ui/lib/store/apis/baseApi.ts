@@ -6,6 +6,7 @@ import { createBaseQueryWithRefresh } from "@enterprise/lib/store/utils/baseQuer
 import { clearOAuthStorage } from "@enterprise/lib/store/utils/tokenManager";
 import { getViewAsUserId } from "@enterprise/lib/store/utils/viewAs";
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
+import { fetchWithBootRequests } from "../bootRequests";
 import { getActiveTempToken, getSuppressGlobal401 } from "./tempToken";
 import { getCurrentAppPath, stripBasePath } from "@/lib/utils/basePath";
 import { buildLoginHref } from "@/lib/utils/loginGoto";
@@ -46,6 +47,7 @@ export const clearAuthStorage = () => {
 const baseQuery = fetchBaseQuery({
 	baseUrl: getApiBaseUrl(),
 	credentials: "include",
+	fetchFn: fetchWithBootRequests,
 	prepareHeaders: async (headers, { arg }) => {
 		// Skip the JSON default for multipart/FormData uploads so the browser
 		// can set Content-Type with the multipart boundary itself (e.g. uploadSkillFile).
