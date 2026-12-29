@@ -135,3 +135,78 @@ func totalRateLimitFromLogs(t *testing.T, logs logstore.LogStore, id string, sin
 	}
 	return tokens, requests
 }
+
+// TestUsageSyncMatchesGovernanceChargingForStraddlingRequest compares live charging
+// against logstore.UsageTotals rebuild for a request that starts before a window reset
+// and finishes after it: budgets keep request-start exclusion while rate limits count
+// the completed request in the open window on both paths.
+func TestUsageSyncMatchesGovernanceChargingForStraddlingRequest(t *testing.T) {
+	ctx := context.Background()
+	logstore.AllowSQLiteUsageReads = true
+	t.Cleanup(func() { logstore.AllowSQLiteUsageReads = false })
+	logs, err := logstore.NewLogStore(ctx, &logstore.Config{
+		Enabled: true,
+		Type:    logstore.LogStoreTypeSQLite,
+		Config:  &logstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "logs.db")},
+	}, NewMockLogger())
+	require.NoError(t, err)
+
+	f := newAccountingFixture(t)
+	store := f.tracker.store.(*LocalGovernanceStore)
+
+	cutoff := time.Now().UTC().Truncate(time.Millisecond)
+	startedAt := cutoff.Add(-30 * time.Second)
+	latencyMs := float64(90_000) // completes at cutoff + 60s
+	cost := 2.5
+	tokens := 500
+
+	_, ok := store.ResetBudgetAt(ctx, "budget1", cutoff)
+	require.True(t, ok)
+	_, ok = store.ResetRateLimitAt(ctx, "rl1", &cutoff, &cutoff)
+	require.True(t, ok)
+
+	update := &UsageUpdate{
+		RequestID:        "req-straddle-parity",
+		RequestStartedAt: startedAt,
+		Success:          true,
+		HasUsageData:     true,
+		Cost:             cost,
+		TokensUsed:       int64(tokens),
+	}
+	f.tracker.UpdateUsage(ctx, settleLimits(f.store, "sk-bf-acct", schemas.OpenAI, "gpt-4", update))
+
+	require.NoError(t, logs.Create(ctx, &logstore.Log{
+		ID:                 "req-straddle-parity",
+		Timestamp:          startedAt,
+		Status:             "success",
+		Latency:            &latencyMs,
+		Cost:               &cost,
+		TotalTokens:        tokens,
+		BudgetIDsParsed:    []string{"budget1"},
+		RateLimitIDsParsed: []string{"rl1"},
+	}))
+
+	reader, ok := logs.(logstore.UsageCutReader)
+	require.True(t, ok)
+	totals := logstore.NewUsageTotals(reader, []logstore.UsageCounter{
+		{Kind: logstore.UsageBudget, ID: "budget1", Since: cutoff},
+		{Kind: logstore.UsageRateLimitTokens, ID: "rl1", Since: cutoff},
+		{Kind: logstore.UsageRateLimitRequests, ID: "rl1", Since: cutoff},
+	})
+	_, err = totals.CatchUp(ctx)
+	require.NoError(t, err)
+
+	rebuiltCost, _, ok := totals.Value(logstore.UsageBudget, "budget1")
+	require.True(t, ok)
+	rebuiltTokens, _, ok := totals.Value(logstore.UsageRateLimitTokens, "rl1")
+	require.True(t, ok)
+	rebuiltRequests, _, ok := totals.Value(logstore.UsageRateLimitRequests, "rl1")
+	require.True(t, ok)
+
+	require.Zero(t, f.cost(), "live budget excludes request started before reset")
+	require.Equal(t, f.cost(), rebuiltCost, "rebuilt budget matches live budget")
+	require.Equal(t, int64(tokens), f.tokens(), "live token rate limit counts straddling request")
+	require.EqualValues(t, f.tokens(), rebuiltTokens, "rebuilt token rate limit matches live")
+	require.Equal(t, int64(1), f.requests(), "live request rate limit counts straddling request")
+	require.EqualValues(t, f.requests(), rebuiltRequests, "rebuilt request rate limit matches live")
+}

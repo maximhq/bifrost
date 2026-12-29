@@ -191,8 +191,9 @@ func (t *UsageTotals) retiredUsage(rows []UsageRow) []LateUsage {
 		if row.Processing {
 			continue
 		}
-		stamp := row.Timestamp.UnixNano()
-		charge := func(kind UsageKind, ids []string, value float64) {
+		startStamp := row.Timestamp.UnixNano()
+		endStamp := row.completedAt().UnixNano()
+		charge := func(kind UsageKind, ids []string, stamp int64, value float64) {
 			for _, id := range ids {
 				retired, ok := t.retired[kind][id]
 				if !ok || stamp < retired.since {
@@ -206,13 +207,13 @@ func (t *UsageTotals) retiredUsage(rows []UsageRow) []LateUsage {
 			}
 		}
 		if row.Cost != 0 {
-			charge(UsageBudget, row.BudgetIDs, row.Cost)
+			charge(UsageBudget, row.BudgetIDs, startStamp, row.Cost)
 		}
 		if row.Tokens != 0 {
-			charge(UsageRateLimitTokens, row.RateLimitIDs, float64(row.Tokens))
+			charge(UsageRateLimitTokens, row.RateLimitIDs, endStamp, float64(row.Tokens))
 		}
 		if row.Requests != 0 {
-			charge(UsageRateLimitRequests, row.RateLimitIDs, float64(row.Requests))
+			charge(UsageRateLimitRequests, row.RateLimitIDs, endStamp, float64(row.Requests))
 		}
 	}
 	return out

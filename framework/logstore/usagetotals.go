@@ -353,15 +353,16 @@ func (t *UsageTotals) add(table string, rows []UsageRow) {
 				delete(t.processing, table)
 			}
 		}
-		stamp := row.Timestamp.UnixNano()
+		startStamp := row.Timestamp.UnixNano()
+		endStamp := row.completedAt().UnixNano()
 		if row.Cost != 0 {
-			t.addTo(UsageBudget, row.BudgetIDs, stamp, row.Cost)
+			t.addTo(UsageBudget, row.BudgetIDs, startStamp, row.Cost)
 		}
 		if row.Tokens != 0 {
-			t.addTo(UsageRateLimitTokens, row.RateLimitIDs, stamp, float64(row.Tokens))
+			t.addTo(UsageRateLimitTokens, row.RateLimitIDs, endStamp, float64(row.Tokens))
 		}
 		if row.Requests != 0 {
-			t.addTo(UsageRateLimitRequests, row.RateLimitIDs, stamp, float64(row.Requests))
+			t.addTo(UsageRateLimitRequests, row.RateLimitIDs, endStamp, float64(row.Requests))
 		}
 	}
 }

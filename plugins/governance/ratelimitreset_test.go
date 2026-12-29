@@ -1117,11 +1117,12 @@ func TestRateLimitCountsRequestsStraddlingWindowReset(t *testing.T) {
 				tracker := NewUsageTracker(ctx, store, nil, nil, NewMockLogger())
 
 				var admitted int
+				var lastErr error
 				var chargedTotal atomic.Int64
 				var wg sync.WaitGroup
 				for i := range totalRequests {
 					store.ResetExpiredRateLimitsInMemory(ctx, false)
-					if d, _ := store.CheckRateLimits(ctx, limits, nil, nil); d == DecisionAllow {
+					if d, err := store.CheckRateLimits(ctx, limits, nil, nil); d == DecisionAllow {
 						admitted++
 						start, id := time.Now(), fmt.Sprintf("req-%d", i)
 						wg.Add(1)
@@ -1144,11 +1145,16 @@ func TestRateLimitCountsRequestsStraddlingWindowReset(t *testing.T) {
 								chargedTotal.Add(after)
 							}
 						}()
+					} else {
+						lastErr = err
 					}
 					time.Sleep(10 * time.Second)
 				}
 				wg.Wait()
 
+				if admitted == 0 {
+					t.Fatalf("expected at least one request admitted under %s, got 0 (last error: %v)", tc.name, lastErr)
+				}
 				gotCharged := chargedTotal.Load()
 				wantCharged := int64(admitted) * tc.perReqUnit
 				if gotCharged != wantCharged {

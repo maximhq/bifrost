@@ -24,6 +24,7 @@ type UsageRow struct {
 	Table        string
 	ID           string
 	Timestamp    time.Time
+	CompletedAt  time.Time
 	Processing   bool
 	Cost         float64
 	Tokens       int64
@@ -32,6 +33,15 @@ type UsageRow struct {
 	RateLimitIDs []string
 	Number       int64 // insert-order number
 	End          int64 // request end time, in snowflake milliseconds
+}
+
+// completedAt returns the row's completion time, falling back to its start
+// timestamp when no completion time or latency was recorded.
+func (r UsageRow) completedAt() time.Time {
+	if !r.CompletedAt.IsZero() {
+		return r.CompletedAt
+	}
+	return r.Timestamp
 }
 
 // UsageRowKey is a row's place in the order the unnumbered rows are read in: by timestamp, then id, which is
@@ -105,6 +115,7 @@ func usageSourceOf(table string) (usageSource, error) {
 type usageRecord struct {
 	ID           string
 	Timestamp    time.Time
+	Latency      float64
 	Status       string
 	Cost         float64
 	TotalTokens  int64
@@ -133,7 +144,7 @@ func (s *RDBLogStore) usageSelect(source usageSource) string {
 		skipRequests = metadataMarkerSet(s.db.Dialector.Name(), MetadataSkipRequests)
 		skipTokens = metadataMarkerSet(s.db.Dialector.Name(), MetadataSkipTokens)
 	}
-	return fmt.Sprintf("id, timestamp, status, COALESCE(cost, 0) AS cost, %s AS total_tokens, COALESCE(budget_ids, '') AS budget_ids, COALESCE(rate_limit_ids, '') AS rate_limit_ids, CASE WHEN %s = '%s' THEN 1 ELSE 0 END AS is_request, %s AS skip_requests, %s AS skip_tokens",
+	return fmt.Sprintf("id, timestamp, COALESCE(latency, 0) AS latency, status, COALESCE(cost, 0) AS cost, %s AS total_tokens, COALESCE(budget_ids, '') AS budget_ids, COALESCE(rate_limit_ids, '') AS rate_limit_ids, CASE WHEN %s = '%s' THEN 1 ELSE 0 END AS is_request, %s AS skip_requests, %s AS skip_tokens",
 		tokens, source.requestColumn, source.requestValue, skipRequests, skipTokens)
 }
 
@@ -531,10 +542,15 @@ func (s *RDBLogStore) scanUsageRows(ctx context.Context, source usageSource, que
 // then as a request, and each stored-run read from then for its tokens. A change to what governance
 // charges needs the same change here.
 func usageSourceRow(source usageSource, record usageRecord) UsageRow {
+	completedAt := record.Timestamp
+	if record.Latency > 0 {
+		completedAt = record.Timestamp.Add(time.Duration(record.Latency * float64(time.Millisecond)))
+	}
 	row := UsageRow{
 		Table:        source.table,
 		ID:           record.ID,
 		Timestamp:    record.Timestamp,
+		CompletedAt:  completedAt,
 		Processing:   record.Status == processingStatus,
 		Number:       record.IncNumber,
 		BudgetIDs:    distinctIDs(record.BudgetIDs),
