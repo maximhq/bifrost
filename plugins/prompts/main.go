@@ -332,6 +332,95 @@ func applyVersionParamsToChatRequest(version *configstoreTables.TablePromptVersi
 	req.Params = &result
 }
 
+// responsesVersionParams converts chat aliases while leaving native Responses fields
+// and provider-specific parameters in their original form.
+func responsesVersionParams(params configstoreTables.ModelParams) (configstoreTables.ModelParams, error) {
+	chat := make(map[string]interface{})
+	for _, key := range []string{"max_tokens", "max_completion_tokens", "response_format", "verbosity", "logprobs"} {
+		if value, ok := params[key]; ok {
+			chat[key] = value
+		}
+	}
+	for key := range knownSyntheticChatParamKeys {
+		if value, ok := params[key]; ok {
+			chat[key] = value
+		}
+	}
+	// Chat nests tool definitions and choices, while Responses uses flat objects.
+	tools, _ := params["tools"].([]interface{})
+	for _, tool := range tools {
+		if isChatToolShape(tool) {
+			chat["tools"] = tools
+			break
+		}
+	}
+	if isChatToolShape(params["tool_choice"]) {
+		chat["tool_choice"] = params["tool_choice"]
+	}
+	if len(chat) == 0 {
+		return params, nil
+	}
+
+	// ChatParameters accepts only the current spelling of the token limit.
+	if tokens, ok := chat["max_tokens"]; ok {
+		if _, set := chat["max_completion_tokens"]; !set {
+			chat["max_completion_tokens"] = tokens
+		}
+	}
+	data, err := schemas.Marshal(chat)
+	if err != nil {
+		return nil, err
+	}
+	var cp schemas.ChatParameters
+	if err := schemas.Unmarshal(data, &cp); err != nil {
+		return nil, err
+	}
+	converted := (&schemas.BifrostChatRequest{Params: &cp}).ToResponsesRequest().Params
+	data, err = schemas.Marshal(converted)
+	if err != nil {
+		return nil, err
+	}
+	var defaults configstoreTables.ModelParams
+	if err := schemas.Unmarshal(data, &defaults); err != nil {
+		return nil, err
+	}
+	// A tool list can also contain native built-in tools with provider options.
+	if convertedTools, ok := defaults["tools"].([]interface{}); ok && len(convertedTools) == len(tools) {
+		for i, tool := range tools {
+			if !isChatToolShape(tool) {
+				convertedTools[i] = tool
+			}
+		}
+	}
+	// Native fields override converted defaults, including individual text and reasoning settings.
+	for key, value := range params {
+		if _, converted := chat[key]; converted {
+			continue
+		}
+		fields, hasDefaults := defaults[key].(map[string]interface{})
+		overrides, isObject := value.(map[string]interface{})
+		if hasDefaults && isObject {
+			maps.Copy(fields, overrides)
+		} else {
+			defaults[key] = value
+		}
+	}
+	return defaults, nil
+}
+
+func isChatToolShape(value interface{}) bool {
+	obj, ok := value.(map[string]interface{})
+	if !ok || obj["name"] != nil {
+		return false
+	}
+	kind, _ := obj["type"].(string)
+	switch kind {
+	case "function", "custom", "allowed_tools":
+		return obj[kind] != nil
+	}
+	return false
+}
+
 // applyVersionParamsToResponsesRequest applies the prompt version's ModelParams to the
 // responses request. Version params are defaults; params already set in the request win.
 func applyVersionParamsToResponsesRequest(version *configstoreTables.TablePromptVersion, req *schemas.BifrostResponsesRequest, logger schemas.Logger) {
@@ -351,7 +440,12 @@ func applyVersionParamsToResponsesRequest(version *configstoreTables.TablePrompt
 		reqExtraParams = req.Params.ExtraParams
 	}
 
-	merged, err := buildMergedParamsMap(version.ModelParams, reqParamsBytes, reqExtraParams)
+	defaults, err := responsesVersionParams(version.ModelParams)
+	if err != nil {
+		logger.Warn("prompts plugin: failed to convert version params: %v", err)
+		defaults = version.ModelParams
+	}
+	merged, err := buildMergedParamsMap(defaults, reqParamsBytes, reqExtraParams)
 	if err != nil {
 		logger.Warn("prompts plugin: failed to build merged responses params: %v", err)
 		return

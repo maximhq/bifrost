@@ -922,3 +922,74 @@ func TestPreLLMHook_AssistantMessage_UIFormat(t *testing.T) {
 	assert.Equal(t, schemas.ChatMessageRoleUser, out.ChatRequest.Input[2].Role)
 	assert.Equal(t, "hello", msgText(out.ChatRequest.Input[2]))
 }
+
+func TestApplyVersionParamsToResponsesRequest(t *testing.T) {
+	const format = `{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"value":{"type":"string"}}},"strict":true}}`
+	const tools = `"tools":[{"type":"function","function":{"name":"lookup","strict":true}},{"type":"function","name":"native","strict":false}],"tool_choice":{"type":"function","function":{"name":"lookup"}}`
+	for _, tt := range []struct {
+		name, version, request, want string
+		extra, wantExtra             map[string]interface{}
+	}{
+		{name: "max tokens", version: `{"max_tokens":120}`, want: `{"max_output_tokens":120}`},
+		{name: "completion tokens", version: `{"max_completion_tokens":140,"max_tokens":120}`, want: `{"max_output_tokens":140}`},
+		{name: "text", version: `{"response_format":` + format + `,"verbosity":"low"}`, want: `{"text":{"format":{"type":"json_schema","name":"answer","schema":{"type":"object","properties":{"value":{"type":"string"}}},"strict":true},"verbosity":"low"}}`},
+		{name: "reasoning", version: `{"reasoning":{"effort":"medium","summary":"auto","max_tokens":500}}`, want: `{"reasoning":{"effort":"medium","summary":"auto","max_tokens":500}}`},
+		{name: "flat reasoning", version: `{"reasoning_effort":"high","reasoning_max_tokens":400}`, want: `{"reasoning":{"effort":"high","summary":null,"max_tokens":400}}`},
+		{name: "tools", version: `{` + tools + `}`, want: `{"tools":[{"type":"function","name":"lookup","strict":true},{"type":"function","name":"native","strict":false}],"tool_choice":{"type":"function","name":"lookup"}}`},
+		{name: "native tool choice", version: `{"max_tokens":10,"tool_choice":{"type":"function","name":"lookup"}}`, want: `{"max_output_tokens":10,"tool_choice":{"type":"function","name":"lookup"}}`},
+		{name: "complementary defaults", version: `{"text":{"verbosity":"low"},"response_format":{"type":"json_object"},"reasoning":{"summary":"auto"},"reasoning_effort":"medium"}`,
+			want: `{"text":{"verbosity":"low","format":{"type":"json_object"}},"reasoning":{"summary":"auto","effort":"medium"}}`},
+		{name: "provider defaults", version: `{"max_tokens":10,"top_k":4,"custom_param":true}`, want: `{"max_output_tokens":10}`,
+			wantExtra: map[string]interface{}{"top_k": float64(4), "custom_param": true}},
+		{name: "native wins", version: `{"max_tokens":10,"max_output_tokens":20,"response_format":` + format + `,"text":{"format":{"type":"text"}},"reasoning_effort":"low","reasoning":{"effort":"high","summary":"auto"},"instructions":"hello","max_tool_calls":3,"logprobs":true,"include":["reasoning.encrypted_content"],"truncation":"auto"}`,
+			want: `{"max_output_tokens":20,"text":{"format":{"type":"text"}},"reasoning":{"effort":"high","summary":"auto"},"instructions":"hello","max_tool_calls":3,"include":["reasoning.encrypted_content"],"truncation":"auto"}`},
+		{name: "request wins", version: `{"max_tokens":10,"response_format":` + format + `,"verbosity":"low","reasoning_effort":"high","reasoning_max_tokens":200,"logprobs":true,` + tools + `}`,
+			request: `{"max_output_tokens":30,"text":{"format":{"type":"text"},"verbosity":"high"},"reasoning":{"effort":"low","max_tokens":100},"tools":[{"type":"function","name":"other","strict":false}],"tool_choice":"auto","include":["reasoning.encrypted_content"]}`,
+			want:    `{"max_output_tokens":30,"text":{"format":{"type":"text"},"verbosity":"high"},"reasoning":{"effort":"low","summary":null,"max_tokens":100},"tools":[{"type":"function","name":"other","strict":false}],"tool_choice":"auto","include":["reasoning.encrypted_content"]}`},
+		{name: "provider params", version: `{"max_tokens":10,"stop":["end"],"top_k":4,"frequency_penalty":0.2,"presence_penalty":0.3,"custom_param":true}`,
+			extra: map[string]interface{}{"top_k": 8, "custom_param": false}, want: `{"max_output_tokens":10}`,
+			wantExtra: map[string]interface{}{"stop": []interface{}{"end"}, "top_k": 8, "frequency_penalty": 0.2, "presence_penalty": 0.3, "custom_param": false}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var version tables.TablePromptVersion
+			require.NoError(t, json.Unmarshal([]byte(tt.version), &version.ModelParams))
+			var req schemas.BifrostResponsesRequest
+			if tt.request != "" || tt.extra != nil {
+				req.Params = &schemas.ResponsesParameters{ExtraParams: tt.extra}
+				if tt.request != "" {
+					require.NoError(t, schemas.Unmarshal([]byte(tt.request), req.Params))
+				}
+			}
+			applyVersionParamsToResponsesRequest(&version, &req, NewMockLogger())
+			require.NotNil(t, req.Params)
+			got, err := schemas.Marshal(req.Params)
+			require.NoError(t, err)
+			assert.JSONEq(t, tt.want, string(got))
+			assert.Equal(t, tt.wantExtra, req.Params.ExtraParams)
+			original, err := schemas.Marshal(version.ModelParams)
+			require.NoError(t, err)
+			assert.JSONEq(t, tt.version, string(original))
+		})
+	}
+}
+
+func TestApplyVersionParamsToChatRequest(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		params tables.ModelParams
+		want   string
+	}{
+		{"chat names", tables.ModelParams{"max_completion_tokens": 100, "verbosity": "low"}, `{"max_completion_tokens":100,"verbosity":"low"}`},
+		{"flat reasoning", tables.ModelParams{"reasoning_effort": "medium", "reasoning_max_tokens": 300}, `{"reasoning":{"effort":"medium","max_tokens":300}}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var req schemas.BifrostChatRequest
+			applyVersionParamsToChatRequest(&tables.TablePromptVersion{ModelParams: tt.params}, &req, NewMockLogger())
+			require.NotNil(t, req.Params)
+			got, err := schemas.Marshal(req.Params)
+			require.NoError(t, err)
+			assert.JSONEq(t, tt.want, string(got))
+			assert.Empty(t, req.Params.ExtraParams)
+		})
+	}
+}
