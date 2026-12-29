@@ -663,6 +663,39 @@ func (c *CorsMiddleware) applyHeaders(ctx *fasthttp.RequestCtx, cfg *corsMiddlew
 	return allowed
 }
 
+// apiCompressionMinSize is the smallest /api body worth compressing: below it the response fits in one
+// packet either way.
+const apiCompressionMinSize = 1024
+
+// APICompressionMiddleware gzips the JSON answers of the /api management routes for a caller that accepts
+// gzip. It goes on the /api chain only, never on an inference or MCP chain, and leaves alone a streamed
+// body, an error, a small body and a body the handler encoded itself.
+func APICompressionMiddleware() schemas.BifrostHTTPMiddleware {
+	return func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) {
+			next(ctx)
+			resp := &ctx.Response
+			// The stream check comes first: Body() would read a streamed response to its end.
+			if resp.IsBodyStream() || resp.StatusCode() != fasthttp.StatusOK || ctx.IsHead() ||
+				!bytes.HasPrefix(ctx.Path(), []byte("/api/")) {
+				return
+			}
+			body := resp.Body()
+			if len(body) < apiCompressionMinSize || !bytes.HasPrefix(resp.Header.ContentType(), []byte("application/json")) ||
+				len(resp.Header.ContentEncoding()) > 0 {
+				return
+			}
+			addVary(&resp.Header, fasthttp.HeaderAcceptEncoding)
+			if !acceptsEncoding(ctx.Request.Header.Peek(fasthttp.HeaderAcceptEncoding), "gzip") {
+				return
+			}
+			// BestSpeed: level 6 costs several times the CPU to save a few percent on JSON.
+			resp.SetBodyRaw(fasthttp.AppendGzipBytesLevel(nil, body, fasthttp.CompressBestSpeed))
+			resp.Header.SetContentEncoding("gzip")
+		}
+	}
+}
+
 const (
 	// requestDecompressionMaxRatio bounds how far a compressed request body may expand relative
 	// to the bytes received. Real JSON compresses a few times to a few tens of times; only a bomb
