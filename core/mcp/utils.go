@@ -24,8 +24,8 @@ import (
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
-	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/network"
+	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -427,10 +427,10 @@ func (e misconfiguredError) Unwrap() error { return e.err }
 // does not support, a server certificate this client does not trust, and an
 // aws_sigv4 signer failure that repeats on every attempt (a refused origin,
 // redirect or signature, or a credential failure that is not retryable; see
-// utils.IsPermanentAWSSigV4Error). Each is matched by type, so it holds through
+// awsauth.IsPermanentAWSSigV4Error). Each is matched by type, so it holds through
 // any wrapping that keeps the chain.
 func isPermanentConnectError(err error) bool {
-	if utils.IsPermanentAWSSigV4Error(err) {
+	if awsauth.IsPermanentAWSSigV4Error(err) {
 		return true
 	}
 	if _, ok := errors.AsType[misconfiguredError](err); ok {
@@ -513,7 +513,7 @@ func isTransientError(err error) bool {
 	// its own) is retryable, while a fetch the request's context stopped (the caller's or a
 	// per-attempt one) is not, and ExecuteWithRetry also stops on the caller's context
 	// before the next attempt and during the backoff.
-	if credErr, ok := errors.AsType[*utils.AWSSigV4CredentialError](err); ok {
+	if credErr, ok := errors.AsType[*awsauth.AWSSigV4CredentialError](err); ok {
 		return credErr.Retryable
 	}
 
@@ -690,7 +690,7 @@ func isTransientToolCallError(err error) bool {
 	// An aws_sigv4 credential fetch fails in the signer before the request is sent, so
 	// the upstream never saw this round; the signer's typed decision says whether a
 	// later attempt can succeed (its text is fixed and names no cause).
-	if credErr, ok := errors.AsType[*utils.AWSSigV4CredentialError](err); ok {
+	if credErr, ok := errors.AsType[*awsauth.AWSSigV4CredentialError](err); ok {
 		return credErr.Retryable
 	}
 	errStr := strings.ToLower(err.Error())
@@ -1266,7 +1266,7 @@ func CallUpstreamTool(ctx context.Context, conn *client.Client, call mcp.CallToo
 // never starts the call over from its first round, which the upstream already processed.
 // Any other error is returned as it is. It runs only on a failed round.
 func retryUnsentRound(ctx context.Context, conn *client.Client, call mcp.CallToolRequest, err error) (*mcp.CallToolResult, error) {
-	for attempt := 0; attempt < ToolCallRetryConfig.MaxRetries && utils.IsRetryableAWSSigV4CredentialError(err); attempt++ {
+	for attempt := 0; attempt < ToolCallRetryConfig.MaxRetries && awsauth.IsRetryableAWSSigV4CredentialError(err); attempt++ {
 		select {
 		case <-ctx.Done():
 			return nil, &laterRoundError{err: err}
@@ -1277,7 +1277,7 @@ func retryUnsentRound(ctx context.Context, conn *client.Client, call mcp.CallToo
 			return result, nil
 		}
 	}
-	if _, credential := errors.AsType[*utils.AWSSigV4CredentialError](err); credential {
+	if _, credential := errors.AsType[*awsauth.AWSSigV4CredentialError](err); credential {
 		return nil, &laterRoundError{err: err}
 	}
 	return nil, err

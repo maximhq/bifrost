@@ -89,7 +89,7 @@ case schemas.OpenAI:
 </Tab>
 </Tabs>
 
-Optional provider settings include `network_config` for timeouts, retries, proxy/TLS settings, and `openai_config.disable_store` to force `store=false` on outgoing OpenAI requests.
+Optional provider settings include `network_config` for timeouts, retries, proxy/TLS settings, and `openai_config.disable_store` to force `store=false` on outgoing OpenAI requests. `openai_config.exclude_chatgpt_passthrough_from_limits` leaves Codex requests that sign in with ChatGPT out of budgets and rate limits (see [Codex CLI](/cli-agents/codex-cli#sign-in-with-chatgpt-through-bifrost)).
 
 ---
 
