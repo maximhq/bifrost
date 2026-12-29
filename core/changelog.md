@@ -118,3 +118,6 @@
 - feat: anthropic - `/anthropic/v1/models` returns a `description` per model and a cleaner `display_name`, so Claude Code's `/model` picker shows them. Both come from the model catalog (`description` and a new `display_name` attribute) before the provider values; a name generated from the ID ("Claude Fable 5 1") loses to the catalog base-model name ("Claude Fable 5.1"). Rows that share an ID after the provider prefix is stripped are merged into one [@impoiler](https://github.com/impoiler)
 - fix: Bedrock batch jobs send the full inference profile ARN as modelId [@jeremym-tanium](https://github.com/jeremym-tanium)
 - [fix]: a stalled, truncated or undecodable streamed provider error body no longer blocks until the request deadline: a stall ends at the stream idle timeout with a 504, and a failed read keeps the upstream status and Retry-After; error bodies from Bedrock's native API are not covered. `providerUtils.MaterializeStreamErrorBody` now returns the read error (#8283) [@Constantine3](https://github.com/Constantine3)
+  <Warning>
+  If you assign `providerUtils.MaterializeStreamErrorBody` to a Go function variable or callback that expects no result, update its type to `func(*schemas.BifrostContext, *fasthttp.Response) *schemas.BifrostError`. Direct calls that ignore the result still compile.
+  </Warning>
