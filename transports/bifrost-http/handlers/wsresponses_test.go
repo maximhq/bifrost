@@ -957,3 +957,106 @@ func TestWSResponsesUpgrade_SendsKeepalivePingsAndHandlesSubsequentMessage(t *te
 		t.Fatal("timed out waiting for server reply after idle pings")
 	}
 }
+
+// TestWSResponsesUpgrade_ClosesConnectionWhenPingWriteFails verifies that when a keepalive
+// ping write fails while the client read side remains open, the server closes the
+// downstream connection so eventLoop exits and normal session cleanup runs.
+func TestWSResponsesUpgrade_ClosesConnectionWhenPingWriteFails(t *testing.T) {
+	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
+
+	h := &WSResponsesHandler{
+		pingInterval: 20 * time.Millisecond,
+		sessions:     bfws.NewSessionManager(10),
+		upgrader: websocket.FastHTTPUpgrader{
+			CheckOrigin: func(*fasthttp.RequestCtx) bool { return true },
+		},
+	}
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	var failServerWrites atomic.Bool
+	ln := &failingWriteListener{
+		Listener:   rawLn,
+		failWrites: &failServerWrites,
+	}
+
+	srv := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		if string(ctx.Path()) == "/v1/responses" {
+			h.handleUpgrade(ctx)
+		}
+	}}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+
+	clientConn, resp, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/v1/responses", nil)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.NoError(t, err)
+	defer clientConn.Close()
+
+	// Install ping handler before starting the reader loop so the first ping is never missed.
+	pingObserved := make(chan struct{}, 1)
+	clientConn.SetPingHandler(func(appData string) error {
+		select {
+		case pingObserved <- struct{}{}:
+		default:
+		}
+		return clientConn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(time.Second))
+	})
+
+	// Keep the client read side open without closing from the client side.
+	readErrCh := make(chan error, 1)
+	go func() {
+		for {
+			if _, _, readErr := clientConn.ReadMessage(); readErr != nil {
+				readErrCh <- readErr
+				return
+			}
+		}
+	}()
+
+	// Wait until the initial keepalive ping is observed before injecting write failures.
+	select {
+	case <-pingObserved:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial keepalive ping")
+	}
+
+	// Inject write failure so the next ping fails.
+	failServerWrites.Store(true)
+
+	// Verify the server closes the downstream connection while the client reader is still open.
+	select {
+	case readErr := <-readErrCh:
+		require.Error(t, readErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server to close downstream connection after ping write failure")
+	}
+}
+
+type failingWriteListener struct {
+	net.Listener
+	failWrites *atomic.Bool
+}
+
+func (l *failingWriteListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &failingWriteConn{Conn: c, failWrites: l.failWrites}, nil
+}
+
+type failingWriteConn struct {
+	net.Conn
+	failWrites *atomic.Bool
+}
+
+func (c *failingWriteConn) Write(b []byte) (int, error) {
+	if c.failWrites.Load() {
+		return 0, errors.New("injected ping write failure")
+	}
+	return c.Conn.Write(b)
+}

@@ -163,6 +163,9 @@ func (h *WSResponsesHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		go func() {
 			if err := h.runDownstreamPingLoop(pingCtx, session); err != nil {
 				logger.Debug("downstream ping loop stopped: %v", err)
+				_ = conn.SetReadDeadline(time.Now())
+				_ = conn.Close()
+
 			}
 
 		}()
