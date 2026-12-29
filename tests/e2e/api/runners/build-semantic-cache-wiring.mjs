@@ -950,24 +950,27 @@ function folderG() {
       poll: true,
       fields: [
         { path: "virtual_key.rate_limit.token_current_usage", ...tokens },
-        { path: "virtual_key.rate_limit.request_current_usage", atLeastCount: "g11" },
+        { path: "virtual_key.rate_limit.request_current_usage", equalsCount: "g11" },
       ],
     }, { query: [{ key: "from_memory", value: "true" }] });
   // A hit counts a request on the key's rate limit and no tokens, while the client and the log row still
-  // see the replayed usage. The first hit settles the entry, so only hits run between the two reads.
+  // see the replayed usage. The write must charge its own tokens. A polled attempt that misses charges tokens
+  // too, so the tokens are read again once a first hit has settled the entry, and only hits run after that.
   const hitUsage = (label, id, writeBody, readBody, writeSpec, hitSpec, stream) => {
     const usage = [{ path: "usage.total_tokens", equals: `${id}usage` }];
     const seen = stream ? { stream: { finalOnly: true, compare: id } } : { fields: usage };
     const headers = [H.key(id), H.vk("c")];
     return [
+      vkUsage(`G11 VK-C usage before the ${label} write`, { save: `${id}before` }),
       write(`G11 VK-C ${label} write`, "chat", writeBody, headers, {
         save: id,
         countAs: "g11",
         ...writeSpec,
         ...(stream ? { stream: { finalOnly: true, save: id, saveUsage: `${id}usage` } } : { fields: [{ path: "usage.total_tokens", gt: 0, save: `${id}usage` }] }),
       }),
+      vkUsage(`G11 the ${label} write counts a request and its tokens`, { atLeastSavedPlus: [`${id}before`, 1] }),
       hit(`G11 VK-C ${label} hits`, "chat", readBody, headers, { same: id, countAs: "g11", ...hitSpec, ...seen }),
-      vkUsage(`G11 VK-C usage before another ${label} hit`, { gt: 0, save: `${id}tokens` }),
+      vkUsage(`G11 VK-C usage before another ${label} hit`, { save: `${id}tokens` }),
       hit(`G11 VK-C ${label} hits again`, "chat", readBody, headers, { same: id, saveReq: id, countAs: "g11", ...hitSpec, ...seen }),
       vkUsage(`G11 the ${label} hit counts a request and no tokens`, { equals: `${id}tokens` }),
       logRow(`G11 the ${label} hit's log row keeps the replayed usage`, id, {

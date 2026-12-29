@@ -486,7 +486,7 @@ test("a stream saves its usage total for a later field to equal", () => {
   }
 });
 
-test("countAs counts every successful attempt, and atLeastCount waits for the counter to reach it", () => {
+test("countAs counts every successful attempt, and equalsCount waits for the counter to reach it", () => {
   let vars = {};
   const send = (code, cd) => {
     const f = fakePm({ code, body: chatBody(cd), headers: { ...JSON_CT, ...cacheHeaders(cd) }, vars, requestName: "hit" });
@@ -499,14 +499,15 @@ test("countAs counts every successful attempt, and atLeastCount waits for the co
   assert.strictEqual(vars.n_g11, "2");
   const read = (used, extra = {}) => {
     const f = fakePm({ body: JSON.stringify({ used }), headers: JSON_CT, vars: { ...vars, ...extra } });
-    scwLib(f.pm).run({ name: "usage", poll: true, fields: [{ path: "used", atLeastCount: "g11", save: "before" }] });
+    scwLib(f.pm).run({ name: "usage", poll: true, fields: [{ path: "used", equalsCount: "g11", save: "before" }] });
     return f;
   };
   const early = read(1);
   assert.deepStrictEqual(early.tests, [], "an unsettled counter is polled again");
   assert.strictEqual(early.store.get("f_before"), undefined);
   assert.strictEqual(read(2).tests[0].ok, true);
-  assert.match(read(5, { n_g11: "", "__poll_req": "8" }).tests[0].error, /no request was counted/);
+  assert.match(read(3, { "__poll_req": "8" }).tests[0].error, /used = 3, expected the 2 requests/, "an extra charge fails");
+  assert.strictEqual(read(0, { n_g11: "" }).tests[0].ok, true, "nothing sent yet matches an untouched counter");
 });
 
 test("a Responses stream replay must keep the terminal output", () => {

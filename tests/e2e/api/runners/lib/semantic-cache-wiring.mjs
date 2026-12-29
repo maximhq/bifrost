@@ -351,10 +351,9 @@ export function scwLib(pm) {
       var base = Number(getVar("f_" + f.atLeastSavedPlus[0]));
       check(typeof v === "number" && v >= base + f.atLeastSavedPlus[1], where + " = " + show(v) + ", expected >= " + base + " + " + f.atLeastSavedPlus[1]);
     }
-    if (f.atLeastCount !== undefined) {
-      var count = Number(getVar("n_" + f.atLeastCount) || "0");
-      check(count > 0, "no request was counted as " + f.atLeastCount);
-      check(typeof v === "number" && v >= count, where + " = " + show(v) + ", expected >= the " + count + " requests counted as " + f.atLeastCount);
+    if (f.equalsCount !== undefined) {
+      var count = Number(getVar("n_" + f.equalsCount) || "0");
+      check(v === count, where + " = " + show(v) + ", expected the " + count + " requests counted as " + f.equalsCount);
     }
     if (f.nonEmpty) check(v !== undefined && v !== null && v !== "" && !(v.length === 0), where + " is empty: " + show(v));
   }
