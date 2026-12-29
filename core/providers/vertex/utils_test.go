@@ -5343,6 +5343,40 @@ func TestForwardGCSAudioResponsesReasoningItems(t *testing.T) {
 	})
 }
 
+// Trailing unsigned reasoning is trimmed before conversion, so its gs:// audio must not be typed.
+func TestForwardGCSAudioResponsesSkipsTrimmedTrailingReasoning(t *testing.T) {
+	reasoningType := schemas.ResponsesMessageTypeReasoning
+	userRole := schemas.ResponsesInputMessageRoleUser
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Vertex,
+		Model:    "gemini-2.5-flash",
+		Input: []schemas.ResponsesMessage{
+			{Role: &userRole, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")}},
+			{
+				Type: &reasoningType,
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+					Type:  schemas.ResponsesInputMessageContentBlockTypeAudio,
+					Audio: &schemas.ResponsesInputMessageContentBlockAudio{URL: "gs://bucket/audio/clip"},
+				}}},
+			},
+		},
+	}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	got, err := forwardGCSAudioResponses(ctx, req, false)
+	if err != nil || got != req {
+		t.Fatalf("want unchanged request and no error, got %p, err=%v", got, err)
+	}
+
+	schemas.SetCapabilityResolver(func(schemas.ModelProvider, string) *schemas.ModelCapabilities {
+		return &schemas.ModelCapabilities{SupportsAssistantPrefill: schemas.Ptr(true)}
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+	if _, err := forwardGCSAudioResponses(ctx, req, false); err == nil || !strings.Contains(err.Error(), "input[1].content[0]") {
+		t.Fatalf("prefill-capable model: want 400 naming input[1].content[0], got %v", err)
+	}
+}
+
 func TestForwardGCSAudioChatSkipsTrailingAssistantPrefill(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	const untypeableGCS = "gs://bucket/audio/clip"

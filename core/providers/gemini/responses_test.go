@@ -3742,6 +3742,67 @@ func TestResolveResponsesAudioURLsReasoningItems(t *testing.T) {
 	})
 }
 
+// Trailing unsigned reasoning is trimmed before conversion, so its audio must not be fetched.
+func TestResolveResponsesAudioURLsSkipsTrimmedTrailingReasoning(t *testing.T) {
+	reasoningType := schemas.ResponsesMessageTypeReasoning
+	userRole := schemas.ResponsesInputMessageRoleUser
+	const model = "gemini-2.5-flash"
+	user := schemas.ResponsesMessage{Role: &userRole, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")}}
+	audioReasoning := schemas.ResponsesMessage{
+		Type:    &reasoningType,
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{responsesAudioBlock(refusedAudioURL)}},
+	}
+	claudeReasoning := schemas.ResponsesMessage{
+		Type: &reasoningType,
+		ResponsesReasoning: &schemas.ResponsesReasoning{
+			EncryptedContent: schemas.Ptr(schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, "c2ln")),
+		},
+	}
+
+	for _, tc := range []struct {
+		name  string
+		input []schemas.ResponsesMessage
+	}{
+		{"last item", []schemas.ResponsesMessage{user, audioReasoning}},
+		{"followed by dropped Claude reasoning", []schemas.ResponsesMessage{user, audioReasoning, claudeReasoning}},
+		{"after dropped Claude reasoning", []schemas.ResponsesMessage{claudeReasoning, user, audioReasoning}},
+	} {
+		for _, provider := range []schemas.ModelProvider{schemas.Gemini, schemas.Vertex} {
+			t.Run(tc.name+"/"+string(provider), func(t *testing.T) {
+				fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				request := &schemas.BifrostResponsesRequest{Provider: provider, Model: model, Input: tc.input}
+
+				resolved, err := ResolveResponsesAudioURLs(ctx, request)
+				require.NoError(t, err)
+				require.Same(t, request, resolved)
+				require.Zero(t, fetches.Load())
+
+				converted, err := ToGeminiResponsesRequest(ctx, resolved)
+				require.NoError(t, err)
+				require.Len(t, converted.Contents, 1)
+				require.Equal(t, "hello", converted.Contents[0].Parts[0].Text)
+			})
+		}
+	}
+
+	t.Run("resolved when the model supports prefill", func(t *testing.T) {
+		fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+		schemas.SetCapabilityResolver(func(schemas.ModelProvider, string) *schemas.ModelCapabilities {
+			return &schemas.ModelCapabilities{SupportsAssistantPrefill: schemas.Ptr(true)}
+		})
+		t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		kept := audioReasoning
+		kept.Content = &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{responsesAudioBlock("https://audio.example/sample.wav")}}
+		request := &schemas.BifrostResponsesRequest{Provider: schemas.Gemini, Model: model, Input: []schemas.ResponsesMessage{user, kept}}
+
+		_, err := ResolveResponsesAudioURLs(ctx, request)
+		require.NoError(t, err)
+		require.Equal(t, int32(1), fetches.Load())
+	})
+}
+
 func TestResolveResponsesAudioURLsLeavesTextRequestUntouched(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	text := "hello"

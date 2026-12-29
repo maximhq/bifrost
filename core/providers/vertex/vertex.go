@@ -854,6 +854,7 @@ func chatBlocksForwardGCSAudio(blocks []schemas.ChatContentBlock, isAnthropicFam
 // forwardGCSAudioResponses is the Responses-API analogue of forwardGCSAudioChat.
 // Function tool output is left as it is: Gemini does not take audio in
 // functionResponse.parts, so the converter sends a text placeholder for it.
+// Trailing items the generateContent converter trims are left as they are too.
 func forwardGCSAudioResponses(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, interactions bool) (*schemas.BifrostResponsesRequest, error) {
 	if request == nil || request.Input == nil {
 		return request, nil
@@ -868,9 +869,16 @@ func forwardGCSAudioResponses(ctx *schemas.BifrostContext, request *schemas.Bifr
 	if !responsesInputForwardsGCSAudio(request.Input, isAnthropicFamily, interactions) {
 		return request, nil
 	}
+	retained := len(request.Input)
+	if !interactions {
+		retained = gemini.RetainedResponsesInputLen(ctx, request)
+		if !responsesInputForwardsGCSAudio(request.Input[:retained], isAnthropicFamily, interactions) {
+			return request, nil
+		}
+	}
 	copied := *request
 	copied.Input = slices.Clone(request.Input)
-	for mi := range copied.Input {
+	for mi := range copied.Input[:retained] {
 		msg := &copied.Input[mi]
 		if gemini.ResponsesMessageDropsContentAudio(msg, interactions) {
 			continue
