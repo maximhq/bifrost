@@ -673,7 +673,7 @@ func TestModelRouterTarget_SkipFallbackOnCallerFaultStoreAndHash(t *testing.T) {
 }
 
 // TestRoutingRule_SkipFallbackOnCallerFaultHashAndMigration verifies GenerateRoutingRuleHash
-// and ModelRoutersFromRoutingRules preserve rule-level and fallback-level skip_fallback_on_caller_fault.
+// and ModelRoutersFromRoutingRules preserve fallback-level skip_fallback_on_caller_fault.
 func TestRoutingRule_SkipFallbackOnCallerFaultHashAndMigration(t *testing.T) {
 	baseRule := tables.TableRoutingRule{
 		ID:            "rule-1",
@@ -688,18 +688,6 @@ func TestRoutingRule_SkipFallbackOnCallerFaultHashAndMigration(t *testing.T) {
 	baseHash, err := GenerateRoutingRuleHash(baseRule)
 	require.NoError(t, err)
 
-	withRuleFlag := baseRule
-	withRuleFlag.SkipFallbackOnCallerFault = true
-	ruleFlagHash, err := GenerateRoutingRuleHash(withRuleFlag)
-	require.NoError(t, err)
-	assert.NotEqual(t, baseHash, ruleFlagHash)
-
-	migration, err := ModelRoutersFromRoutingRules([]tables.TableRoutingRule{withRuleFlag}, nil, nil)
-	require.NoError(t, err)
-	require.Len(t, migration.Routers, 1)
-	require.Len(t, migration.Routers[0].Targets, 1)
-	assert.True(t, migration.Routers[0].Targets[0].SkipFallbackOnCallerFault)
-
 	withFallbackFlag := baseRule
 	withFallbackFlag.ParsedFallbacks = []tables.RoutingFallback{
 		{Fallback: schemas.Fallback{Provider: "anthropic", Model: "claude-sonnet-4", SkipFallbackOnCallerFault: true}},
@@ -707,4 +695,11 @@ func TestRoutingRule_SkipFallbackOnCallerFaultHashAndMigration(t *testing.T) {
 	fallbackFlagHash, err := GenerateRoutingRuleHash(withFallbackFlag)
 	require.NoError(t, err)
 	assert.NotEqual(t, baseHash, fallbackFlagHash)
+
+	migration, err := ModelRoutersFromRoutingRules([]tables.TableRoutingRule{withFallbackFlag}, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, migration.Routers, 1)
+	require.Len(t, migration.Routers[0].Targets, 1)
+	require.Len(t, migration.Routers[0].Targets[0].ParsedFallbacks, 1)
+	assert.True(t, migration.Routers[0].Targets[0].ParsedFallbacks[0].SkipFallbackOnCallerFault)
 }

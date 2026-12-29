@@ -356,73 +356,17 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 	// and each fallback keeps its own SkipFallbackOnCallerFault across reordering (a demoted primary
 	// starts with false).
 	inferred := len(fallbacks) > 0 && fallbacks[0].Inferred
-	hasSkipCallerFault := false
-	for _, fb := range fallbacks {
-		if fb.SkipFallbackOnCallerFault {
-			hasSkipCallerFault = true
-			break
+	next := make([]schemas.Fallback, len(resolved)-1)
+	for i, route := range resolved[1:] {
+		next[i] = schemas.Fallback{
+			Provider: route.Provider,
+			Model:    route.Model,
+			KeyID:    route.KeyID,
+			Inferred: inferred,
 		}
 	}
-	next := make([]schemas.Fallback, len(resolved)-1)
-	if !hasSkipCallerFault {
-		for i, route := range resolved[1:] {
-			next[i] = schemas.Fallback{
-				Provider: route.Provider,
-				Model:    route.Model,
-				KeyID:    route.KeyID,
-				Inferred: inferred,
-			}
-		}
-	} else {
-		primaryRoute := chain[0]
-		primaryDemoted := resolved[0] != primaryRoute
-		matchedFB := make([]bool, len(fallbacks))
-		matchedNext := make([]bool, len(next))
-		if primaryDemoted {
-			for j, fb := range fallbacks {
-				if fb.Provider == resolved[0].Provider && fb.Model == resolved[0].Model && strings.TrimSpace(fb.KeyID) == resolved[0].KeyID {
-					matchedFB[j] = true
-					break
-				}
-			}
-		}
-		for i, route := range resolved[1:] {
-			next[i] = schemas.Fallback{
-				Provider: route.Provider,
-				Model:    route.Model,
-				KeyID:    route.KeyID,
-				Inferred: inferred,
-			}
-			if primaryDemoted && route == primaryRoute {
-				primaryDemoted = false
-				matchedNext[i] = true
-			}
-		}
-		for i, route := range resolved[1:] {
-			if matchedNext[i] {
-				continue
-			}
-			for j, fb := range fallbacks {
-				if !matchedFB[j] && fb.Provider == route.Provider && fb.Model == route.Model && strings.TrimSpace(fb.KeyID) == route.KeyID {
-					next[i].SkipFallbackOnCallerFault = fb.SkipFallbackOnCallerFault
-					matchedFB[j] = true
-					matchedNext[i] = true
-					break
-				}
-			}
-		}
-		for i, route := range resolved[1:] {
-			if matchedNext[i] {
-				continue
-			}
-			for j, fb := range fallbacks {
-				if !matchedFB[j] && fb.Provider == route.Provider && fb.Model == route.Model {
-					next[i].SkipFallbackOnCallerFault = fb.SkipFallbackOnCallerFault
-					matchedFB[j] = true
-					break
-				}
-			}
-		}
+	if slices.ContainsFunc(fallbacks, func(fb schemas.Fallback) bool { return fb.SkipFallbackOnCallerFault }) {
+		preserveFallbackSkipFlags(chain, resolved, fallbacks, next)
 	}
 	req.SetFallbacks(next)
 	if resolved[0].KeyID == primaryKeyPin {
@@ -439,6 +383,33 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 		moved += fmt.Sprintf("; the key pinned for %s applies if %s is tried as a fallback", provider, provider)
 	}
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, moved)
+}
+
+// preserveFallbackSkipFlags copies each original fallback's SkipFallbackOnCallerFault
+// onto its reordered position in next, excluding a demoted primary (which keeps false)
+// and any fallback promoted to resolved[0].
+func preserveFallbackSkipFlags(chain, resolved []schemas.Route, fallbacks, next []schemas.Fallback) {
+	fbRoutes := chain[1:]
+	primaryDemoted := resolved[0] != chain[0]
+	used := make([]bool, len(fallbacks))
+	if primaryDemoted {
+		if j := slices.Index(fbRoutes, resolved[0]); j >= 0 {
+			used[j] = true
+		}
+	}
+	for i, route := range resolved[1:] {
+		if primaryDemoted && route == chain[0] {
+			primaryDemoted = false
+			continue
+		}
+		for j, fbRoute := range fbRoutes {
+			if !used[j] && fbRoute == route {
+				next[i].SkipFallbackOnCallerFault = fallbacks[j].SkipFallbackOnCallerFault
+				used[j] = true
+				break
+			}
+		}
+	}
 }
 
 // routingKeyPinFromContext returns the key a matched model router's target pinned for the primary attempt,

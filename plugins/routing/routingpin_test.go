@@ -618,9 +618,9 @@ func BenchmarkWarnFallbacksOutsideAccess(b *testing.B) {
 
 // TestRouterTarget_SkipFallbackOnCallerFaultPropagates verifies target-level and per-fallback
 // skip_fallback_on_caller_fault propagation through PreRequestHook under BlockRestrictedWrites(),
-// as well as unconditional clearing when a matched target does not set it.
+// while preserving any caller-set context opt-in when a matched target leaves the flag unset.
 func TestRouterTarget_SkipFallbackOnCallerFaultPropagates(t *testing.T) {
-	t.Run("target-level flag sets context and all resolved fallbacks", func(t *testing.T) {
+	t.Run("target-level flag sets context without mutating per-fallback flags", func(t *testing.T) {
 		plugin, _ := pinRouterPlugin(t, NewMockGovernance(), "Caller Fault Target", "model == 'gpt-4o'", configstoreTables.TableModelRouterTarget{
 			Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o"), Weight: 1, SkipFallbackOnCallerFault: true,
 		},
@@ -638,8 +638,8 @@ func TestRouterTarget_SkipFallbackOnCallerFaultPropagates(t *testing.T) {
 		v, _ := root.Value(schemas.BifrostContextKeySkipFallbackOnCallerFault).(bool)
 		assert.True(t, v)
 		require.Len(t, req.ChatRequest.Fallbacks, 2)
-		assert.True(t, req.ChatRequest.Fallbacks[0].SkipFallbackOnCallerFault)
-		assert.True(t, req.ChatRequest.Fallbacks[1].SkipFallbackOnCallerFault)
+		assert.False(t, req.ChatRequest.Fallbacks[0].SkipFallbackOnCallerFault)
+		assert.False(t, req.ChatRequest.Fallbacks[1].SkipFallbackOnCallerFault)
 		assert.Equal(t, "gpt-4o", req.ChatRequest.Fallbacks[1].Model)
 	})
 

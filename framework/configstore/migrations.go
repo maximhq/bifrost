@@ -14414,6 +14414,7 @@ func migrationAddModelRouterTargetSkipCallerFaultColumn(ctx context.Context, db 
 	return nil
 }
 
+// migrationAddMCPClientMetadataURLColumns adds the hosted Client ID Metadata Document URL setting and
 // the marker for oauth configs whose client_id is Bifrost's own document. Existing configs stay unmarked
 // and are recognised by the document's path under their callback base.
 func migrationAddMCPClientMetadataURLColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {

@@ -449,7 +449,7 @@ func (p *RoutingPlugin) applyModelRouterChoice(
 		ctx.SetValue(schemas.BifrostContextKeyStreamFirstTokenTimeout, time.Duration(*ms)*time.Millisecond)
 	}
 	if len(target.ParsedFallbacks) > 0 {
-		req.SetFallbacks(resolveRouterFallbacks(ctx, schemas.RoutingEngineModelRouter, "Model router '"+choice.routerName+"'", target.ParsedFallbacks, model, target.SkipFallbackOnCallerFault))
+		req.SetFallbacks(resolveRouterFallbacks(ctx, schemas.RoutingEngineModelRouter, "Model router '"+choice.routerName+"'", target.ParsedFallbacks, model))
 		return true
 	}
 	return false
@@ -514,16 +514,13 @@ func (p *RoutingPlugin) routerChainMaxDepth() int {
 // fallback that omits its model keeps model, the one the step received, as
 // "provider/" documents; one that names no provider is skipped and logged
 // under engine with the router's label.
-func resolveRouterFallbacks(ctx *schemas.BifrostContext, engine, label string, fallbacks []configstoreTables.RoutingFallback, model string, skipCallerFault bool) []schemas.Fallback {
+func resolveRouterFallbacks(ctx *schemas.BifrostContext, engine, label string, fallbacks []configstoreTables.RoutingFallback, model string) []schemas.Fallback {
 	resolved := make([]schemas.Fallback, 0, len(fallbacks))
 	for _, fb := range fallbacks {
 		fallback := fb.Resolved()
 		fallback.Provider = schemas.ModelProvider(strings.TrimSpace(string(fallback.Provider)))
 		fallback.Model = strings.TrimSpace(fallback.Model)
 		fallback.KeyID = strings.TrimSpace(fallback.KeyID)
-		if skipCallerFault {
-			fallback.SkipFallbackOnCallerFault = true
-		}
 		if fallback.Provider == "" {
 			ctx.AppendRoutingEngineLog(engine, schemas.LogLevelWarn, fmt.Sprintf("%s: fallback %q skipped: it does not name a known provider", label, fb.String()))
 			continue
