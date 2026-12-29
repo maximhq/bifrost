@@ -250,13 +250,15 @@ function expandScenario(sc) {
   let lastRequestVar = `reqid_${sid}`;
 
   const providerModels = sc.models;
+  const providerExpectedModels = new Map();
 
   const catalogWait = (refs) => {
     for (const ref of refs) {
       const name = uniq(`wait: the catalog lists provider ${ref}'s models`);
       const query = [{ key: "provider", value: nameSeg(sid, ref) }, { key: "limit", value: "1000" }];
+      const expectedModels = (providerExpectedModels.get(ref) || providerModels).filter((m) => m.startsWith("upstream-"));
       items.push(item(nextId("await-catalog"), name, request("GET", url(["api", "models"], query), null),
-        events(pollPrerequest(0), pollTest(name, catalogReadyAssertLines(jsName(sid, ref), providerModels.filter((m) => m.startsWith("upstream-"))), cleanupTarget))));
+        events(pollPrerequest(0), pollTest(name, catalogReadyAssertLines(jsName(sid, ref), expectedModels), cleanupTarget))));
     }
   };
   const awaitCatalog = () => {
@@ -468,16 +470,20 @@ function expandScenario(sc) {
           network_config: { base_url: "{{fixture_url}}" },
         });
         // A key is named "<provider>-<key>", which is how targets, fallbacks and pins refer to it.
+        const expected = new Set();
         for (const k of step.keys || ["k1"]) {
+          const models = (step.keyModels || {})[k] || providerModels;
+          for (const m of models) expected.add(m);
           created.keys.push(`${step.ref}-${k}`);
           mutation(`add key ${k} to provider ${step.ref}`, "POST", ["api", "providers", nameSeg(sid, step.ref), "keys"], {
             id: nameSeg(sid, `${step.ref}-${k}`),
             name: nameSeg(sid, `${step.ref}-${k}`),
             value: "test-key",
-            models: (step.keyModels || {})[k] || providerModels,
+            models,
             weight: (step.keyWeights || {})[k] ?? 1,
           });
         }
+        providerExpectedModels.set(step.ref, [...expected]);
         if (step.readd) catalogWait([step.ref]);
         break;
       }
@@ -1215,7 +1221,7 @@ const SCENARIOS = [
     (h) => [
       { type: "provider", ref: "a" },
       { type: "provider", ref: "b" },
-      { type: "provider", ref: "nokey", keyModels: [h.m("ok", "other")] },
+      { type: "provider", ref: "nokey", keyModels: { k1: [h.m("ok", "other")] } },
       { type: "provider", ref: "fb1" },
       { type: "provider", ref: "fb2" },
       // Default behavior: caller fault (400) still falls back.
@@ -1896,6 +1902,23 @@ const SCENARIOS = [
       { type: "targets", ref: "r", targets: [h.tierTarget("COMPLEX", "cx", h.m("ok", "cx"), { ttft: 500, fallbacks: [`fb/${h.m("ok", "fb")}`] })], label: "a fast tier target with the same cutoff and fallback" },
       { type: "send", model: h.route("a", h.m("ok", "a")), text: "TIER=COMPLEX", stream: true, expect: {}, label: "a stream whose first token is on time is not cut" },
       { type: "log", expect: { provider: "cx", status: "success" }, label: "the tier's target served it" },
+      { type: "cleanup" },
+    ]),
+
+  scenario("classifier-tier-skip-caller-fault", "Classifier router: a tier target's skip_fallback_on_caller_fault",
+    "By default a tier target's fallback serves after a caller fault (400). Enabling skip_fallback_on_caller_fault on the tier target short-circuits 400 without trying the fallback while still falling back on 503.",
+    (h) => [
+      { type: "provider", ref: "a" },
+      { type: "provider", ref: "cx" },
+      { type: "provider", ref: "fb" },
+      { type: "provider", ref: "cls" },
+      { type: "router", ref: "r", cel: h.gate(), priority: 10, classifier: { type: "llm" },
+        targets: [h.tierTarget("COMPLEX", "cx", h.m("400-detail", "cx"), { fallbacks: [`fb/${h.m("ok", "fb")}`] })] },
+      { type: "send", model: h.route("a", h.m("ok", "a")), text: "TIER=COMPLEX", expect: { provider: "fb", fallback: true, primaryProvider: "cx" }, label: "default tier target falls back on 400" },
+      { type: "targets", ref: "r", targets: [h.tierTarget("COMPLEX", "cx", h.m("400-detail", "cx"), { skipFallbackOnCallerFault: true, fallbacks: [`fb/${h.m("ok", "fb")}`] })], label: "enable skip_fallback_on_caller_fault on the tier target" },
+      { type: "send", model: h.route("a", h.m("ok", "a")), text: "TIER=COMPLEX", expect: { status: 400, errorProvider: "cx", errorSubstr: "exceeds context length", noFallbackAttempts: true }, label: "tier target 400 short-circuits without trying fallback" },
+      { type: "targets", ref: "r", targets: [h.tierTarget("COMPLEX", "cx", h.m("503", "cx"), { skipFallbackOnCallerFault: true, fallbacks: [`fb/${h.m("ok", "fb")}`] })], label: "retryable 503 tier target with skip_fallback_on_caller_fault" },
+      { type: "send", model: h.route("a", h.m("ok", "a")), text: "TIER=COMPLEX", expect: { provider: "fb", fallback: true, primaryProvider: "cx" }, label: "tier target 503 still falls back when skip_fallback_on_caller_fault is enabled" },
       { type: "cleanup" },
     ]),
 
