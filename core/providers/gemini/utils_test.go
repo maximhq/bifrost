@@ -117,7 +117,7 @@ func TestResolveChatAudioURLsTakesFormatFromContentType(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			stubAudioFetch(t, func(context.Context, string) (string, string, error) {
+			stubAudioFetch(t, func(context.Context, string, int) (string, string, error) {
 				return tc.contentType, base64.StdEncoding.EncodeToString([]byte("audio-bytes")), nil
 			})
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -171,6 +171,185 @@ func TestResolveChatAudioURLsSkipsSystemMessageAudio(t *testing.T) {
 			require.Zero(t, fetches.Load())
 		})
 	}
+}
+
+func TestResolveChatAudioURLsSkipsTrailingAssistantPrefill(t *testing.T) {
+	audioBlock := func(url string) schemas.ChatContentBlock {
+		format := "wav"
+		return schemas.ChatContentBlock{
+			Type:       schemas.ChatContentBlockTypeInputAudio,
+			InputAudio: &schemas.ChatInputAudio{URL: url, Format: &format},
+		}
+	}
+	userText := func(text string) schemas.ChatMessage {
+		return schemas.ChatMessage{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr(text)},
+		}
+	}
+
+	t.Run("trailing assistant prefill audio URL is skipped and request converts", func(t *testing.T) {
+		fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		request := &schemas.BifrostChatRequest{
+			Provider: schemas.Gemini,
+			Model:    "gemini-2.5-flash",
+			Input: []schemas.ChatMessage{
+				userText("hello"),
+				{
+					Role:    schemas.ChatMessageRoleAssistant,
+					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{audioBlock(refusedAudioURL)}},
+				},
+			},
+		}
+
+		resolved, err := ResolveChatAudioURLs(ctx, request)
+		require.NoError(t, err)
+		require.Same(t, request, resolved)
+		require.Zero(t, fetches.Load())
+		require.Empty(t, request.Input[1].Content.ContentBlocks[0].InputAudio.Data)
+
+		converted, err := ToGeminiChatCompletionRequest(ctx, resolved)
+		require.NoError(t, err)
+		require.Len(t, converted.Contents, 1)
+		require.Equal(t, "user", converted.Contents[0].Role)
+	})
+
+	t.Run("retained user audio is resolved while trailing assistant prefill stays untouched", func(t *testing.T) {
+		fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		request := &schemas.BifrostChatRequest{
+			Provider: schemas.Gemini,
+			Model:    "gemini-2.5-flash",
+			Input: []schemas.ChatMessage{
+				{
+					Role:    schemas.ChatMessageRoleUser,
+					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{audioBlock("https://audio.example/user.wav")}},
+				},
+				{
+					Role:    schemas.ChatMessageRoleAssistant,
+					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{audioBlock(refusedAudioURL)}},
+				},
+			},
+		}
+
+		resolved, err := ResolveChatAudioURLs(ctx, request)
+		require.NoError(t, err)
+		require.NotSame(t, request, resolved)
+		require.Equal(t, int32(1), fetches.Load())
+		require.Empty(t, request.Input[0].Content.ContentBlocks[0].InputAudio.Data, "original request must not be mutated")
+		require.NotEmpty(t, resolved.Input[0].Content.ContentBlocks[0].InputAudio.Data)
+		require.Empty(t, resolved.Input[1].Content.ContentBlocks[0].InputAudio.Data, "trailing assistant turn must stay unmodified")
+
+		converted, err := ToGeminiChatCompletionRequest(ctx, resolved)
+		require.NoError(t, err)
+		require.Len(t, converted.Contents, 1)
+		require.NotNil(t, converted.Contents[0].Parts[0].InlineData)
+	})
+
+	t.Run("non-trailing assistant history is still resolved and preserves original error index", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		request := &schemas.BifrostChatRequest{
+			Provider: schemas.Gemini,
+			Model:    "gemini-2.5-flash",
+			Input: []schemas.ChatMessage{
+				userText("first"),
+				{
+					Role:    schemas.ChatMessageRoleAssistant,
+					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{audioBlock(refusedAudioURL)}},
+				},
+				userText("second"),
+				{
+					Role:    schemas.ChatMessageRoleAssistant,
+					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{audioBlock(refusedAudioURL)}},
+				},
+			},
+		}
+
+		_, err := ResolveChatAudioURLs(ctx, request)
+		require.Error(t, err)
+		require.True(t, providerUtils.IsInvalidRequestError(err))
+		require.Contains(t, err.Error(), "messages[1].content[0]")
+	})
+
+	t.Run("trailing assistant turn with tool calls, reasoning, or audio is still resolved", func(t *testing.T) {
+		cases := []struct {
+			name string
+			msg  *schemas.ChatAssistantMessage
+		}{
+			{
+				name: "tool calls",
+				msg: &schemas.ChatAssistantMessage{
+					ToolCalls: []schemas.ChatAssistantMessageToolCall{{
+						ID:       schemas.Ptr("call_1"),
+						Type:     schemas.Ptr("function"),
+						Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("fn"), Arguments: "{}"},
+					}},
+				},
+			},
+			{
+				name: "reasoning",
+				msg:  &schemas.ChatAssistantMessage{Reasoning: schemas.Ptr("thinking")},
+			},
+			{
+				name: "audio",
+				msg:  &schemas.ChatAssistantMessage{Audio: &schemas.ChatAudioMessageAudio{ID: "aud_1"}},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				request := &schemas.BifrostChatRequest{
+					Provider: schemas.Gemini,
+					Model:    "gemini-2.5-flash",
+					Input: []schemas.ChatMessage{
+						userText("hello"),
+						{
+							Role:                 schemas.ChatMessageRoleAssistant,
+							Content:              &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{audioBlock("https://audio.example/sample.wav")}},
+							ChatAssistantMessage: tc.msg,
+						},
+					},
+				}
+
+				resolved, err := ResolveChatAudioURLs(ctx, request)
+				require.NoError(t, err)
+				require.Equal(t, int32(1), fetches.Load())
+				require.NotEmpty(t, resolved.Input[1].Content.ContentBlocks[0].InputAudio.Data)
+			})
+		}
+	})
+
+	t.Run("prefill-capable model still resolves trailing assistant turn", func(t *testing.T) {
+		const model = "gemini-prefill-capable-test"
+		schemas.SetCapabilityResolver(func(p schemas.ModelProvider, m string) *schemas.ModelCapabilities {
+			if p == schemas.Gemini && m == model {
+				return &schemas.ModelCapabilities{SupportsAssistantPrefill: schemas.Ptr(true)}
+			}
+			return nil
+		})
+		t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+		fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		request := &schemas.BifrostChatRequest{
+			Provider: schemas.Gemini,
+			Model:    model,
+			Input: []schemas.ChatMessage{
+				userText("hello"),
+				{
+					Role:    schemas.ChatMessageRoleAssistant,
+					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{audioBlock("https://audio.example/sample.wav")}},
+				},
+			},
+		}
+
+		resolved, err := ResolveChatAudioURLs(ctx, request)
+		require.NoError(t, err)
+		require.Equal(t, int32(1), fetches.Load())
+		require.NotEmpty(t, resolved.Input[1].Content.ContentBlocks[0].InputAudio.Data)
+	})
 }
 
 func TestResolveChatAudioURLsSkipsInactiveBlockAudio(t *testing.T) {
@@ -291,7 +470,7 @@ func TestResolveChatAudioURLsSkipsInactiveBlockAudio(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var fetchedURL string
 			var fetches atomic.Int32
-			stubAudioFetch(t, func(_ context.Context, rawURL string) (string, string, error) {
+			stubAudioFetch(t, func(_ context.Context, rawURL string, _ int) (string, string, error) {
 				fetches.Add(1)
 				fetchedURL = rawURL
 				return "audio/wav", base64.StdEncoding.EncodeToString([]byte("audio-bytes")), nil
@@ -371,7 +550,7 @@ func TestChatCompletionRefusedAudioURLReturns400(t *testing.T) {
 }
 
 func TestResolveChatAudioURLsCancelledContextIsNotBadRequest(t *testing.T) {
-	stubAudioFetch(t, func(ctx context.Context, _ string) (string, string, error) {
+	stubAudioFetch(t, func(ctx context.Context, _ string, _ int) (string, string, error) {
 		return "", "", errors.New("connection reset")
 	})
 	parent, cancel := context.WithCancel(context.Background())
@@ -423,7 +602,7 @@ func TestChatCompletionInterruptedAudioDownloadKeepsContextError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fetchStarted := make(chan struct{})
 			var fetches atomic.Int32
-			stubAudioFetch(t, func(ctx context.Context, _ string) (string, string, error) {
+			stubAudioFetch(t, func(ctx context.Context, _ string, _ int) (string, string, error) {
 				if fetches.Add(1) == 1 {
 					close(fetchStarted)
 				}
@@ -470,6 +649,70 @@ func TestResolveChatAudioURLsEnforcesPerRequestTotal(t *testing.T) {
 	require.True(t, providerUtils.IsInvalidRequestError(err), "want a 400-class error, got %v", err)
 	require.Contains(t, err.Error(), "messages[0].content[2]")
 	require.Equal(t, int32(3), fetches.Load(), "the fetch that crosses the budget is the last one")
+}
+
+// Once the per-request byte budget hits 0, any further audio URL is refused before fetching.
+func TestAudioURLBudgetRefusesBeforeFetchingWhenExhausted(t *testing.T) {
+	fetches := stubAudioFetchBytes(t, make([]byte, maxAudioURLBytesPerRequest))
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, err := ResolveChatAudioURLs(ctx, chatAudioURLRequest(
+		"https://audio.example/full.wav", "https://audio.example/extra.wav",
+	))
+	require.Error(t, err)
+	require.True(t, providerUtils.IsInvalidRequestError(err), "want a 400-class error, got %v", err)
+	require.Contains(t, err.Error(), "messages[0].content[1]")
+	require.Contains(t, err.Error(), "total allowed per request")
+	require.Equal(t, int32(1), fetches.Load(), "second URL must not be fetched when remaining budget is 0")
+}
+
+// Each fetch receives the remaining request budget so a second URL over the remaining
+// budget is cut off at b.remaining instead of downloading up to 25 MiB. The 400 message
+// distinguishes exceeding the per-request total from hitting the 25 MiB per-URL cap.
+func TestAudioURLBudgetPassesRemainingLimitAndPreservesErrorMessages(t *testing.T) {
+	t.Run("second URL is cut off at remaining budget with per-request total error", func(t *testing.T) {
+		const firstSize = 20 * 1024 * 1024
+		const wantSecondLimit = maxAudioURLBytesPerRequest - firstSize
+		var seenLimits []int
+		stubAudioFetch(t, func(_ context.Context, url string, maxBytes int) (string, string, error) {
+			seenLimits = append(seenLimits, maxBytes)
+			if url == "https://audio.example/first.wav" {
+				return "audio/wav", base64.StdEncoding.EncodeToString(make([]byte, firstSize)), nil
+			}
+			// Simulate the fetcher cutting off a 10 MiB clip at maxBytes.
+			return "", "", errors.Join(errors.New("resource exceeds limit"), providerUtils.ErrFetchedBodyTooLarge)
+		})
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		_, err := ResolveChatAudioURLs(ctx, chatAudioURLRequest(
+			"https://audio.example/first.wav", "https://audio.example/second.wav",
+		))
+		require.Error(t, err)
+		require.True(t, providerUtils.IsInvalidRequestError(err), "want a 400-class error, got %v", err)
+		require.Equal(t, []int{maxAudioURLBytesPerRequest, wantSecondLimit}, seenLimits)
+		require.Contains(t, err.Error(), "exceeds the 26214400-byte total allowed per request")
+		require.Contains(t, err.Error(), "messages[0].content[1]")
+	})
+
+	t.Run("first URL hitting the 25 MiB per-URL cap keeps the per-URL limit message", func(t *testing.T) {
+		var seenLimit int
+		stubAudioFetch(t, func(_ context.Context, _ string, maxBytes int) (string, string, error) {
+			seenLimit = maxBytes
+			return "", "", errors.Join(
+				errors.New(`resource at "https://audio.example/huge.wav" exceeds 26214400-byte limit`),
+				providerUtils.ErrFetchedBodyTooLarge,
+			)
+		})
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		_, err := ResolveChatAudioURLs(ctx, chatAudioURLRequest("https://audio.example/huge.wav"))
+		require.Error(t, err)
+		require.True(t, providerUtils.IsInvalidRequestError(err), "want a 400-class error, got %v", err)
+		require.Equal(t, maxAudioURLBytesPerRequest, seenLimit)
+		require.Contains(t, err.Error(), "exceeds 26214400-byte limit")
+		require.NotContains(t, err.Error(), "total allowed per request")
+		require.Contains(t, err.Error(), "messages[0].content[0]")
+	})
 }
 
 // One-byte clips never reach the byte total, so the number of fetches has its own cap.
@@ -564,7 +807,7 @@ func TestAudioURLBudgetChargesDecodedSizeNotPadding(t *testing.T) {
 		"https://audio.example/a.wav": make([]byte, 10*1024*1024),
 		"https://audio.example/b.wav": make([]byte, 15*1024*1024),
 	}
-	stubAudioFetch(t, func(_ context.Context, url string) (string, string, error) {
+	stubAudioFetch(t, func(_ context.Context, url string, _ int) (string, string, error) {
 		encoded := base64.StdEncoding.EncodeToString(payloads[url])
 		if strings.HasSuffix(encoded, "==") {
 			encoded = encoded[:72] + "\r\n" + encoded[72:len(encoded)-1] + "\r\n=\n"

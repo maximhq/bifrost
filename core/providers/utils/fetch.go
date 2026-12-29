@@ -80,8 +80,15 @@ func sanitizeFetchError(err error, redacted string) error {
 // and the tunnel is opened to the checked address rather than the hostname; see
 // newFetchClient. With no proxy configured the fetch connects directly, as before.
 func FetchAndEncodeURL(ctx context.Context, resourceURL string) (mediaType string, encoded string, err error) {
-	const maxBytes = maxFetchBytes
+	return FetchAndEncodeURLWithLimit(ctx, resourceURL, int(maxFetchBytes))
+}
 
+// FetchAndEncodeURLWithLimit downloads a remote resource and returns its base64
+// encoding plus the response Content-Type, capping both the encoded wire body and
+// every decoded layer at maxBytes (clamped to the 25 MiB maxFetchBytes cap).
+// Exceeding the limit stops the read and returns an error matching
+// ErrFetchedBodyTooLarge. A non-positive maxBytes is refused before fetching.
+func FetchAndEncodeURLWithLimit(ctx context.Context, resourceURL string, maxBytes int) (mediaType string, encoded string, err error) {
 	// Every error below names the resource by its redacted form only; see
 	// RedactURLForError for why the query and userinfo never make it into a message.
 	redacted := RedactURLForError(resourceURL)
@@ -94,12 +101,21 @@ func FetchAndEncodeURL(ctx context.Context, resourceURL string) (mediaType strin
 		return "", "", fmt.Errorf("unsupported URL scheme %q (only http/https allowed)", parsed.Scheme)
 	}
 
+	limit := int64(maxBytes)
+	if limit > maxFetchBytes {
+		limit = maxFetchBytes
+	}
+	if limit <= 0 {
+		return "", "", &fetchedBodyTooLargeError{redacted: redacted, limit: 0}
+	}
+
 	client, err := fetchClientFor(ctx)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to fetch from %q: %w", redacted, err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resourceURL, nil)
+	reqCtx := withMaxResponseBodyBytes(ctx, int(limit))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, resourceURL, nil)
 	if err != nil {
 		return "", "", fmt.Errorf("invalid resource URL %q: %w", redacted, sanitizeFetchError(err, redacted))
 	}
@@ -108,7 +124,7 @@ func FetchAndEncodeURL(ctx context.Context, resourceURL string) (mediaType strin
 	resp, err := DoHTTPRequest(client, req)
 	if err != nil {
 		if errors.Is(err, fasthttp.ErrBodyTooLarge) {
-			return "", "", fmt.Errorf("resource at %q exceeds %d-byte limit", redacted, maxBytes)
+			return "", "", &fetchedBodyTooLargeError{redacted: redacted, limit: limit}
 		}
 		return "", "", fmt.Errorf("failed to fetch from %q: %w", redacted, sanitizeFetchError(err, redacted))
 	}
@@ -122,10 +138,10 @@ func FetchAndEncodeURL(ctx context.Context, resourceURL string) (mediaType strin
 	// caller wants the resource, so the coding is removed as the body is read, with the
 	// same size limit on the encoded body and on the decoded resource.
 	contentEncoding := resp.Header.Get("Content-Encoding")
-	body, err := decodeFetchedReader(resp.Body, contentEncoding, maxBytes)
+	body, err := decodeFetchedReader(resp.Body, contentEncoding, limit)
 	if err != nil {
-		if errors.Is(err, errFetchedBodyTooLarge) {
-			return "", "", fmt.Errorf("resource at %q exceeds %d-byte limit", redacted, maxBytes)
+		if errors.Is(err, ErrFetchedBodyTooLarge) {
+			return "", "", &fetchedBodyTooLargeError{redacted: redacted, limit: limit}
 		}
 		enc := strings.ToLower(strings.TrimSpace(contentEncoding))
 		if enc == "" || enc == "identity" {
@@ -142,8 +158,24 @@ func FetchAndEncodeURL(ctx context.Context, resourceURL string) (mediaType strin
 	return mediaType, base64.StdEncoding.EncodeToString(body), nil
 }
 
-// errFetchedBodyTooLarge reports a resource whose decoded form exceeds the fetch limit.
-var errFetchedBodyTooLarge = errors.New("decoded resource exceeds the fetch limit")
+// ErrFetchedBodyTooLarge reports a resource whose encoded or decoded form exceeds the fetch limit.
+var ErrFetchedBodyTooLarge = errors.New("decoded resource exceeds the fetch limit")
+
+// errFetchedBodyTooLarge is an unexported alias for internal callers and tests.
+var errFetchedBodyTooLarge = ErrFetchedBodyTooLarge
+
+type fetchedBodyTooLargeError struct {
+	redacted string
+	limit    int64
+}
+
+func (e *fetchedBodyTooLargeError) Error() string {
+	return fmt.Sprintf("resource at %q exceeds %d-byte limit", e.redacted, e.limit)
+}
+
+func (e *fetchedBodyTooLargeError) Unwrap() error {
+	return ErrFetchedBodyTooLarge
+}
 
 // maxFetchedContentCodings is the most codings a fetched body may stack. Each layer may
 // decode up to the fetch limit, so the work a body can cause grows with the number of layers.

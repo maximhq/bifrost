@@ -2430,10 +2430,11 @@ func addSpeechConfigToGenerationConfig(config *GenerationConfig, voiceConfig *sc
 	config.SpeechConfig = &speechConfig
 }
 
-// fetchAudioURL downloads URL-only audio. It is providerUtils.FetchAndEncodeURL (SSRF-checked
-// at dial time, provider-proxy aware, 25 MiB per URL, errors redact the URL); a variable only so
-// tests can stand in for the network, since that fetcher refuses the loopback httptest uses.
-var fetchAudioURL = providerUtils.FetchAndEncodeURL
+// fetchAudioURL downloads URL-only audio. It is providerUtils.FetchAndEncodeURLWithLimit
+// (SSRF-checked at dial time, provider-proxy aware, capped at the remaining request budget
+// up to 25 MiB per URL, errors redact the URL); a variable only so tests can stand in for
+// the network, since that fetcher refuses the loopback httptest uses.
+var fetchAudioURL = providerUtils.FetchAndEncodeURLWithLimit
 
 // maxAudioURLBytesPerRequest bounds the decoded audio one request, or one inline batch, may pull
 // from URLs. Gemini caps an inline request at 20 MB anyway, so a larger total can never succeed
@@ -2472,11 +2473,17 @@ func (b *AudioURLBudget) fetch(ctx context.Context, audioURL, location string) (
 	if b.remainingFetches <= 0 {
 		return "", "", providerUtils.InvalidRequestErrorf("more than %d audio URLs in one request (at %s)", maxAudioURLFetchesPerRequest, location)
 	}
+	if b.remaining <= 0 {
+		return "", "", providerUtils.InvalidRequestErrorf("audio downloaded from URLs exceeds the %d-byte total allowed per request (at %s)", maxAudioURLBytesPerRequest, location)
+	}
 	b.remainingFetches--
-	mediaType, encoded, err := fetchAudioURL(ctx, audioURL)
+	mediaType, encoded, err := fetchAudioURL(ctx, audioURL, b.remaining)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", "", ctxErr
+		}
+		if errors.Is(err, providerUtils.ErrFetchedBodyTooLarge) && b.remaining < maxAudioURLBytesPerRequest {
+			return "", "", providerUtils.InvalidRequestErrorf("audio downloaded from URLs exceeds the %d-byte total allowed per request (at %s)", maxAudioURLBytesPerRequest, location)
 		}
 		return "", "", providerUtils.InvalidRequestErrorf("failed to download audio for %s: %v", location, err)
 	}
@@ -2497,12 +2504,18 @@ func (b *AudioURLBudget) fetch(ctx context.Context, audioURL, location string) (
 // ResolveChatAudioURLs returns request with URL-only input audio replaced by inline
 // data. It does network I/O, so provider methods call it before
 // ToGeminiChatCompletionRequest and the converter stays pure. A request with no
-// URL-only audio comes back unchanged, with no allocation.
-func ResolveChatAudioURLs(ctx context.Context, request *schemas.BifrostChatRequest) (*schemas.BifrostChatRequest, error) {
+// URL-only audio comes back unchanged, with no allocation. Trailing assistant prefill
+// turns that ToGeminiChatCompletionRequestWithImageURLSchemes will discard are skipped
+// and left unmodified.
+func ResolveChatAudioURLs(ctx *schemas.BifrostContext, request *schemas.BifrostChatRequest) (*schemas.BifrostChatRequest, error) {
 	if request == nil || !slices.ContainsFunc(request.Input, chatMessageHasAudioURL) {
 		return request, nil
 	}
-	input, err := resolveAudioURLs(ctx, request.Input, NewAudioURLBudget())
+	retained := RetainedChatInputLen(ctx, request)
+	if !slices.ContainsFunc(request.Input[:retained], chatMessageHasAudioURL) {
+		return request, nil
+	}
+	input, err := resolveAudioURLsPrefix(ctx, request.Input, retained, NewAudioURLBudget())
 	if err != nil {
 		return nil, err
 	}
@@ -2550,12 +2563,19 @@ func chatMessageHasAudioURL(msg schemas.ChatMessage) bool {
 // downloading, and otherwise copies only the messages that change, so a retry still
 // sees the original request.
 func resolveAudioURLs(ctx context.Context, messages []schemas.ChatMessage, budget *AudioURLBudget) ([]schemas.ChatMessage, error) {
-	if !slices.ContainsFunc(messages, chatMessageHasAudioURL) {
+	return resolveAudioURLsPrefix(ctx, messages, len(messages), budget)
+}
+
+func resolveAudioURLsPrefix(ctx context.Context, messages []schemas.ChatMessage, limit int, budget *AudioURLBudget) ([]schemas.ChatMessage, error) {
+	if limit > len(messages) {
+		limit = len(messages)
+	}
+	if !slices.ContainsFunc(messages[:limit], chatMessageHasAudioURL) {
 		return messages, nil
 	}
 
 	resolved := slices.Clone(messages)
-	for msgIndex := range resolved {
+	for msgIndex := 0; msgIndex < limit; msgIndex++ {
 		if !chatMessageHasAudioURL(resolved[msgIndex]) {
 			continue
 		}

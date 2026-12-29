@@ -5238,3 +5238,286 @@ func TestVertexChatInactiveAudioFieldNotForwarded(t *testing.T) {
 		})
 	}
 }
+
+func TestForwardGCSAudioResponsesReasoningItems(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	const untypeableGCS = "gs://bucket/audio/clip"
+	const wavGCS = "gs://bucket/audio/clip.wav"
+
+	t.Run("reasoning item with ResponsesReasoning skips untypeable gs:// on generateContent and interactions", func(t *testing.T) {
+		reasoningType := schemas.ResponsesMessageTypeReasoning
+		assistantRole := schemas.ResponsesInputMessageRoleAssistant
+		userRole := schemas.ResponsesInputMessageRoleUser
+		prompt := "continue"
+		req := &schemas.BifrostResponsesRequest{
+			Provider: schemas.Vertex,
+			Model:    "gemini-2.5-flash",
+			Input: []schemas.ResponsesMessage{
+				{
+					Type: &reasoningType,
+					Role: &assistantRole,
+					ResponsesReasoning: &schemas.ResponsesReasoning{
+						Summary: []schemas.ResponsesReasoningSummary{{
+							Type: schemas.ResponsesReasoningContentBlockTypeSummaryText,
+							Text: "thought text",
+						}},
+					},
+					Content: &schemas.ResponsesMessageContent{
+						ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+							Type:  schemas.ResponsesInputMessageContentBlockTypeAudio,
+							Audio: &schemas.ResponsesInputMessageContentBlockAudio{URL: untypeableGCS},
+						}},
+					},
+				},
+				{
+					Role:    &userRole,
+					Content: &schemas.ResponsesMessageContent{ContentStr: &prompt},
+				},
+			},
+		}
+
+		for _, interactions := range []bool{false, true} {
+			got, err := forwardGCSAudioResponses(ctx, req, interactions)
+			if err != nil || got != req {
+				t.Fatalf("interactions=%v: want unchanged request and no error, got %p, err=%v", interactions, got, err)
+			}
+		}
+
+		converted, err := gemini.ToGeminiResponsesRequestWithImageURLSchemes(ctx, req, geminiImageURLSchemes...)
+		if err != nil {
+			t.Fatalf("ToGeminiResponsesRequestWithImageURLSchemes: %v", err)
+		}
+		if len(converted.Contents) != 2 || !converted.Contents[0].Parts[0].Thought {
+			t.Fatalf("unexpected converted contents: %#v", converted.Contents)
+		}
+	})
+
+	t.Run("reasoning item with nil ResponsesReasoning still forwards on generateContent and skips on interactions", func(t *testing.T) {
+		reasoningType := schemas.ResponsesMessageTypeReasoning
+		userRole := schemas.ResponsesInputMessageRoleUser
+		prompt := "after"
+		makeReq := func(uri string) *schemas.BifrostResponsesRequest {
+			return &schemas.BifrostResponsesRequest{
+				Provider: schemas.Vertex,
+				Model:    "gemini-2.5-flash",
+				Input: []schemas.ResponsesMessage{
+					{
+						Type: &reasoningType,
+						Role: &userRole,
+						Content: &schemas.ResponsesMessageContent{
+							ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+								Type:  schemas.ResponsesInputMessageContentBlockTypeAudio,
+								Audio: &schemas.ResponsesInputMessageContentBlockAudio{URL: uri},
+							}},
+						},
+					},
+					{
+						Role:    &userRole,
+						Content: &schemas.ResponsesMessageContent{ContentStr: &prompt},
+					},
+				},
+			}
+		}
+
+		// generateContent forwards gs:// with known extension and rejects untypeable gs://.
+		got, err := forwardGCSAudioResponses(ctx, makeReq(wavGCS), false)
+		if err != nil {
+			t.Fatalf("generateContent wav: %v", err)
+		}
+		block := got.Input[0].Content.ContentBlocks[0]
+		if block.Type != schemas.ResponsesInputMessageContentBlockTypeFile || block.ResponsesInputMessageContentBlockFile == nil || block.FileURL == nil || *block.FileURL != wavGCS {
+			t.Fatalf("generateContent wav: want file block, got %#v", block)
+		}
+
+		_, err = forwardGCSAudioResponses(ctx, makeReq(untypeableGCS), false)
+		if err == nil || !providerUtils.IsInvalidRequestError(err) || !strings.Contains(err.Error(), "input[0].content[0]") {
+			t.Fatalf("generateContent untypeable: want 400 naming input[0].content[0], got %v", err)
+		}
+
+		// Interactions discards a reasoning item with nil ResponsesReasoning.
+		deadReq := makeReq(untypeableGCS)
+		gotInteractions, err := forwardGCSAudioResponses(ctx, deadReq, true)
+		if err != nil || gotInteractions != deadReq {
+			t.Fatalf("interactions untypeable: want unchanged request and no error, got %p, err=%v", gotInteractions, err)
+		}
+	})
+}
+
+func TestForwardGCSAudioChatSkipsTrailingAssistantPrefill(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	const untypeableGCS = "gs://bucket/audio/clip"
+	const wavGCS = "gs://bucket/audio/clip.wav"
+
+	audioBlock := func(uri string) schemas.ChatContentBlock {
+		return schemas.ChatContentBlock{
+			Type:       schemas.ChatContentBlockTypeInputAudio,
+			InputAudio: &schemas.ChatInputAudio{URL: uri},
+		}
+	}
+	userText := func(text string) schemas.ChatMessage {
+		return schemas.ChatMessage{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr(text)},
+		}
+	}
+
+	t.Run("trailing assistant prefill gs:// without format is skipped and request converts", func(t *testing.T) {
+		request := &schemas.BifrostChatRequest{
+			Provider: schemas.Vertex,
+			Model:    "gemini-2.5-flash",
+			Input: []schemas.ChatMessage{
+				userText("hello"),
+				{
+					Role:    schemas.ChatMessageRoleAssistant,
+					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{audioBlock(untypeableGCS)}},
+				},
+			},
+		}
+
+		got, err := forwardGCSAudioChat(ctx, request)
+		if err != nil || got != request {
+			t.Fatalf("forwardGCSAudioChat: got %p, err=%v; want same request and no error", got, err)
+		}
+		resolved, err := gemini.ResolveChatAudioURLs(ctx, got)
+		if err != nil || resolved != got {
+			t.Fatalf("ResolveChatAudioURLs: got %p, err=%v; want same request and no error", resolved, err)
+		}
+		converted, err := gemini.ToGeminiChatCompletionRequestWithImageURLSchemes(ctx, resolved, geminiImageURLSchemes...)
+		if err != nil {
+			t.Fatalf("convert: %v", err)
+		}
+		if len(converted.Contents) != 1 || converted.Contents[0].Role != "user" {
+			t.Fatalf("unexpected contents: %#v", converted.Contents)
+		}
+	})
+
+	t.Run("retained user gs:// is forwarded while trailing assistant prefill stays untouched", func(t *testing.T) {
+		request := &schemas.BifrostChatRequest{
+			Provider: schemas.Vertex,
+			Model:    "gemini-2.5-flash",
+			Input: []schemas.ChatMessage{
+				{
+					Role:    schemas.ChatMessageRoleUser,
+					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{audioBlock(wavGCS)}},
+				},
+				{
+					Role:    schemas.ChatMessageRoleAssistant,
+					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{audioBlock(untypeableGCS)}},
+				},
+			},
+		}
+
+		got, err := forwardGCSAudioChat(ctx, request)
+		if err != nil || got == request {
+			t.Fatalf("forwardGCSAudioChat: got %p, err=%v; want copied request and no error", got, err)
+		}
+		if request.Input[0].Content.ContentBlocks[0].File != nil {
+			t.Fatal("caller's request was mutated")
+		}
+		if got.Input[0].Content.ContentBlocks[0].File == nil || *got.Input[0].Content.ContentBlocks[0].File.FileURL != wavGCS {
+			t.Fatalf("user block not forwarded: %#v", got.Input[0].Content.ContentBlocks[0])
+		}
+		if got.Input[1].Content.ContentBlocks[0].InputAudio == nil || got.Input[1].Content.ContentBlocks[0].File != nil {
+			t.Fatalf("trailing assistant block was modified: %#v", got.Input[1].Content.ContentBlocks[0])
+		}
+	})
+
+	t.Run("non-trailing assistant history is still forwarded and preserves original error index", func(t *testing.T) {
+		request := &schemas.BifrostChatRequest{
+			Provider: schemas.Vertex,
+			Model:    "gemini-2.5-flash",
+			Input: []schemas.ChatMessage{
+				userText("first"),
+				{
+					Role:    schemas.ChatMessageRoleAssistant,
+					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{audioBlock(untypeableGCS)}},
+				},
+				userText("second"),
+				{
+					Role:    schemas.ChatMessageRoleAssistant,
+					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{audioBlock(untypeableGCS)}},
+				},
+			},
+		}
+
+		_, err := forwardGCSAudioChat(ctx, request)
+		if err == nil || !providerUtils.IsInvalidRequestError(err) || !strings.Contains(err.Error(), "messages[1].content[0]") {
+			t.Fatalf("want 400 naming messages[1].content[0], got %v", err)
+		}
+	})
+
+	t.Run("trailing assistant with tool calls is still forwarded", func(t *testing.T) {
+		request := &schemas.BifrostChatRequest{
+			Provider: schemas.Vertex,
+			Model:    "gemini-2.5-flash",
+			Input: []schemas.ChatMessage{
+				userText("hello"),
+				{
+					Role:    schemas.ChatMessageRoleAssistant,
+					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{audioBlock(untypeableGCS)}},
+					ChatAssistantMessage: &schemas.ChatAssistantMessage{
+						ToolCalls: []schemas.ChatAssistantMessageToolCall{{
+							ID:       schemas.Ptr("call_1"),
+							Type:     schemas.Ptr("function"),
+							Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("fn"), Arguments: "{}"},
+						}},
+					},
+				},
+			},
+		}
+
+		_, err := forwardGCSAudioChat(ctx, request)
+		if err == nil || !providerUtils.IsInvalidRequestError(err) || !strings.Contains(err.Error(), "messages[1].content[0]") {
+			t.Fatalf("want 400 naming messages[1].content[0], got %v", err)
+		}
+	})
+
+	t.Run("prefill-capable model still forwards trailing assistant turn", func(t *testing.T) {
+		const model = "gemini-2.5-flash-prefill-test"
+		schemas.SetCapabilityResolver(func(p schemas.ModelProvider, m string) *schemas.ModelCapabilities {
+			if p == schemas.Vertex && m == model {
+				return &schemas.ModelCapabilities{SupportsAssistantPrefill: schemas.Ptr(true)}
+			}
+			return nil
+		})
+		t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+		request := &schemas.BifrostChatRequest{
+			Provider: schemas.Vertex,
+			Model:    model,
+			Input: []schemas.ChatMessage{
+				userText("hello"),
+				{
+					Role:    schemas.ChatMessageRoleAssistant,
+					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{audioBlock(untypeableGCS)}},
+				},
+			},
+		}
+
+		_, err := forwardGCSAudioChat(ctx, request)
+		if err == nil || !providerUtils.IsInvalidRequestError(err) || !strings.Contains(err.Error(), "messages[1].content[0]") {
+			t.Fatalf("want 400 naming messages[1].content[0], got %v", err)
+		}
+	})
+
+	t.Run("batch keeps trailing assistant turn unchanged", func(t *testing.T) {
+		batchBody := map[string]interface{}{
+			"messages": []interface{}{
+				map[string]interface{}{"role": "user", "content": "hello"},
+				map[string]interface{}{
+					"role": "assistant",
+					"content": []interface{}{
+						map[string]interface{}{
+							"type":        "input_audio",
+							"input_audio": map[string]interface{}{"url": untypeableGCS},
+						},
+					},
+				},
+			},
+		}
+		_, err := forwardGCSAudioBatchBody(batchBody, false)
+		if err == nil || !providerUtils.IsInvalidRequestError(err) || !strings.Contains(err.Error(), "messages[1].content[0]") {
+			t.Fatalf("batch should not trim trailing assistant turns: want 400 naming messages[1].content[0], got %v", err)
+		}
+	})
+}

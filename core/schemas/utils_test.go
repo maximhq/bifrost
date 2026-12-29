@@ -504,3 +504,120 @@ func TestSafeguardModelWhitespace(t *testing.T) {
 	}
 	assert.True(t, ProviderModel{Provider: "openrouter", Model: "anthropic/claude/deep"}.Valid())
 }
+
+func TestDeepCopyAudioURLPreservation(t *testing.T) {
+	cases := []struct {
+		name   string
+		data   string
+		url    string
+		format string
+	}{
+		{
+			name:   "url only",
+			url:    "https://audio.example/clip.wav",
+			format: "wav",
+		},
+		{
+			name:   "data plus url",
+			data:   "UklGRg==",
+			url:    "https://audio.example/shadowed.wav",
+			format: "mp3",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origChatFmt := tc.format
+			origChat := ChatMessage{
+				Role: ChatMessageRoleUser,
+				Content: &ChatMessageContent{
+					ContentBlocks: []ChatContentBlock{{
+						Type: ChatContentBlockTypeInputAudio,
+						InputAudio: &ChatInputAudio{
+							Data:   tc.data,
+							URL:    tc.url,
+							Format: &origChatFmt,
+						},
+					}},
+				},
+			}
+			chatCopy := DeepCopyChatMessage(origChat)
+			copiedChatAudio := chatCopy.Content.ContentBlocks[0].InputAudio
+			require.NotNil(t, copiedChatAudio)
+			assert.Equal(t, tc.data, copiedChatAudio.Data)
+			assert.Equal(t, tc.url, copiedChatAudio.URL)
+			require.NotNil(t, copiedChatAudio.Format)
+			assert.Equal(t, tc.format, *copiedChatAudio.Format)
+			assert.NotSame(t, origChat.Content.ContentBlocks[0].InputAudio, copiedChatAudio)
+			assert.NotSame(t, origChat.Content.ContentBlocks[0].InputAudio.Format, copiedChatAudio.Format)
+
+			copiedChatAudio.Data = "mutated-data"
+			copiedChatAudio.URL = "https://mutated.example/other.wav"
+			*copiedChatAudio.Format = "ogg"
+			assert.Equal(t, tc.data, origChat.Content.ContentBlocks[0].InputAudio.Data)
+			assert.Equal(t, tc.url, origChat.Content.ContentBlocks[0].InputAudio.URL)
+			assert.Equal(t, tc.format, *origChat.Content.ContentBlocks[0].InputAudio.Format)
+
+			// Responses regular message
+			origResp := ResponsesMessage{
+				Role: Ptr(ResponsesInputMessageRoleUser),
+				Content: &ResponsesMessageContent{
+					ContentBlocks: []ResponsesMessageContentBlock{{
+						Type: ResponsesInputMessageContentBlockTypeAudio,
+						Audio: &ResponsesInputMessageContentBlockAudio{
+							Format: tc.format,
+							Data:   tc.data,
+							URL:    tc.url,
+						},
+					}},
+				},
+			}
+			respCopy := DeepCopyResponsesMessage(origResp)
+			copiedRespAudio := respCopy.Content.ContentBlocks[0].Audio
+			require.NotNil(t, copiedRespAudio)
+			assert.Equal(t, tc.data, copiedRespAudio.Data)
+			assert.Equal(t, tc.url, copiedRespAudio.URL)
+			assert.Equal(t, tc.format, copiedRespAudio.Format)
+			assert.NotSame(t, origResp.Content.ContentBlocks[0].Audio, copiedRespAudio)
+
+			copiedRespAudio.Data = "mutated-data"
+			copiedRespAudio.URL = "https://mutated.example/other.wav"
+			copiedRespAudio.Format = "ogg"
+			assert.Equal(t, tc.data, origResp.Content.ContentBlocks[0].Audio.Data)
+			assert.Equal(t, tc.url, origResp.Content.ContentBlocks[0].Audio.URL)
+			assert.Equal(t, tc.format, origResp.Content.ContentBlocks[0].Audio.Format)
+
+			// Responses tool output message
+			origToolResp := ResponsesMessage{
+				Type: Ptr(ResponsesMessageTypeFunctionCallOutput),
+				ResponsesToolMessage: &ResponsesToolMessage{
+					CallID: Ptr("call_1"),
+					Output: &ResponsesToolMessageOutputStruct{
+						ResponsesFunctionToolCallOutputBlocks: []ResponsesMessageContentBlock{{
+							Type: ResponsesInputMessageContentBlockTypeAudio,
+							Audio: &ResponsesInputMessageContentBlockAudio{
+								Format: tc.format,
+								Data:   tc.data,
+								URL:    tc.url,
+							},
+						}},
+					},
+				},
+			}
+			toolRespCopy := DeepCopyResponsesMessage(origToolResp)
+			copiedToolAudio := toolRespCopy.ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks[0].Audio
+			require.NotNil(t, copiedToolAudio)
+			assert.Equal(t, tc.data, copiedToolAudio.Data)
+			assert.Equal(t, tc.url, copiedToolAudio.URL)
+			assert.Equal(t, tc.format, copiedToolAudio.Format)
+			assert.NotSame(t, origToolResp.ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks[0].Audio, copiedToolAudio)
+
+			copiedToolAudio.Data = "mutated-data"
+			copiedToolAudio.URL = "https://mutated.example/other.wav"
+			copiedToolAudio.Format = "ogg"
+			assert.Equal(t, tc.data, origToolResp.ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks[0].Audio.Data)
+			assert.Equal(t, tc.url, origToolResp.ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks[0].Audio.URL)
+			assert.Equal(t, tc.format, origToolResp.ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks[0].Audio.Format)
+		})
+	}
+}

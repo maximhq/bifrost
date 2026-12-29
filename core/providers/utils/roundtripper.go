@@ -58,13 +58,34 @@ import (
 // request is released; bindRequestContext's unbind does that.
 var requestContexts sync.Map // *fasthttp.Request -> context.Context
 
+// maxResponseBodyBytesKey carries a per-request cap on a buffered 2xx response
+// body when a caller wants a tighter limit than hc.MaxResponseBodySize.
+type maxResponseBodyBytesKey struct{}
+
+func withMaxResponseBodyBytes(ctx context.Context, maxBytes int) context.Context {
+	return context.WithValue(ctx, maxResponseBodyBytesKey{}, maxBytes)
+}
+
+func maxResponseBodyBytesFromContext(ctx context.Context) (int, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	v, ok := ctx.Value(maxResponseBodyBytesKey{}).(int)
+	return v, ok && v > 0
+}
+
 // bindRequestContext associates ctx with req for the duration of a client.Do call
-// so contextTransport can honor its deadline and cancellation. The returned unbind
-// is idempotent and must run after client.Do has returned. A ctx that can never be
-// cancelled or expire binds nothing.
+// so contextTransport can honor its deadline, cancellation, and per-request body
+// limit. The returned unbind is idempotent and must run after client.Do has returned.
+// A ctx that carries none of these binds nothing.
 func bindRequestContext(req *fasthttp.Request, ctx context.Context) (unbind func()) {
-	if req == nil || ctx == nil || ctx.Done() == nil {
+	if req == nil || ctx == nil {
 		return func() {}
+	}
+	if ctx.Done() == nil {
+		if _, hasLimit := maxResponseBodyBytesFromContext(ctx); !hasLimit {
+			return func() {}
+		}
 	}
 	requestContexts.Store(req, ctx)
 	var once sync.Once
@@ -197,7 +218,13 @@ func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Requ
 			hc.CloseConn(cc)
 			return retryOn(err), watcher.classify(err)
 		}
-		err = readBufferedBody(resp, br, hc.MaxResponseBodySize)
+		maxBodySize := hc.MaxResponseBodySize
+		if status := resp.Header.StatusCode(); status >= 200 && status < 300 {
+			if limit, ok := maxResponseBodyBytesFromContext(ctx); ok && (maxBodySize <= 0 || limit < maxBodySize) {
+				maxBodySize = limit
+			}
+		}
+		err = readBufferedBody(resp, br, maxBodySize)
 		hc.ReleaseReader(br)
 		if err != nil {
 			hc.CloseConn(cc)

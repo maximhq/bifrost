@@ -337750,6 +337750,112 @@
             }
           },
           "response": []
+        },
+        {
+          "name": "gemini/gemini-2.5-flash responses reasoning item carrying a refused input_audio url skips the audio and answers - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'the reasoning audio url was fetched or refused: ' + pm.response.text()).to.equal(200);",
+                  "var body = pm.response.json();",
+                  "pm.test('model answers the prompt with pineapple', function () {",
+                  "  var texts = [];",
+                  "  (body.output || []).forEach(function (item) {",
+                  "    if (item && item.type === 'message') {",
+                  "      (item.content || []).forEach(function (part) {",
+                  "        if (part && part.type === 'output_text' && typeof part.text === 'string' && part.text.length > 0) { texts.push(part.text); }",
+                  "      });",
+                  "    }",
+                  "  });",
+                  "  pm.expect(texts.length, 'no output_text in message: ' + pm.response.text()).to.be.above(0);",
+                  "  pm.expect(texts.join(' ').toLowerCase(), 'expected pineapple in output_text: ' + pm.response.text()).to.include('pineapple');",
+                  "});",
+                  "pm.test('reasoning input_audio url was not sent to Gemini as audio', function () {",
+                  "  var details = (body.usage || {}).input_tokens_details || {};",
+                  "  var audioTokens = details.audio_tokens == null ? 0 : details.audio_tokens;",
+                  "  pm.expect(audioTokens, 'unexpected audio tokens: ' + pm.response.text()).to.equal(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"max_output_tokens\": 1024,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Think briefly before answering.\"\n    },\n    {\n      \"type\": \"reasoning\",\n      \"summary\": [\n        {\n          \"type\": \"summary_text\",\n          \"text\": \"The user asked for a single word.\"\n        }\n      ],\n      \"content\": [\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"http://127.0.0.1:9/bifrost-2200/reasoning.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: pineapple\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "gemini/gemini-2.5-flash chat completions trailing assistant turn with a refused input_audio url is trimmed and answers - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'the trailing assistant audio url was fetched or refused: ' + pm.response.text()).to.equal(200);",
+                  "var body = pm.response.json();",
+                  "pm.test('model answers the prompt with pineapple', function () {",
+                  "  var content = (((body.choices || [])[0] || {}).message || {}).content;",
+                  "  pm.expect(content, 'no answer text: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(content.toLowerCase(), 'expected pineapple in the answer: ' + pm.response.text()).to.include('pineapple');",
+                  "});",
+                  "pm.test('trailing assistant input_audio url was not sent to Gemini as audio', function () {",
+                  "  var details = (body.usage || {}).prompt_tokens_details || {};",
+                  "  var audioTokens = details.audio_tokens == null ? 0 : details.audio_tokens;",
+                  "  pm.expect(audioTokens, 'unexpected audio tokens: ' + pm.response.text()).to.equal(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"max_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: pineapple\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"http://127.0.0.1:9/bifrost-2200/trailing.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
         }
       ]
     },
@@ -338641,6 +338747,174 @@
                 "v1",
                 "responses",
                 "input_tokens"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash responses reasoning item carrying an untypeable gs:// input_audio url skips the audio and answers - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'the reasoning gs:// audio url was forwarded or refused: ' + pm.response.text()).to.equal(200);",
+                  "var body = pm.response.json();",
+                  "pm.test('model answers the prompt with pineapple', function () {",
+                  "  var texts = [];",
+                  "  (body.output || []).forEach(function (item) {",
+                  "    if (item && item.type === 'message') {",
+                  "      (item.content || []).forEach(function (part) {",
+                  "        if (part && part.type === 'output_text' && typeof part.text === 'string' && part.text.length > 0) { texts.push(part.text); }",
+                  "      });",
+                  "    }",
+                  "  });",
+                  "  pm.expect(texts.length, 'no output_text in message: ' + pm.response.text()).to.be.above(0);",
+                  "  pm.expect(texts.join(' ').toLowerCase(), 'expected pineapple in output_text: ' + pm.response.text()).to.include('pineapple');",
+                  "});",
+                  "pm.test('reasoning input_audio gs:// url was not forwarded to Vertex as audio', function () {",
+                  "  var details = (body.usage || {}).input_tokens_details || {};",
+                  "  var audioTokens = details.audio_tokens == null ? 0 : details.audio_tokens;",
+                  "  pm.expect(audioTokens, 'unexpected audio tokens: ' + pm.response.text()).to.equal(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_output_tokens\": 1024,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Think briefly before answering.\"\n    },\n    {\n      \"type\": \"reasoning\",\n      \"summary\": [\n        {\n          \"type\": \"summary_text\",\n          \"text\": \"The user asked for a single word.\"\n        }\n      ],\n      \"content\": [\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://bifrost-nonexistent-bucket-2200/clip\"\n          }\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: pineapple\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash chat completions trailing assistant turn with an untypeable gs:// input_audio url is trimmed and answers - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'the trailing assistant gs:// audio url was forwarded or refused: ' + pm.response.text()).to.equal(200);",
+                  "var body = pm.response.json();",
+                  "pm.test('model answers the prompt with pineapple', function () {",
+                  "  var content = (((body.choices || [])[0] || {}).message || {}).content;",
+                  "  pm.expect(content, 'no answer text: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(content.toLowerCase(), 'expected pineapple in the answer: ' + pm.response.text()).to.include('pineapple');",
+                  "});",
+                  "pm.test('trailing assistant input_audio gs:// url was not forwarded to Vertex as audio', function () {",
+                  "  var details = (body.usage || {}).prompt_tokens_details || {};",
+                  "  var audioTokens = details.audio_tokens == null ? 0 : details.audio_tokens;",
+                  "  pm.expect(audioTokens, 'unexpected audio tokens: ' + pm.response.text()).to.equal(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: pineapple\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://bifrost-nonexistent-bucket-2200/clip\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash chat completions stream trailing assistant turn with an untypeable gs:// input_audio url is trimmed and answers - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'the trailing assistant gs:// audio url was forwarded or refused: ' + pm.response.text()).to.equal(200);",
+                  "var text = '', audio = null, errors = [], done = false;",
+                  "pm.response.text().split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var payload = line.slice(5).trim();",
+                  "  if (payload === '[DONE]') { done = true; return; }",
+                  "  var ev; try { ev = JSON.parse(payload); } catch (e) { return; }",
+                  "  if (ev && ev.error) { errors.push(payload); }",
+                  "  var delta = ((ev.choices || [])[0] || {}).delta || {};",
+                  "  if (typeof delta.content === 'string') { text += delta.content; }",
+                  "  if (ev.usage) { audio = (ev.usage.prompt_tokens_details || {}).audio_tokens; }",
+                  "});",
+                  "pm.test('the stream completes without an error event', function () {",
+                  "  pm.expect(errors, 'SSE error events: ' + errors.join(' | ')).to.be.empty;",
+                  "  pm.expect(done, 'the stream never reached data: [DONE]: ' + pm.response.text().slice(-800)).to.equal(true);",
+                  "});",
+                  "pm.test('model streams an answer with pineapple', function () {",
+                  "  pm.expect(text, 'no streamed text: ' + pm.response.text().slice(-800)).to.not.be.empty;",
+                  "  pm.expect(text.toLowerCase(), 'expected pineapple in streamed text: ' + text).to.include('pineapple');",
+                  "});",
+                  "pm.test('trailing assistant input_audio gs:// url was not forwarded to Vertex as audio', function () {",
+                  "  var audioTokens = audio == null ? 0 : audio;",
+                  "  pm.expect(audioTokens, 'unexpected audio tokens in stream usage: ' + pm.response.text().slice(-800)).to.equal(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_tokens\": 1024,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: pineapple\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://bifrost-nonexistent-bucket-2200/clip\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
               ]
             }
           },

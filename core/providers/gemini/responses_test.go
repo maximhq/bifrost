@@ -3159,7 +3159,7 @@ func TestAnthropicThinkingBudgetReachesGemini4AsLevel(t *testing.T) {
 // stubAudioFetch replaces the audio fetcher for one test. FetchAndEncodeURL refuses the
 // loopback addresses httptest listens on by design, so tests stand in for the network here.
 // Not safe for t.Parallel.
-func stubAudioFetch(t *testing.T, fetch func(ctx context.Context, url string) (string, string, error)) {
+func stubAudioFetch(t *testing.T, fetch func(ctx context.Context, url string, maxBytes int) (string, string, error)) {
 	t.Helper()
 	previous := fetchAudioURL
 	fetchAudioURL = fetch
@@ -3170,8 +3170,11 @@ func stubAudioFetch(t *testing.T, fetch func(ctx context.Context, url string) (s
 func stubAudioFetchBytes(t *testing.T, payload []byte) *atomic.Int32 {
 	t.Helper()
 	var fetches atomic.Int32
-	stubAudioFetch(t, func(context.Context, string) (string, string, error) {
+	stubAudioFetch(t, func(_ context.Context, _ string, maxBytes int) (string, string, error) {
 		fetches.Add(1)
+		if maxBytes > 0 && len(payload) > maxBytes {
+			return "", "", fmt.Errorf("resource exceeds %d-byte limit: %w", maxBytes, providerUtils.ErrFetchedBodyTooLarge)
+		}
 		return "audio/wav", base64.StdEncoding.EncodeToString(payload), nil
 	})
 	return &fetches
@@ -3229,7 +3232,7 @@ func TestResolveResponsesAudioURLsTakesFormatFromContentType(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			stubAudioFetch(t, func(context.Context, string) (string, string, error) {
+			stubAudioFetch(t, func(context.Context, string, int) (string, string, error) {
 				return tc.contentType, base64.StdEncoding.EncodeToString([]byte("audio-bytes")), nil
 			})
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -3419,7 +3422,7 @@ func TestToGeminiResponsesRequestRejectsUnresolvedAudioURL(t *testing.T) {
 // tool returns is never fetched or sent, on any model: it becomes a text placeholder.
 func TestResponsesToolOutputAudioBecomesPlaceholder(t *testing.T) {
 	var downloads atomic.Int32
-	stubAudioFetch(t, func(context.Context, string) (string, string, error) {
+	stubAudioFetch(t, func(context.Context, string, int) (string, string, error) {
 		downloads.Add(1)
 		return "", "", errors.New("gone")
 	})
@@ -3580,6 +3583,163 @@ func TestResolveInteractionsAudioURLsStillResolvesUserAudio(t *testing.T) {
 	require.Empty(t, resolved.Input[0].Content.ContentBlocks[0].Audio.Data)
 	require.NotEmpty(t, resolved.Input[1].Content.ContentBlocks[0].Audio.Data)
 	require.Equal(t, int32(1), fetches.Load())
+}
+
+func TestResolveResponsesAudioURLsReasoningItems(t *testing.T) {
+	t.Run("reasoning item with ResponsesReasoning skips audio on generateContent and interactions", func(t *testing.T) {
+		fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		reasoningType := schemas.ResponsesMessageTypeReasoning
+		assistantRole := schemas.ResponsesInputMessageRoleAssistant
+		userRole := schemas.ResponsesInputMessageRoleUser
+		prompt := "continue"
+		request := &schemas.BifrostResponsesRequest{
+			Model: "gemini-2.5-flash",
+			Input: []schemas.ResponsesMessage{
+				{
+					Type: &reasoningType,
+					Role: &assistantRole,
+					ResponsesReasoning: &schemas.ResponsesReasoning{
+						Summary: []schemas.ResponsesReasoningSummary{{
+							Type: schemas.ResponsesReasoningContentBlockTypeSummaryText,
+							Text: "thought text",
+						}},
+					},
+					Content: &schemas.ResponsesMessageContent{
+						ContentBlocks: []schemas.ResponsesMessageContentBlock{responsesAudioBlock(refusedAudioURL)},
+					},
+				},
+				{
+					Role:    &userRole,
+					Content: &schemas.ResponsesMessageContent{ContentStr: &prompt},
+				},
+			},
+		}
+
+		resolved, err := ResolveResponsesAudioURLs(ctx, request)
+		require.NoError(t, err)
+		require.Same(t, request, resolved)
+		require.Zero(t, fetches.Load())
+
+		converted, err := ToGeminiResponsesRequest(ctx, resolved)
+		require.NoError(t, err)
+		require.Len(t, converted.Contents, 2)
+		require.Equal(t, "thought text", converted.Contents[0].Parts[0].Text)
+		require.True(t, converted.Contents[0].Parts[0].Thought)
+		require.Nil(t, converted.Contents[0].Parts[0].InlineData)
+
+		resolvedInteractions, err := resolveInteractionsAudioURLs(ctx, request)
+		require.NoError(t, err)
+		require.Same(t, request, resolvedInteractions)
+		require.Zero(t, fetches.Load())
+
+		interactionsReq, err := ToGeminiInteractionsRequest(resolvedInteractions)
+		require.NoError(t, err)
+		require.NotNil(t, interactionsReq.Input)
+		require.Len(t, interactionsReq.Input.Items, 2)
+		require.Equal(t, GeminiInteractionsStepThought, interactionsReq.Input.Items[0].Type)
+	})
+
+	t.Run("reasoning item with system role and ResponsesReasoning is skipped before system branch", func(t *testing.T) {
+		fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		reasoningType := schemas.ResponsesMessageTypeReasoning
+		systemRole := schemas.ResponsesInputMessageRoleSystem
+		userRole := schemas.ResponsesInputMessageRoleUser
+		prompt := "hello"
+		request := &schemas.BifrostResponsesRequest{
+			Model: "gemini-2.5-flash",
+			Input: []schemas.ResponsesMessage{
+				{
+					Type: &reasoningType,
+					Role: &systemRole,
+					ResponsesReasoning: &schemas.ResponsesReasoning{
+						Summary: []schemas.ResponsesReasoningSummary{{
+							Type: schemas.ResponsesReasoningContentBlockTypeSummaryText,
+							Text: "thought text",
+						}},
+					},
+					Content: &schemas.ResponsesMessageContent{
+						ContentBlocks: []schemas.ResponsesMessageContentBlock{responsesAudioBlock(refusedAudioURL)},
+					},
+				},
+				{
+					Role:    &userRole,
+					Content: &schemas.ResponsesMessageContent{ContentStr: &prompt},
+				},
+			},
+		}
+
+		resolved, err := ResolveResponsesAudioURLs(ctx, request)
+		require.NoError(t, err)
+		require.Same(t, request, resolved)
+		require.Zero(t, fetches.Load())
+
+		_, err = ToGeminiResponsesRequest(ctx, resolved)
+		require.NoError(t, err)
+	})
+
+	t.Run("reasoning item with nil ResponsesReasoning is resolved on generateContent and skipped on interactions", func(t *testing.T) {
+		fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		reasoningType := schemas.ResponsesMessageTypeReasoning
+		userRole := schemas.ResponsesInputMessageRoleUser
+		prompt := "after"
+		request := &schemas.BifrostResponsesRequest{
+			Model: "gemini-2.5-flash",
+			Input: []schemas.ResponsesMessage{
+				{
+					Type:    &reasoningType,
+					Role:    &userRole,
+					Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{responsesAudioBlock("https://audio.example/sample.wav")}},
+				},
+				{
+					Role:    &userRole,
+					Content: &schemas.ResponsesMessageContent{ContentStr: &prompt},
+				},
+			},
+		}
+
+		resolved, err := ResolveResponsesAudioURLs(ctx, request)
+		require.NoError(t, err)
+		require.NotSame(t, request, resolved)
+		require.Equal(t, int32(1), fetches.Load())
+
+		converted, err := ToGeminiResponsesRequest(ctx, resolved)
+		require.NoError(t, err)
+		require.Len(t, converted.Contents, 2)
+		require.NotNil(t, converted.Contents[0].Parts[0].InlineData)
+
+		// Interactions discards a reasoning item with nil ResponsesReasoning, so its audio URL is skipped.
+		fetches.Store(0)
+		deadRequest := &schemas.BifrostResponsesRequest{
+			Model: "gemini-2.5-flash",
+			Input: []schemas.ResponsesMessage{
+				{
+					Type:    &reasoningType,
+					Role:    &userRole,
+					Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{responsesAudioBlock(refusedAudioURL)}},
+				},
+				{
+					Role:    &userRole,
+					Content: &schemas.ResponsesMessageContent{ContentStr: &prompt},
+				},
+			},
+		}
+		resolvedInteractions, err := resolveInteractionsAudioURLs(ctx, deadRequest)
+		require.NoError(t, err)
+		require.Same(t, deadRequest, resolvedInteractions)
+		require.Zero(t, fetches.Load())
+
+		interactionsReq, err := ToGeminiInteractionsRequest(resolvedInteractions)
+		require.NoError(t, err)
+		require.NotNil(t, interactionsReq.Input)
+		require.Len(t, interactionsReq.Input.Items, 1)
+		require.Equal(t, GeminiInteractionsStepUserInput, interactionsReq.Input.Items[0].Type)
+	})
 }
 
 func TestResolveResponsesAudioURLsLeavesTextRequestUntouched(t *testing.T) {
@@ -4604,7 +4764,7 @@ func TestFunctionOutputContentAudioURLNeverFetched(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
 	defer server.Close()
-	stubAudioFetch(t, func(_ context.Context, url string) (string, string, error) {
+	stubAudioFetch(t, func(_ context.Context, url string, _ int) (string, string, error) {
 		resp, err := server.Client().Get(url)
 		if err == nil {
 			resp.Body.Close()

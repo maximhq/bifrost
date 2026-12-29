@@ -685,8 +685,12 @@ func forwardGCSAudioChat(ctx *schemas.BifrostContext, request *schemas.BifrostCh
 	if !chatInputForwardsGCSAudio(request.Input, isAnthropicFamily) {
 		return request, nil
 	}
+	retained := gemini.RetainedChatInputLen(ctx, request)
+	if !chatInputForwardsGCSAudio(request.Input[:retained], isAnthropicFamily) {
+		return request, nil
+	}
 	copied := *request
-	input, err := forwardGCSAudioChatMessages(request.Input, isAnthropicFamily)
+	input, err := forwardGCSAudioChatMessages(request.Input, retained, isAnthropicFamily)
 	if err != nil {
 		return nil, err
 	}
@@ -695,10 +699,14 @@ func forwardGCSAudioChat(ctx *schemas.BifrostContext, request *schemas.BifrostCh
 }
 
 // forwardGCSAudioChatMessages returns a copy of input with every qualifying gs://
-// input_audio block rewritten as a file reference. input itself is not modified.
-func forwardGCSAudioChatMessages(input []schemas.ChatMessage, isAnthropicFamily bool) ([]schemas.ChatMessage, error) {
+// input_audio block in input[:limit] rewritten as a file reference. input itself and
+// messages past limit are not modified.
+func forwardGCSAudioChatMessages(input []schemas.ChatMessage, limit int, isAnthropicFamily bool) ([]schemas.ChatMessage, error) {
+	if limit > len(input) {
+		limit = len(input)
+	}
 	copied := slices.Clone(input)
-	for mi := range copied {
+	for mi := 0; mi < limit; mi++ {
 		msg := &copied[mi]
 		if !chatMessageForwardsGCSAudio(*msg, isAnthropicFamily) {
 			continue
@@ -757,7 +765,7 @@ func forwardGCSAudioBatchBody(body map[string]interface{}, isAnthropicFamily boo
 	for key, value := range body {
 		forwarded[key] = value
 	}
-	forwardedMessages, err := forwardGCSAudioChatMessages(messages, isAnthropicFamily)
+	forwardedMessages, err := forwardGCSAudioChatMessages(messages, len(messages), isAnthropicFamily)
 	if err != nil {
 		return nil, err
 	}
@@ -864,7 +872,7 @@ func forwardGCSAudioResponses(ctx *schemas.BifrostContext, request *schemas.Bifr
 	copied.Input = slices.Clone(request.Input)
 	for mi := range copied.Input {
 		msg := &copied.Input[mi]
-		if interactions && vertexInteractionsDropsMessageMedia(msg) {
+		if gemini.ResponsesMessageDropsContentAudio(msg, interactions) {
 			continue
 		}
 		if msg.Content != nil && responsesBlocksForwardGCSAudio(msg.Content.ContentBlocks, isAnthropicFamily) {
@@ -904,7 +912,7 @@ func forwardGCSAudioResponsesBlocks(blocks []schemas.ResponsesMessageContentBloc
 
 func responsesInputForwardsGCSAudio(input []schemas.ResponsesMessage, isAnthropicFamily, interactions bool) bool {
 	for i := range input {
-		if interactions && vertexInteractionsDropsMessageMedia(&input[i]) {
+		if gemini.ResponsesMessageDropsContentAudio(&input[i], interactions) {
 			continue
 		}
 		if input[i].Content != nil && responsesBlocksForwardGCSAudio(input[i].Content.ContentBlocks, isAnthropicFamily) {
@@ -912,12 +920,6 @@ func responsesInputForwardsGCSAudio(input []schemas.ResponsesMessage, isAnthropi
 		}
 	}
 	return false
-}
-
-// Interactions keeps only the text of system and developer messages.
-func vertexInteractionsDropsMessageMedia(msg *schemas.ResponsesMessage) bool {
-	return msg.Role != nil && (*msg.Role == schemas.ResponsesInputMessageRoleSystem || *msg.Role == schemas.ResponsesInputMessageRoleDeveloper) &&
-		(msg.Type == nil || *msg.Type == schemas.ResponsesMessageTypeMessage)
 }
 
 func responsesBlocksForwardGCSAudio(blocks []schemas.ResponsesMessageContentBlock, isAnthropicFamily bool) bool {

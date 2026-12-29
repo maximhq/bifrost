@@ -3425,3 +3425,121 @@ func TestChatToResponsesKeepsSignedThinkingWithoutText(t *testing.T) {
 		}
 	}
 }
+
+func TestAudioURLPreservedInMuxConversions(t *testing.T) {
+	cases := []struct {
+		name   string
+		data   string
+		url    string
+		format string
+	}{
+		{
+			name:   "url only",
+			url:    "https://audio.example/clip.wav",
+			format: "wav",
+		},
+		{
+			name: "url only without format",
+			url:  "gs://bucket/audio/clip",
+		},
+		{
+			name:   "data plus url",
+			data:   "UklGRg==",
+			url:    "https://audio.example/shadowed.wav",
+			format: "wav",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var chatFormat *string
+			if tc.format != "" {
+				f := tc.format
+				chatFormat = &f
+			}
+			chatBlock := ChatContentBlock{
+				Type: ChatContentBlockTypeInputAudio,
+				InputAudio: &ChatInputAudio{
+					Data:   tc.data,
+					URL:    tc.url,
+					Format: chatFormat,
+				},
+			}
+
+			// Chat -> Responses: regular message (ToResponsesMessages)
+			chatMsg := ChatMessage{
+				Role:    ChatMessageRoleUser,
+				Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{chatBlock}},
+			}
+			respMsgs := chatMsg.ToResponsesMessages()
+			if len(respMsgs) != 1 || respMsgs[0].Content == nil || len(respMsgs[0].Content.ContentBlocks) != 1 {
+				t.Fatalf("ToResponsesMessages regular: unexpected output %+v", respMsgs)
+			}
+			gotRespAudio := respMsgs[0].Content.ContentBlocks[0].Audio
+			if gotRespAudio == nil || gotRespAudio.Data != tc.data || gotRespAudio.URL != tc.url || gotRespAudio.Format != tc.format {
+				t.Fatalf("ToResponsesMessages regular audio = %+v, want data=%q url=%q format=%q", gotRespAudio, tc.data, tc.url, tc.format)
+			}
+
+			// Responses -> Chat: regular message (ToChatMessages)
+			backChat := ToChatMessages(respMsgs, nil)
+			if len(backChat) != 1 || backChat[0].Content == nil || len(backChat[0].Content.ContentBlocks) != 1 {
+				t.Fatalf("ToChatMessages regular: unexpected output %+v", backChat)
+			}
+			gotChatAudio := backChat[0].Content.ContentBlocks[0].InputAudio
+			if gotChatAudio == nil || gotChatAudio.Data != tc.data || gotChatAudio.URL != tc.url {
+				t.Fatalf("ToChatMessages regular audio = %+v, want data=%q url=%q", gotChatAudio, tc.data, tc.url)
+			}
+			if tc.format == "" {
+				if gotChatAudio.Format != nil {
+					t.Fatalf("ToChatMessages regular format = %q, want nil", *gotChatAudio.Format)
+				}
+			} else if gotChatAudio.Format == nil || *gotChatAudio.Format != tc.format {
+				t.Fatalf("ToChatMessages regular format = %v, want %q", gotChatAudio.Format, tc.format)
+			}
+
+			// Chat -> Responses: tool output via ToResponsesToolMessage
+			toolChatMsg := ChatMessage{
+				Role:            ChatMessageRoleTool,
+				ChatToolMessage: &ChatToolMessage{ToolCallID: Ptr("call_1")},
+				Content:         &ChatMessageContent{ContentBlocks: []ChatContentBlock{chatBlock}},
+			}
+			toolResp := toolChatMsg.ToResponsesToolMessage()
+			if toolResp == nil || toolResp.ResponsesToolMessage == nil || toolResp.ResponsesToolMessage.Output == nil ||
+				len(toolResp.ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks) != 1 {
+				t.Fatalf("ToResponsesToolMessage: unexpected output %+v", toolResp)
+			}
+			gotToolAudio := toolResp.ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks[0].Audio
+			if gotToolAudio == nil || gotToolAudio.Data != tc.data || gotToolAudio.URL != tc.url || gotToolAudio.Format != tc.format {
+				t.Fatalf("ToResponsesToolMessage audio = %+v, want data=%q url=%q format=%q", gotToolAudio, tc.data, tc.url, tc.format)
+			}
+
+			// Chat -> Responses: tool output via ToResponsesMessages
+			toolRespMsgs := toolChatMsg.ToResponsesMessages()
+			if len(toolRespMsgs) != 1 || toolRespMsgs[0].ResponsesToolMessage == nil || toolRespMsgs[0].ResponsesToolMessage.Output == nil ||
+				len(toolRespMsgs[0].ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks) != 1 {
+				t.Fatalf("ToResponsesMessages tool: unexpected output %+v", toolRespMsgs)
+			}
+			gotToolAudio2 := toolRespMsgs[0].ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks[0].Audio
+			if gotToolAudio2 == nil || gotToolAudio2.Data != tc.data || gotToolAudio2.URL != tc.url || gotToolAudio2.Format != tc.format {
+				t.Fatalf("ToResponsesMessages tool audio = %+v, want data=%q url=%q format=%q", gotToolAudio2, tc.data, tc.url, tc.format)
+			}
+
+			// Responses -> Chat: tool output (ToChatMessages)
+			backToolChat := ToChatMessages(toolRespMsgs, nil)
+			if len(backToolChat) != 1 || backToolChat[0].Content == nil || len(backToolChat[0].Content.ContentBlocks) != 1 {
+				t.Fatalf("ToChatMessages tool: unexpected output %+v", backToolChat)
+			}
+			gotBackToolAudio := backToolChat[0].Content.ContentBlocks[0].InputAudio
+			if gotBackToolAudio == nil || gotBackToolAudio.Data != tc.data || gotBackToolAudio.URL != tc.url {
+				t.Fatalf("ToChatMessages tool audio = %+v, want data=%q url=%q", gotBackToolAudio, tc.data, tc.url)
+			}
+			if tc.format == "" {
+				if gotBackToolAudio.Format != nil {
+					t.Fatalf("ToChatMessages tool format = %q, want nil", *gotBackToolAudio.Format)
+				}
+			} else if gotBackToolAudio.Format == nil || *gotBackToolAudio.Format != tc.format {
+				t.Fatalf("ToChatMessages tool format = %v, want %q", gotBackToolAudio.Format, tc.format)
+			}
+		})
+	}
+}

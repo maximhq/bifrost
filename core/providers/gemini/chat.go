@@ -963,3 +963,16 @@ func trimTrailingChatAssistantPrefill(messages []schemas.ChatMessage, caps schem
 	}
 	return messages[:trimmed]
 }
+
+// RetainedChatInputLen returns the prefix length of request.Input that
+// ToGeminiChatCompletionRequestWithImageURLSchemes retains after dropping trailing
+// assistant prefill turns. Callers that preprocess chat messages before conversion
+// (ResolveChatAudioURLs, Vertex's forwardGCSAudioChat) use this to skip turns the
+// converter will discard without mutating request.
+func RetainedChatInputLen(ctx *schemas.BifrostContext, request *schemas.BifrostChatRequest) int {
+	if request == nil {
+		return 0
+	}
+	capModel := NormalizeModelName(schemas.ResolveCanonicalModel(ctx, NormalizeModelName(request.Model)))
+	return len(trimTrailingChatAssistantPrefill(request.Input, schemas.ResolveModelCaps(request.Provider, capModel)))
+}

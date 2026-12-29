@@ -5613,39 +5613,59 @@ func convertResponsesToolChoiceToGemini(toolChoice *schemas.ResponsesToolChoice)
 	return config
 }
 
+// ResponsesMessageDropsContentAudio reports whether converting msg for Gemini
+// (generateContent when interactions is false, Interactions when true) discards
+// audio blocks in msg.Content. Audio resolvers and Vertex's gs:// pass skip
+// these messages so a dead or untypeable URL never fails a request that would
+// not send it.
+func ResponsesMessageDropsContentAudio(msg *schemas.ResponsesMessage, interactions bool) bool {
+	if msg == nil {
+		return true
+	}
+	if interactions {
+		if interactionsKeepsOnlyText(msg) {
+			return true
+		}
+		return msg.Type != nil && (*msg.Type == schemas.ResponsesMessageTypeReasoning ||
+			*msg.Type == schemas.ResponsesMessageTypeFunctionCallOutput)
+	}
+	// generateContent handles reasoning (with ResponsesReasoning != nil) before
+	// system/developer, and system/developer before tool outputs. A reasoning item
+	// with nil ResponsesReasoning falls through to ordinary content conversion.
+	if msg.Type != nil && *msg.Type == schemas.ResponsesMessageTypeReasoning && msg.ResponsesReasoning != nil {
+		return true
+	}
+	if msg.Role != nil && (*msg.Role == schemas.ResponsesInputMessageRoleSystem || *msg.Role == schemas.ResponsesInputMessageRoleDeveloper) {
+		return false
+	}
+	return isFunctionOutputMessage(msg)
+}
+
 // ResolveResponsesAudioURLs returns request with URL-only audio in message content
 // replaced by inline data. It does network I/O, so provider methods call it before
 // ToGeminiResponsesRequest and the converter stays pure. A request with no URL-only
-// audio comes back unchanged, with no allocation. Function tool output audio is left
-// alone: Gemini does not take audio in functionResponse.parts, so the converter sends
-// a text placeholder and a dead URL must not fail the request.
+// audio comes back unchanged, with no allocation. Function tool output audio and
+// reasoning items with ResponsesReasoning are left alone: Gemini does not send their
+// content audio, so a dead URL must not fail the request.
 func ResolveResponsesAudioURLs(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, error) {
-	return resolveResponsesRequestAudioURLs(ctx, request, func(msg *schemas.ResponsesMessage) bool {
-		// generateContent handles system and developer content before tool items.
-		if msg.Role != nil && (*msg.Role == schemas.ResponsesInputMessageRoleSystem || *msg.Role == schemas.ResponsesInputMessageRoleDeveloper) {
-			return false
-		}
-		return isFunctionOutputMessage(msg)
-	})
+	return resolveResponsesRequestAudioURLs(ctx, request, false)
 }
 
 // resolveInteractionsAudioURLs is ResolveResponsesAudioURLs for an Interactions body. It
-// skips system and developer messages, whose audio the converter drops, so a dead URL
+// skips messages whose content audio the Interactions converter drops, so a dead URL
 // there cannot fail a request that would never send it.
 func resolveInteractionsAudioURLs(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, error) {
-	return resolveResponsesRequestAudioURLs(ctx, request, func(msg *schemas.ResponsesMessage) bool {
-		return interactionsKeepsOnlyText(msg) || (msg.Type != nil && *msg.Type == schemas.ResponsesMessageTypeFunctionCallOutput)
-	})
+	return resolveResponsesRequestAudioURLs(ctx, request, true)
 }
 
-func resolveResponsesRequestAudioURLs(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, skip func(*schemas.ResponsesMessage) bool) (*schemas.BifrostResponsesRequest, error) {
-	if request == nil || !responsesInputHasAudioURL(request.Input, skip) {
+func resolveResponsesRequestAudioURLs(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, interactions bool) (*schemas.BifrostResponsesRequest, error) {
+	if request == nil || !responsesInputHasAudioURL(request.Input, interactions) {
 		return request, nil
 	}
 	// The converter normalizes Model in place and callers read it back for the
 	// upstream URL, so it has to change on their request and not only on the copy.
 	request.Model = NormalizeModelName(request.Model)
-	input, err := resolveResponsesAudioURLs(ctx, request.Input, NewAudioURLBudget(), skip)
+	input, err := resolveResponsesAudioURLs(ctx, request.Input, NewAudioURLBudget(), interactions)
 	if err != nil {
 		return nil, err
 	}
@@ -5667,10 +5687,10 @@ func responsesBlocksHaveAudioURL(blocks []schemas.ResponsesMessageContentBlock) 
 	return false
 }
 
-func responsesInputHasAudioURL(input []schemas.ResponsesMessage, skip func(*schemas.ResponsesMessage) bool) bool {
+func responsesInputHasAudioURL(input []schemas.ResponsesMessage, interactions bool) bool {
 	for i := range input {
 		msg := &input[i]
-		if (skip == nil || !skip(msg)) && msg.Content != nil && responsesBlocksHaveAudioURL(msg.Content.ContentBlocks) {
+		if !ResponsesMessageDropsContentAudio(msg, interactions) && msg.Content != nil && responsesBlocksHaveAudioURL(msg.Content.ContentBlocks) {
 			return true
 		}
 	}
@@ -5680,13 +5700,13 @@ func responsesInputHasAudioURL(input []schemas.ResponsesMessage, skip func(*sche
 // resolveResponsesAudioURLs returns a copy of messages with URL-only audio
 // downloaded into Data, charging every download to budget. Only the messages that
 // change are copied, and nested content is copied before it changes, so a retry
-// still sees the original request. Function tool output blocks are never resolved,
-// nor are messages skip reports.
-func resolveResponsesAudioURLs(ctx context.Context, messages []schemas.ResponsesMessage, budget *AudioURLBudget, skip func(*schemas.ResponsesMessage) bool) ([]schemas.ResponsesMessage, error) {
+// still sees the original request. Messages whose content audio the converter
+// drops are skipped.
+func resolveResponsesAudioURLs(ctx context.Context, messages []schemas.ResponsesMessage, budget *AudioURLBudget, interactions bool) ([]schemas.ResponsesMessage, error) {
 	resolved := slices.Clone(messages)
 	for msgIndex := range resolved {
 		msg := &resolved[msgIndex]
-		if skip != nil && skip(msg) {
+		if ResponsesMessageDropsContentAudio(msg, interactions) {
 			continue
 		}
 		if msg.Content != nil && responsesBlocksHaveAudioURL(msg.Content.ContentBlocks) {
