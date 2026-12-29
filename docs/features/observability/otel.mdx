@@ -737,6 +737,69 @@ Langfuse only supports HTTP protocol. Do not use gRPC.
 See the [Langfuse OpenTelemetry documentation](https://langfuse.com/integrations/native/opentelemetry) for more details.
 
 </Tab>
+<Tab title="cetra">
+
+[cetra](https://cetra.sh) is an open-source, OpenTelemetry-native LLM observability platform that runs as a single Rust binary (self-hosted or cloud) and reads Bifrost's `genai_extension` spans including reported costs and tool calls.
+
+<Tabs>
+<Tab title="UI">
+
+Configure the OTel plugin with the following settings:
+
+| Field | Value |
+|-------|-------|
+| **Collector URL** | `https://eu1.cetra.sh/v1/traces` (EU Cloud), `https://us1.cetra.sh/v1/traces` (US Cloud), or `http://localhost:8080/v1/traces` (self-hosted) |
+| **Trace Type** | `genai_extension` |
+| **Protocol** | `http` |
+| **Headers** | `Authorization`: `env.CETRA_AUTH` |
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "plugins": [
+    {
+      "enabled": true,
+      "name": "otel",
+      "config": {
+        "service_name": "bifrost",
+        "collector_url": "https://eu1.cetra.sh/v1/traces",
+        "trace_type": "genai_extension",
+        "protocol": "http",
+        "headers": {
+          "Authorization": "env.CETRA_AUTH"
+        }
+      }
+    }
+  ]
+}
+```
+
+For US Cloud use `https://us1.cetra.sh/v1/traces`, or `http://localhost:8080/v1/traces` when self-hosting via `cetra serve`.
+
+</Tab>
+</Tabs>
+
+<Note>
+Bifrost and `cetra serve` both listen on port 8080 by default. To run them on the same machine, start cetra on another port and use that port in the collector URL:
+
+```bash
+CETRA_HTTP_ADDR=:8081 CETRA_PUBLIC_URL=http://localhost:8081 cetra serve
+```
+
+The collector URL is then `http://localhost:8081/v1/traces`.
+</Note>
+
+Set the environment variable with your cetra project API key:
+
+```bash
+export CETRA_AUTH="Bearer sk-cetra-..."
+```
+
+See the [cetra Bifrost integration guide](https://cetra.sh/docs/integrations/bifrost/) for more details.
+
+</Tab>
 <Tab title="Databricks">
 
 Databricks' [Zerobus Ingest OTLP endpoint](https://docs.databricks.com/gcp/en/ingestion/opentelemetry/) writes OpenTelemetry data directly into Unity Catalog Delta tables. Each signal targets its **own** table (traces → the spans table, metrics → the metrics table), passed via the `x-databricks-zerobus-table-name` header in `catalog.schema.table` format. Because the header value differs per signal, put it in [`trace_headers` / `metrics_headers`](#per-signal-headers) and keep the shared `Authorization` bearer token in `headers`.
