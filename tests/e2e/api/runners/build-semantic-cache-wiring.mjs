@@ -920,11 +920,12 @@ function folderK() {
 // --------------------------------------------------------------------------- //
 
 function folderG() {
-  const vk = (who) =>
+  const vk = (who, extra = {}) =>
     api(`G create virtual key ${who.toUpperCase()}`, "POST", ["api", "governance", "virtual-keys"], {
       name: `scw-vk${who}-{{run_id}}`,
       is_active: true,
       provider_configs: [{ provider: "openai", key_ids: ["*"], allowed_models: ["*"], weight: 1 }],
+      ...extra,
     }, {
       status: [200, 201],
       fields: [
@@ -939,6 +940,42 @@ function folderG() {
   const g9 = chat("G9: reply with one word: ready.");
   const g10 = chatStream("G10: count to three.");
   const p = PAIRS[3];
+  const g11p = PAIRS[4];
+  const g11 = "G11: reply with one word: ready.";
+  const vkUsage = (name, spec, tokens, requests, opts = {}) =>
+    api(name, "GET", ["api", "governance", "virtual-keys", "{{vkc_id}}"], null, {
+      status: 200,
+      ...spec,
+      fields: [
+        { path: "virtual_key.rate_limit.token_current_usage", ...tokens },
+        { path: "virtual_key.rate_limit.request_current_usage", ...requests },
+      ],
+    }, { query: [{ key: "from_memory", value: "true" }], ...opts });
+  // A hit counts a request on the key's rate limit and no tokens, while the client and the log row still
+  // see the replayed usage. The first hit settles the entry, so the second one is the only request between
+  // the two reads.
+  const hitUsage = (label, id, writeBody, readBody, writeSpec, hitSpec, stream) => {
+    const usage = [{ path: "usage.total_tokens", equals: `${id}usage` }];
+    const seen = stream ? { stream: { finalOnly: true, compare: id } } : { fields: usage };
+    const headers = [H.key(id), H.vk("c")];
+    return [
+      write(`G11 VK-C ${label} write`, "chat", writeBody, headers, {
+        save: id,
+        ...writeSpec,
+        ...(stream ? { stream: { finalOnly: true, save: id } } : { fields: [{ path: "usage.total_tokens", gt: 0, save: `${id}usage` }] }),
+      }),
+      hit(`G11 VK-C ${label} hits`, "chat", readBody, headers, { same: id, ...hitSpec, ...seen }),
+      vkUsage(`G11 VK-C usage before another ${label} hit`, {}, { gt: 0, save: `${id}tokens` }, { gt: 0, save: `${id}requests` }, { wait: 2 }),
+      hit(`G11 VK-C ${label} hits again`, "chat", readBody, headers, { same: id, saveReq: id, ...hitSpec, ...seen }),
+      vkUsage(`G11 the ${label} hit counts a request and no tokens`, { poll: true }, { equals: `${id}tokens` }, { atLeastSavedPlus: [`${id}requests`, 1] }),
+      logRow(`G11 the ${label} hit's log row keeps the replayed usage`, id, {
+        outcome: "direct",
+        same: id,
+        ...hitSpec,
+        fields: [{ path: "token_usage.total_tokens", ...(stream ? { gt: 0 } : { equals: `${id}usage` }) }],
+      }),
+    ];
+  };
   return folder("G: identity scoping", [
     putPlugin("G baseline", DIRECT()),
     vk("a"),
@@ -987,6 +1024,13 @@ function folderG() {
     write("G10 VK-A stream writes", "chat", g10, [H.key("g10"), H.vk("a")], { save: "g10", stream: { finalOnly: true, save: "g10" } }),
     hit("G10 VK-A stream replays", "chat", g10, [H.key("g10"), H.vk("a")], { same: "g10", stream: { finalOnly: true, compare: "g10" } }),
     miss("G10 VK-B stream misses", "chat", g10, [H.key("g10"), H.vk("b")], { distinct: ["g10"] }),
+    vk("c", { rate_limit: { token_max_limit: 1000000, token_reset_duration: "1h", request_max_limit: 100000, request_reset_duration: "1h" } }),
+    putPlugin("G11 direct mode", DIRECT()),
+    hitUsage("direct", "g11d", chat(g11), chat(g11), {}, {}, false),
+    hitUsage("direct stream", "g11ds", chatStream(g11), chatStream(g11), {}, {}, true),
+    putPlugin("G11 semantic mode", SEMANTIC({ vector_store_namespace: NS.identity })),
+    hitUsage("semantic", "g11s", chat(g11p.canonical), chat(g11p.paraphrase), { embedding: true }, { outcome: "semantic" }, false),
+    hitUsage("semantic stream", "g11ss", chatStream(g11p.canonical), chatStream(g11p.paraphrase), { embedding: true }, { outcome: "semantic" }, true),
     putPlugin("G cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -1418,6 +1462,7 @@ function folderTeardown() {
     api("Teardown: delete the plugin", "DELETE", PLUGIN, null, gone),
     api("Teardown: delete virtual key A", "DELETE", ["api", "governance", "virtual-keys", "{{vka_id}}"], null, gone),
     api("Teardown: delete virtual key B", "DELETE", ["api", "governance", "virtual-keys", "{{vkb_id}}"], null, gone),
+    api("Teardown: delete virtual key C", "DELETE", ["api", "governance", "virtual-keys", "{{vkc_id}}"], null, gone),
     ...providers.map((n) => api(`Teardown: delete provider ${n}`, "DELETE", ["api", "providers", n], null, gone)),
   ]);
 }
