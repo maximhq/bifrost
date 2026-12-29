@@ -7582,7 +7582,7 @@
         "key_id": {"type": "string", "minLength": 1, "description": "Optional provider key ID to pin for this target. Requires provider. Not together with provider_key_name."},
         "weight": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Probability weight within the tier, or across a conditional router's targets (must be > 0). The weights of a tier, or of a conditional router, must sum to 1."},
         "ttft_timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000, "description": "Time-to-first-token (TTFT) deadline in milliseconds for streaming requests routed to this target. It takes effect only when the request has fallbacks. Omit for no deadline."},
-        "skip_fallback_on_caller_fault": {"type": "boolean", "default": false, "description": "When true, caller-fault failures (4xx request errors or content_filter) do not try fallbacks for requests routed to this target."},
+        "skip_fallback_on_caller_fault": {"type": "boolean", "default": false, "description": "When true, caller-fault failures (such as invalid parameters, context-length exceeded, or content_filter) do not try fallbacks for requests routed to this target. Authentication, rate-limit, and model-access errors remain eligible for fallback."},
         "fallbacks": {
           "type": "array",
           "description": "Fallback chain used when this target is chosen. A non-empty list replaces the request's chain; omit it or send [] to keep the request's own.",
@@ -7664,7 +7664,7 @@
             "model": {"type": "string", "minLength": 1, "description": "Fallback model name. Omit to use the incoming request model"},
             "provider_key_name": {"type": "string", "minLength": 1, "description": "Optional provider key name. Resolved to internal key_id at config load time. Requires provider."},
             "key_id": {"type": "string", "minLength": 1, "description": "Optional provider key ID to pin for this fallback. Not together with provider_key_name."},
-            "skip_fallback_on_caller_fault": {"type": "boolean", "default": false, "description": "When true, skip this fallback if the previous attempt failed with a caller fault (4xx request error or content_filter)."}
+            "skip_fallback_on_caller_fault": {"type": "boolean", "default": false, "description": "When true, skip this fallback if the previous attempt failed with a caller fault (such as invalid parameters, context-length exceeded, or content_filter). Authentication, rate-limit, and model-access errors remain eligible for fallback."}
           },
           "required": ["provider"],
           "not": {"required": ["key_id", "provider_key_name"]},

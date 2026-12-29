@@ -7355,7 +7355,7 @@
             "skip_fallback_on_caller_fault": {
               "type": "boolean",
               "default": false,
-              "description": "When true, skip this fallback if the previous attempt failed with a caller fault (4xx request error or content_filter)."
+              "description": "When true, skip this fallback if the previous attempt failed with a caller fault (such as invalid parameters, context-length exceeded, or content_filter). Authentication, rate-limit, and model-access errors remain eligible for fallback."
             }
           },
           "required": [
@@ -7946,7 +7946,7 @@
         "skip_fallback_on_caller_fault": {
           "type": "boolean",
           "default": false,
-          "description": "When true, caller-fault failures (4xx request errors or content_filter) do not try fallbacks for requests routed to this target."
+          "description": "When true, caller-fault failures (such as invalid parameters, context-length exceeded, or content_filter) do not try fallbacks for requests routed to this target. Authentication, rate-limit, and model-access errors remain eligible for fallback."
         },
         "fallbacks": {
           "type": "array",
