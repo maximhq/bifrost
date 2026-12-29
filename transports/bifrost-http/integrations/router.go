@@ -66,6 +66,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/providers/bedrock"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/logstore"
@@ -4513,8 +4514,7 @@ func (g *GenericRouter) handlePassthroughStream(
 	// bytes here are safely ignorable. So the heartbeat only runs when the resolved
 	// content-type is actually SSE.
 	// Encoded bodies are opaque here. Parsing or injecting SSE bytes would corrupt them.
-	contentEncoding := ctx.Response.Header.ContentEncoding()
-	canInspectBody := len(contentEncoding) == 0 || bytes.EqualFold(contentEncoding, []byte("identity"))
+	canInspectBody := providerUtils.IsIdentityEncoding(ctx.Response.Header.ContentEncoding())
 	endsWithResponsesFailed := canInspectBody && passthroughEndsWithResponsesFailed(bifrostCtx, provider, req.Path, contentType)
 	var heartbeatDone chan struct{}
 	var heartbeatExited <-chan struct{}

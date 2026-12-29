@@ -3771,6 +3771,11 @@ func TestPassthroughResponsesFailedFrameHidesGatewayReadErrors(t *testing.T) {
 // TCP upstream scripted by upstream, and returns every byte the client received.
 func relayResponsesPassthrough(t *testing.T, upstream func(conn net.Conn)) string {
 	t.Helper()
+	return relayResponsesWithEncoding(t, "", upstream)
+}
+
+func relayResponsesWithEncoding(t *testing.T, encoding string, upstream func(conn net.Conn)) string {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer ln.Close()
@@ -3781,7 +3786,11 @@ func relayResponsesPassthrough(t *testing.T, upstream func(conn net.Conn)) strin
 		}
 		defer conn.Close()
 		_, _ = http.ReadRequest(bufio.NewReader(conn))
-		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n")
+		if encoding != "" {
+			_, _ = fmt.Fprintf(conn, "Content-Encoding: %s\r\n", encoding)
+		}
+		_, _ = io.WriteString(conn, "\r\n")
 		upstream(conn)
 	}()
 
@@ -3823,6 +3832,15 @@ func writeChunk(conn net.Conn, data string) {
 }
 
 const relayCreatedFrame = "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n"
+
+func TestResponsesPassthroughIdentityList(t *testing.T) {
+	body := relayResponsesWithEncoding(t, "identity, Identity", func(conn net.Conn) {
+		writeChunk(conn, relayCreatedFrame)
+		_, _ = io.WriteString(conn, "0\r\n\r\n")
+	})
+	require.True(t, strings.HasPrefix(body, relayCreatedFrame))
+	assert.Equal(t, 1, strings.Count(body, "event: response.failed\n"))
+}
 
 // TestResponsesPassthroughDropsPartialFrameBeforeFailure covers an upstream that drops inside a data
 // line. The half-sent line must never reach the client: SSE has no way to cancel a partial line, so

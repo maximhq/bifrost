@@ -58,6 +58,17 @@ type PassthroughStreamParams struct {
 	Finalize func(resp *schemas.BifrostPassthroughResponse)
 }
 
+// IsIdentityEncoding reports whether the body is plain, including a list of identity codings.
+func IsIdentityEncoding(encoding []byte) bool {
+	for coding := range bytes.SplitSeq(encoding, []byte(",")) {
+		coding = bytes.Trim(coding, " \t")
+		if len(coding) > 0 && !bytes.EqualFold(coding, []byte("identity")) {
+			return false
+		}
+	}
+	return true
+}
+
 // StreamPassthrough runs the shared passthrough streaming loop. It forwards each raw upstream
 // chunk to the client unchanged (byte-exact, unbounded — forwarding never depends on usage
 // parsing), and in parallel frames complete SSE events into a bounded buffer, feeding each to
@@ -73,13 +84,8 @@ func StreamPassthrough(
 	rawBodyStream io.Reader,
 	params PassthroughStreamParams,
 ) chan *schemas.BifrostStreamChunk {
-	// A list of identity codings still carries plain SSE events.
-	for coding := range bytes.SplitSeq(resp.Header.ContentEncoding(), []byte(",")) {
-		coding = bytes.Trim(coding, " \t")
-		if len(coding) > 0 && !bytes.EqualFold(coding, []byte("identity")) {
-			params.SkipFraming = true
-			break
-		}
+	if !IsIdentityEncoding(resp.Header.ContentEncoding()) {
+		params.SkipFraming = true
 	}
 	return streamPassthrough(ctx, postHookRunner, postHookSpanFinalizer, func() { ReleaseStreamingResponse(ctx, resp) }, rawBodyStream, params)
 }
