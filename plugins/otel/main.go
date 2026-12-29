@@ -114,6 +114,8 @@ type Profile struct {
 	MetricsEnabled      bool               `json:"metrics_enabled"`
 	MetricsEndpoint     *schemas.SecretVar `json:"metrics_endpoint,omitempty"`
 	MetricsPushInterval int                `json:"metrics_push_interval,omitempty"` // in seconds, default 15
+	// Max data points per metrics export request; 0 sets no profile limit.
+	MetricsMaxExportBatchSize int `json:"metrics_max_export_batch_size,omitempty"`
 
 	// Exports bifrost_overhead_component_microseconds (split by overhead_component). Off by
 	// default. Needs MetricsEnabled and tracing on (the breakdown comes from completed spans).
@@ -314,6 +316,7 @@ type profileForStorage struct {
 	MetricsEnabled                   bool              `json:"metrics_enabled"`
 	MetricsEndpoint                  string            `json:"metrics_endpoint,omitempty"`
 	MetricsPushInterval              int               `json:"metrics_push_interval,omitempty"`
+	MetricsMaxExportBatchSize        int               `json:"metrics_max_export_batch_size,omitempty"`
 	OverheadBreakdownEnabled         bool              `json:"overhead_breakdown_enabled,omitempty"`
 	CustomLabels                     []string          `json:"custom_labels,omitempty"`
 	VirtualKeyLabelsEnabled          bool              `json:"virtual_key_labels_enabled,omitempty"`
@@ -364,6 +367,7 @@ func (c *Config) MarshalForStorage() ([]byte, error) {
 			MetricsEnabled:                   p.MetricsEnabled,
 			MetricsEndpoint:                  schemas.SecretVarAsString(p.MetricsEndpoint),
 			MetricsPushInterval:              p.MetricsPushInterval,
+			MetricsMaxExportBatchSize:        p.MetricsMaxExportBatchSize,
 			OverheadBreakdownEnabled:         p.OverheadBreakdownEnabled,
 			CustomLabels:                     p.CustomLabels,
 			VirtualKeyLabelsEnabled:          p.VirtualKeyLabelsEnabled,
@@ -655,6 +659,9 @@ func (p *OtelPlugin) buildTarget(index int, profile *Profile) (*otelTarget, erro
 	if err != nil {
 		return nil, fmt.Errorf("profile %d: %w", index, err)
 	}
+	if profile.MetricsMaxExportBatchSize < 0 {
+		return nil, fmt.Errorf("profile %d: metrics_max_export_batch_size must be 0 or greater, got %d", index, profile.MetricsMaxExportBatchSize)
+	}
 
 	// The breakdown needs the metrics exporter, built only when metrics_enabled; warn but keep the profile.
 	if profile.OverheadBreakdownEnabled && !profile.MetricsEnabled {
@@ -720,13 +727,14 @@ func (p *OtelPlugin) buildTarget(index int, profile *Profile) (*otelTarget, erro
 			return nil, fmt.Errorf("profile %d: metrics_push_interval must be between 1 and 300 seconds, got %d", index, pushInterval)
 		}
 		metricsConfig := &MetricsConfig{
-			ServiceName:  serviceName,
-			Endpoint:     profile.MetricsEndpoint.GetValue(),
-			Headers:      metricsHeaders,
-			Protocol:     profile.Protocol,
-			TLSCACert:    profile.TLSCACert,
-			Insecure:     profile.Insecure,
-			PushInterval: pushInterval,
+			ServiceName:        serviceName,
+			Endpoint:           profile.MetricsEndpoint.GetValue(),
+			Headers:            metricsHeaders,
+			Protocol:           profile.Protocol,
+			TLSCACert:          profile.TLSCACert,
+			Insecure:           profile.Insecure,
+			PushInterval:       pushInterval,
+			MaxExportBatchSize: profile.MetricsMaxExportBatchSize,
 
 			VirtualKeyLabels: profile.VirtualKeyLabelsEnabled,
 			UserLabels:       profile.UserLabelsEnabled,

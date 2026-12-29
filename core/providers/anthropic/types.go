@@ -2571,6 +2571,22 @@ func (r *AnthropicFileResponse) ToBifrostFileRetrieveResponse(latency time.Durat
 	return resp
 }
 
+// ToBifrostFileObject converts one file of an Anthropic file list to a Bifrost file object, with
+// the purpose and status a Bifrost file list reports for Anthropic files.
+func (r *AnthropicFileResponse) ToBifrostFileObject() schemas.FileObject {
+	return schemas.FileObject{
+		ID:           r.ID,
+		Object:       r.Type,
+		Bytes:        r.SizeBytes,
+		CreatedAt:    parseAnthropicFileTimestamp(r.CreatedAt),
+		Filename:     r.Filename,
+		ContentType:  r.MimeType,
+		Downloadable: r.Downloadable,
+		Purpose:      schemas.FilePurposeBatch,
+		Status:       schemas.FileStatusProcessed,
+	}
+}
+
 // parseAnthropicFileTimestamp converts Anthropic ISO timestamp to Unix timestamp.
 func parseAnthropicFileTimestamp(timestamp string) int64 {
 	if timestamp == "" {

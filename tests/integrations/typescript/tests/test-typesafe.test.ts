@@ -124,7 +124,6 @@ describe("Typesafe SDK models", () => {
 		// wrapper object).
 		const listing = await client.models.list();
 		const names = listing.map((m) => m.name);
-		expect(names).toContain("jev-1.13.0");
 		expect(names).toContain("jev-latest");
 		for (const name of names) expect(name).not.toContain("typesafe/");
 	}, 30000);

@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/postgresconn"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	mocker "github.com/maximhq/bifrost/plugins/mocker"
 )
@@ -176,6 +177,26 @@ func getQdrantConfigFromEnv() vectorstore.QdrantConfig {
 		APIKey: *apiKey,
 		UseTLS: *useTLS,
 	}
+}
+
+// getPgVectorConfigFromEnv retrieves pgvector configuration from environment
+// variables, defaulting to the postgres service in tests/docker-compose.yml.
+func getPgVectorConfigFromEnv() vectorstore.PgVectorConfig {
+	envOr := func(name, fallback string) *schemas.SecretVar {
+		value := schemas.NewSecretVar("env." + name)
+		if value.GetValue() == "" {
+			return schemas.NewSecretVar(fallback)
+		}
+		return value
+	}
+	return vectorstore.PgVectorConfig{Config: postgresconn.Config{
+		Host:     envOr("PGVECTOR_HOST", "localhost"),
+		Port:     envOr("PGVECTOR_PORT", "5432"),
+		User:     envOr("PGVECTOR_USER", "bifrost"),
+		Password: envOr("PGVECTOR_PASSWORD", "bifrost_password"),
+		DBName:   envOr("PGVECTOR_DB", "bifrost"),
+		SSLMode:  envOr("PGVECTOR_SSL_MODE", "disable"),
+	}}
 }
 
 // getPineconeConfigFromEnv retrieves Pinecone configuration from environment variables

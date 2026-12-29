@@ -20,8 +20,8 @@ import (
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	bifrost "github.com/maximhq/bifrost/core"
-	mcputils "github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/network"
+	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -2190,8 +2190,8 @@ func TestAddMCPClient_SignerRefusalIs400(t *testing.T) {
 		err  error
 		want int
 	}{
-		{"origin mismatch", fmt.Errorf("failed to initialize MCP client: transport error: failed to send request: %w", &url.Error{Op: "Post", URL: "http://127.0.0.1:9/mcp", Err: mcputils.ErrAWSSigV4OriginMismatch}), fasthttp.StatusBadRequest},
-		{"redirect refusal", fmt.Errorf("failed to initialize MCP client: transport error: failed to send request: %w", mcputils.ErrAWSSigV4Redirect), fasthttp.StatusBadRequest},
+		{"origin mismatch", fmt.Errorf("failed to initialize MCP client: transport error: failed to send request: %w", &url.Error{Op: "Post", URL: "http://127.0.0.1:9/mcp", Err: awsauth.ErrAWSSigV4OriginMismatch}), fasthttp.StatusBadRequest},
+		{"redirect refusal", fmt.Errorf("failed to initialize MCP client: transport error: failed to send request: %w", awsauth.ErrAWSSigV4Redirect), fasthttp.StatusBadRequest},
 		{"other failure", errors.New("failed to initialize MCP client: transport error: connection refused"), fasthttp.StatusUnprocessableEntity},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2442,7 +2442,7 @@ func TestUpdateMCPClient_AWSSigV4(t *testing.T) {
 	id, otherID := mgr.added[0].ID, mgr.added[1].ID
 	loadMCPClient(t, h, id)
 	loadMCPClient(t, h, otherID)
-	stored := func() *schemas.MCPAWSSigV4Config {
+	stored := func() *schemas.AWSSigV4Config {
 		row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
 		require.NoError(t, err)
 		return row.AWSSigV4

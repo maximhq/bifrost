@@ -3144,6 +3144,42 @@ func TestStripResponsesEncryptedContent_AnthropicDropsSummaryWithSignature(t *te
 	}
 }
 
+// Bifrost returns a Claude thinking item with its text in content and summary and its
+// signature only in the labelled encrypted_content, and Codex sends that text back without
+// a signature beside the label. Clearing the label leaves the text unsigned, which Claude
+// refuses as readily as a blanked signature, so the retry must delete the item's text too.
+// Unsigned thinking from another model goes the same way: a Claude upstream cannot take it.
+func TestStripResponsesEncryptedContent_AnthropicDropsThinkingSignedByItsLabel(t *testing.T) {
+	text := func(s string) *schemas.ResponsesMessageContent {
+		return &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+			Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr(s)}}}
+	}
+	label := schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, "SIG_EARLIER")
+	for name, item := range map[string]schemas.ResponsesMessage{
+		"Bifrost's item (text in summary, no content)": {ID: schemas.Ptr("rs_earlier"), Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: "planning"}}, EncryptedContent: schemas.Ptr(label)}},
+		"text in content and summary beside the label": {ID: schemas.Ptr("rs_earlier"), Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning), Content: text("planning"),
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: "planning"}}, EncryptedContent: schemas.Ptr(label)}},
+		"text beside the label (Codex)": {ID: schemas.Ptr("rs_earlier"), Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning), Content: text("planning"),
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}, EncryptedContent: schemas.Ptr(label)}},
+		"another model's unsigned thinking": {ID: schemas.Ptr("rs_earlier"), Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning), Content: text("planning")},
+	} {
+		req := newAnthropicThinkingResponsesRequest()
+		req.ResponsesRequest.Input[1] = item
+		if !stripResponsesEncryptedContent(nil, req) {
+			t.Fatalf("%s: expected the replayed reasoning to be strippable", name)
+		}
+		for i, got := range req.ResponsesRequest.Input {
+			if got.Type != nil && *got.Type == schemas.ResponsesMessageTypeReasoning {
+				t.Errorf("%s: item %d: reasoning item survived the retry: %+v", name, i, got)
+			}
+		}
+		if got := len(req.ResponsesRequest.Input); got != 5 {
+			t.Errorf("%s: expected the 2 user turns, 2 tool calls and 1 tool result to survive, got %d items", name, got)
+		}
+	}
+}
+
 // The removal is Anthropic's requirement, not a universal one. OpenAI accepts a
 // reasoning summary with no encrypted_content, and the narrative is worth keeping, so
 // that path still blanks the field instead of deleting the item.

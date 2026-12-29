@@ -534,7 +534,7 @@ func (s *Service) recordBackfillSpend(meta *BackfillJobMeta, config *schemas.War
 	provider, model := schemas.ParseModelString(config.EmbeddingModel, config.EmbeddingProvider)
 	// The breakdown, not the bare total: it is nil when no pricing row resolves,
 	// where the total is a plain 0 that would render an unpriced model as free.
-	cost := s.catalog.CalculateCostBreakdownForUsage(usage, provider, model, schemas.EmbeddingRequest, nil)
+	cost := s.catalog.CalculateCostBreakdownForUsage(usage, schemas.RoutingInfo{Provider: provider, Model: model}, schemas.EmbeddingRequest, nil)
 	if cost == nil {
 		meta.EmbeddingCost = nil
 		return
