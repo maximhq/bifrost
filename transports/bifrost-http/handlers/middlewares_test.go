@@ -394,6 +394,33 @@ func TestCorsMiddleware_NoOriginHeader(t *testing.T) {
 	}
 }
 
+// TestCorsMiddleware_NoOriginHeaderSkipsCORSHeaders pins that a request without an Origin header, such as
+// the dashboard's own same-origin GETs, carries no CORS headers but still tells caches the response varies
+// on Origin, and that a cross-origin request to the same route still gets them all.
+func TestCorsMiddleware_NoOriginHeaderSkipsCORSHeaders(t *testing.T) {
+	SetLogger(&mockLogger{})
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{AllowedOrigins: []string{"*"}}})
+	handler := NewCorsMiddleware(config).Middleware()(func(ctx *fasthttp.RequestCtx) {})
+	corsHeaders := []string{
+		"Access-Control-Allow-Origin", "Access-Control-Allow-Methods", "Access-Control-Allow-Headers",
+		"Access-Control-Max-Age", "Access-Control-Expose-Headers",
+	}
+
+	var sameOrigin fasthttp.RequestCtx
+	handler(&sameOrigin)
+	for _, name := range corsHeaders {
+		assert.Empty(t, sameOrigin.Response.Header.Peek(name), name)
+	}
+	assert.Equal(t, "Origin", string(sameOrigin.Response.Header.Peek("Vary")))
+
+	var crossOrigin fasthttp.RequestCtx
+	crossOrigin.Request.Header.Set("Origin", "https://app.example.com")
+	handler(&crossOrigin)
+	for _, name := range corsHeaders {
+		assert.NotEmpty(t, crossOrigin.Response.Header.Peek(name), name)
+	}
+}
+
 // Testlib.ChainMiddlewares_NoMiddlewares tests chaining with no middlewares
 func TestChainMiddlewares_NoMiddlewares(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
@@ -6401,17 +6428,21 @@ func BenchmarkCorsMiddleware(b *testing.B) {
 	cases := []struct {
 		name    string
 		method  string
+		origin  string
 		request string
 	}{
-		{"request", fasthttp.MethodPost, ""},
-		{"preflight-mcp", fasthttp.MethodOptions, "content-type, mcp-protocol-version, mcp-method, mcp-name, mcp-param-region"},
-		{"preflight-many-params", fasthttp.MethodOptions, manyMCPParamHeaders(500)},
+		{"request", fasthttp.MethodPost, "https://app.example.com", ""},
+		{"no-origin", fasthttp.MethodGet, "", ""},
+		{"preflight-mcp", fasthttp.MethodOptions, "https://app.example.com", "content-type, mcp-protocol-version, mcp-method, mcp-name, mcp-param-region"},
+		{"preflight-many-params", fasthttp.MethodOptions, "https://app.example.com", manyMCPParamHeaders(500)},
 	}
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
 			var ctx fasthttp.RequestCtx
 			ctx.Request.Header.SetMethod(tc.method)
-			ctx.Request.Header.Set("Origin", "https://app.example.com")
+			if tc.origin != "" {
+				ctx.Request.Header.Set("Origin", tc.origin)
+			}
 			if tc.request != "" {
 				ctx.Request.Header.Set("Access-Control-Request-Headers", tc.request)
 			}
