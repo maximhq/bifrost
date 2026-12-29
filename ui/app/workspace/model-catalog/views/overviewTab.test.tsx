@@ -37,7 +37,7 @@ vi.mock("./modelCatalogTable", () => ({
 import OverviewTab from "./overviewTab";
 
 type TableProps = {
-	rows: { providerName: string; modelsUsed: string[] }[];
+	rows: { providerName: string; modelsUsed: string[]; totalTraffic24h: number; totalCost24h: number }[];
 	totalModels: number;
 	isLoadingModels: boolean;
 };
@@ -88,7 +88,7 @@ describe("OverviewTab", () => {
 	});
 
 	it("clears the model map and ends loading when a later rankings request fails", async () => {
-		mocks.rankings.mockReturnValueOnce(unwrapped({ rankings: [{ provider: "openai", model: "gpt-4o" }] }));
+		mocks.rankings.mockReturnValue(unwrapped({ rankings: [{ provider: "openai", model: "gpt-4o" }] }));
 		await mount();
 		expect(modelsOf("openai")).toEqual(["gpt-4o"]);
 
@@ -125,5 +125,43 @@ describe("OverviewTab", () => {
 		await mount();
 		expect(lastProps().totalModels).toBe(42);
 		expect(mocks.modelsQuery).toHaveBeenCalledWith({ unfiltered: true, limit: 1 });
+	});
+
+	// Answers the 24-hour request and the 30-day request separately, by the width of the asked window.
+	const answerByWindow = (day: () => unknown, month: () => unknown) =>
+		mocks.rankings.mockImplementation(({ filters }: { filters: { start_time: string; end_time: string } }) => {
+			const hours = (Date.parse(filters.end_time) - Date.parse(filters.start_time)) / 3_600_000;
+			return hours < 25 ? day() : month();
+		});
+
+	it("sums the last day's requests and cost per provider from one request", async () => {
+		answerByWindow(
+			() =>
+				unwrapped({
+					rankings: [
+						{ provider: "openai", model: "gpt-4o", total_requests: 3, total_cost: 0.5 },
+						{ provider: "openai", model: "gpt-4o-mini", total_requests: 4, total_cost: 0.25 },
+					],
+				}),
+			() => unwrapped({ rankings: [{ provider: "openai", model: "gpt-4o", total_requests: 900, total_cost: 90 }] }),
+		);
+		await mount();
+		expect(lastProps().rows).toMatchObject([
+			{ providerName: "openai", totalTraffic24h: 7, totalCost24h: 0.75 },
+			{ providerName: "anthropic", totalTraffic24h: 0, totalCost24h: 0 },
+		]);
+		// One for the day, one for the month, however many providers there are.
+		expect(mocks.rankings).toHaveBeenCalledTimes(2);
+		expect(mocks.stats).toHaveBeenCalledTimes(1);
+	});
+
+	it("still lists the models used when the last day's request fails", async () => {
+		answerByWindow(
+			() => ({ unwrap: () => Promise.reject(new Error("boom")) }),
+			() => unwrapped({ rankings: [{ provider: "openai", model: "gpt-4o" }] }),
+		);
+		await mount();
+		expect(modelsOf("openai")).toEqual(["gpt-4o"]);
+		expect(lastProps().rows[0].totalTraffic24h).toBe(0);
 	});
 });

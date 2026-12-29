@@ -8,7 +8,7 @@ import {
 	useLazyGetModelRankingsQuery,
 } from "@/lib/store";
 import { KnownProvider, ModelProviderKey } from "@/lib/types/config";
-import { LogStats } from "@/lib/types/logs";
+import { ModelRankingEntry } from "@/lib/types/logs";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ModelCatalogEmptyState } from "./modelCatalogEmptyState";
@@ -49,10 +49,26 @@ function getDisplayModels(models: string[], displayByValue: Map<string, string[]
 	return models.flatMap((model) => displayByValue.get(model) ?? [model]);
 }
 
+interface ProviderUsage {
+	requests: number;
+	cost: number;
+}
+
+function sumUsageByProvider(rankings: Pick<ModelRankingEntry, "provider" | "total_requests" | "total_cost">[]) {
+	const byProvider = new Map<string, ProviderUsage>();
+	for (const entry of rankings) {
+		const usage = byProvider.get(entry.provider) ?? { requests: 0, cost: 0 };
+		usage.requests += entry.total_requests;
+		usage.cost += entry.total_cost;
+		byProvider.set(entry.provider, usage);
+	}
+	return byProvider;
+}
+
 export default function OverviewTab({ hasAccess }: OverviewTabProps) {
 	const { t } = useTranslation("models");
 	const [providerFilter, setProviderFilter] = useState("");
-	const [statsMap, setStatsMap] = useState<Map<string, LogStats>>(new Map());
+	const [usageByProvider, setUsageByProvider] = useState<Map<string, ProviderUsage>>(new Map());
 	const [rawModelsByProvider, setRawModelsByProvider] = useState<Map<string, string[]>>(new Map());
 	const [isLoadingRankings, setIsLoadingRankings] = useState(true);
 
@@ -68,7 +84,6 @@ export default function OverviewTab({ hasAccess }: OverviewTabProps) {
 	const { data: allKeys, isLoading: isLoadingKeys } = useGetAllKeysQuery(undefined, { skip: !hasAccess });
 
 	const [triggerGlobalStats, { data: globalStats }] = useLazyGetLogsStatsQuery();
-	const [triggerStats] = useLazyGetLogsStatsQuery();
 	const [triggerModelRankings] = useLazyGetModelRankingsQuery();
 
 	useEffect(() => {
@@ -84,36 +99,19 @@ export default function OverviewTab({ hasAccess }: OverviewTabProps) {
 		const now = new Date().toISOString();
 		const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
 
-		Promise.all(
-			providers.map((p) =>
-				triggerStats({ filters: { providers: [p.name], start_time: dayAgo, end_time: now } })
-					.unwrap()
-					.then((stats) => [p.name, stats] as const)
-					.catch(
-						() =>
-							[
-								p.name,
-								{
-									total_requests: 0,
-									success_rate: 0,
-									user_facing_success_rate: 0,
-									average_latency: 0,
-									user_facing_total_requests: 0,
-									total_tokens: 0,
-									prompt_tokens: 0,
-									completion_tokens: 0,
-									total_cost: 0,
-								},
-							] as const,
-					),
-			),
-		).then((results) => {
-			if (!cancelled) setStatsMap(new Map(results));
-		});
+		// One grouped request for every provider, instead of one stats request each.
+		triggerModelRankings({ filters: { start_time: dayAgo, end_time: now }, all: true })
+			.unwrap()
+			.then((data) => {
+				if (!cancelled) setUsageByProvider(sumUsageByProvider(data.rankings ?? []));
+			})
+			.catch(() => {
+				if (!cancelled) setUsageByProvider(new Map());
+			});
 		return () => {
 			cancelled = true;
 		};
-	}, [providers, triggerStats]);
+	}, [providers, triggerModelRankings]);
 
 	// Fetch all (provider, model) pairs used over the last 30 days in a single
 	// batched rankings request instead of one model-histogram query per provider.
@@ -178,9 +176,9 @@ export default function OverviewTab({ hasAccess }: OverviewTabProps) {
 		return providers.map((p) => {
 			const isCustom = !ProviderNames.includes(p.name as KnownProvider);
 			const modelsUsed = modelsUsedMap.get(p.name) ?? [];
-			const providerStats = statsMap.get(p.name);
-			const totalTraffic24h = providerStats?.total_requests ?? 0;
-			const totalCost24h = providerStats?.total_cost ?? 0;
+			const usage = usageByProvider.get(p.name);
+			const totalTraffic24h = usage?.requests ?? 0;
+			const totalCost24h = usage?.cost ?? 0;
 			return {
 				providerName: p.name,
 				isCustom,
@@ -190,7 +188,7 @@ export default function OverviewTab({ hasAccess }: OverviewTabProps) {
 				totalCost24h,
 			};
 		});
-	}, [providers, statsMap, modelsUsedMap]);
+	}, [providers, usageByProvider, modelsUsedMap]);
 
 	// Clear the provider filter if the selected provider is no longer in the
 	// list (e.g. deleted in another tab / via gossip) — otherwise the table
