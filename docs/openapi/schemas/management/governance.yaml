@@ -1190,7 +1190,7 @@ VirtualKeyBudgetUsage:
           format: date-time
           description: >
             When the gateway next resets this budget, computed with the same window rules it resets
-            by. Omitted when the budget has no reset duration.
+            by. Omitted when the budget has no reset duration or its duration is `never`.
         source_type:
           type: string
           description: >
@@ -1210,11 +1210,11 @@ RateLimitNextResets:
     token_next_reset:
       type: string
       format: date-time
-      description: Next reset of the token counter. Omitted when it has no reset duration.
+      description: Next reset of the token counter. Omitted when it has no reset duration or its duration is `never`.
     request_next_reset:
       type: string
       format: date-time
-      description: Next reset of the request counter. Omitted when it has no reset duration.
+      description: Next reset of the request counter. Omitted when it has no reset duration or its duration is `never`.
 
 SourcedRateLimit:
   description: >
