@@ -2387,7 +2387,7 @@ func (provider *OpenAIProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 		nil,
 		nil,
 		nil,
-		nil,
+		backgroundStreamReporter(ctx),
 		nil,
 		provider.logger,
 		postHookSpanFinalizer,
@@ -2578,6 +2578,7 @@ func HandleOpenAIResponsesStreaming(
 		sseReader := providerUtils.GetSSEDataReader(ctx, reader)
 
 		lastChunkTime := startTime
+		backgroundToolPricingKept := false
 
 		for {
 			// If context was cancelled/timed out, let defer handle it
@@ -2662,6 +2663,16 @@ func HandleOpenAIResponsesStreaming(
 				response.Response.Usage.PreserveTokenCountZeros(data, "response.usage.input_tokens", "response.usage.output_tokens")
 			}
 
+			// A background response has no usage until it finishes. When the stream ends first, it
+			// is priced from a later read that carries no request, so the tool settings pricing reads
+			// are left for whoever records the response, as a unary background create leaves them.
+			if !backgroundToolPricingKept && response.Response != nil && response.Response.Background != nil && *response.Response.Background {
+				backgroundToolPricingKept = true
+				if kept := ResponsesToolPricingContext(jsonBody); kept != nil {
+					ctx.SetValue(schemas.BifrostContextKeyResponsesToolPricingContext, string(kept))
+				}
+			}
+
 			if response.Type == schemas.ResponsesStreamResponseTypeError {
 				bifrostErr := responsesStreamError(&response)
 
@@ -2708,8 +2719,12 @@ func HandleOpenAIResponsesStreaming(
 		// one. A plain io.EOF cannot distinguish that from a healthy close, so
 		// surface it rather than closing the channel silently — a silent close is
 		// indistinguishable to the client from a stream that just stopped emitting.
+		// A body that ended on [DONE] closed cleanly: a converted chat stream still
+		// holding text gets it written on one last chunk.
 		if !providerUtils.SSEStreamEndedOnMarker(sseReader) {
 			providerUtils.SendStreamTruncatedError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody)
+		} else {
+			providerUtils.SendHeldStreamOutput(ctx, postHookRunner, responseChan, postHookSpanFinalizer, time.Since(startTime))
 		}
 	}()
 

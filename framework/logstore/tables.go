@@ -385,11 +385,13 @@ type LogSafeguards struct {
 	Stage     int               `json:"stage,omitempty"`     // 1 classifier, 2 reviewer; set on classifier rows only
 	Outcome   string            `json:"outcome,omitempty"`   // flagged, not_flagged or unavailable
 	ToolUses  map[string]string `json:"tool_uses,omitempty"` // Tool use ID -> outcome
+	// Scores maps a tool use ID to the severities each review stage that ran gave it.
+	Scores map[string]schemas.SafeguardScores `json:"scores,omitempty"`
 
 	Sent            bool `json:"safeguards_sent,omitempty"`            // The body sent to the provider carried safeguards
 	ResultsReceived bool `json:"safeguard_results_received,omitempty"` // The provider's response carried safeguard_results
 
-	Await func(func(map[string]string)) `json:"-"` // Transient: the writer holds the row until gateway verdicts land
+	Await func(func(schemas.SafeguardReport)) `json:"-"` // Transient: the writer holds the row until gateway verdicts land
 }
 
 // Log represents a complete log entry for a request/response cycle

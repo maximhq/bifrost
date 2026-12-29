@@ -356,6 +356,16 @@
           }
         },
         {
+          "name": "Vertex Global (Decisions)",
+          "vertex_key_config": {
+            "project_id": "env.VERTEX_PROJECT_ID",
+            "region": "global",
+            "auth_credentials": "env.VERTEX_CREDENTIALS"
+          },
+          "weight": 1,
+          "models": ["gemini-decision-1", "gemini-decision-2"]
+        },
+        {
           "name": "Vertex Global (OpenAI)",
           "vertex_key_config": {
             "project_id": "env.VERTEX_PROJECT_ID",
@@ -640,6 +650,22 @@
         {
           "name": "CoreWeave Forge API Key",
           "value": "env.COREWEAVE_FORGE_API_KEY",
+          "weight": 1,
+          "models": ["*"]
+        }
+      ],
+      "network_config": {
+        "default_request_timeout_in_seconds": 300
+      }
+    },
+    "alchemy": {
+      "send_back_raw_request": true,
+      "send_back_raw_response": true,
+      "store_raw_request_response": true,
+      "keys": [
+        {
+          "name": "Alchemy API Key",
+          "value": "env.ALCHEMY_API_KEY",
           "weight": 1,
           "models": ["*"]
         }
@@ -1992,6 +2018,12 @@
           },
           {
             "provider": "coreweave_forge",
+            "allowed_models": ["*"],
+            "key_ids": ["*"],
+            "weight": 1.0
+          },
+          {
+            "provider": "alchemy",
             "allowed_models": ["*"],
             "key_ids": ["*"],
             "weight": 1.0

@@ -10,8 +10,8 @@ import { useMemo, useState } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import i18n, { getLocale } from "@/lib/i18n";
-import { Line, LineChart, XAxis, YAxis } from "recharts";
 import {
+	buildSparkGeometry,
 	buildSparkPoints,
 	type ChangeTone,
 	formatMs,
@@ -19,7 +19,8 @@ import {
 	formatPointDelta,
 	metricsState,
 	type SeriesPoint,
-	SPARK_INSET,
+	SPARK_HEIGHT,
+	SPARK_WIDTH,
 	sparkIndexAt,
 	type SparkPoint,
 	tokenSplit,
@@ -47,15 +48,6 @@ const tokensOut = "bg-chart-token-output";
 // The palette stays here rather than in metricStrip.utils so the formatters hold
 // no Tailwind classes and can be tested on their own.
 export const toneClass: Record<ChangeTone, string> = { positive, negative, muted };
-
-// The sparkline is decorative shape, not a readable chart: it answers "which way
-// is this going" beside a number that already gives the magnitude. Fixed 56x16 to
-// match the design and to stay legible inside a 200px-wide segment.
-const sparkWidth = 56;
-const sparkHeight = 16;
-// Keeps the stroke and the active dot off the edges of the 16px box. The side
-// inset is shared with the hover maths so the two cannot drift apart.
-const sparkMargin = { top: 3, right: SPARK_INSET, bottom: 3, left: SPARK_INSET };
 
 /**
  * Labels the span a point covers. One bucket reads as a moment; an averaged
@@ -96,37 +88,21 @@ interface SparklineProps {
 	rows: (point: SparkPoint, index: number) => React.ReactNode;
 }
 
-/** Props recharts passes to a custom dot renderer, narrowed to what is used. */
-interface SparkDotProps {
-	cx?: number;
-	cy?: number;
-	index?: number;
-}
-
 /**
- * A recharts line at sparkline scale. Recharts owns the scales and the path, but
- * not the hover: its hit-testing never activates on a chart this short (the
- * tooltip position updates while `active` stays false), so the hovered point is
- * resolved from the pointer's own offset instead. That also keeps the readout out
- * of recharts' tooltip, which renders inside the chart wrapper and would be
- * clipped by the strip's rounded overflow-hidden surface - the app's Radix
- * tooltip portals out of the card instead.
+ * Plain SVG polyline at sparkline scale (56x16). Hover state is resolved from
+ * the pointer's offset (`sparkIndexAt`) and shown via the app's portaled Radix
+ * tooltip so the readout is never clipped by the strip's rounded overflow-hidden
+ * surface.
  */
 export function Sparkline({ points, className, bucketSizeSeconds, rows }: SparklineProps) {
 	const [active, setActive] = useState<number | null>(null);
 
-	// A flat series has no range to scale against. Widening the domain by one
-	// draws it down the middle instead of pinning every point to the top edge.
-	const domain = useMemo<[number, number]>(() => {
-		const values = points.map((point) => point.value);
-		const min = Math.min(...values);
-		const max = Math.max(...values);
-		return min === max ? [min - 1, max + 1] : [min, max];
-	}, [points]);
+	const geometry = useMemo(() => buildSparkGeometry(points.map((point) => point.value)), [points]);
 
 	if (points.length < 2) return <div className="h-4 w-14 shrink-0" />;
 
 	const point = active !== null ? points[active] : undefined;
+	const activeCoord = active !== null ? geometry.coords[active] : undefined;
 
 	// Entering counts as much as moving: a pointer that comes to rest on the line
 	// without moving again would otherwise never resolve a point.
@@ -144,20 +120,17 @@ export function Sparkline({ points, className, bucketSizeSeconds, rows }: Sparkl
 					onMouseMove={trackPointer}
 					onMouseLeave={() => setActive(null)}
 				>
-					<LineChart width={sparkWidth} height={sparkHeight} data={points} margin={sparkMargin}>
-						<XAxis dataKey="timestamp" hide />
-						<YAxis hide domain={domain} />
-						<Line
-							dataKey="value"
+					<svg width={SPARK_WIDTH} height={SPARK_HEIGHT} viewBox={`0 0 ${SPARK_WIDTH} ${SPARK_HEIGHT}`} aria-hidden="true">
+						<polyline
+							points={geometry.polylinePoints}
+							fill="none"
 							stroke="currentColor"
 							strokeWidth={1.5}
 							strokeLinejoin="round"
-							isAnimationActive={false}
-							// The dot marks the hovered point. Every other point renders a
-							// zero-radius circle so recharts keeps its keyed children stable.
-							dot={({ cx, cy, index }: SparkDotProps) => <circle cx={cx} cy={cy} r={index === active ? 2 : 0} fill="currentColor" />}
+							strokeLinecap="round"
 						/>
-					</LineChart>
+						{activeCoord && <circle cx={activeCoord.x} cy={activeCoord.y} r={2} fill="currentColor" />}
+					</svg>
 				</div>
 			</TooltipTrigger>
 			<TooltipContent side="top" className="px-2.5 py-2 text-xs">

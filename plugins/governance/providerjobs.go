@@ -57,9 +57,10 @@ type providerObjectRef struct {
 	passthroughList bool
 }
 
-// governanceAutoContainerContextKey marks a request whose code_interpreter tool asked the provider
-// for an automatic container, so the container named in its response is recorded for the key. Its
-// value is the ids of the containers the same request named outright, which are never claimed.
+// governanceAutoContainerContextKey marks a request whose code_interpreter or shell tool asked the
+// provider for an automatic container, so the container named in its response is recorded for the
+// key. Its value is the ids of the containers the same request named outright, which are never
+// claimed.
 const governanceAutoContainerContextKey schemas.BifrostContextKey = "bf-governance-auto-container"
 
 // governanceUnstoredResponseContextKey marks a Responses request that asked the provider not to
@@ -575,8 +576,8 @@ func containerFileAddress(req *schemas.BifrostRequest) (schemas.ModelProvider, s
 	return "", "", "", false
 }
 
-// toolObjectRefs returns the containers and files a Responses request's code_interpreter tools
-// name: the container they run in when it is an existing one named by id, or the file_ids an
+// toolObjectRefs returns the containers and files a Responses request's code_interpreter and shell
+// tools name: the container they run in when it is an existing one named by id, or the file_ids an
 // automatic container is seeded with. The provider runs the tool against them under the shared
 // key, so each is checked like any other object the request names.
 func toolObjectRefs(req *schemas.BifrostRequest, provider schemas.ModelProvider) []providerObjectRef {
@@ -591,6 +592,15 @@ func toolObjectRefs(req *schemas.BifrostRequest, provider schemas.ModelProvider)
 		}
 	}
 	for _, tool := range req.ResponsesRequest.Params.Tools {
+		if tool.ResponsesToolShell != nil && tool.ResponsesToolShell.Environment != nil {
+			environment := tool.ResponsesToolShell.Environment
+			if environment.ContainerID != nil {
+				add(configstoreTables.ProviderObjectKindContainer, *environment.ContainerID)
+			}
+			for _, id := range environment.FileIDs {
+				add(configstoreTables.ProviderObjectKindFile, id)
+			}
+		}
 		if tool.ResponsesToolCodeInterpreter == nil {
 			continue
 		}
@@ -714,6 +724,7 @@ var providerObjectBodyMarkers = [][]byte{
 	[]byte(`"cached_content"`), []byte(`"cachedContent"`), []byte(`code_interpreter`),
 	[]byte(`"input_file_id"`), []byte(`"training_file"`), []byte(`"validation_file"`), []byte(`"fileName"`),
 	[]byte(`"previous_response_id"`),
+	[]byte(`"container_id"`),
 }
 
 var unicodeEscape = []byte(`\u`)
@@ -735,11 +746,12 @@ func mayNameProviderObjects(body []byte) bool {
 }
 
 // jsonObjectRefs returns the provider objects a JSON request body names anywhere in it: file_id
-// and file_ids, a code_interpreter tool's container named by id, a Gemini fileUri (or file_uri),
-// a cached content (cached_content or cachedContent), the stored response a request continues from
-// (previous_response_id, read only at the top of the body), and the input file a batch or fine-tune runs on (input_file_id,
-// training_file, validation_file, and a Gemini batch's fileName). It reads passthrough bodies and
-// the bodies of inline batch items, which reach the provider as written.
+// and file_ids, a code_interpreter tool's container named by id, a shell tool's environment
+// container_id, a Gemini fileUri (or file_uri), a cached content (cached_content or
+// cachedContent), the stored response a request continues from (previous_response_id, read
+// only at the top of the body), and the input file a batch or fine-tune runs on
+// (input_file_id, training_file, validation_file, and a Gemini batch's fileName). It reads
+// passthrough bodies and the bodies of inline batch items, which reach the provider as written.
 func jsonObjectRefs(provider schemas.ModelProvider, body any) []providerObjectRef {
 	var refs []providerObjectRef
 	add := func(kind, id string) {
@@ -754,9 +766,17 @@ func jsonObjectRefs(provider schemas.ModelProvider, body any) []providerObjectRe
 	walk = func(value any, top bool) {
 		switch v := value.(type) {
 		case map[string]any:
-			if t, _ := v["type"].(string); t == "code_interpreter" {
+			switch t, _ := v["type"].(string); t {
+			case "code_interpreter":
 				if container, ok := v["container"].(string); ok {
 					add(configstoreTables.ProviderObjectKindContainer, container)
+				}
+			case "shell":
+				// A container_auto environment's file_ids are read below like any other.
+				if environment, ok := v["environment"].(map[string]any); ok {
+					if container, ok := environment["container_id"].(string); ok {
+						add(configstoreTables.ProviderObjectKindContainer, container)
+					}
 				}
 			}
 			for key, item := range v {
@@ -805,13 +825,17 @@ func jsonObjectRefs(provider schemas.ModelProvider, body any) []providerObjectRe
 	return refs
 }
 
-// requestsAutomaticContainer reports whether a Responses request's code_interpreter tool asks the
-// provider for an automatic container (a container object rather than an existing id).
+// requestsAutomaticContainer reports whether a Responses request's code_interpreter or shell tool
+// asks the provider for an automatic container (a code_interpreter container object rather than an
+// existing id, or a shell container_auto environment).
 func requestsAutomaticContainer(req *schemas.BifrostRequest) bool {
 	if req == nil || req.ResponsesRequest == nil || req.ResponsesRequest.Params == nil {
 		return false
 	}
 	for _, tool := range req.ResponsesRequest.Params.Tools {
+		if tool.ResponsesToolShell != nil && tool.ResponsesToolShell.Environment != nil && tool.ResponsesToolShell.Environment.Type == "container_auto" {
+			return true
+		}
 		if tool.ResponsesToolCodeInterpreter == nil {
 			continue
 		}
@@ -1850,9 +1874,9 @@ func (p *GovernancePlugin) forgetShortFormDelete(ctx *schemas.BifrostContext, ki
 }
 
 // recordAutomaticContainers records the containers a Responses answer names for the key that asked
-// for an automatic container: the container on the response and the one each code_interpreter call
-// ran in. The ownership write keeps the first creator, so a container already recorded keeps its
-// owner. Only requests that asked for an automatic container get here (see
+// for an automatic container: the container on the response and the one each code_interpreter or
+// shell call ran in. The ownership write keeps the first creator, so a container already recorded
+// keeps its owner. Only requests that asked for an automatic container get here (see
 // requestsAutomaticContainer), and named lists the containers the same request named by id, which
 // the response may list beside the automatic one: a container named by id is never claimed by
 // using it.
@@ -1884,6 +1908,11 @@ func (p *GovernancePlugin) recordAutomaticContainers(ctx *schemas.BifrostContext
 	for _, item := range resp.Output {
 		if item.ResponsesToolMessage != nil && item.ResponsesToolMessage.ResponsesCodeInterpreterToolCall != nil {
 			record(item.ResponsesToolMessage.ResponsesCodeInterpreterToolCall.ContainerID)
+		}
+		if item.ResponsesToolMessage != nil && item.ResponsesToolMessage.ResponsesShellCall != nil {
+			if environment := item.ResponsesToolMessage.ResponsesShellCall.Environment; environment != nil && environment.ContainerID != nil {
+				record(*environment.ContainerID)
+			}
 		}
 	}
 }

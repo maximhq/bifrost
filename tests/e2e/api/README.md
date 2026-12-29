@@ -136,6 +136,28 @@ Completions and Responses must return only the successful attempt's events and a
 terminal result.
 The cases are skipped unless `azureStreamPreambleFixture=1`.
 
+The same fixture and profile also serve folder `453. Chat->Responses streaming
+commentary phase (local fixture) (#10755 / PR #10789)`: the fixture answers `gpt-5.3-codex` on the
+responses route with a phase `commentary` message followed by a phase
+`final_answer` message carrying the same text (or, with the
+`x-bf-eh-fixture-scenario: tool-call` header, a commentary message followed by a
+function call; or, with `x-bf-eh-fixture-scenario: diverge`, a commentary preamble
+followed by a different final_answer text; or, with
+`x-bf-eh-fixture-scenario: done-without-terminal`, a commentary preamble after
+which the body ends on `[DONE]`, 20 ms after the last event, with no `response.completed`). The cases send a streaming chat completion with
+`x-bf-compat: ["convert_chat_to_responses"]` and pin that the converted chat
+stream contains the duplicated text once, keeps pre-tool-call commentary as
+reply content, sends a divergent preamble before its final text, and still
+sends a held preamble when the body ends on `[DONE]` alone. Run them
+against the same fixture and gateway:
+
+```bash
+newman run tests/e2e/api/collections/provider-harness.json \
+  --folder "453. Chat->Responses streaming commentary phase (local fixture) (#10755 / PR #10789)" \
+  --env-var baseUrl=http://127.0.0.1:8790 \
+  --env-var azureStreamPreambleFixture=1
+```
+
 Stop the fixture and isolated gateway with Ctrl+C after testing.
 
 ## Fixed-length response truncation
@@ -602,6 +624,7 @@ not forwarded, that the upstream body, status, `Content-Type` and `X-Amzn-*` hea
 and that every other path, a traversal and a non-POST method are refused before any request is built. A traversal path is normalized by the HTTP server to a path outside the allow-list, so 162.6 asserts the allow-list refusal; the identifier validators for encoded dots are pinned by the Go tests.
 InvokeAgent is streamed: the fixture's `AGENTSLOW001` agent sends five event-stream pieces one second apart, and the fixture gateway sets `default_request_timeout_in_seconds` to 3 seconds. For a streaming request that setting bounds the connection, the request write and the wait for response headers; once headers arrive, `stream_idle_timeout_in_seconds` governs the body. So 162.12 shows that a run longer than 3 seconds is not cut off by a total-duration cap and that every piece arrives. It does not by itself show incremental delivery; the Go tests in `core/providers/bedrock/passthrough_test.go` pin that.
 162.13 pins the other half of that rule: the fixture's `STREAMSLOWKB` knowledge base takes 4 seconds to answer a Retrieve, and because Retrieve is a plain request/response call (even with the word `stream` in its id) the 3 second request timeout cuts it off with a 500 whose error says the deadline was exceeded, instead of streaming the answer through.
+162.16 creates a batch on the fixture key `bedrock-batch-profile`, whose `arn` is an application inference profile prefix and whose alias `batch-profile` names the bare profile ID. The fixture answers `POST /model-invocation-job` and the job read that follows, and the case asserts the job's `modelId` is the full profile ARN, which `CreateModelInvocationJob` requires.
 The cases are skipped unless `bedrockEndpointFixture=1`.
 
 Stop the fixture and isolated gateway with Ctrl+C after testing.
@@ -1308,7 +1331,18 @@ docker compose -f ../../docker-compose.yml up -d redis-stack weaviate
 ```
 
 Reports land in `newman-reports/semantic-cache-wiring-<store>/`, with the server
-log next to a failed run's report. To change a scenario, edit
+log next to a failed run's report. Redis runs also require `redis-cli` (or
+`REDIS_CLI`, such as `docker exec <container> redis-cli`) and inspect
+only that run's cache namespaces for native key expiry after the HTTP checks;
+`redis-expiry.log` records the result. This catches hashes that have `expires_at`
+metadata but no native TTL, which hit-before/miss-after HTTP checks cannot detect.
+The H1 case observes a hit, waits beyond TTL, then calls only `/health`: the
+runner verifies its recorded key is gone without a matching cache lookup. It also
+checks surviving keys' `PEXPIRETIME` (Redis 7.0+ or Valkey) agrees with `expires_at`, and fails rather than
+reporting success if no retained entry was verified. Use a narrower cache scope
+if a very long run has let all its entries expire. Setup/P/Teardown-only runs do
+not perform the storage check.
+To change a scenario, edit
 `runners/build-semantic-cache-wiring.mjs` and regenerate:
 
 ```bash
