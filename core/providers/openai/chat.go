@@ -171,6 +171,13 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		openaiReq.ChatParameters.PromptCacheOptions = nil
 	}
 
+	if samplingFactRejects(caps, schemas.FieldTemperature) {
+		openaiReq.ChatParameters.Temperature = nil
+	}
+	if samplingFactRejects(caps, schemas.FieldTopP) {
+		openaiReq.ChatParameters.TopP = nil
+	}
+
 	switch bifrostReq.Provider {
 	case schemas.OpenAI, schemas.Azure:
 		openaiReq.normalizeReasoningEffort(caps)

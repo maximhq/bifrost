@@ -1,0 +1,1 @@
+- fix: supports_sampling_params: false drops temperature and top_p on every OpenAI-format host, custom providers included
