@@ -946,11 +946,19 @@ func TestLiveVideoAnswerReceives(t *testing.T) {
 // 中文：使用两个真实的 Pion 对端模拟浏览器和 OpenAI，不消耗 API 额度。
 // 检查实际 RTP 载荷、序号、时间戳及关键帧反馈；这里并不宣称验证了真实图像理解。
 func TestLiveWebRTCVideoRTPRelay(t *testing.T) {
-	t.Run("standard", func(t *testing.T) { testLiveWebRTCVideoRTPRelay(t, false) })
-	t.Run("pre-negotiated camera", func(t *testing.T) { testLiveWebRTCVideoRTPRelay(t, true) })
+	t.Run("standard", func(t *testing.T) { testLiveWebRTCVideoRTPRelay(t, false, nil) })
+	t.Run("pre-negotiated camera", func(t *testing.T) { testLiveWebRTCVideoRTPRelay(t, true, nil) })
+	t.Run("fixed UDP port", func(t *testing.T) {
+		port := freeWebRTCUDPPort(t)
+		configureWebRTCNetwork(t, localWebRTCIPv4(t), port, port)
+		network := NewWebRTCNetwork(&mockLogger{})
+		require.NotNil(t, network)
+		t.Cleanup(network.Close)
+		testLiveWebRTCVideoRTPRelay(t, false, network)
+	})
 }
 
-func testLiveWebRTCVideoRTPRelay(t *testing.T, dynamic bool) {
+func testLiveWebRTCVideoRTPRelay(t *testing.T, dynamic bool, network *WebRTCNetwork) {
 	SetLogger(&mockLogger{})
 	browser := newWebRTCTestPeer(t)
 	_, err := browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
@@ -1014,6 +1022,7 @@ func testLiveWebRTCVideoRTPRelay(t *testing.T, dynamic bool) {
 	t.Cleanup(cancel)
 	var relay *webrtcRelay
 	answer, bifrostErr := establishWebRTCRelay(webrtcRelaySetup{
+		network:          network,
 		requestType:      schemas.LiveRequest,
 		handler:          newFakeWebRTCHandler(),
 		dataChannelLabel: liveWebRTCDataChannelLabel,

@@ -263,6 +263,38 @@ Use the OpenAI Live API through Bifrost at `/openai/v1/live/sessions` (WebSocket
 
 The gateway terminates each WebRTC connection separately; SDP and transport metadata are negotiated per connection, while session fields and events are passed through where possible. Duration accounting uses provider-reported active, standby and video usage when available. See the [OpenAI Live API reference](https://developers.openai.com/api/reference/resources/live/methods/create) for the request and event schema.
 
+### WebRTC fixed UDP port (optional)
+
+The shared gateway WebRTC relay supports a fixed UDP listener for both GPT Live and Realtime, independently of the provider. By default WebRTC uses ordinary ICE gathering and dynamic UDP ports. Set the following environment variables on the Bifrost server to enable fixed-port mode:
+
+| Variable | Required when enabled | Description |
+|---|---|---|
+| `BIFROST_WEBRTC_FIXED_PORT_ENABLED` | Yes | Set to `true` to opt in (default: disabled). |
+| `BIFROST_WEBRTC_UDP_PORT` | Yes | Local UDP listening port inside the server or container. |
+| `BIFROST_WEBRTC_PUBLIC_ADDRESS` | Yes | Reachable external IPv4/IPv6 address or DNS hostname, without a URL scheme or port. |
+| `BIFROST_WEBRTC_PUBLIC_PORT` | Yes | External UDP port advertised to WebRTC peers, which may differ from the listening port. |
+
+For example, with Docker bridge networking and an existing HTTPS reverse proxy:
+
+```yaml
+services:
+  bifrost:
+    ports:
+      - "8080:8080/tcp"
+      - "10000:10001/udp"
+    environment:
+      BIFROST_WEBRTC_FIXED_PORT_ENABLED: "true"
+      BIFROST_WEBRTC_UDP_PORT: "10001"
+      BIFROST_WEBRTC_PUBLIC_ADDRESS: "rtc.example.org"
+      BIFROST_WEBRTC_PUBLIC_PORT: "10000"
+```
+
+Publish TCP 8080 only where the HTTP reverse proxy can reach it (or remove that TCP mapping if the proxy shares the Docker network). Allow UDP 10000 on the external firewall and any NAT or UDP-capable proxy; the UDP media endpoint is separate from HTTPS/WebSocket signaling. Host networking is also supported when the listening port is reachable at the advertised endpoint. A conventional HTTP reverse proxy cannot forward this UDP traffic.
+
+If the mode is enabled but any required variable is missing or invalid, or the socket cannot bind, Bifrost logs a warning and uses ordinary ICE without preventing startup. Hostnames are resolved through the system DNS resolver at each new session, without restarting Bifrost. Both connections of the session use the same resolved addresses. Existing connections keep their negotiated candidates; a changed address applies to new sessions (DNS caching still follows the resolver). A temporary DNS failure is logged and falls back to ordinary ICE for that session. Configure the hostname to resolve to the actual reachable UDP endpoint, not an HTTP-only CDN or proxy.
+
+中文：固定端口模式适用于所有基于该共享中继的 WebRTC API，而非特定云厂商。Docker bridge 模式可独立映射容器与公网 UDP 端口；HTTPS 和 WebSocket 仍走原有 HTTP 服务。域名变化后新会话自动使用新的解析结果，已建立的连接不会强制重新协商，若旧公网 IP 已失效需重新建立会话。配置错误不会导致容器启动失败，日志会说明回退原因。
+
 ## Response Lifecycle
 
 Manage stored and background responses after creation (requests made with `store: true` or `background: true`). All lifecycle operations accept an optional `provider` query parameter (defaults to `openai`); providers that do not implement these operations return an unsupported operation error.

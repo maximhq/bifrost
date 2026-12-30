@@ -49,6 +49,7 @@ type webrtcMessageHandler interface {
 
 // webrtcRelaySetup is what establishWebRTCRelay needs from the API it relays.
 type webrtcRelaySetup struct {
+	network          *WebRTCNetwork
 	requestType      schemas.RequestType // the relayed API, for errors
 	handler          webrtcMessageHandler
 	dataChannelLabel string // empty for an API without a data channel
@@ -107,11 +108,12 @@ type queuedDataChannelMessage struct {
 // establishWebRTCRelay sets up the bidirectional relay between the browser and the provider and
 // returns the SDP answer for the browser.
 func establishWebRTCRelay(setup webrtcRelaySetup) (string, *schemas.BifrostError) {
-	downstreamPC, err := newWebRTCPeerConnection()
+	api := setup.network.apiForSession(setup.handshakeCtx)
+	downstreamPC, err := api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return "", setup.fail(fasthttp.StatusInternalServerError, "server_error", "failed to create browser peer connection", err)
 	}
-	upstreamPC, err := newWebRTCPeerConnection()
+	upstreamPC, err := api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		_ = downstreamPC.Close()
 		return "", setup.fail(fasthttp.StatusInternalServerError, "server_error", "failed to create upstream peer connection", err)
@@ -739,8 +741,7 @@ const (
 // webrtcRelayAPI is shared by every relay: NewAPI still registers pion's default codecs and
 // interceptors, and each peer connection copies the media engine and builds its own interceptors.
 var webrtcRelayAPI = func() *webrtc.API {
-	var se webrtc.SettingEngine
-	se.SetICETimeouts(webrtcICEDisconnectedTimeout, webrtcICEFailedTimeout, webrtcICEKeepaliveInterval)
+	se := newWebRTCSettingEngine()
 	return webrtc.NewAPI(webrtc.WithSettingEngine(se))
 }()
 

@@ -172,6 +172,7 @@ type BifrostHTTPServer struct {
 	wsLiveHandler        *handlers.WSLiveHandler
 	wsSpeechHandler      *handlers.WSSpeechSessionHandler
 	webrtcLiveHandler    *handlers.WebRTCLiveHandler
+	webrtcNetwork        *handlers.WebRTCNetwork
 
 	AuthMiddleware       *handlers.AuthMiddleware
 	setupLockInstalled   bool // OSS setup-lock gate guards /api (see AuthMiddleware.SetupLockMiddleware); never set on enterprise
@@ -3181,7 +3182,8 @@ func (s *BifrostHTTPServer) RegisterInferenceRoutes(ctx context.Context, middlew
 	// that failed.
 	wsResponsesHandler, _ := CreateHandler(handlers.NewWSResponsesHandler(s.Client, s.Config, s.wsPool, s.ResolveAccess))
 	wsRealtimeHandler, _ := CreateHandler(handlers.NewWSRealtimeHandler(s.Client, s.Config, s.wsPool))
-	webrtcRealtimeHandler, _ := CreateHandler(handlers.NewWebRTCRealtimeHandler(s.Client, s.Config))
+	s.webrtcNetwork = handlers.NewWebRTCNetwork(logger)
+	webrtcRealtimeHandler, _ := CreateHandler(handlers.NewWebRTCRealtimeHandler(s.Client, s.Config, s.webrtcNetwork))
 	realtimeClientSecretsHandler, _ := CreateHandler(handlers.NewRealtimeClientSecretsHandler(s.Client, s.Config))
 	if h, ok := CreateHandler(handlers.NewIntegrationHandler(s.Client, s.Config, s, wsResponsesHandler, wsRealtimeHandler, webrtcRealtimeHandler, realtimeClientSecretsHandler)); ok {
 		s.IntegrationHandler = h
@@ -3195,7 +3197,7 @@ func (s *BifrostHTTPServer) RegisterInferenceRoutes(ctx context.Context, middlew
 		s.wsSpeechHandler = h
 		h.RegisterRoutes(s.Router, middlewares...)
 	}
-	if h, ok := CreateHandler(handlers.NewWebRTCLiveHandler(s.Client, s.Config)); ok {
+	if h, ok := CreateHandler(handlers.NewWebRTCLiveHandler(s.Client, s.Config, s.webrtcNetwork)); ok {
 		s.webrtcLiveHandler = h
 		h.RegisterRoutes(s.Router, middlewares...)
 	}
@@ -4382,6 +4384,9 @@ func (s *BifrostHTTPServer) CloseAgentGateway() {
 // Start starts the HTTP server at the specified host and port
 // Also watches signals and errors
 func (s *BifrostHTTPServer) Start() error {
+	// The shared UDP listener outlives all individual WebRTC relays.
+	// 中文：所有 WebRTC 会话结束后，统一释放共享 UDP 监听器。
+	defer s.webrtcNetwork.Close()
 	// Printing plugin status in a table
 	for _, pluginStatus := range s.Config.GetPluginStatus() {
 		logger.Info("plugin status: %s - %s", pluginStatus.Name, pluginStatus.Status)
