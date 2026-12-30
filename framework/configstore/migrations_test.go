@@ -8311,14 +8311,84 @@ func TestTriggerMigrations_EveryTableHasPrimaryKey(t *testing.T) {
 	assert.Empty(t, pgKeyless, "postgres tables without a primary key")
 }
 
-// TestAddTargetTablesPrimaryKeyRunsBeforeRulesMigration pins the step order:
-// routing_rules_to_model_routers deletes from model_router_targets, which a
-// publication rejects until the table has a primary key.
-func TestAddTargetTablesPrimaryKeyRunsBeforeRulesMigration(t *testing.T) {
-	position := func(id string) int {
-		return slices.IndexFunc(configstoreMigrationSteps, func(step migrationStep) bool { return slices.Contains(step.IDs, id) })
+// TestTriggerMigrations_UpgradesRoutingRulesWithKeylessTargets upgrades a
+// database from a release with routing rules, whose target tables have no
+// primary key. routing_rules_to_model_routers deletes from and inserts into
+// model_router_targets, so the tables must gain their key first; on Postgres a
+// publication that publishes deletes rejects that delete otherwise.
+func TestTriggerMigrations_UpgradesRoutingRulesWithKeylessTargets(t *testing.T) {
+	ctx := context.Background()
+	for _, d := range targetTablesMigrationDBs(t) {
+		t.Run(d.name, func(t *testing.T) {
+			db := d.db
+			mg := db.Migrator()
+			require.NoError(t, mg.DropTable(&legacyRoutingTargetNoPK{}, &legacyModelRouterTargetNoPK{}, &tables.TableRoutingRule{}))
+			require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+			store := &RDBConfigStore{logger: bifrost.NewDefaultLogger(schemas.LogLevelInfo)}
+			store.db.Store(db)
+
+			// Back to the release before: keyless target tables, both steps pending.
+			require.NoError(t, mg.DropTable(&tables.TableRoutingTarget{}, &tables.TableModelRouterTarget{}))
+			require.NoError(t, mg.CreateTable(&legacyRoutingTargetNoPK{}))
+			require.NoError(t, mg.CreateConstraint(&tables.TableRoutingRule{}, "Targets"))
+			require.NoError(t, mg.CreateTable(&legacyModelRouterTargetNoPK{}))
+			require.NoError(t, db.Exec("DELETE FROM migrations WHERE id IN ?", []string{"add_target_tables_primary_key", RoutingRulesMigrationName}).Error)
+
+			require.NoError(t, store.CreateModelRouter(ctx, testModelRouter("existing", "Existing")))
+			require.NoError(t, db.Create(&[]legacyModelRouterTargetNoPK{
+				{RouterID: "existing", Tier: tables.ModelRouterTierSimple, Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("gpt-4o-mini"), Weight: 1},
+				// Left under the id the rule's router takes, so the upgrade has a row to delete.
+				{RouterID: "gpt", Tier: tables.ModelRouterTierSimple, Provider: bifrost.Ptr("openai"), Model: bifrost.Ptr("stale"), Weight: 1},
+			}).Error)
+			for _, rule := range []tables.TableRoutingRule{
+				migrationRule("gpt", `model == "gpt-4o"`, 0, migrationRuleTarget("azure", "gpt-4o", 0.75), migrationRuleTarget("openai", "gpt-4o", 0.25)),
+				migrationRule("simple", `complexity_tier == "SIMPLE"`, 1, migrationRuleTarget("groq", "llama", 1)),
+			} {
+				require.NoError(t, db.Omit("Targets").Create(&rule).Error)
+				for _, target := range rule.Targets {
+					require.NoError(t, db.Create(&legacyRoutingTargetNoPK{RuleID: rule.ID, Provider: target.Provider, Model: target.Model, Weight: target.Weight}).Error)
+				}
+			}
+
+			if d.name == "postgres" {
+				const publication = "configstore_target_pk_upgrade_test_pub"
+				require.NoError(t, db.Exec("DROP PUBLICATION IF EXISTS "+publication).Error)
+				require.NoError(t, db.Exec("CREATE PUBLICATION "+publication+" FOR TABLE routing_targets, model_router_targets WITH (publish = 'insert, update, delete')").Error)
+				t.Cleanup(func() { db.Exec("DROP PUBLICATION IF EXISTS " + publication) })
+				var pgErr *pgconn.PgError
+				require.ErrorAs(t, db.Exec("DELETE FROM model_router_targets WHERE 1 = 0").Error, &pgErr)
+				require.Equal(t, "55000", pgErr.Code, pgErr.Message)
+			}
+
+			require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+
+			for table := range targetTablesIndexes {
+				pkColumns, err := primaryKeyColumns(db, table)
+				require.NoError(t, err)
+				require.Equal(t, []string{"id"}, pkColumns, "%s primary key", table)
+			}
+			routers, err := store.GetModelRouters(ctx)
+			require.NoError(t, err)
+			got := map[string][]string{}
+			for _, router := range routers {
+				for _, target := range router.Targets {
+					require.NotZero(t, target.ID)
+					got[router.ID+" "+router.Mode] = append(got[router.ID+" "+router.Mode],
+						fmt.Sprintf("%s:%s/%s@%g", target.Tier, *target.Provider, *target.Model, target.Weight))
+				}
+			}
+			want := map[string][]string{
+				"existing classifier": {"SIMPLE:openai/gpt-4o-mini@1"},
+				"gpt conditional":     {":azure/gpt-4o@0.75", ":openai/gpt-4o@0.25"},
+				"simple classifier":   {"SIMPLE:groq/llama@1"},
+			}
+			require.Len(t, got, len(want), "routers: %v", got)
+			for router, targets := range want {
+				assert.ElementsMatch(t, targets, got[router], router)
+			}
+			var ruleTargets int64
+			require.NoError(t, db.Model(&tables.TableRoutingTarget{}).Count(&ruleTargets).Error)
+			assert.EqualValues(t, 3, ruleTargets, "the rules keep their targets")
+		})
 	}
-	primaryKey, rules := position("add_target_tables_primary_key"), position(RoutingRulesMigrationName)
-	require.GreaterOrEqual(t, primaryKey, 0)
-	require.Greater(t, rules, primaryKey)
 }
