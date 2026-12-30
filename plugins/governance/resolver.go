@@ -112,7 +112,8 @@ func (r *BudgetResolver) evaluateAccess(ctx *schemas.BifrostContext, evaluationR
 	// picked, so the provider allowlist carries no meaning for them.
 	skipProviderCheck := bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipProviderCheck)
 
-	requestType, provider, model := evaluationRequest.RequestType, evaluationRequest.Provider, evaluationRequest.Model
+	requestType, provider := evaluationRequest.RequestType, evaluationRequest.Provider
+	model := grantedModelName(ctx, access, provider, evaluationRequest.Model)
 
 	// A caller with no provider config for this provider also has no model allowlist for it,
 	// since allowed models hang off a provider config. When the provider gate is skipped the

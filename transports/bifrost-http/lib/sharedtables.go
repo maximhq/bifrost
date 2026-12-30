@@ -7,6 +7,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/providers/gemini"
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/jobaccounting"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/routing"
@@ -49,8 +50,9 @@ type SharedTables struct {
 	// that caller may attach the call's sideband, on the provider key the call was opened with.
 	RealtimeCallOwners *livestore.Table[string, RealtimeCallOwner]
 	// RealtimeCallResponses holds the responses of passthrough realtime calls that were metered, keyed by
-	// the call's owner key, "/" and the response ID, so a call's sidebands meter each response once.
-	RealtimeCallResponses *livestore.Table[string, bool]
+	// the call's owner key, "/" and the response ID, so a call's sidebands meter each response once. The
+	// value is the refusal metering it ended in, nil for none, which every sideband of the call gets.
+	RealtimeCallResponses *livestore.Table[string, *schemas.BifrostError]
 }
 
 // RealtimeKeyMapping is what a realtime client secret Bifrost minted stands for: the key it was
@@ -137,7 +139,7 @@ func newSharedTables(ctx context.Context, live *livestore.Store) (*SharedTables,
 	if t.RealtimeCallOwners, err = live.NewTable[string, RealtimeCallOwner](ctx, realtimeCallOwnersTable, livestore.WithWriteTimes()); err != nil {
 		return nil, err
 	}
-	if t.RealtimeCallResponses, err = live.NewTable[string, bool](ctx, realtimeCallResponsesTable, livestore.WithWriteTimes()); err != nil {
+	if t.RealtimeCallResponses, err = live.NewTable[string, *schemas.BifrostError](ctx, realtimeCallResponsesTable, livestore.WithWriteTimes()); err != nil {
 		return nil, err
 	}
 	if t.RealtimeKeys, err = live.NewTable[string, RealtimeKeyMapping](ctx, realtimeEphemeralKeysTable, livestore.WithWriteTimes()); err != nil {

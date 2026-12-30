@@ -1356,6 +1356,39 @@ func TestBudgetResolver_evaluateAccessWithoutAKey(t *testing.T) {
 	})
 }
 
+// A realtime turn carries the model its key's alias stands for. A virtual key given only the alias may run
+// it; one that blocks the model may not, nor may one given neither, and any other request is held to
+// the model it names.
+func TestBudgetResolver_EvaluateRequest_RealtimeTurnOnAnAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		allowed     []string
+		blocked     schemas.BlackList
+		requestType schemas.RequestType
+		ran         string
+		want        Decision
+	}{
+		{"alias granted", []string{"voice"}, nil, schemas.RealtimeRequest, "model-a", DecisionAllow},
+		{"model blocked", []string{"voice"}, schemas.BlackList{"model-a"}, schemas.RealtimeRequest, "model-a", DecisionModelBlocked},
+		{"alias not granted", []string{"other"}, nil, schemas.RealtimeRequest, "model-a", DecisionModelBlocked},
+		{"another model than the alias's", []string{"voice"}, nil, schemas.RealtimeRequest, "model-b", DecisionModelBlocked},
+		{"not a realtime turn", []string{"voice"}, nil, schemas.ChatCompletionRequest, "model-a", DecisionModelBlocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := NewMockLogger()
+			config := buildProviderConfig("openai", tc.allowed)
+			config.BlacklistedModels = tc.blocked
+			vk := buildVirtualKeyWithProviders("vk1", "sk-bf-test", "Test VK", []configstoreTables.TableVirtualKeyProviderConfig{config})
+			store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{VirtualKeys: []configstoreTables.TableVirtualKey{*vk}}, nil, nil)
+			require.NoError(t, err)
+			ctx := resolverCtx(store, "sk-bf-test")
+			ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, tc.requestType)
+			ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: "voice", Config: &schemas.AliasConfig{ModelID: "model-a"}})
+			assertDecision(t, tc.want, evaluateVirtualKey(budgetResolverForTest(t, store, nil, logger), ctx, "sk-bf-test", schemas.OpenAI, tc.ran, tc.requestType, false, false))
+		})
+	}
+}
+
 // TestBudgetResolver_EvaluateRequest_SkipModelCheckAllowsBlockedModel verifies that
 // the skip-model-check context flag drops the virtual key model allowlist even for a
 // provider the key does configure. Callers that are evaluated but never routed (the

@@ -441,7 +441,7 @@ Set `realtime_call_passthrough` on a custom provider with base type `openai` who
 ```
 
 <Note>
-Usage is metered from each `response.done` the sideband relays, so virtual key budgets and rate limits apply to the responses Bifrost relays. A response relayed to several sidebands of one call is charged once. A response that finds a limit already used up is still charged, and ends the sideband. A response a plugin refuses for another reason ends the sideband too, and is not charged. A call whose sideband is not attached through Bifrost is metered only for its signaling request.
+Usage is metered from each `response.done` the sideband relays, so virtual key budgets and rate limits apply to the responses Bifrost relays. A response relayed to several sidebands of one call is charged once. A response that finds a limit already used up is still charged, and ends every sideband of the call. A response a plugin refuses for another reason ends the sideband too, and is not charged. A call whose sideband is not attached through Bifrost is metered only for its signaling request.
 </Note>
 
 

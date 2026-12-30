@@ -20,6 +20,7 @@ import (
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
 	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
+	"golang.org/x/sync/singleflight"
 )
 
 // Realtime call passthrough: WebRTC calls for a custom provider that opts in with
@@ -46,6 +47,7 @@ type realtimeCallPassthrough struct {
 	client       *bifrost.Bifrost
 	config       *lib.Config
 	handlerStore lib.HandlerStore
+	metering     singleflight.Group // responses being metered, by their key in SharedTables.RealtimeCallResponses
 }
 
 func newRealtimeCallPassthrough(client *bifrost.Bifrost, config *lib.Config) *realtimeCallPassthrough {
@@ -390,7 +392,7 @@ func (p *realtimeCallPassthrough) upstreamURL(bifrostCtx *schemas.BifrostContext
 // for the same call, frame for frame. Only the caller that signaled the call may attach, on the key
 // and model the call was opened with. A refused upstream handshake reaches the caller unchanged. The
 // sideband is a session of sessions, so the connection limit and shutdown cover it, and each response.done
-// it relays runs the realtime turn pipeline with that response's usage, once per call.
+// it relays runs the realtime turn pipeline with that response's usage, once per call (see meterOnce).
 func (p *realtimeCallPassthrough) handleSideband(ctx *fasthttp.RequestCtx, target realtimeCallTarget, upgrader ws.FastHTTPUpgrader, sessions *bfws.SessionManager) {
 	callID := strings.TrimSpace(string(ctx.QueryArgs().Peek("call_id")))
 	setupHeaders, headerErr := realtimeUpgradeHeaders(ctx, string(ctx.Path()))
@@ -432,6 +434,9 @@ func (p *realtimeCallPassthrough) handleSideband(ctx *fasthttp.RequestCtx, targe
 		// The alias was changed since the call opened; the call still runs on what it stood for then.
 		bifrostCtx.ClearValue(schemas.BifrostContextKeyResolvedAlias)
 		model = owner.UpstreamModel
+		if model != owner.Model {
+			bifrostCtx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: owner.Model, Config: &schemas.AliasConfig{ModelID: model}})
+		}
 	}
 	applyRealtimeRawStorageContext(bifrostCtx, p.client.ComputeRawStorageForProvider(bifrostCtx, target.providerKey))
 	upstreamURL, urlErr := p.upstreamURL(bifrostCtx, target.provider, key, model, callID)
@@ -474,14 +479,22 @@ func (p *realtimeCallPassthrough) handleSideband(ctx *fasthttp.RequestCtx, targe
 		defer sessions.Remove(conn)
 		defer session.ClearRealtimeTurnHooks()
 		meter := func(frame []byte) *schemas.BifrostError {
-			if !bytes.Contains(frame, []byte(schemas.RTEventResponseDone)) || gjson.GetBytes(frame, "type").String() != string(schemas.RTEventResponseDone) {
+			// A type spelled with escapes does not hold the plain bytes, so only a frame without a
+			// backslash is passed over unparsed.
+			if !bytes.Contains(frame, []byte(schemas.RTEventResponseDone)) && bytes.IndexByte(frame, '\\') < 0 {
 				return nil
 			}
-			// Every sideband of the call receives the response; the first to claim it meters it.
-			if id := gjson.GetBytes(frame, "response.id").String(); id != "" && !p.handlerStore.GetSharedTables().RealtimeCallResponses.PutIfAbsent(ownerKey+"/"+id, true, realtimeCallOwnerTTL) {
+			if gjson.GetBytes(frame, "type").String() != string(schemas.RTEventResponseDone) {
 				return nil
 			}
-			return finalizeRealtimeTurnHooks(p.client, relayCtx, session, target.provider, target.providerKey, model, &key, frame, "", schemas.RTEventResponseDone, false)
+			finalize := func() *schemas.BifrostError {
+				return finalizeRealtimeTurnHooks(p.client, relayCtx, session, target.provider, target.providerKey, model, &key, frame, "", schemas.RTEventResponseDone, false)
+			}
+			id := gjson.GetBytes(frame, "response.id").String()
+			if id == "" {
+				return finalize()
+			}
+			return p.meterOnce(ownerKey+"/"+id, finalize)
 		}
 		pipeRealtimeCall(client, newRealtimeClientConn(upstream), meter)
 	})
@@ -490,6 +503,26 @@ func (p *realtimeCallPassthrough) handleSideband(ctx *fasthttp.RequestCtx, targe
 		_ = upstream.Close()
 		logger.Warn("realtime call sideband upgrade failed for %s: %v", target.providerKey, upgradeErr)
 	}
+}
+
+// meterOnce runs finalize for the first sideband that brings the response named by key, and answers
+// every sideband with the refusal it ended in, so a response over a limit is charged once and ends
+// them all. A sideband that brings the response while it is being metered waits for the outcome.
+func (p *realtimeCallPassthrough) meterOnce(key string, finalize func() *schemas.BifrostError) *schemas.BifrostError {
+	metered := p.handlerStore.GetSharedTables().RealtimeCallResponses
+	outcome, _, _ := p.metering.Do(key, func() (any, error) {
+		if !metered.PutIfAbsent(key, nil, realtimeCallOwnerTTL) {
+			refusal, _ := metered.Get(key)
+			return refusal, nil
+		}
+		refusal := finalize()
+		if refusal != nil {
+			metered.PutWithTTL(key, refusal, realtimeCallOwnerTTL)
+		}
+		return refusal, nil
+	})
+	refusal, _ := outcome.(*schemas.BifrostError)
+	return refusal
 }
 
 // pipeRealtimeCall copies frames both ways until either side ends, then closes both, forwarding the

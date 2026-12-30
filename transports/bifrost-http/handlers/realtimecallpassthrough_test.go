@@ -105,10 +105,16 @@ func newFarGateway(t *testing.T) *farGateway {
 // respond sends one completed response of 30 tokens to every attached sideband, as a provider does.
 func (g *farGateway) respond(t *testing.T, id string) {
 	t.Helper()
+	g.send(t, `{"type":"response.done","response":{"id":"`+id+`","status":"completed","output":[],"usage":{"total_tokens":30,"input_tokens":10,"output_tokens":20}}}`)
+}
+
+// send sends frame on every open sideband.
+func (g *farGateway) send(t *testing.T, frame string) {
+	t.Helper()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, conn := range g.conns {
-		require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(`{"type":"response.done","response":{"id":"`+id+`","status":"completed","output":[],"usage":{"total_tokens":30,"input_tokens":10,"output_tokens":20}}}`)))
+		require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(frame)))
 	}
 }
 
@@ -527,20 +533,24 @@ func TestRealtimeCallBodyModelFollowsTheKeyAlias(t *testing.T) {
 }
 
 // newGovernedPassthroughGateway is newPassthroughGateway behind the real governance plugin, with the
-// key sk-bf-limited, whose rate limit is "vk-limit", and a rate limit per model of models named after
-// the model. tokens reads what a rate limit was charged.
+// key sk-bf-limited, whose rate limit is "vk-limit", the key sk-bf-voice, which is given the model
+// "voice" only and has the rate limit "voice-provider" on its use of the provider, and a rate limit per
+// model of models named after the model. tokens reads what a rate limit was charged.
 func newGovernedPassthroughGateway(t *testing.T, vkLimit int64, models ...string) (g *passthroughGateway, tokens func(limitID string) int64) {
 	t.Helper()
 	window, provider := "1h", string(callGateway)
 	limit := func(id string, tokens int64) configtables.TableRateLimit {
 		return configtables.TableRateLimit{ID: id, TokenMaxLimit: &tokens, TokenResetDuration: &window, TokenLastReset: time.Now()}
 	}
-	onKey := limit("vk-limit", vkLimit)
+	onKey, onProvider := limit("vk-limit", vkLimit), limit("voice-provider", 1000)
 	gov := &configstore.GovernanceConfig{
-		RateLimits: []configtables.TableRateLimit{onKey},
+		RateLimits: []configtables.TableRateLimit{onKey, onProvider},
 		VirtualKeys: []configtables.TableVirtualKey{{
 			ID: "vk-limited", Name: "limited", Value: *schemas.NewSecretVar("sk-bf-limited"), IsActive: new(true), RateLimitID: &onKey.ID, RateLimit: &onKey,
 			ProviderConfigs: []configtables.TableVirtualKeyProviderConfig{{Provider: provider, AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true}},
+		}, {
+			ID: "vk-voice", Name: "voice", Value: *schemas.NewSecretVar("sk-bf-voice"), IsActive: new(true),
+			ProviderConfigs: []configtables.TableVirtualKeyProviderConfig{{Provider: provider, AllowedModels: schemas.WhiteList{"voice"}, AllowAllKeys: true, RateLimitID: &onProvider.ID, RateLimit: &onProvider}},
 		}},
 	}
 	for _, model := range models {
@@ -579,6 +589,71 @@ func TestRealtimeCallSidebandKeepsTheModelTheCallOpenedWith(t *testing.T) {
 	g.far.mu.Lock()
 	require.Equal(t, []string{"model-a", "model-a"}, g.far.models)
 	g.far.mu.Unlock()
+}
+
+// TestRealtimeCallOnAnAliasOnlyGrant pins that a key given only an alias can open a call on it and
+// attach the call's sideband, also once the alias stands for another model, that the usage is charged to
+// the model the call was opened with and to the key's limit on the provider, and that the key still
+// cannot name that model itself.
+func TestRealtimeCallOnAnAliasOnlyGrant(t *testing.T) {
+	g, tokens := newGovernedPassthroughGateway(t, 1000, "model-a")
+	g.setAlias("voice", "model-a")
+	ctx := g.signal(string(callGateway)+"/model-a", "Bearer sk-bf-voice", "application/sdp", []byte("v=0 offer"))
+	require.Equal(t, fasthttp.StatusForbidden, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	ctx = g.signal(string(callGateway)+"/voice", "Bearer sk-bf-voice", "application/sdp", []byte("v=0 offer"))
+	require.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+
+	for i, target := range []string{"model-a", "model-b"} {
+		g.setAlias("voice", target)
+		conn, _, err := ws.DefaultDialer.Dial(g.url+"/v1/realtime?model="+string(callGateway)+"/voice&call_id=rtc_a", bearer("sk-bf-voice"))
+		require.NoError(t, err)
+		defer conn.Close()
+		require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(`{"type":"response.create"}`)))
+		want := int64(30 * (i + 1))
+		require.Eventually(t, func() bool { return tokens("model-a") == want && tokens("voice-provider") == want }, 5*time.Second, 10*time.Millisecond, "alias on %s", target)
+		require.NoError(t, conn.Close())
+	}
+}
+
+// TestRealtimeCallMetersAnEscapedResponseDone pins that a response.done whose type is spelled with
+// JSON escapes is charged as the plain spelling is.
+func TestRealtimeCallMetersAnEscapedResponseDone(t *testing.T) {
+	g, tokens := newGovernedPassthroughGateway(t, 1000)
+	conn, _, err := g.dialSideband(g.openCall(t, "sk-bf-limited"), bearer("sk-bf-limited"))
+	require.NoError(t, err)
+	defer conn.Close()
+	require.Eventually(t, func() bool { _, sidebands, _ := g.far.seen(); return sidebands == 1 }, 5*time.Second, 10*time.Millisecond)
+	g.far.send(t, `{"type":"response\u002edone","response":{"id":"resp_a","status":"completed","output":[],"usage":{"total_tokens":30,"input_tokens":10,"output_tokens":20}}}`)
+	require.Eventually(t, func() bool { return tokens("vk-limit") == 30 }, 5*time.Second, 10*time.Millisecond)
+}
+
+// TestRealtimeCallResponseOverTheLimitEndsEverySideband pins that a response over the limit, relayed to
+// two sidebands of one call, sends both the refusal and closes both, and is charged once.
+func TestRealtimeCallResponseOverTheLimitEndsEverySideband(t *testing.T) {
+	g, tokens := newGovernedPassthroughGateway(t, 30)
+	callID := g.openCall(t, "sk-bf-limited")
+	var conns []*ws.Conn
+	for range 2 {
+		conn, _, err := g.dialSideband(callID, bearer("sk-bf-limited"))
+		require.NoError(t, err)
+		defer conn.Close()
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+		conns = append(conns, conn)
+	}
+	require.Eventually(t, func() bool { _, sidebands, _ := g.far.seen(); return sidebands == 2 }, 5*time.Second, 10*time.Millisecond)
+	g.far.respond(t, "resp_a")
+	require.Eventually(t, func() bool { return tokens("vk-limit") == 30 }, 5*time.Second, 10*time.Millisecond)
+	g.far.respond(t, "resp_b")
+	for i, conn := range conns {
+		for _, want := range []string{"resp_a", "resp_b", `"type":"error"`} {
+			_, frame, err := conn.ReadMessage()
+			require.NoError(t, err, "sideband %d", i)
+			require.Contains(t, string(frame), want, "sideband %d", i)
+		}
+		_, _, err := conn.ReadMessage()
+		require.True(t, ws.IsCloseError(err, ws.ClosePolicyViolation), "the refusal ends sideband %d: %v", i, err)
+	}
+	require.Never(t, func() bool { return tokens("vk-limit") != 60 }, 300*time.Millisecond, 10*time.Millisecond, "the refused response is charged once")
 }
 
 // TestRealtimeCallResponseIsChargedOncePerCall pins that a response relayed to two sidebands of one
