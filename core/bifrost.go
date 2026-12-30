@@ -5434,6 +5434,19 @@ func (bifrost *Bifrost) baseProviderType(providerKey schemas.ModelProvider) sche
 	return providerKey
 }
 
+// recordAnsweredBaseProvider records on ctx the built-in provider behind an answer a plugin gave, which
+// only a provider worker does otherwise. preReq is the request the pre-hooks left; provider is used when
+// they left none. A standard provider is its own base, so only a custom one is looked up.
+func (bifrost *Bifrost) recordAnsweredBaseProvider(ctx *schemas.BifrostContext, preReq *schemas.BifrostRequest, provider schemas.ModelProvider) {
+	if preReq != nil {
+		provider, _, _ = preReq.GetRequestFields()
+	}
+	if !IsStandardProvider(provider) {
+		provider = bifrost.baseProviderType(provider)
+	}
+	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, provider)
+}
+
 // ComputeRawStorageForProvider determines whether raw request/response payloads should be
 // captured and stored in log records for the given provider. This is the same computation
 // performed inside executeRequest (lines 5675-5713), exported for callers that bypass
@@ -6672,6 +6685,9 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	preReq, shortCircuit, preCount := pipeline.RunLLMPreHooks(ctx, req)
 	bifrost.endCoreSpan(prePipeSpan)
 	if shortCircuit != nil {
+		if shortCircuit.Response != nil || shortCircuit.Stream != nil {
+			bifrost.recordAnsweredBaseProvider(ctx, preReq, provider)
+		}
 		// Handle short-circuit with response (success case)
 		if shortCircuit.Response != nil {
 			shortCircuit.Response.PopulateExtraFields(req.RequestType, provider, model, model)
@@ -6960,6 +6976,9 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 	preReq, shortCircuit, preCount := pipeline.RunLLMPreHooks(ctx, req)
 	bifrost.endCoreSpan(prePipeSpan)
 	if shortCircuit != nil {
+		if shortCircuit.Response != nil || shortCircuit.Stream != nil {
+			bifrost.recordAnsweredBaseProvider(ctx, preReq, provider)
+		}
 		// A stream's headers are written from the routing info a provider worker records for each
 		// attempt, and a plugin's answer runs on no worker. On a fallback the previous attempt's
 		// record would still stand and the headers would name the provider that failed, so the

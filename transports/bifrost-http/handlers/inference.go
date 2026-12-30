@@ -1873,7 +1873,7 @@ func (h *CompletionHandler) speech(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	contentType, filename := lib.SpeechLabels(req.ResponseFormat, resp)
+	contentType, filename := lib.SpeechLabels(bifrostCtx, req.ResponseFormat, resp)
 	ctx.Response.Header.Set("Content-Type", contentType)
 	ctx.Response.Header.Set("Content-Disposition", "attachment; filename="+filename)
 	ctx.Response.Header.Set("Content-Length", strconv.Itoa(len(resp.Audio)))

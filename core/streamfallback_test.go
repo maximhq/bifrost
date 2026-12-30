@@ -1887,6 +1887,69 @@ func TestStreamFallbackAnsweredByAPluginReportsTheFallback(t *testing.T) {
 	}
 }
 
+// TestPluginAnswerRecordsTheBaseProvider pins that an answer a plugin gives, as a cache hit does, leaves
+// the built-in provider behind it on the context. Only a provider worker recorded it, so a custom
+// provider's cached answer had none and a fallback's kept the failed primary's.
+func TestPluginAnswerRecordsTheBaseProvider(t *testing.T) {
+	const custom = schemas.ModelProvider("my-anthropic")
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"message":"upstream down","type":"server_error"}}`))
+	}))
+	defer primary.Close()
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, primary.URL)
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+	account.AddProviderWithBaseURL(custom, 1, 1, "http://127.0.0.1:1")
+	account.configs[custom].CustomProviderConfig = &schemas.CustomProviderConfig{BaseProviderType: schemas.Anthropic}
+	client, err := Init(context.Background(), schemas.BifrostConfig{
+		Account:    account,
+		Logger:     NewDefaultLogger(schemas.LogLevelError),
+		LLMPlugins: []schemas.LLMPlugin{&fallbackAnsweringPlugin{answers: custom}},
+	})
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer client.Shutdown()
+
+	for _, tc := range []struct {
+		name      string
+		provider  schemas.ModelProvider
+		fallbacks []schemas.Fallback
+	}{
+		{"primary", custom, nil},
+		{"fallback", schemas.OpenAI, []schemas.Fallback{{Provider: custom, Model: "claude-3-5-haiku-20241022"}}},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+				req := &schemas.BifrostChatRequest{
+					Provider:  tc.provider,
+					Model:     "claude-3-5-haiku-20241022",
+					Input:     []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+					Fallbacks: tc.fallbacks,
+				}
+				var bifrostErr *schemas.BifrostError
+				if stream {
+					var chunks chan *schemas.BifrostStreamChunk
+					if chunks, bifrostErr = client.ChatCompletionStreamRequest(ctx, req); bifrostErr == nil {
+						drainChatStream(chunks)
+					}
+				} else {
+					_, bifrostErr = client.ChatCompletionRequest(ctx, req)
+				}
+				if bifrostErr != nil {
+					t.Fatalf("the plugin should have answered, got %v", bifrostErr.Error.Message)
+				}
+				if got := schemas.ResolveBaseProvider(ctx, custom); got != schemas.Anthropic {
+					t.Fatalf("base provider = %q, want anthropic, which %s is built on", got, custom)
+				}
+			})
+		}
+	}
+}
+
 // fallbackModelRewritingPlugin moves requests for one provider onto another model, as a routing
 // plugin's pre-hook does, and lets every other request through untouched.
 type fallbackModelRewritingPlugin struct {

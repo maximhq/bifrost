@@ -43,12 +43,12 @@ func TestToGeminiSpeechResponseLabelsTheAudio(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			response := ToGeminiSpeechResponse(speechResponseFor(tc.provider, tc.model, tc.audio))
+			response := ToGeminiSpeechResponse(nil, speechResponseFor(tc.provider, tc.model, tc.audio))
 			require.Len(t, response.Candidates, 1)
 			assert.Equal(t, tc.want, response.Candidates[0].Content.Parts[0].InlineData.MIMEType)
 		})
 	}
-	assert.Nil(t, ToGeminiSpeechResponse(nil))
+	assert.Nil(t, ToGeminiSpeechResponse(nil, nil))
 }
 
 // A key alias hides the model's name, and headerless PCM can begin with bytes that look like another format; neither changes how Gemini TTS audio is labelled.
@@ -79,7 +79,7 @@ func TestToGeminiSpeechResponseLabelsAliasedAndLookalikePCM(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			response := ToGeminiSpeechResponse(&schemas.BifrostSpeechResponse{
+			response := ToGeminiSpeechResponse(nil, &schemas.BifrostSpeechResponse{
 				Audio:       tc.audio,
 				ExtraFields: schemas.BifrostResponseExtraFields{RoutingInfo: tc.routing},
 			})
@@ -94,6 +94,6 @@ func BenchmarkGeminiSpeechMimeType(b *testing.B) {
 	routing := schemas.RoutingInfo{Provider: schemas.Gemini, Model: "voice", ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "gemini-2.5-flash-preview-tts"}}
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		_ = geminiSpeechMimeType(audio, routing)
+		_ = geminiSpeechMimeType(nil, audio, routing)
 	}
 }

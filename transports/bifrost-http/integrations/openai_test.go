@@ -1296,10 +1296,12 @@ func (u *speechCaptureUpstream) last() []byte {
 	return u.body
 }
 
-// openAISpeechTestAccount serves one provider (OpenAI unless provider is set) at baseURL.
+// openAISpeechTestAccount serves one provider (OpenAI unless provider is set) at baseURL. With base set,
+// it is a custom provider built on base.
 type openAISpeechTestAccount struct {
 	baseURL  string
 	provider schemas.ModelProvider
+	base     schemas.ModelProvider
 }
 
 func (a openAISpeechTestAccount) servedProvider() schemas.ModelProvider {
@@ -1326,7 +1328,11 @@ func (a openAISpeechTestAccount) GetConfigForProvider(p schemas.ModelProvider) (
 	}
 	network := schemas.DefaultNetworkConfig
 	network.BaseURL = a.baseURL
-	return &schemas.ProviderConfig{NetworkConfig: network, ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize}, nil
+	config := &schemas.ProviderConfig{NetworkConfig: network, ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize}
+	if a.base != "" {
+		config.CustomProviderConfig = &schemas.CustomProviderConfig{BaseProviderType: a.base}
+	}
+	return config, nil
 }
 
 // GetConfiguredMCPClients lists no MCP clients: this account configures none.
@@ -1423,44 +1429,50 @@ func TestOpenAISpeechRouteLabelsGeminiPCMAsPCM(t *testing.T) {
 			base64.StdEncoding.EncodeToString(pcm) + `"}}]}}]}`))
 	}))
 	defer server.Close()
-	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: openAISpeechTestAccount{baseURL: server.URL + "/v1beta", provider: schemas.Gemini},
-		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
-	})
-	require.NoError(t, err)
-	t.Cleanup(client.Shutdown)
-	r := router.New()
-	NewOpenAIRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r, func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next })
 
-	for _, tc := range []struct {
-		name, format, contentType, filename string
-		wav                                 bool
-	}{
-		{"no format", "", "audio/L16;codec=pcm;rate=24000", "speech.pcm", false},
-		{"pcm", "pcm", "audio/L16;codec=pcm;rate=24000", "speech.pcm", false},
-		{"wav", "wav", "audio/wav", "speech.wav", true},
+	for _, account := range []openAISpeechTestAccount{
+		{baseURL: server.URL + "/v1beta", provider: schemas.Gemini},
+		{baseURL: server.URL + "/v1beta", provider: "my-gemini", base: schemas.Gemini},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			body := `{"model":"gemini/gemini-2.5-flash-preview-tts","input":"hello","voice":"Kore"`
-			if tc.format != "" {
-				body += `,"response_format":"` + tc.format + `"`
-			}
-			var ctx fasthttp.RequestCtx
-			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
-			ctx.Request.SetRequestURI("/openai/v1/audio/speech")
-			ctx.Request.Header.SetContentType("application/json")
-			ctx.Request.SetBodyString(body + "}")
-			r.Handler(&ctx)
-
-			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
-			if tc.wav {
-				assert.Equal(t, pcm, ctx.Response.Body()[44:], "the wav wraps the samples unchanged")
-			} else {
-				assert.Equal(t, pcm, ctx.Response.Body())
-			}
-			assert.Equal(t, tc.contentType, string(ctx.Response.Header.ContentType()))
-			assert.Equal(t, "attachment; filename="+tc.filename, string(ctx.Response.Header.Peek("Content-Disposition")))
+		client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+			Account: account,
+			Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
 		})
+		require.NoError(t, err)
+		t.Cleanup(client.Shutdown)
+		r := router.New()
+		NewOpenAIRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r, func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next })
+
+		for _, tc := range []struct {
+			name, format, contentType, filename string
+			wav                                 bool
+		}{
+			{"no format", "", "audio/L16;codec=pcm;rate=24000", "speech.pcm", false},
+			{"pcm", "pcm", "audio/L16;codec=pcm;rate=24000", "speech.pcm", false},
+			{"wav", "wav", "audio/wav", "speech.wav", true},
+		} {
+			t.Run(string(account.provider)+"/"+tc.name, func(t *testing.T) {
+				body := `{"model":"` + string(account.provider) + `/gemini-2.5-flash-preview-tts","input":"hello","voice":"Kore"`
+				if tc.format != "" {
+					body += `,"response_format":"` + tc.format + `"`
+				}
+				var ctx fasthttp.RequestCtx
+				ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+				ctx.Request.SetRequestURI("/openai/v1/audio/speech")
+				ctx.Request.Header.SetContentType("application/json")
+				ctx.Request.SetBodyString(body + "}")
+				r.Handler(&ctx)
+
+				require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
+				if tc.wav {
+					assert.Equal(t, pcm, ctx.Response.Body()[44:], "the wav wraps the samples unchanged")
+				} else {
+					assert.Equal(t, pcm, ctx.Response.Body())
+				}
+				assert.Equal(t, tc.contentType, string(ctx.Response.Header.ContentType()))
+				assert.Equal(t, "attachment; filename="+tc.filename, string(ctx.Response.Header.Peek("Content-Disposition")))
+			})
+		}
 	}
 }
 

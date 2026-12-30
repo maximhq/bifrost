@@ -302781,7 +302781,7 @@
     },
     {
       "name": "590. Gemini Text-to-Speech: raw PCM and WAV labels on /v1/audio/speech and /openai/v1/audio/speech (gemini tts pcm)",
-      "description": "Gemini TTS answers in headerless 24 kHz PCM and Bifrost wraps it in WAV only when wav is asked for. With no response_format, or response_format pcm, the buffered speech routes must return the raw samples labelled audio/L16;codec=pcm;rate=24000 with filename speech.pcm (they used to say audio/mpeg and speech.mp3); wav must return a RIFF file labelled audio/wav as speech.wav. The vertex case sends the google/ prefixed model name, which Vertex strips before calling Google, and must get the same PCM label.",
+      "description": "Gemini TTS answers in headerless 24 kHz PCM and Bifrost wraps it in WAV only when wav is asked for. With no response_format, or response_format pcm, the buffered speech routes must return the raw samples labelled audio/L16;codec=pcm;rate=24000 with filename speech.pcm (they used to say audio/mpeg and speech.mp3); wav must return a RIFF file labelled audio/wav as speech.wav. The vertex cases send the google/ prefixed model name, which Vertex strips before calling Google, and must get the same labels. The custom provider cases run on a provider built on Gemini, whose responses carry its own name (its pcm used to say application/octet-stream).",
       "item": [
         {
           "name": "gemini/gemini-2.5-flash-preview-tts native /v1/audio/speech without response_format returns raw PCM labelled audio/L16 - gemini tts pcm",
@@ -303114,6 +303114,364 @@
                 "{{baseUrl}}"
               ],
               "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/google/gemini-2.5-flash-tts OpenAI drop-in /openai/v1/audio/speech without response_format returns raw PCM labelled audio/L16 - gemini tts pcm",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function head(audio, n) { var s = \"\"; for (var i = 0; i < n && i < audio.length; i++) { s += String.fromCharCode(audio[i]); } return s; }",
+                  "pm.test('Gemini TTS with no response_format returns raw PCM labelled audio/L16;codec=pcm;rate=24000 as speech.pcm', function () {",
+                  "  pm.expect(pm.response.code, 'speech failed: ' + pm.response.text().slice(0, 300)).to.equal(200);",
+                  "  var audio = pm.response.stream;",
+                  "  pm.expect(audio.length, 'empty audio body').to.be.above(5000);",
+                  "  pm.expect(head(audio, 4), 'raw PCM must not be wrapped in WAV').to.not.equal('RIFF');",
+                  "  pm.expect(pm.response.headers.get('content-type'), 'content-type').to.equal('audio/L16;codec=pcm;rate=24000');",
+                  "  pm.expect(pm.response.headers.get('content-disposition'), 'content-disposition').to.equal('attachment; filename=speech.pcm');",
+                  "  pm.expect(Number(pm.response.headers.get('content-length')), 'content-length').to.equal(audio.length);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/google/gemini-2.5-flash-tts\",\n  \"input\": \"Hello there, this is a short test.\",\n  \"voice\": \"Kore\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/google/gemini-2.5-flash-tts OpenAI drop-in /openai/v1/audio/speech response_format pcm returns raw PCM labelled audio/L16 - gemini tts pcm",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function head(audio, n) { var s = \"\"; for (var i = 0; i < n && i < audio.length; i++) { s += String.fromCharCode(audio[i]); } return s; }",
+                  "pm.test('Gemini TTS asked for pcm returns raw PCM labelled audio/L16;codec=pcm;rate=24000 as speech.pcm', function () {",
+                  "  pm.expect(pm.response.code, 'speech failed: ' + pm.response.text().slice(0, 300)).to.equal(200);",
+                  "  var audio = pm.response.stream;",
+                  "  pm.expect(audio.length, 'empty audio body').to.be.above(5000);",
+                  "  pm.expect(head(audio, 4), 'raw PCM must not be wrapped in WAV').to.not.equal('RIFF');",
+                  "  pm.expect(pm.response.headers.get('content-type'), 'content-type').to.equal('audio/L16;codec=pcm;rate=24000');",
+                  "  pm.expect(pm.response.headers.get('content-disposition'), 'content-disposition').to.equal('attachment; filename=speech.pcm');",
+                  "  pm.expect(Number(pm.response.headers.get('content-length')), 'content-length').to.equal(audio.length);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/google/gemini-2.5-flash-tts\",\n  \"input\": \"Hello there, this is a short test.\",\n  \"voice\": \"Kore\",\n  \"response_format\": \"pcm\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/google/gemini-2.5-flash-tts OpenAI drop-in /openai/v1/audio/speech response_format wav returns WAV labelled audio/wav - gemini tts pcm",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function head(audio, n) { var s = \"\"; for (var i = 0; i < n && i < audio.length; i++) { s += String.fromCharCode(audio[i]); } return s; }",
+                  "pm.test('Gemini TTS asked for wav returns WAV labelled audio/wav as speech.wav', function () {",
+                  "  pm.expect(pm.response.code, 'speech failed: ' + pm.response.text().slice(0, 300)).to.equal(200);",
+                  "  var audio = pm.response.stream;",
+                  "  pm.expect(audio.length, 'empty audio body').to.be.above(5000);",
+                  "  pm.expect(head(audio, 4), 'body is not a WAV file').to.equal('RIFF');",
+                  "  pm.expect(pm.response.headers.get('content-type'), 'content-type').to.equal('audio/wav');",
+                  "  pm.expect(pm.response.headers.get('content-disposition'), 'content-disposition').to.equal('attachment; filename=speech.wav');",
+                  "  pm.expect(Number(pm.response.headers.get('content-length')), 'content-length').to.equal(audio.length);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/google/gemini-2.5-flash-tts\",\n  \"input\": \"Hello there, this is a short test.\",\n  \"voice\": \"Kore\",\n  \"response_format\": \"wav\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "custom provider built on gemini, native /v1/audio/speech response_format pcm returns raw PCM labelled audio/L16 - gemini tts pcm",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A run-scoped custom provider built on Gemini: responses name it, not gemini. The test script deletes it.",
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "var PREFIX = 'harness-speechpcm-';",
+                  "var name = PREFIX + 'run-' + Date.now();",
+                  "pm.variables.set('speechPcmProvider', name);",
+                  "function call(method, path, body, cb) {",
+                  "  var req = { url: BASE + path, method: method, header: { 'Content-Type': 'application/json' } };",
+                  "  if (body !== null && body !== undefined) { req.body = { mode: 'raw', raw: JSON.stringify(body) }; }",
+                  "  pm.sendRequest(req, function (err, res) {",
+                  "    if (err) { pm.test(method + ' ' + path + ' reached the gateway', function () { pm.expect.fail(String(err)); }); return cb(null, null); }",
+                  "    var json = null; try { json = res.json(); } catch (e) { json = null; }",
+                  "    cb(res, json);",
+                  "  });",
+                  "}",
+                  "function expectOk(label, res) {",
+                  "  pm.test(label, function () { pm.expect(res && res.code, 'unexpected status: ' + (res ? res.text() : 'no response')).to.eql(200); });",
+                  "  return !!(res && res.code === 200);",
+                  "}",
+                  "// A provider left behind by an aborted run is swept once it is older than any hop could take.",
+                  "function isStale(n) {",
+                  "  var m = String(n || '').indexOf(PREFIX) === 0 && String(n).match(/run-(\\d+)/);",
+                  "  return !!(m && (Date.now() - Number(m[1])) > 30 * 60 * 1000);",
+                  "}",
+                  "call('GET', '/api/providers', null, function (r0, j0) {",
+                  "  if (!expectOk('setup: listed providers to sweep stale run-scoped ones', r0)) { return; }",
+                  "  var stale = ((j0 && j0.providers) || []).filter(function (p) { return isStale(p.name); });",
+                  "  (function sweep() {",
+                  "    if (stale.length) {",
+                  "      var staleName = stale.shift().name;",
+                  "      return call('DELETE', '/api/providers/' + encodeURIComponent(staleName), null, function (rd) {",
+                  "        // 404: a parallel run deleted it first.",
+                  "        pm.test('setup: swept stale provider ' + staleName, function () { pm.expect(rd && rd.code, rd ? rd.text() : 'no response').to.be.oneOf([200, 404]); });",
+                  "        sweep();",
+                  "      });",
+                  "    }",
+                  "    call('POST', '/api/providers', { provider: name, custom_provider_config: { base_provider_type: 'gemini', is_key_less: false } }, function (res) {",
+                  "      if (!expectOk('setup: created run-scoped provider built on gemini', res)) { return; }",
+                  "      call('POST', '/api/providers/' + encodeURIComponent(name) + '/keys', { name: name + '-key', value: 'env.GEMINI_API_KEY', models: ['gemini-2.5-flash-preview-tts'], weight: 1 }, function (res2) {",
+                  "        expectOk('setup: created its key', res2);",
+                  "      });",
+                  "    });",
+                  "  })();",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function head(audio, n) { var s = \"\"; for (var i = 0; i < n && i < audio.length; i++) { s += String.fromCharCode(audio[i]); } return s; }",
+                  "pm.test('Gemini TTS asked for pcm returns raw PCM labelled audio/L16;codec=pcm;rate=24000 as speech.pcm', function () {",
+                  "  pm.expect(pm.response.code, 'speech failed: ' + pm.response.text().slice(0, 300)).to.equal(200);",
+                  "  var audio = pm.response.stream;",
+                  "  pm.expect(audio.length, 'empty audio body').to.be.above(5000);",
+                  "  pm.expect(head(audio, 4), 'raw PCM must not be wrapped in WAV').to.not.equal('RIFF');",
+                  "  pm.expect(pm.response.headers.get('content-type'), 'content-type').to.equal('audio/L16;codec=pcm;rate=24000');",
+                  "  pm.expect(pm.response.headers.get('content-disposition'), 'content-disposition').to.equal('attachment; filename=speech.pcm');",
+                  "  pm.expect(Number(pm.response.headers.get('content-length')), 'content-length').to.equal(audio.length);",
+                  "});",
+                  "var provider = pm.variables.get('speechPcmProvider');",
+                  "if (provider) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/' + encodeURIComponent(provider), method: 'DELETE' }, function (err, res) {",
+                  "    pm.test('cleanup: run-scoped provider deleted', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(200); });",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{speechPcmProvider}}/gemini-2.5-flash-preview-tts\",\n  \"input\": \"Hello there, this is a short test.\",\n  \"voice\": \"Kore\",\n  \"response_format\": \"pcm\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "custom provider built on gemini, OpenAI drop-in /openai/v1/audio/speech response_format pcm returns raw PCM labelled audio/L16 - gemini tts pcm",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A run-scoped custom provider built on Gemini: responses name it, not gemini. The test script deletes it.",
+                  "var BASE = pm.variables.get('baseUrl');",
+                  "var PREFIX = 'harness-speechpcm-';",
+                  "var name = PREFIX + 'run-' + Date.now();",
+                  "pm.variables.set('speechPcmProvider', name);",
+                  "function call(method, path, body, cb) {",
+                  "  var req = { url: BASE + path, method: method, header: { 'Content-Type': 'application/json' } };",
+                  "  if (body !== null && body !== undefined) { req.body = { mode: 'raw', raw: JSON.stringify(body) }; }",
+                  "  pm.sendRequest(req, function (err, res) {",
+                  "    if (err) { pm.test(method + ' ' + path + ' reached the gateway', function () { pm.expect.fail(String(err)); }); return cb(null, null); }",
+                  "    var json = null; try { json = res.json(); } catch (e) { json = null; }",
+                  "    cb(res, json);",
+                  "  });",
+                  "}",
+                  "function expectOk(label, res) {",
+                  "  pm.test(label, function () { pm.expect(res && res.code, 'unexpected status: ' + (res ? res.text() : 'no response')).to.eql(200); });",
+                  "  return !!(res && res.code === 200);",
+                  "}",
+                  "// A provider left behind by an aborted run is swept once it is older than any hop could take.",
+                  "function isStale(n) {",
+                  "  var m = String(n || '').indexOf(PREFIX) === 0 && String(n).match(/run-(\\d+)/);",
+                  "  return !!(m && (Date.now() - Number(m[1])) > 30 * 60 * 1000);",
+                  "}",
+                  "call('GET', '/api/providers', null, function (r0, j0) {",
+                  "  if (!expectOk('setup: listed providers to sweep stale run-scoped ones', r0)) { return; }",
+                  "  var stale = ((j0 && j0.providers) || []).filter(function (p) { return isStale(p.name); });",
+                  "  (function sweep() {",
+                  "    if (stale.length) {",
+                  "      var staleName = stale.shift().name;",
+                  "      return call('DELETE', '/api/providers/' + encodeURIComponent(staleName), null, function (rd) {",
+                  "        // 404: a parallel run deleted it first.",
+                  "        pm.test('setup: swept stale provider ' + staleName, function () { pm.expect(rd && rd.code, rd ? rd.text() : 'no response').to.be.oneOf([200, 404]); });",
+                  "        sweep();",
+                  "      });",
+                  "    }",
+                  "    call('POST', '/api/providers', { provider: name, custom_provider_config: { base_provider_type: 'gemini', is_key_less: false } }, function (res) {",
+                  "      if (!expectOk('setup: created run-scoped provider built on gemini', res)) { return; }",
+                  "      call('POST', '/api/providers/' + encodeURIComponent(name) + '/keys', { name: name + '-key', value: 'env.GEMINI_API_KEY', models: ['gemini-2.5-flash-preview-tts'], weight: 1 }, function (res2) {",
+                  "        expectOk('setup: created its key', res2);",
+                  "      });",
+                  "    });",
+                  "  })();",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function head(audio, n) { var s = \"\"; for (var i = 0; i < n && i < audio.length; i++) { s += String.fromCharCode(audio[i]); } return s; }",
+                  "pm.test('Gemini TTS asked for pcm returns raw PCM labelled audio/L16;codec=pcm;rate=24000 as speech.pcm', function () {",
+                  "  pm.expect(pm.response.code, 'speech failed: ' + pm.response.text().slice(0, 300)).to.equal(200);",
+                  "  var audio = pm.response.stream;",
+                  "  pm.expect(audio.length, 'empty audio body').to.be.above(5000);",
+                  "  pm.expect(head(audio, 4), 'raw PCM must not be wrapped in WAV').to.not.equal('RIFF');",
+                  "  pm.expect(pm.response.headers.get('content-type'), 'content-type').to.equal('audio/L16;codec=pcm;rate=24000');",
+                  "  pm.expect(pm.response.headers.get('content-disposition'), 'content-disposition').to.equal('attachment; filename=speech.pcm');",
+                  "  pm.expect(Number(pm.response.headers.get('content-length')), 'content-length').to.equal(audio.length);",
+                  "});",
+                  "var provider = pm.variables.get('speechPcmProvider');",
+                  "if (provider) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/' + encodeURIComponent(provider), method: 'DELETE' }, function (err, res) {",
+                  "    pm.test('cleanup: run-scoped provider deleted', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(200); });",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{speechPcmProvider}}/gemini-2.5-flash-preview-tts\",\n  \"input\": \"Hello there, this is a short test.\",\n  \"voice\": \"Kore\",\n  \"response_format\": \"pcm\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
                 "v1",
                 "audio",
                 "speech"

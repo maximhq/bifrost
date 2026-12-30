@@ -823,6 +823,39 @@ func TestGenAISpeechReachesVertexGeminiTTS(t *testing.T) {
 	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("pcm-audio-bytes")), gjson.GetBytes(encoded, "candidates.0.content.parts.0.inlineData.data").String())
 }
 
+// A custom provider reports its own name in the routing info, so both GenAI speech converters must label
+// its audio by the provider it is built on.
+func TestGenAISpeechLabelsACustomGeminiProviderAsPCM(t *testing.T) {
+	const mimePath = "candidates.0.content.parts.0.inlineData.mimeType"
+	route := findGenAIRouteForTest(t, CreateGenAIRouteConfigs("/genai"), "/genai/v1beta/models/{model:*}", "POST")
+	for _, tc := range []struct {
+		name string
+		base schemas.ModelProvider
+		want string
+	}{
+		{"built on gemini", schemas.Gemini, "audio/L16;codec=pcm;rate=24000"},
+		{"built on openai", schemas.OpenAI, "audio/mp3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, tc.base)
+			extra := schemas.BifrostResponseExtraFields{RoutingInfo: schemas.RoutingInfo{Provider: "my-provider", Model: "gemini-2.5-flash-preview-tts"}}
+
+			response, err := route.SpeechResponseConverter(ctx, &schemas.BifrostSpeechResponse{Audio: []byte("pcm-audio-bytes"), ExtraFields: extra})
+			require.NoError(t, err)
+			encoded, err := sonic.Marshal(response)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, gjson.GetBytes(encoded, mimePath).String(), "buffered")
+
+			_, chunk, err := route.StreamConfig.SpeechStreamResponseConverter(ctx, &schemas.BifrostSpeechStreamResponse{Type: schemas.SpeechStreamResponseTypeDelta, Audio: []byte("pcm-chunk"), ExtraFields: extra})
+			require.NoError(t, err)
+			encoded, err = sonic.Marshal(chunk)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, gjson.GetBytes(encoded, mimePath).String(), "streamed")
+		})
+	}
+}
+
 // TestGenAIStreamSpeechReachesVertexGeminiTTS pins that a streamGenerateContent speech request for a Gemini TTS
 // model on Vertex is routed as a stream, and that the chunks the provider sends come back to the SDK as inline
 // PCM audio, with the finish reason and token usage on the last one.
