@@ -66,7 +66,7 @@ func TestUpstreamToolsListChanged_RefreshesTools(t *testing.T) {
 			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 			t.Cleanup(func() { _ = m.Cleanup() })
 			accountOf(m).set(config)
-			require.NoError(t, m.connectToMCPClient(context.Background(), config))
+			require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 			state, ok := snapshotClientState(m, config.ID)
 			require.True(t, ok)
 			require.NotContains(t, state.ToolMap, "matrix-added")
@@ -99,7 +99,7 @@ func TestUpstreamToolsListChanged_ListensOnlyWhenAnnounced(t *testing.T) {
 				ConnectionString: schemas.NewSecretVar(ts.URL), NeedsSessionStickiness: schemas.Ptr(true), ToolsToExecute: []string{"*"},
 			}
 			accountOf(m).set(config)
-			require.NoError(t, m.connectToMCPClient(context.Background(), config))
+			require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 
 			if announces {
 				assert.Equal(t, 2, counter.count("initialize"), "one extra handshake opens the listening connection")
@@ -124,7 +124,7 @@ func TestUpstreamToolsListChanged_CoalescesBursts(t *testing.T) {
 		ConnectionString: schemas.NewSecretVar(ts.URL), NeedsSessionStickiness: schemas.Ptr(true), ToolsToExecute: []string{"*"},
 	}
 	accountOf(m).set(config)
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 	state, ok := snapshotClientState(m, config.ID)
 	require.True(t, ok)
 	before := counter.count("tools/list")
@@ -165,7 +165,7 @@ func TestUpstreamToolsListChanged_AckAfterConnectReachesChecker(t *testing.T) {
 				ConnectionString: schemas.NewSecretVar(ts.URL), NeedsSessionStickiness: schemas.Ptr(true), ToolsToExecute: []string{"*"},
 			}
 			accountOf(m).set(config)
-			require.NoError(t, m.connectToMCPClient(context.Background(), config))
+			require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 			require.Eventually(t, func() bool {
 				state, ok := snapshotClientState(m, config.ID)
 				_, added := state.ToolMap["matrix-added"]
@@ -199,7 +199,7 @@ func TestUpstreamToolsListChanged_WatcherEndsWithItsConnection(t *testing.T) {
 	connect := func() (clientSnapshot, bool) {
 		t.Helper()
 		accountOf(m).set(config)
-		require.NoError(t, m.connectToMCPClient(context.Background(), config))
+		require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 		return snapshotClientState(m, config.ID)
 	}
 
@@ -238,7 +238,7 @@ func TestUpstreamToolsListChanged_WatcherEndsWithItsConnection(t *testing.T) {
 		require.NoError(t, m.Cleanup())
 		assert.NoError(t, callerCtx.Err(), "cleanup must not cancel a shared caller context")
 		require.Eventually(t, func() bool { return activeStreams.Load() == 0 }, time.Second, 10*time.Millisecond, "cleanup must end the subscription request")
-		require.ErrorIs(t, m.connectToMCPClient(context.Background(), config), context.Canceled)
+		require.ErrorIs(t, m.connectToMCPClient(context.Background(), config, nil), context.Canceled)
 		require.ErrorIs(t, m.AddClient(context.Background(), config.ID), context.Canceled)
 	})
 }
@@ -337,7 +337,7 @@ func TestCleanupCancelsPendingSSEConnection(t *testing.T) {
 		ConnectionString: schemas.NewSecretVar(ts.URL), NeedsSessionStickiness: schemas.Ptr(true), ToolsToExecute: []string{"*"},
 	}
 	connected := make(chan error, 1)
-	go func() { connected <- m.connectToMCPClient(context.Background(), config) }()
+	go func() { connected <- m.connectToMCPClient(context.Background(), config, nil) }()
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
@@ -408,7 +408,7 @@ func TestUpstreamToolsListChanged_ChangeDuringDiscoveryIsNotMissed(t *testing.T)
 	t.Cleanup(func() { _ = m.Cleanup() })
 	connected := make(chan error, 1)
 	accountOf(m).set(config)
-	go func() { connected <- m.connectToMCPClient(context.Background(), config) }()
+	go func() { connected <- m.connectToMCPClient(context.Background(), config, nil) }()
 	select {
 	case <-listed:
 	case <-time.After(5 * time.Second):

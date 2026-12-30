@@ -111,7 +111,7 @@ func TestPerformCheck_LiveConn_FailedCheck_TriggersReconnect(t *testing.T) {
 		ToolsToExecute:         []string{"*"},
 	}
 	accountOf(m).set(config)
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 
 	before, ok := snapshotClientState(m, config.ID)
 	require.True(t, ok)

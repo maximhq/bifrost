@@ -769,7 +769,7 @@ func (m *MCPManager) reconnect(id string, dialCtx context.Context) error {
 	// Retry logic is handled internally by connectToMCPClient
 	// Returned as is: every caller says what failed and names the client. The
 	// connect plugin hooks stop with dialCtx too, so a cancel reaches them.
-	return m.connectToMCPClientWithin(dialCtx, dialCtx, config, nil)
+	return m.connectToMCPClientWithin(dialCtx, dialCtx, config, client)
 }
 
 // writeBackDiscovery installs a discovery found over an existing connection or a per-call dial
@@ -1252,7 +1252,7 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 
 	// Connect using the copied config, bound to the placeholder published
 	// above: a client removed before the dial starts stays removed.
-	if err := m.connectToMCPClientWithin(m.ctx, requestCtx, configCopy, placeholder); err != nil {
+	if err := m.connectToMCPClient(requestCtx, configCopy, placeholder); err != nil {
 		m.keepAfterFailedDial(configCopy, placeholder)
 		// Returned as is: the caller says the connect failed, and repeating it
 		// here is how create errors came to read "failed to connect" three times.
@@ -2170,12 +2170,12 @@ func (m *MCPManager) enableClient(id string) (retErr error) {
 	// keeps any other dial from enabling the client.
 	m.mu.Lock()
 	var failureBefore *schemas.MCPConnectionFailure
-	if cs, exists := m.clientMap[id]; exists && cs.State == schemas.MCPConnectionStateDisabled {
-		cs.State = schemas.MCPConnectionStateUnstable
-		failureBefore = cs.LastFailure
+	if m.clientMap[id] == clientState && clientState.State == schemas.MCPConnectionStateDisabled {
+		clientState.State = schemas.MCPConnectionStateUnstable
+		failureBefore = clientState.LastFailure
 	}
 	m.mu.Unlock()
-	if err := m.connectToMCPClient(m.ctx, configCopy); err != nil {
+	if err := m.connectToMCPClient(m.ctx, configCopy, clientState); err != nil {
 		// The connection failed, but the enable itself stands (see
 		// errMCPEnableConnectFailed).
 		//
@@ -2197,13 +2197,13 @@ func (m *MCPManager) enableClient(id string) (retErr error) {
 		// actionable signal, and performCheck keeps that client's checker at
 		// the relaxed interval until it is reauthorized.
 		m.mu.Lock()
-		cs, exists := m.clientMap[id]
-		if exists && cs.State == schemas.MCPConnectionStateUnstable && cs.LastFailure == failureBefore {
-			recordClientFailure(cs, schemas.MCPConnectionFailureStageConnect, err)
+		current := m.clientMap[id] == clientState
+		if current && clientState.State == schemas.MCPConnectionStateUnstable && clientState.LastFailure == failureBefore {
+			recordClientFailure(clientState, schemas.MCPConnectionFailureStageConnect, err)
 		}
 		m.mu.Unlock()
 
-		if exists {
+		if current {
 			isPingAvailable := true
 			if configCopy.IsPingAvailable != nil {
 				isPingAvailable = *configCopy.IsPingAvailable
@@ -2315,6 +2315,7 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 	// dialing a new one via connectToMCPClient — can run after it's
 	// released; connectToMCPClient acquires m.mu itself, so calling it while
 	// still holding the lock here would deadlock.
+	var entry *clientConn // the entry this update edits, which its dials are bound to
 	var newConfig *schemas.MCPClientConfig
 	var becamePerCall, becameSticky, rebuildOpenAPI, wasDisabled, renegotiate, perUserDiscoveryChanged bool
 	var fireDiscovery func()
@@ -2329,6 +2330,7 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		if !ok {
 			return fmt.Errorf("client %s not found", id)
 		}
+		entry = client
 		newConfig = m.config(id)
 		if newConfig == nil {
 			return fmt.Errorf("client %s has no configuration in the account", id)
@@ -2567,8 +2569,8 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		// in-process connection, re-discovers, and fires the tools-change
 		// callback). A disabled client is not dialed (connectToMCPClient
 		// refuses it); EnableClient builds from the stored config instead.
-		if connErr := m.connectToMCPClient(m.ctx, newConfig); connErr != nil {
-			m.markUnstableAfterFailedUpdateDial(id, newConfig, connErr)
+		if connErr := m.connectToMCPClient(m.ctx, newConfig, entry); connErr != nil {
+			m.markUnstableAfterFailedUpdateDial(id, entry, newConfig, connErr)
 			return fmt.Errorf("client updated, but rebuilding the OpenAPI server from the new configuration failed: %w: %w", errMCPSharedConnectFailedAfterUpdate, connErr)
 		}
 		m.logger.Info("%s MCP client '%s' rebuilt its OpenAPI-synthesized server after a configuration change", MCPLogPrefix, clientName)
@@ -2584,9 +2586,15 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		}
 	}
 	if renegotiate && !rebuildOpenAPI && !becameSticky && !becamePerCall {
-		m.pendingRenegotiation.Store(id, struct{}{})
-		if connErr := m.connectToMCPClient(m.ctx, newConfig); connErr != nil {
-			m.markUnstableAfterFailedUpdateDial(id, newConfig, connErr)
+		// Marked only while the client is held: a removal clears the mark, and nothing
+		// would clear one made after it.
+		m.mu.Lock()
+		if m.clientMap[id] == entry {
+			m.pendingRenegotiation.Store(id, struct{}{})
+		}
+		m.mu.Unlock()
+		if connErr := m.connectToMCPClient(m.ctx, newConfig, entry); connErr != nil {
+			m.markUnstableAfterFailedUpdateDial(id, entry, newConfig, connErr)
 			return fmt.Errorf("client updated, but reconnecting at the new max protocol version failed: %w: %w", errMCPSharedConnectFailedAfterUpdate, connErr)
 		}
 		m.logger.Info("%s MCP client '%s' reconnected after its max protocol version changed", MCPLogPrefix, clientName)
@@ -2599,8 +2607,8 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		// the flip would keep retrying through its no-connection branch,
 		// but its cadence was resolved for the old config, so start a fresh
 		// one explicitly, same as EnableClient does.
-		if connErr := m.connectToMCPClient(m.ctx, newConfig); connErr != nil {
-			m.markUnstableAfterFailedUpdateDial(id, newConfig, connErr)
+		if connErr := m.connectToMCPClient(m.ctx, newConfig, entry); connErr != nil {
+			m.markUnstableAfterFailedUpdateDial(id, entry, newConfig, connErr)
 			return fmt.Errorf("client updated, but establishing the shared connection for needs_session_stickiness=true failed: %w: %w", errMCPSharedConnectFailedAfterUpdate, connErr)
 		}
 		m.logger.Info("%s MCP client '%s' switched to a shared connection (needs_session_stickiness=true): established it now", MCPLogPrefix, clientName)
@@ -2625,14 +2633,15 @@ func (m *MCPManager) rebuildOpenAPIClient(ctx context.Context, clientID string) 
 	defer func() { finish(retErr) }()
 	m.mu.RLock()
 	var config *schemas.MCPClientConfig
-	if _, exists := m.clientMap[clientID]; exists {
+	entry, exists := m.clientMap[clientID]
+	if exists {
 		config = m.config(clientID)
 	}
 	m.mu.RUnlock()
 	if config == nil {
 		return 0, fmt.Errorf("mcp client %s: %w", clientID, schemas.ErrMCPClientNotFound)
 	}
-	if err := m.connectToMCPClient(ctx, config); err != nil {
+	if err := m.connectToMCPClient(ctx, config, entry); err != nil {
 		return 0, fmt.Errorf("failed to rebuild OpenAPI server for MCP client %s: %w", config.Name, err)
 	}
 	return m.installedToolCount(clientID), nil
@@ -2643,24 +2652,19 @@ func (m *MCPManager) rebuildOpenAPIClient(ctx context.Context, clientID string) 
 // the client is marked Unstable with the failure recorded, unless it is
 // already in a terminal state, and a checker is started so the periodic
 // recovery path keeps retrying with the new config. connectToMCPClient's own
-// failure exit already recorded this against the entry it dialed with;
-// re-recording here keeps the record right if that entry was swapped out
-// under the attempt (Since is preserved either way).
-func (m *MCPManager) markUnstableAfterFailedUpdateDial(id string, newConfig *schemas.MCPClientConfig, connErr error) {
+// failure exit already recorded this when the dial got that far (Since is
+// preserved either way). Nothing is done once entry is no longer the client's:
+// the client was removed, and any new entry is another add's.
+func (m *MCPManager) markUnstableAfterFailedUpdateDial(id string, entry *clientConn, newConfig *schemas.MCPClientConfig, connErr error) {
 	m.mu.Lock()
-	alreadyTerminal := false
-	if cs, exists := m.clientMap[id]; exists {
-		switch cs.State {
-		case schemas.MCPConnectionStateDisabled, schemas.MCPConnectionStateNeedsReauth:
-			alreadyTerminal = true
-		default:
-			cs.State = schemas.MCPConnectionStateUnstable
-			recordClientFailure(cs, schemas.MCPConnectionFailureStageConnect, connErr)
-		}
+	retry := m.clientMap[id] == entry && entry.State != schemas.MCPConnectionStateDisabled && entry.State != schemas.MCPConnectionStateNeedsReauth
+	if retry {
+		entry.State = schemas.MCPConnectionStateUnstable
+		recordClientFailure(entry, schemas.MCPConnectionFailureStageConnect, connErr)
 	}
 	m.mu.Unlock()
 
-	if alreadyTerminal {
+	if !retry {
 		return
 	}
 	isPingAvailable := true
@@ -2945,10 +2949,10 @@ func (m *MCPManager) UpdateClientCredentials(id string) (retErr error) {
 
 	// connectToMCPClient dials with the new credentials and swaps the new connection into the
 	// existing clientMap entry, replacing the current connection on success.
-	if err := m.connectToMCPClient(m.ctx, newConfig); err != nil {
+	if err := m.connectToMCPClient(m.ctx, newConfig, client); err != nil {
 		m.mu.Lock()
-		if cs, exists := m.clientMap[id]; exists {
-			cs.dialed = oldConfig
+		if m.clientMap[id] == client {
+			client.dialed = oldConfig
 		}
 		m.mu.Unlock()
 		return fmt.Errorf("failed to reconnect with updated credentials: %w", err)
@@ -3114,9 +3118,10 @@ func startWithin(parent context.Context, limit time.Duration, start func(ctx con
 
 // connectToMCPClient establishes a connection to an external MCP server and
 // registers its available tools with the manager. Uses exponential backoff
-// retry logic (5 retries, 1-30 seconds) for connection establishment.
-func (m *MCPManager) connectToMCPClient(requestCtx context.Context, config *schemas.MCPClientConfig) error {
-	return m.connectToMCPClientWithin(m.ctx, requestCtx, config, nil)
+// retry logic (5 retries, 1-30 seconds) for connection establishment. expected
+// is connectToMCPClientWithin's.
+func (m *MCPManager) connectToMCPClient(requestCtx context.Context, config *schemas.MCPClientConfig, expected *clientConn) error {
+	return m.connectToMCPClientWithin(m.ctx, requestCtx, config, expected)
 }
 
 // connectToMCPClientWithin is connectToMCPClient with the dial bounded by
@@ -3132,10 +3137,11 @@ func (m *MCPManager) connectToMCPClient(requestCtx context.Context, config *sche
 // entry's CancelFunc stops the dial as well: the entry owns the in-flight dial
 // from the first lock on, not only once its connection is installed.
 //
-// expected, when not nil, is the entry the caller published for this dial (an
-// add's placeholder). If the client's entry is no longer that one when the
-// dial starts, the client was removed (and maybe added again) in between, and
-// the dial neither recreates the client nor takes over the new entry.
+// expected, when not nil, is the entry the dial is for: an add's placeholder,
+// or the entry whose record the caller read. If the client's entry is no longer
+// that one when the dial starts, the client was removed (and maybe added again)
+// in between, and the dial neither recreates the client nor takes over the new
+// entry.
 func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Context, config *schemas.MCPClientConfig, expected *clientConn) error {
 	if requestCtx == nil {
 		requestCtx = m.ctx

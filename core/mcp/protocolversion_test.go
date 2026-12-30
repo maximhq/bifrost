@@ -87,7 +87,7 @@ func TestMaxProtocolVersion_CapsNegotiation(t *testing.T) {
 					ConnectionString: schemas.NewSecretVar(url), ToolsToExecute: []string{"*"}, MaxProtocolVersion: tc.client,
 				}
 				accountOf(m).set(config)
-				require.NoError(t, m.connectToMCPClient(context.Background(), config))
+				require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 				t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 				state, ok := snapshotClientState(m, config.ID)
 				require.True(t, ok)
@@ -134,7 +134,7 @@ func TestMaxProtocolVersion_UpstreamAnswersAboveCap(t *testing.T) {
 		ConnectionString: schemas.NewSecretVar(ts.URL), ToolsToExecute: []string{"*"},
 	}
 	accountOf(m).set(config)
-	err := m.connectToMCPClient(context.Background(), config)
+	err := m.connectToMCPClient(context.Background(), config, nil)
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "upstream negotiated 2025-11-25, newer than this client's max protocol version 2025-06-18")

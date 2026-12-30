@@ -487,7 +487,7 @@ func TestResourcesAndPrompts_PromptsOnlyServerLivenessFollowsPromptsList(t *test
 		ConnectionString: schemas.NewSecretVar(ts.URL), ToolsToExecute: []string{"*"}, NeedsSessionStickiness: schemas.Ptr(true),
 	}
 	accountOf(m).set(config)
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 	require.Len(t, installedOf(t, m, config.ID).Prompts, 1)
 
 	dead.Store(true)
@@ -558,7 +558,7 @@ func TestResourcesAndPrompts_ToollessServerWithFailingListsIsNotHealthy(t *testi
 	require.Error(t, err, "verification must fail when nothing the server offers can be listed")
 
 	accountOf(m).set(config)
-	require.Error(t, m.connectToMCPClient(context.Background(), config), "connecting must fail too")
+	require.Error(t, m.connectToMCPClient(context.Background(), config, nil), "connecting must fail too")
 	state, ok := snapshotClientState(m, config.ID)
 	if ok {
 		assert.NotEqual(t, schemas.MCPConnectionStateHealthy, state.State)
@@ -577,7 +577,7 @@ func TestResourcesAndPrompts_TemplatesAnsweringKeepsServerHealthy(t *testing.T) 
 		ConnectionString: schemas.NewSecretVar(ts.URL), ToolsToExecute: []string{"*"}, NeedsSessionStickiness: schemas.Ptr(true),
 	}
 	accountOf(m).set(config)
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 
 	failResources.Store(true)
 	NewClientConnectionChecker(m, config.ID, time.Minute, false, &MockLogger{}).performCheck()
@@ -842,7 +842,7 @@ func TestResourcesAndPrompts_DeadSessionIsRecovered(t *testing.T) {
 	t.Cleanup(func() { _ = m.Cleanup() })
 	config := newRecoveryClientConfig("resources-dead-session", "docs", ts.URL)
 	accountOf(m).set(config)
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
 	_, bErr := m.GetPrompt(ctx, "docs-review", map[string]string{"diff": "+1"})
@@ -995,7 +995,7 @@ func TestResourcesAndPrompts_SharedURIReadGoesToTheReachableServer(t *testing.T)
 		ConnectionString: schemas.NewSecretVar(ts.URL), ToolsToExecute: []string{"*"}, NeedsSessionStickiness: schemas.Ptr(true),
 	}
 	accountOf(m).set(b)
-	require.NoError(t, m.connectToMCPClient(context.Background(), b))
+	require.NoError(t, m.connectToMCPClient(context.Background(), b, nil))
 	// "a" sorts first and lists the same URI, but the request may not reach it.
 	putClient(m, &schemas.MCPClientState{
 		Name:            "a",

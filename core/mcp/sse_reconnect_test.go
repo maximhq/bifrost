@@ -52,7 +52,7 @@ func TestSSEStreamDropped_CheckerReconnects(t *testing.T) {
 		ToolExecutionTimeout: 3 * time.Second,
 	}
 	accountOf(m).set(config)
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 	// Registered after ts.Close above so it runs BEFORE it (t.Cleanup is LIFO):
 	// a live SSE stream keeps httptest.Server.Close blocked indefinitely.
 	t.Cleanup(func() {
