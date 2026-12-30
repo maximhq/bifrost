@@ -384,7 +384,7 @@ func TestGemini4GenAIThinkingBudgetRoundTripsAsLevel(t *testing.T) {
 				Model:    string(provider) + "/gemini-4-argon",
 				Contents: []gemini.Content{{Role: "user", Parts: []*gemini.Part{{Text: "Say OK."}}}},
 				GenerationConfig: gemini.GenerationConfig{ThinkingConfig: &gemini.GenerationConfigThinkingConfig{
-					IncludeThoughts: true,
+					IncludeThoughts: schemas.Ptr(true),
 					ThinkingBudget:  schemas.Ptr(int32(4096)),
 				}},
 			}
@@ -392,7 +392,8 @@ func TestGemini4GenAIThinkingBudgetRoundTripsAsLevel(t *testing.T) {
 			out, err := gemini.ToGeminiResponsesRequest(ctx, normalized)
 			require.NoError(t, err)
 			assertGemini4ThinkingLevel(t, out.GenerationConfig.ThinkingConfig, "medium")
-			assert.True(t, out.GenerationConfig.ThinkingConfig.IncludeThoughts)
+			require.NotNil(t, out.GenerationConfig.ThinkingConfig.IncludeThoughts)
+			assert.True(t, *out.GenerationConfig.ThinkingConfig.IncludeThoughts)
 		})
 	}
 }

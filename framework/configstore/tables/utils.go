@@ -2,6 +2,7 @@ package tables
 
 import (
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -10,6 +11,15 @@ import (
 // budget-only concept. January is not a fallback here but the correct answer,
 // since a window with no fiscal calendar snaps to plain calendar quarters.
 const QuarterStartNotApplicable = time.January
+
+// ResetDurationNever is the reset duration of a budget or rate-limit counter that
+// never resets on its own.
+const ResetDurationNever = "never"
+
+// IsNeverResetDuration reports whether duration is ResetDurationNever.
+func IsNeverResetDuration(duration string) bool {
+	return duration == ResetDurationNever
+}
 
 // IsCalendarAlignableDuration reports whether the given duration string supports calendar-aligned resets.
 // Only single-unit days, weeks, months, quarters and years have calendar boundaries.
@@ -130,6 +140,25 @@ func RollingResetDue(anchor, lastReset, target time.Time, duration time.Duration
 	return target.After(anchor) || anchor.Sub(lastReset) >= duration
 }
 
+// rollingWindowEnded reports whether a window last reset at lastReset has already run out at now on its
+// rolling schedule, judged as the reset path judges it: a duration that is "never", unparseable or
+// non-positive has no end. anchor falls back to lastReset when it is unset, as the reset path's does, and
+// also when it is later than now, as on a row written by a node whose clock runs ahead: RollingWindowStart
+// returns such an anchor itself, which would read a window still open since lastReset as ended.
+func rollingWindowEnded(duration string, anchor, lastReset, now time.Time) bool {
+	if IsNeverResetDuration(duration) {
+		return false
+	}
+	d, err := ParseDuration(duration)
+	if err != nil || d <= 0 {
+		return false
+	}
+	if anchor.IsZero() || anchor.After(now) {
+		anchor = lastReset
+	}
+	return RollingResetDue(anchor, lastReset, RollingWindowStart(anchor, d, now), d)
+}
+
 // CountCalendarPeriods returns how many calendar-period boundaries the interval
 // (from, to] crosses for the given duration suffix. It counts exactly the
 // boundaries GetCalendarPeriodStart would produce, so "d" counts UTC days, "w"
@@ -175,10 +204,15 @@ func CountCalendarPeriods(duration string, from, to time.Time, quarterStart time
 	}
 }
 
-// ParseDuration function to parse duration strings
+// ParseDuration parses a reset duration string into a window length.
+// "never" parses as the longest possible duration so it validates and sorts after
+// every window; code that turns a window into a date must check IsNeverResetDuration first.
 func ParseDuration(duration string) (time.Duration, error) {
 	if duration == "" {
 		return 0, fmt.Errorf("duration is empty")
+	}
+	if IsNeverResetDuration(duration) {
+		return time.Duration(math.MaxInt64), nil
 	}
 
 	// Handle special cases for days, weeks, months, years

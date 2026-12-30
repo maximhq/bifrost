@@ -135,6 +135,11 @@ func (r *tokenExchangeResolver) AdminConnectionHeaders(ctx context.Context, conf
 	return bearerHeader(accessToken), nil
 }
 
+// TryAdminConnectionHeaders: see tryAdminHeadersOnce.
+func (r *tokenExchangeResolver) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (rejected bool, err error)) error {
+	return tryAdminHeadersOnce(ctx, config, r.AdminConnectionHeaders, try)
+}
+
 func bearerHeader(token string) http.Header {
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+token)

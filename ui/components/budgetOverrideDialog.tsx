@@ -5,6 +5,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { getErrorMessage } from "@/lib/store/apis/baseApi";
 import { Budget, BudgetOverrideRequest } from "@/lib/types/governance";
+import { isNeverResetDuration } from "@/lib/constants/governance";
 import { budgetOverrideFormSchema } from "@/lib/types/schemas";
 import { formatCurrency, getBudgetOverrideValidUntil, getEffectiveBudgetLimit, hasActiveBudgetOverride } from "@/lib/utils/governance";
 import { Pencil, Plus } from "lucide-react";
@@ -31,7 +32,9 @@ export function BudgetOverrideDialog({ budget, onSave, onRemove, disabled, calen
 	const [cycles, setCycles] = useState("1");
 	const [isSaving, setIsSaving] = useState(false);
 	const [error, setError] = useState<string | null>(null);
-	const validUntil = mode === "cycles" ? getBudgetOverrideValidUntil(budget, Number(cycles), calendarAligned) : null;
+	const neverResets = isNeverResetDuration(budget.reset_duration);
+	const formMode = neverResets ? "forever" : mode;
+	const validUntil = formMode === "cycles" ? getBudgetOverrideValidUntil(budget, Number(cycles), calendarAligned) : null;
 
 	useEffect(() => {
 		if (!open) return;
@@ -47,8 +50,8 @@ export function BudgetOverrideDialog({ budget, onSave, onRemove, disabled, calen
 		const parsedCycles = Number(cycles);
 		const parsed = budgetOverrideFormSchema.safeParse({
 			amount: parsedAmount,
-			mode,
-			...(mode === "cycles" ? { cycles: parsedCycles } : {}),
+			mode: formMode,
+			...(formMode === "cycles" ? { cycles: parsedCycles } : {}),
 		});
 		if (!parsed.success) {
 			setError(parsed.error.issues[0]?.message ?? t("budgetOverride.invalidInput"));
@@ -58,7 +61,7 @@ export function BudgetOverrideDialog({ budget, onSave, onRemove, disabled, calen
 		setIsSaving(true);
 		setError(null);
 		try {
-			await onSave({ amount: parsedAmount, mode, ...(mode === "cycles" ? { cycles: parsedCycles } : {}) });
+			await onSave({ amount: parsedAmount, mode: formMode, ...(formMode === "cycles" ? { cycles: parsedCycles } : {}) });
 			toast.success(active ? t("budgetOverride.updated") : t("budgetOverride.added"));
 			setOpen(false);
 		} catch (mutationError) {
@@ -131,7 +134,7 @@ export function BudgetOverrideDialog({ budget, onSave, onRemove, disabled, calen
 
 						<div className="space-y-2">
 							<Label>{t("budgetOverride.duration")}</Label>
-							<Select value={mode} onValueChange={(value) => setMode(value as "cycles" | "forever")} disabled={isSaving}>
+							<Select value={formMode} onValueChange={(value) => setMode(value as "cycles" | "forever")} disabled={isSaving || neverResets}>
 								<SelectTrigger className="w-full rounded-sm" data-testid="budget-override-mode">
 									<SelectValue />
 								</SelectTrigger>
@@ -142,7 +145,7 @@ export function BudgetOverrideDialog({ budget, onSave, onRemove, disabled, calen
 							</Select>
 						</div>
 
-						{mode === "cycles" ? (
+						{formMode === "cycles" ? (
 							<div className="space-y-2">
 								<Label htmlFor={`budget-override-cycles-${budget.id}`}>{t("budgetOverride.resetCycles")}</Label>
 								<Input

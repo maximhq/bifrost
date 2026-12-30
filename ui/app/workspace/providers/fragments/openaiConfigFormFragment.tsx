@@ -11,7 +11,7 @@ import { useEffect } from "react";
 import { useForm, type Resolver } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { buildProviderUpdatePayload } from "../views/utils";
+import { buildOpenAIConfigPayload, buildProviderUpdatePayload, supportsExcludeChatGPTPassthroughFromLimits } from "../views/utils";
 
 interface OpenAIConfigFormFragmentProps {
 	provider: ModelProvider;
@@ -22,13 +22,17 @@ export function OpenAIConfigFormFragment({ provider }: OpenAIConfigFormFragmentP
 	const dispatch = useAppDispatch();
 	const hasUpdateProviderAccess = useRbac(RbacResource.ModelProvider, RbacOperation.Update);
 	const [updateProvider, { isLoading: isUpdatingProvider }] = useUpdateProviderMutation();
-	const isFireworks = provider.name === "fireworks";
+	const isOpenAI = provider.name === "openai";
+	const isBedrock = provider.name === "bedrock" || provider.name === "bedrock_mantle";
+	const isVertex = provider.name === "vertex";
+	const showExcludeChatGPTPassthrough = supportsExcludeChatGPTPassthroughFromLimits(provider.name);
 	const form = useForm<OpenAIConfigFormSchema, any, OpenAIConfigFormSchema>({
 		resolver: zodResolver(openaiConfigFormSchema) as Resolver<OpenAIConfigFormSchema, any, OpenAIConfigFormSchema>,
 		mode: "onChange",
 		reValidateMode: "onChange",
 		defaultValues: {
 			disable_store: provider.openai_config?.disable_store ?? false,
+			exclude_chatgpt_passthrough_from_limits: provider.openai_config?.exclude_chatgpt_passthrough_from_limits ?? false,
 		},
 	});
 
@@ -39,24 +43,23 @@ export function OpenAIConfigFormFragment({ provider }: OpenAIConfigFormFragmentP
 	useEffect(() => {
 		form.reset({
 			disable_store: provider.openai_config?.disable_store ?? false,
+			exclude_chatgpt_passthrough_from_limits: provider.openai_config?.exclude_chatgpt_passthrough_from_limits ?? false,
 		});
-	}, [form, provider.name, provider.openai_config?.disable_store]);
+	}, [form, provider.name, provider.openai_config?.disable_store, provider.openai_config?.exclude_chatgpt_passthrough_from_limits]);
 
 	const onSubmit = (data: OpenAIConfigFormSchema) => {
 		updateProvider(
 			buildProviderUpdatePayload(provider, {
-				openai_config: {
-					disable_store: data.disable_store,
-				},
+				openai_config: buildOpenAIConfigPayload(provider.name, data),
 			}),
 		)
 			.unwrap()
 			.then(() => {
-				toast.success(isFireworks ? t("providers.configUpdated") : t("providers.openaiUpdated"));
+				toast.success(isOpenAI ? t("providers.openaiUpdated") : t("providers.configUpdated"));
 				form.reset(data);
 			})
 			.catch((err) => {
-				toast.error(isFireworks ? t("providers.failedUpdateConfig") : t("providers.failedUpdateOpenai"), {
+				toast.error(isOpenAI ? t("providers.failedUpdateOpenai") : t("providers.failedUpdateConfig"), {
 					description: getErrorMessage(err),
 				});
 			});
@@ -75,7 +78,13 @@ export function OpenAIConfigFormFragment({ provider }: OpenAIConfigFormFragmentP
 									<div className="space-y-0.5">
 										<FormLabel>{t("providers.openaiForm.disableStore")}</FormLabel>
 										<p className="text-muted-foreground text-xs">
-											{isFireworks ? t("providers.openaiForm.disableStoreHelpFireworks") : t("providers.openaiForm.disableStoreHelp")}
+											{isOpenAI
+												? t("providers.openaiForm.disableStoreHelp")
+												: isBedrock
+													? t("providers.openaiForm.disableStoreHelpBedrock")
+													: isVertex
+														? t("providers.openaiForm.disableStoreHelpVertex")
+														: t("providers.openaiForm.disableStoreHelpFireworks")}
 										</p>
 									</div>
 									<FormControl>
@@ -95,15 +104,45 @@ export function OpenAIConfigFormFragment({ provider }: OpenAIConfigFormFragmentP
 							</FormItem>
 						)}
 					/>
+					{showExcludeChatGPTPassthrough && (
+						<FormField
+							control={form.control}
+							name="exclude_chatgpt_passthrough_from_limits"
+							render={({ field }) => (
+								<FormItem>
+									<div className="flex items-center justify-between space-x-2">
+										<div className="space-y-0.5">
+											<FormLabel>{t("providers.openaiForm.excludeChatgptPassthroughFromLimits")}</FormLabel>
+											<p className="text-muted-foreground text-xs">{t("providers.openaiForm.excludeChatgptPassthroughFromLimitsHelp")}</p>
+										</div>
+										<FormControl>
+											<Switch
+												data-testid="provider-openai-exclude-chatgpt-passthrough-switch"
+												size="md"
+												checked={field.value}
+												disabled={!hasUpdateProviderAccess}
+												onCheckedChange={(checked) => {
+													field.onChange(checked);
+													form.trigger("exclude_chatgpt_passthrough_from_limits");
+												}}
+											/>
+										</FormControl>
+									</div>
+									<FormMessage />
+								</FormItem>
+							)}
+						/>
+					)}
 				</div>
 
 				<div className="flex justify-end space-x-2 pb-6">
 					<Button
 						type="submit"
+						data-testid="provider-openai-config-save-btn"
 						disabled={!form.formState.isDirty || !form.formState.isValid || !hasUpdateProviderAccess || isUpdatingProvider}
 						isLoading={isUpdatingProvider}
 					>
-						{isFireworks ? t("providers.saveConfig") : t("providers.saveOpenaiConfig")}
+						{isOpenAI ? t("providers.saveOpenaiConfig") : t("providers.saveConfig")}
 					</Button>
 				</div>
 			</form>

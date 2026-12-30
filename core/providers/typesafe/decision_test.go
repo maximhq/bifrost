@@ -85,6 +85,24 @@ func answerValue(answer schemas.DecisionAnswer) interface{} {
 	return nil
 }
 
+func TestTypesafeDecisionOmitsAnnotations(t *testing.T) {
+	req := decisionRequest(t, "ok", map[string]TypesafeQuestion{"q": {Type: TypesafeQuestionTypeNoul, Instructions: "Is this an invoice?"}})
+	if err := schemas.Unmarshal([]byte(`[{"role":"user","content":[{"type":"input_text","text":"ok","annotations":[{"type":"url_citation","url":"https://example.org"}]}]}]`), &req.Input); err != nil {
+		t.Fatal(err)
+	}
+	native, err := ToTypesafeDecisionRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := schemas.Marshal(native.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "annotations") || !strings.Contains(string(raw), `"text":"ok"`) {
+		t.Fatalf("unexpected state: %s", raw)
+	}
+}
+
 func TestToTypesafeDecisionRequestMixedKinds(t *testing.T) {
 	req := decisionRequest(t, "the user asked for a refund", map[string]TypesafeQuestion{
 		"is_angry": {
@@ -924,29 +942,11 @@ func TestListModelsEntriesCarryOwnerAndDescription(t *testing.T) {
 	}
 }
 
-// TestListModelsDefaultEndpointMergesPinnedCatalog pins the default-endpoint
-// rules: the live listing (aliases only) is merged with the pinned versioned
-// entries, and the pinned catalog stands in when the live call fails.
-func TestListModelsDefaultEndpointMergesPinnedCatalog(t *testing.T) {
-	t.Run("merge keeps live metadata and adds pinned versioned entries", func(t *testing.T) {
-		live := []TypesafeNativeModel{{Name: "jev-latest", Description: "live description", ReleaseDate: "2026-09-20"}}
-		merged := mergePinnedCatalog(live)
-		names := map[string]TypesafeNativeModel{}
-		for _, m := range merged {
-			names[m.Name] = m
-		}
-		if names["jev-latest"].Description != "live description" {
-			t.Errorf("live entry must win: %+v", names["jev-latest"])
-		}
-		if _, ok := names["jev-1.13.0"]; !ok {
-			t.Errorf("pinned versioned entry missing from %v", names)
-		}
-		if len(merged) != len(typesafeModels) {
-			t.Errorf("expected %d models after merge, got %d", len(typesafeModels), len(merged))
-		}
-	})
-
-	t.Run("pinned catalog served when the live call fails", func(t *testing.T) {
+// TestListModelsReportsEndpointFailure pins that a failed GET /v1/models is
+// reported on every endpoint, the default one included: no built-in list of
+// Jev models stands in for it.
+func TestListModelsReportsEndpointFailure(t *testing.T) {
+	t.Run("default endpoint failure is reported, not masked", func(t *testing.T) {
 		provider, err := NewTypesafeProvider(&schemas.ProviderConfig{
 			NetworkConfig: schemas.NetworkConfig{DefaultRequestTimeoutInSeconds: 5},
 		}, noopLogger{})
@@ -957,12 +957,8 @@ func TestListModelsDefaultEndpointMergesPinnedCatalog(t *testing.T) {
 			return nil, errors.New("offline")
 		}
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-		resp, bifrostErr := provider.listModelsByKey(ctx, fixtureKey(), &schemas.BifrostListModelsRequest{})
-		if bifrostErr != nil {
-			t.Fatalf("default endpoint must fall back to the pinned catalog, got %v", bifrostErr)
-		}
-		if len(resp.Data) != len(typesafeModels) {
-			t.Fatalf("expected the %d pinned models, got %d", len(typesafeModels), len(resp.Data))
+		if resp, bifrostErr := provider.listModelsByKey(ctx, fixtureKey(), &schemas.BifrostListModelsRequest{}); bifrostErr == nil {
+			t.Fatalf("default endpoint failure must be reported, got %d models", len(resp.Data))
 		}
 	})
 
@@ -1002,20 +998,24 @@ func TestSDKFidelityNativeSuccessBodyRelayed(t *testing.T) {
 	}
 }
 
+// TestListModelsNativeShape pins that the native listing restores bare names,
+// takes description and release_date from the upstream entry, and invents
+// neither for a model the endpoint did not list.
 func TestListModelsNativeShape(t *testing.T) {
 	name := "Jev (latest)"
 	resp := &schemas.BifrostListModelsResponse{
-		Data: []schemas.Model{{ID: "typesafe/jev-latest", Name: &name}},
+		Data: []schemas.Model{
+			{ID: "typesafe/jev-latest", Name: &name, ProviderExtra: json.RawMessage(`{"name":"jev-latest","description":"live description","release_date":"2026-09-10T18:38:01.391457+00:00"}`)},
+			{ID: "typesafe/jev-1.16.0"},
+		},
 	}
 	native := ToTypesafeNativeListModelsResponse(resp)
-	if len(native.Models) != 1 {
-		t.Fatalf("expected 1 model, got %d", len(native.Models))
+	want := []TypesafeNativeModel{
+		{Name: "jev-latest", Description: "live description", ReleaseDate: "2026-09-10T18:38:01.391457+00:00"},
+		{Name: "jev-1.16.0"},
 	}
-	if native.Models[0].Name != "jev-latest" {
-		t.Errorf("native model name = %q, want bare jev-latest", native.Models[0].Name)
-	}
-	if native.Models[0].Description == "" || native.Models[0].ReleaseDate == "" {
-		t.Errorf("catalog metadata not attached: %+v", native.Models[0])
+	if !reflect.DeepEqual(native.Models, want) {
+		t.Errorf("native listing = %+v, want %+v", native.Models, want)
 	}
 }
 
@@ -2388,6 +2388,27 @@ func TestTypesafeMultipartBodyPartNames(t *testing.T) {
 		file, err := reader.NextPart()
 		if err != nil || file.FormName() != name {
 			t.Errorf("part name = %q (%v), want %q", file.FormName(), err, name)
+		}
+	}
+}
+
+// BenchmarkToTypesafeDecisionRequestText measures the common path without media options.
+func BenchmarkToTypesafeDecisionRequestText(b *testing.B) {
+	req := &schemas.BifrostDecisionRequest{
+		Questions: []schemas.DecisionQuestion{{Name: schemas.Ptr("q"), Type: schemas.DecisionTypePredicate, Instructions: schemas.NewDecisionText("Is this a refund?")}},
+	}
+	for range 32 {
+		req.Input.Messages = append(req.Input.Messages, schemas.DecisionInputMessage{
+			Role: "user",
+			Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+				{Type: schemas.DecisionInputPartTypeText, Text: schemas.NewDecisionText("Refund requested")},
+			}},
+		})
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := ToTypesafeDecisionRequest(req); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

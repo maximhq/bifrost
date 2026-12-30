@@ -26,16 +26,16 @@ func TestReloadClientConfigRebuildsTheHeaderMatcher(t *testing.T) {
 		HeaderFilterConfig: &configstoreTables.GlobalHeaderFilterConfig{Denylist: []string{"x-tenant"}},
 	}))
 	server := &BifrostHTTPServer{Config: cfg}
-	require.NoError(t, server.ReloadClientConfigFromConfigStore(ctx))
+	require.NoError(t, server.ReloadClientConfig(ctx))
 
 	require.False(t, cfg.GetHeaderMatcher().ShouldAllow("x-tenant"), "the matcher follows the stored header filter")
 	require.Equal(t, []string{"x-tenant"}, cfg.ClientSettings().HeaderFilterConfig.Denylist)
 }
 
-// TestUpdateSyncConfigReadsTheStoredFrameworkSettings checks that applying a framework settings
+// TestReloadFrameworkConfigReadsTheStoredFrameworkSettings checks that applying a framework settings
 // change re-reads the stored settings rather than using the copy this node held, so the node that
 // did not take the save follows it too.
-func TestUpdateSyncConfigReadsTheStoredFrameworkSettings(t *testing.T) {
+func TestReloadFrameworkConfigReadsTheStoredFrameworkSettings(t *testing.T) {
 	prevLogger := logger
 	logger = noopTestLogger{}
 	t.Cleanup(func() { logger = prevLogger })
@@ -46,6 +46,6 @@ func TestUpdateSyncConfigReadsTheStoredFrameworkSettings(t *testing.T) {
 	require.NoError(t, cfg.ConfigStore.UpdateFrameworkConfig(ctx, &configstoreTables.TableFrameworkConfig{LiveModelsSyncInterval: &interval}))
 
 	// No model catalog runs in this test, so the call ends there, after the re-read.
-	require.ErrorContains(t, server.UpdateSyncConfig(ctx), "pricing manager not found")
+	require.ErrorContains(t, server.ReloadFrameworkConfig(ctx), "pricing manager not found")
 	require.Equal(t, 2*time.Hour, server.LiveModelsSyncInterval(), "the stored interval is the one in effect")
 }
