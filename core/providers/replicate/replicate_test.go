@@ -2054,3 +2054,21 @@ func TestReplicateResponsesStreamErrorRawCarriesOnlyTheErrorEvent(t *testing.T) 
 	assert.Equal(t, []interface{}{replicate.ReplicateSSEEvent{Event: "error", Data: "model crashed"}}, streamErr.ExtraFields.RawResponse,
 		"the error carries only the error event, not the output events before it")
 }
+
+// Replicate's OpenAI models take reasoning_effort only: the reply runs at the per-message
+// level in effect, and the effort-only system item is not sent as an empty message.
+func TestToReplicateResponsesRequest_PerMessageEffortInEffect(t *testing.T) {
+	out, err := replicate.ToReplicateResponsesRequest(&schemas.BifrostResponsesRequest{
+		Model: "openai/gpt-5",
+		Input: []schemas.ResponsesMessage{
+			{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Review this diff.")}},
+			{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleSystem), Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{}}, OutputConfig: &schemas.ResponsesMessageOutputConfig{Effort: schemas.Ptr("high")}},
+		},
+		Params: &schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("low")}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, out.Input.ReasoningEffort)
+	assert.Equal(t, "high", *out.Input.ReasoningEffort)
+	require.Len(t, out.Input.Messages, 1)
+	assert.Equal(t, schemas.ChatMessageRoleUser, out.Input.Messages[0].Role)
+}

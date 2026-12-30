@@ -26,9 +26,9 @@ func TestReloadOfARowDeletedMeanwhileDropsItsRecord(t *testing.T) {
 		RequestTypes: []schemas.RequestType{schemas.ChatCompletionRequest}, PricingPatchJSON: `{"input_cost_per_token":11}`,
 	}
 	require.NoError(t, config.ConfigStore.CreatePricingOverride(ctx, override))
-	require.NoError(t, server.UpsertPricingOverride(ctx, override))
+	require.NoError(t, server.ReloadPricingOverride(ctx, override.ID))
 	require.NoError(t, config.ConfigStore.DeletePricingOverride(ctx, "o1"))
-	require.ErrorIs(t, server.UpsertPricingOverride(ctx, override), configstore.ErrNotFound)
+	require.ErrorIs(t, server.ReloadPricingOverride(ctx, override.ID), configstore.ErrNotFound)
 	_, held := config.LiveStore.Collections.PricingOverrides.Get("o1")
 	require.False(t, held, "a pricing override whose row is gone is dropped")
 }

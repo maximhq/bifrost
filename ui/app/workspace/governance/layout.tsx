@@ -1,6 +1,7 @@
 import { createFileRoute, Outlet, useChildMatches } from "@tanstack/react-router";
 import { NoPermissionView } from "@/components/noPermissionView";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
+import UsageSyncGovernanceLock from "@enterprise/components/cluster/usageSyncGovernanceLock";
 import GovernancePage from "./page";
 
 function RouteComponent() {
@@ -25,7 +26,8 @@ function RouteComponent() {
 	if (!hasAnyGovernanceAccess) {
 		return <NoPermissionView entity="governance" />;
 	}
-	return childMatches.length === 0 ? <GovernancePage /> : <Outlet />;
+	// The enterprise build locks these pages while a usage sync runs; the open-source one renders them as they are.
+	return <UsageSyncGovernanceLock>{childMatches.length === 0 ? <GovernancePage /> : <Outlet />}</UsageSyncGovernanceLock>;
 }
 
 export const Route = createFileRoute("/workspace/governance")({

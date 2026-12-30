@@ -248,7 +248,7 @@ func TestCancelledStreamRecordsBilledUsage(t *testing.T) {
 	waitForCounter(t, p.registry, "bifrost_cache_write_input_tokens_total", 4)
 	waitForCounter(t, p.registry, "bifrost_cache_write_input_tokens_5m_total", 4)
 
-	wantCost := mc.CalculateCostForUsage(billed, schemas.Anthropic, "claude-test", schemas.ChatCompletionStreamRequest, nil)
+	wantCost := mc.CalculateCostForUsage(billed, schemas.RoutingInfo{Provider: schemas.Anthropic, Model: "claude-test"}, schemas.ChatCompletionStreamRequest, nil)
 	if wantCost <= 0 {
 		t.Fatalf("CalculateCostForUsage = %v, want > 0 (pricing row not matched)", wantCost)
 	}
@@ -295,13 +295,53 @@ func TestCancelledStreamPricesResolvedModel(t *testing.T) {
 				t.Fatalf("PostLLMHook: %v", err)
 			}
 
-			wantCost := mc.CalculateCostForUsage(billed, schemas.Anthropic, "claude-test", schemas.ChatCompletionStreamRequest, nil)
+			wantCost := mc.CalculateCostForUsage(billed, schemas.RoutingInfo{Provider: schemas.Anthropic, Model: "claude-test"}, schemas.ChatCompletionStreamRequest, nil)
 			if wantCost <= 0 {
 				t.Fatalf("CalculateCostForUsage = %v, want > 0 (pricing row not matched)", wantCost)
 			}
 			waitForCounter(t, p.registry, "bifrost_cost_total", wantCost)
 		})
 	}
+}
+
+func TestCancelledStreamPricesAliasFallbackViaRoutingInfo(t *testing.T) {
+	ds, err := datasheet.NewTestStore(nil)
+	if err != nil {
+		t.Fatalf("NewTestStore: %v", err)
+	}
+	ds.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
+		{Model: "gpt-6-astra-2026-09-03", Provider: string(schemas.Azure), Mode: "chat", InputCostPerToken: new(1e-5), OutputCostPerToken: new(3e-5)},
+	})
+	mc, err := modelcatalog.NewTestCatalogWithDatasheet(ds)
+	if err != nil {
+		t.Fatalf("NewTestCatalogWithDatasheet: %v", err)
+	}
+	p, err := Init(&Config{}, mc, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	billed := &schemas.BifrostLLMUsage{PromptTokens: 1000, CompletionTokens: 500, TotalTokens: 1500}
+	cancelErr := &schemas.BifrostError{
+		StatusCode: new(499),
+		Error:      &schemas.ErrorField{Message: "Request cancelled: client disconnected", Type: new(schemas.RequestCancelled)},
+	}
+	cancelErr.ExtraFields.RequestType = schemas.ChatCompletionStreamRequest
+	cancelErr.ExtraFields.BilledUsage = billed
+	cancelErr.PopulateRoutingInfo(schemas.RoutingInfo{
+		Provider:         schemas.Azure,
+		Model:            "gpt-6-astra-2026-09-03",
+		ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "gpt-6-astra-2026-09-03-global_standard"},
+	})
+
+	ctx := newHookContext(schemas.ChatCompletionStreamRequest)
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	if _, _, err := p.PostLLMHook(ctx, nil, cancelErr); err != nil {
+		t.Fatalf("PostLLMHook: %v", err)
+	}
+
+	wantCost := 1000*1e-5 + 500*3e-5
+	waitForCounter(t, p.registry, "bifrost_cost_total", wantCost)
 }
 
 // TestDroppedRequestSkipsUpstreamMetrics pins that a request dropped on a full queue counts as
@@ -1872,6 +1912,75 @@ func TestQueueWaitHistogramObservesRecordedWait(t *testing.T) {
 	}
 	if got := histogramSum(t, p.registry, "bifrost_upstream_latency_seconds"); got != 0.04 {
 		t.Fatalf("upstream latency = %vs, want 0.04s: a saturated queue must not move it", got)
+	}
+}
+
+func TestHTTPMiddlewareReplacesInvalidUTF8InPath(t *testing.T) {
+	for _, tc := range []struct {
+		name, uri, route, want string
+	}{
+		{"no route template", "http://bifrost/v1/models/%ff", "", "/v1/models/\ufffd"},
+		{"truncated sequence", "http://bifrost/v1/files/a%c3%28b", "", "/v1/files/a\ufffd(b"},
+		{"route template", "http://bifrost/v1/models/%ff", "/v1/models/{model:*}", "/v1/models/{model:*}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := Init(&Config{}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+			if err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			var req fasthttp.Request
+			req.SetRequestURI(tc.uri)
+			var ctx fasthttp.RequestCtx
+			ctx.Init(&req, nil, nil)
+			if tc.route != "" {
+				ctx.SetUserValue(string(schemas.BifrostContextKeyHTTPRoute), tc.route)
+			}
+			p.HTTPMiddleware(func(c *fasthttp.RequestCtx) { c.SetStatusCode(fasthttp.StatusUnauthorized) })(&ctx)
+
+			mfs, err := p.registry.Gather()
+			if err != nil {
+				t.Fatalf("Gather: %v", err)
+			}
+			for _, mf := range mfs {
+				if mf.GetName() != "http_requests_total" {
+					continue
+				}
+				for _, m := range mf.GetMetric() {
+					for _, l := range m.GetLabel() {
+						if l.GetName() == "path" && l.GetValue() == tc.want && m.GetCounter().GetValue() == 1 {
+							return
+						}
+					}
+				}
+			}
+			t.Fatalf("no http_requests_total series with path=%q", tc.want)
+		})
+	}
+}
+
+// BenchmarkPathLabel measures reading a request's path label in the HTTP middleware: from the
+// route template, from a path no route matched, and from one that is not valid UTF-8.
+func BenchmarkPathLabel(b *testing.B) {
+	for _, tc := range []struct {
+		name, uri, route string
+	}{
+		{"route template", "http://bifrost/v1/models/openai%2Fgpt-4o", "/v1/models/{model:*}"},
+		{"raw path", "http://bifrost/v1/models/openai%2Fgpt-4o", ""},
+		{"raw path invalid", "http://bifrost/v1/models/%ff", ""},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var req fasthttp.Request
+			req.SetRequestURI(tc.uri)
+			var ctx fasthttp.RequestCtx
+			ctx.Init(&req, nil, nil)
+			if tc.route != "" {
+				ctx.SetUserValue(string(schemas.BifrostContextKeyHTTPRoute), tc.route)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				collectPrometheusKeyValues(&ctx)
+			}
+		})
 	}
 }
 

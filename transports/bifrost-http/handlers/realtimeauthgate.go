@@ -109,15 +109,16 @@ func refuseUnresolvedRealtimeCredential(
 // operator's provider key and open an upstream session (a WebSocket dial or an SDP exchange) that
 // every turn then refuses.
 //
-// It reads governance's own answer (governance.RecordedAccessReaches) and refuses with the status,
+// It reads governance's own answer (governance.RecordedAccessReaches, with config's live store and
+// model catalog) and refuses with the status,
 // type and wording governance refuses the turn with, so admission and turns cannot disagree. It
 // settles no limits. Unlike the two questions above it does not follow EnforceAuthOnInference: a
 // presented key that restricts models restricts them on an open deployment too, and a caller with
 // no recorded access is never narrowed here.
 //
 // Returns nil when the connection may proceed.
-func refuseUngrantedRealtimeModel(bifrostCtx *schemas.BifrostContext, provider schemas.ModelProvider, model string) *schemas.BifrostError {
-	providerAllowed, modelAllowed := governance.RecordedAccessReaches(bifrostCtx, provider, model)
+func refuseUngrantedRealtimeModel(bifrostCtx *schemas.BifrostContext, config *lib.Config, provider schemas.ModelProvider, model string) *schemas.BifrostError {
+	providerAllowed, modelAllowed := governance.RecordedAccessReaches(bifrostCtx, config.LiveStore, config.ModelCatalog, provider, model, schemas.RealtimeRequest)
 	if !providerAllowed {
 		return newRealtimeWireBifrostError(403, string(schemas.ErrorTypePolicyProviderBlocked), fmt.Sprintf("Provider '%s' is not allowed", provider))
 	}
@@ -139,13 +140,14 @@ func refuseUngrantedRealtimeModel(bifrostCtx *schemas.BifrostContext, provider s
 // selection that follows.
 func admitRealtimeRequest(
 	client *bifrost.Bifrost,
-	enforceAuthOnInference bool,
+	config *lib.Config,
 	keys *livestore.Table[string, lib.RealtimeKeyMapping],
 	bifrostCtx *schemas.BifrostContext,
 	authorization string,
 	provider schemas.ModelProvider,
 	model string,
 ) (string, lib.RealtimeKeyMapping, bool, *schemas.BifrostError) {
+	enforceAuthOnInference := config.ClientSettings().EnforceAuthOnInference
 	if authErr := refuseUnauthenticatedRealtime(enforceAuthOnInference, bifrostCtx, authorization); authErr != nil {
 		return "", lib.RealtimeKeyMapping{}, false, authErr
 	}
@@ -161,7 +163,7 @@ func admitRealtimeRequest(
 	if authErr := refuseUnresolvedRealtimeCredential(enforceAuthOnInference, bifrostCtx, token, mapped && mapping.VirtualKey != ""); authErr != nil {
 		return token, mapping, mapped, authErr
 	}
-	if modelErr := refuseUngrantedRealtimeModel(bifrostCtx, provider, model); modelErr != nil {
+	if modelErr := refuseUngrantedRealtimeModel(bifrostCtx, config, provider, model); modelErr != nil {
 		return token, mapping, mapped, modelErr
 	}
 	return token, mapping, mapped, nil

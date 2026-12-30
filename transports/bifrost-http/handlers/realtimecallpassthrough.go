@@ -104,7 +104,7 @@ func (p *realtimeCallPassthrough) admit(bifrostCtx *schemas.BifrostContext, auth
 	}
 	_, _, _, admitErr := admitRealtimeRequest(
 		p.client,
-		p.config.ClientSettings().EnforceAuthOnInference,
+		p.config,
 		p.handlerStore.GetSharedTables().RealtimeKeys,
 		bifrostCtx,
 		authorization,
@@ -371,6 +371,8 @@ func (p *realtimeCallPassthrough) handleSideband(ctx *fasthttp.RequestCtx, targe
 		return
 	}
 	relayCtx, relayCancel := newRealtimeRelayContext(bifrostCtx)
+	// The sideband was dialed from target.provider, and every turn derives from relayCtx.
+	recordUpstreamProcessingRegion(relayCtx, target.provider)
 	upgradeErr := upgrader.Upgrade(ctx, func(conn *ws.Conn) {
 		defer relayCancel()
 		defer recoverWebSocketSession(conn)

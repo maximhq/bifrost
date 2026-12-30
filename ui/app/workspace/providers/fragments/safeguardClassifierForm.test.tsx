@@ -14,6 +14,10 @@ vi.mock("@enterprise/lib", () => ({
 	RbacOperation: { Update: "update" },
 }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+vi.mock("@/app/workspace/complexity-router/views/formPrimitives", () => ({
+	FieldLabel: ({ htmlFor, children }: { htmlFor?: string; children: React.ReactNode }) => <label htmlFor={htmlFor}>{children}</label>,
+}));
+vi.mock("@/hooks/useCopyToClipboard", () => ({ useCopyToClipboard: () => ({ copy: vi.fn() }) }));
 vi.mock("@/components/ui/modelSelector", () => ({
 	ModelSelector: ({ value, onChange, disabled }: { value: string; onChange: (name: string) => void; disabled?: boolean }) => (
 		<button disabled={disabled} onClick={() => onChange("edited")}>
@@ -77,4 +81,8 @@ it("locks the fields while a save is pending so the response cannot overwrite ne
 	);
 	expect(fields).toHaveLength(4);
 	for (const field of fields) expect(field.disabled).toBe(true);
+});
+it("sets only the models, since the thresholds are client-wide", () => {
+	render(provider);
+	expect(container.querySelector('[data-testid$="-threshold"]')).toBeNull();
 });
