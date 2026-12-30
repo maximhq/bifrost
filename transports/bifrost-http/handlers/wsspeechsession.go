@@ -261,11 +261,12 @@ func (h *WSSpeechSessionHandler) noIncrementalSpeechMessage(providerKey schemas.
 	return message + "; it is available for " + strings.Join(capable, ", ")
 }
 
-// A client disconnect interrupts the handshake. Ignore only the error caused
-// by that cancellation, even if a provider validation error raced the close.
+// Settle an interrupted handshake as cancelled unless the provider failed independently.
 func speechSessionOpenFailure(ctx context.Context, failure *schemas.BifrostError) *schemas.BifrostError {
-	if ctx.Err() != nil && failure != nil && failure.Error != nil && errors.Is(failure.Error.Error, ctx.Err()) {
-		return nil
+	if err := ctx.Err(); err != nil && (failure == nil || (failure.Error != nil && errors.Is(failure.Error.Error, err))) {
+		cancelled := newRealtimeWireBifrostError(499, schemas.RequestCancelled, schemas.ErrRequestCancelled)
+		cancelled.Error.Error = err
+		return cancelled
 	}
 	return failure
 }
@@ -357,8 +358,9 @@ type speechSessionRun struct {
 	chars       atomic.Int64       // characters of text the client sent
 	text        *speechSessionText // the text the client sent, for the session's log row
 	routing     schemas.RoutingInfo
-	failure     atomic.Pointer[schemas.BifrostError] // first terminal failure from either relay
-	payload     []byte                               // the encoded event being sent
+	terminal    sync.Once // Only one relay can finish the session or report a terminal error.
+	failure     atomic.Pointer[schemas.BifrostError]
+	payload     []byte // the encoded event being sent
 }
 
 // write sends one event to the client. One goroutine writes at a time, so the encode buffer is reused.
@@ -505,7 +507,7 @@ func (r *speechSessionRun) relayClient(pending []speechSessionFrame, frames <-ch
 				return nil
 			}
 			// The socket is gone, but settlement still needs the read failure.
-			r.failure.CompareAndSwap(nil, speechSessionReadError(err))
+			r.terminal.Do(func() { r.failure.Store(speechSessionReadError(err)) })
 			return err
 		}
 		idle.Reset(r.idleTimeout)
@@ -545,9 +547,10 @@ func (r *speechSessionRun) fail(err *schemas.BifrostError) {
 	failure := *err
 	failure.ExtraFields.RequestType = schemas.SpeechStreamRequest
 	failure.PopulateRoutingInfo(r.routing)
-	if r.failure.CompareAndSwap(nil, &failure) {
+	r.terminal.Do(func() {
+		r.failure.Store(&failure)
 		r.clientConn.writeRealtimeError(&failure)
-	}
+	})
 }
 
 func (r *speechSessionRun) billedCharacters() int {
@@ -566,12 +569,19 @@ func (r *speechSessionRun) relayEvents() error {
 				event.Usage = &schemas.SpeechUsage{}
 			}
 			event.Usage.InputChars = r.billedCharacters()
+			var err error
+			r.terminal.Do(func() {
+				err = r.write(event)
+				if err != nil {
+					failure := newRealtimeWireBifrostError(500, "server_error", "failed to write speech.audio.done")
+					failure.Error.Error = err
+					r.failure.Store(failure)
+				}
+			})
+			return err
 		}
 		if err := r.write(event); err != nil {
 			return err
-		}
-		if event.Type == schemas.SpeechSessionEventAudioDone {
-			return nil
 		}
 	}
 	if err := r.speech.Err(); err != nil {

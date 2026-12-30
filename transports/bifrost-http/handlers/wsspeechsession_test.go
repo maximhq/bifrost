@@ -317,11 +317,16 @@ func TestSpeechSessionOpenFailureOnDisconnect(t *testing.T) {
 	handler := &WSSpeechSessionHandler{config: libtest.FileOnly(t, &lib.Config{}, nil, nil), pool: pool}
 	_, interrupted := handler.dialer(schemas.Gnani, schemas.Key{})(ctx, "wss://example.invalid", nil)
 	require.NotNil(t, interrupted)
-	require.Nil(t, speechSessionOpenFailure(ctx, interrupted))
+	for _, cause := range []*schemas.BifrostError{interrupted, nil} {
+		failure := speechSessionOpenFailure(ctx, cause)
+		require.NotNil(t, failure)
+		require.Equal(t, 499, *failure.StatusCode)
+		require.ErrorIs(t, failure.Error.Error, context.Canceled)
+	}
 
 	invalid := newRealtimeWireBifrostError(400, "invalid_request_error", "a Timbre voice is required")
 	require.Same(t, invalid, speechSessionOpenFailure(ctx, invalid))
-	require.Nil(t, speechSessionOpenFailure(ctx, nil))
+	require.Nil(t, speechSessionOpenFailure(t.Context(), nil))
 }
 
 func TestSpeechSessionOpenErrorRouting(t *testing.T) {
@@ -519,6 +524,18 @@ func TestSpeechSessionRelayReportsProviderFailure(t *testing.T) {
 	require.NotNil(t, failure)
 	assert.Equal(t, 502, *failure.StatusCode)
 	assert.Empty(t, f.speech.err.ExtraFields.RoutingInfo.Provider)
+}
+
+func TestSpeechSessionDoneWinsOverLateIdleTimeout(t *testing.T) {
+	side, app, cleanup := dialRealtimeTestConn(t)
+	defer cleanup()
+	speech := newFakeSpeechSession()
+	run := &speechSessionRun{clientConn: newRealtimeClientConn(side), speech: speech, idleTimeout: time.Millisecond}
+	speech.events <- &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventAudioDone}
+	require.NoError(t, run.relayEvents())
+	require.Equal(t, "speech.audio.done", readSpeechEvent(t, app)["type"])
+	require.NoError(t, run.relayClient(nil, nil))
+	require.Nil(t, run.failure.Load())
 }
 
 // A client that goes silent is told so and the session ends, whatever the heartbeat says.
