@@ -114,7 +114,6 @@ type BudgetUsageResetOwner struct {
 
 // Budget owner kinds, matching the enterprise cluster entity type values.
 const (
-	BudgetOwnerTeam        = "team"
 	BudgetOwnerCustomer    = "customer"
 	BudgetOwnerModelConfig = "model_config"
 )
@@ -1038,11 +1037,11 @@ func (h *GovernanceHandler) overlayVirtualKeyUsage(ctx context.Context, vk *conf
 type NewBudgetUsage int
 
 const (
-	// NewBudgetStartsAtZero starts every new budget at zero usage. Teams have always worked this way.
+	// NewBudgetStartsAtZero starts every new budget at zero usage.
 	NewBudgetStartsAtZero NewBudgetUsage = iota
 	// NewBudgetInheritsShorterWindow starts a new budget with the usage of the owner's closest shorter
-	// window, since that spend happened inside the new window too. Customers and model configs have
-	// always worked this way.
+	// window, since that spend happened inside the new window too. Customers and model configs work
+	// this way.
 	NewBudgetInheritsShorterWindow
 )
 
@@ -3355,6 +3354,47 @@ func (h *GovernanceHandler) getTeams(ctx *fasthttp.RequestCtx) {
 	})
 }
 
+// teamLimitEdit returns what a request changes of a team's limit. stored is the team as it is saved, nil for a new one: a
+// budget keeps the ID it matches there, by ID or else by reset window, and a cap sent without a period the period it has.
+// A request that breaks a rule is a *badRequestError. reset clears the usage of the windows that cap cost, when the
+// request sends budgets. A budget of a new window starts at zero, also when a shorter one has usage.
+func teamLimitEdit(stored *configstoreTables.TableTeam, budgets []CreateBudgetRequest, rateLimit *UpdateRateLimitRequest, reset bool) (configstore.OwnerLimitEdit, error) {
+	var edit configstore.OwnerLimitEdit
+	var had []configstoreTables.TableBudget
+	if stored != nil {
+		had = stored.Budgets
+	}
+	if budgets != nil {
+		planned, err := planOwnedBudgets(had, budgets)
+		if err != nil {
+			return edit, err
+		}
+		edit.Budgets, edit.ResetUsage = &planned, reset
+	}
+	if rateLimit != nil {
+		wanted := configstoreTables.TableRateLimit{}
+		if stored != nil && stored.RateLimit != nil {
+			wanted = *stored.RateLimit
+		}
+		applyRateLimitUpdate(&wanted, rateLimit) // without a maximum it has no cap left, which takes the limit's away
+		if err := validateRateLimit(&wanted); err != nil {
+			return edit, &badRequestError{err: fmt.Errorf("invalid rate limit: %w", err)}
+		}
+		edit.RateLimit = &wanted
+	}
+	return edit, nil
+}
+
+// saveTeamLimit saves what edit changes of the limit of team, whose row tx has written, with the calendar switch of that
+// row, and returns the team as it is stored then.
+func (h *GovernanceHandler) saveTeamLimit(ctx context.Context, tx *gorm.DB, team *configstoreTables.TableTeam, edit configstore.OwnerLimitEdit) (*configstoreTables.TableTeam, error) {
+	edit.CalendarAligned = &team.CalendarAligned
+	if err := configstore.SaveOwnerV2Limit(ctx, h.configStore, tx, configstoreTables.LimitScopeTeam, team.ID, edit); err != nil {
+		return nil, err
+	}
+	return h.configStore.GetTeam(ctx, team.ID, tx)
+}
+
 // createTeam handles POST /api/governance/teams - Create a new team
 func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 	var req CreateTeamRequest
@@ -3380,6 +3420,14 @@ func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 			return
 		}
 	}
+	for i := range req.Budgets { // a new team has no budget that an ID could name
+		req.Budgets[i].ID = ""
+	}
+	edit, err := teamLimitEdit(nil, req.Budgets, (*UpdateRateLimitRequest)(req.RateLimit), false)
+	if err != nil {
+		SendError(ctx, 400, err.Error())
+		return
+	}
 	// Creating team in database
 	var team configstoreTables.TableTeam
 	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
@@ -3391,49 +3439,14 @@ func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 			// Stored as given: nil is inherit, so no defaulting here.
 			DisableContentLogging: req.DisableContentLogging,
 		}
-		if req.RateLimit != nil {
-			rateLimit := configstoreTables.TableRateLimit{
-				ID:                      uuid.NewString(),
-				TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
-				TokenResetDuration:      req.RateLimit.TokenResetDuration,
-				RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
-				RequestResetDuration:    req.RateLimit.RequestResetDuration,
-				ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
-				TokenLastReset:          time.Now(),
-				RequestLastReset:        time.Now(),
-			}
-			if err := h.configStore.CreateRateLimit(ctx, &rateLimit, tx); err != nil {
-				return err
-			}
-			team.RateLimitID = &rateLimit.ID
-		}
-		// Team row must exist before child budgets (FK on governance_budgets.team_id)
 		if err := h.configStore.CreateTeam(ctx, &team, tx); err != nil {
 			return err
 		}
-		// Create owned multi-budgets; enforce unique reset_duration per team
-		seenDurations := make(map[string]bool)
-		for _, b := range req.Budgets {
-			if b.MaxLimit < 0 {
-				return &badRequestError{err: fmt.Errorf("budget max_limit cannot be negative: %.2f", b.MaxLimit)}
-			}
-			if d, err := configstoreTables.ParseDuration(b.ResetDuration); err != nil || d <= 0 {
-				return &badRequestError{err: fmt.Errorf("invalid reset duration (must be a positive duration or 'never'): %s", b.ResetDuration)}
-			}
-			if seenDurations[b.ResetDuration] {
-				return &badRequestError{err: fmt.Errorf("duplicate reset_duration in budgets: %s", b.ResetDuration)}
-			}
-			seenDurations[b.ResetDuration] = true
-			budget := newBudgetFromRequest(b, team.CalendarAligned)
-			budget.TeamID = &team.ID
-			if err := validateBudget(&budget); err != nil {
-				return err
-			}
-			if err := h.configStore.CreateBudget(ctx, &budget, tx); err != nil {
-				return err
-			}
-			team.Budgets = append(team.Budgets, budget)
+		saved, err := h.saveTeamLimit(ctx, tx, &team, edit)
+		if err != nil {
+			return err
 		}
+		team = *saved
 		return nil
 	}); err != nil {
 		var badReqErr *badRequestError
@@ -3452,10 +3465,6 @@ func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 	// Reloading team from in-memory store
 	rec := lib.RecordAuditChange(ctx, "team.created", "team", team.ID, team.Name, nil, auditTeam(&team))
 	if err := h.manager.ReloadTeam(ctx, team.ID); err != nil {
-		// The committed row lacks the rate limit and budgets saved beside it; record them when the database answers.
-		if saved, readErr := h.configStore.GetTeam(ctx, team.ID); readErr == nil && saved != nil {
-			rec.SetAfter(auditTeam(saved))
-		}
 		logger.Error("failed to reload team after create: %v", err)
 		SendReloadFailure(ctx, "Team created")
 		return
@@ -3516,10 +3525,6 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, "Invalid JSON")
 		return
 	}
-	// The operator's explicit "reset usage" choice. Carried into budget
-	// reconciliation and collected there, so the in-memory store can be cleared
-	// once the transaction commits.
-	usageReset := &budgetUsageReset{requested: req.ResetBudgetUsage != nil && *req.ResetBudgetUsage}
 	// A team governed another way - by an access profile attached to it, in the enterprise build -
 	// cannot also carry budgets and a rate limit of its own: they would be a second cap on the same
 	// keys, and one that is invisible in the profile's editor. Every other field here, and every edit
@@ -3538,10 +3543,6 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 			return
 		}
 	}
-	// Whether this request switches alignment on. Captured before the update so the
-	// open windows can be adopted onto the calendar grid afterwards instead of
-	// being reset out from under the operator; see adoptCalendarAlignment.
-	alignmentSwitchedOn := false
 	// Fetching team from database
 	team, err := h.configStore.GetTeam(ctx, teamID)
 	if err != nil {
@@ -3555,9 +3556,6 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 	before := auditTeam(team)
 	// Updating team in database
 	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		// Track rate-limit ID to delete after updating the team (to avoid FK constraint)
-		var rateLimitIDToDelete string
-
 		// Update fields if provided
 		if req.Name != nil {
 			team.Name = *req.Name
@@ -3573,92 +3571,27 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 		//   - explicit team-level field wins (req.CalendarAligned != nil)
 		//   - else leave existing team.CalendarAligned untouched
 		if req.CalendarAligned != nil {
-			alignmentSwitchedOn = !team.CalendarAligned && *req.CalendarAligned
 			team.CalendarAligned = *req.CalendarAligned
 		}
 		applyTeamContentLoggingUpdate(team, &req)
-		// Snap-to-calendar-period happens after budget/rate-limit reconciliation
-		// below, so combined `calendar_aligned + budgets/rate_limit` updates see
-		// the final persisted state.
-
-		// Multi-budget reconciliation: prefer stable IDs and fall back to
-		// reset_duration for clients that do not send them. Preserve usage on
-		// update, create new budgets, and delete unmatched existing budgets.
-		if req.Budgets != nil {
-			// The shared reconciler a customer's budgets go through: matching by id then window, usage
-			// kept on a matched row (or zeroed when the operator asked for a reset), and removed rows
-			// deleted. A new window starts at zero, as a team's always has, rather than inheriting the
-			// shorter window's spend the way a customer's does.
-			teamID := team.ID
-			reconciled, err := ReconcileOwnedBudgets(ctx, h.configStore, tx, team.Budgets, req.Budgets, team.CalendarAligned, func(b *configstoreTables.TableBudget) {
-				b.TeamID = &teamID
-			}, usageReset, NewBudgetStartsAtZero)
-			if err != nil {
-				return err
-			}
-			team.Budgets = reconciled
-		}
-		// Handle rate limit updates
-		if req.RateLimit != nil {
-			// Check if rate limit values are empty - means remove rate limit (reset durations don't matter)
-			rateLimitIsEmpty := req.RateLimit.TokenMaxLimit == nil && req.RateLimit.RequestMaxLimit == nil
-			if rateLimitIsEmpty {
-				// Mark rate limit for deletion after FK is removed
-				if team.RateLimitID != nil {
-					rateLimitIDToDelete = *team.RateLimitID
-					team.RateLimitID = nil
-					team.RateLimit = nil
-				}
-			} else if team.RateLimitID != nil {
-				// Update existing rate limit
-				rateLimit := configstoreTables.TableRateLimit{}
-				if err := tx.First(&rateLimit, "id = ?", *team.RateLimitID).Error; err != nil {
-					return err
-				}
-				applyRateLimitUpdate(&rateLimit, req.RateLimit)
-				if err := validateRateLimit(&rateLimit); err != nil {
-					return err
-				}
-				if err := h.configStore.UpdateRateLimit(ctx, &rateLimit, tx); err != nil {
-					return err
-				}
-				team.RateLimit = &rateLimit
-			} else {
-				// Create new rate limit
-				rateLimit := configstoreTables.TableRateLimit{
-					ID:                      uuid.NewString(),
-					TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
-					TokenResetDuration:      req.RateLimit.TokenResetDuration,
-					RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
-					RequestResetDuration:    req.RateLimit.RequestResetDuration,
-					ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
-					TokenLastReset:          time.Now(),
-					RequestLastReset:        time.Now(),
-				}
-				if err := validateRateLimit(&rateLimit); err != nil {
-					return err
-				}
-				if err := h.configStore.CreateRateLimit(ctx, &rateLimit, tx); err != nil {
-					return err
-				}
-				team.RateLimitID = &rateLimit.ID
-				team.RateLimit = &rateLimit
-			}
-		}
 
 		if err := h.configStore.UpdateTeam(ctx, team, tx); err != nil {
 			return err
 		}
-
-		// Now that FK references are removed, delete the orphaned rate limit.
-		// Budgets are reconciled above (deletion of unmatched rows happens inside
-		// the reconciliation loop), so nothing to clean up here.
-		if rateLimitIDToDelete != "" {
-			if err := tx.Delete(&configstoreTables.TableRateLimit{}, "id = ?", rateLimitIDToDelete).Error; err != nil {
-				return err
-			}
+		// The write of the row holds it, so the limit is read as no other save of this team changes it any more.
+		stored, err := h.configStore.GetTeam(ctx, team.ID, tx)
+		if err != nil {
+			return err
 		}
-
+		edit, err := teamLimitEdit(stored, req.Budgets, req.RateLimit, req.ResetBudgetUsage != nil && *req.ResetBudgetUsage)
+		if err != nil {
+			return err
+		}
+		saved, err := h.saveTeamLimit(ctx, tx, team, edit)
+		if err != nil {
+			return err
+		}
+		team = saved
 		return nil
 	}); err != nil {
 		var badReqErr *badRequestError
@@ -3672,36 +3605,16 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 	}
 	// Reloading team from in-memory store.
 	//
-	// A failure here cannot be swallowed on this path: the usage reset below is
-	// ordered after the reload and depends on it having happened, so continuing
-	// would clear usage against stale in-memory config while the database already
-	// holds the new one, and still answer 200 with the pre-update team.
+	// A failure here cannot be swallowed on this path: the database already holds the
+	// new limit while requests are held to the previous one.
 	rec := lib.RecordAuditChange(ctx, "team.updated", "team", team.ID, team.Name, before, auditTeam(team))
 	if err := h.manager.ReloadTeam(ctx, team.ID); err != nil {
 		logger.Error("failed to reload team: %v", err)
 		SendReloadFailure(ctx, "Team updated")
 		return
 	}
-	// Clear usage in the store that enforces spend. This runs after the reload,
-	// which deliberately carries each budget's cached usage forward and would
-	// otherwise undo the reset. Enterprise propagates it to cluster peers.
-	if len(usageReset.budgetIDs) > 0 {
-		if err := h.manager.ResetBudgetUsageInMemory(ctx, BudgetUsageResetOwner{Kind: BudgetOwnerTeam, ID: team.ID}, usageReset.budgetIDs); err != nil {
-			logger.Error("failed to reset in-memory budget usage for Team: %v", err)
-			SendReloadFailure(ctx, "Team updated")
-			return
-		}
-	}
-	// The written row holds the budget and rate limit IDs the transaction stored.
-	if err := h.adoptCalendarAlignment(ctx, alignmentSwitchedOn,
-		BudgetUsageResetOwner{Kind: BudgetOwnerTeam, ID: team.ID}, team.Budgets, team.RateLimitID); err != nil {
-		logger.Error("failed to adopt calendar alignment for Team: %v", err)
-		SendReloadFailure(ctx, "Team updated")
-		return
-	}
-	// The row the response shows, read back once the reload, the usage reset and the calendar adoption
-	// ran, with the retries a reload gives its re-read; a read that still fails is answered as a failed
-	// read-back, not with the row as written.
+	// The row the response shows, read back once the reload ran, with the retries a reload gives its
+	// re-read; a read that still fails is answered as a failed read-back, not with the row as written.
 	preloadedTeam, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TableTeam, error) {
 		return h.configStore.GetTeam(readCtx, team.ID)
 	})
@@ -3710,7 +3623,6 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 		sendReadBackFailure(ctx, err, "Team updated", func(error) { SendError(ctx, 404, "Team not found") })
 		return
 	}
-	// After the reload and its follow-ups, so the response shows the usage they left.
 	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedTeam.Budgets}, []*configstoreTables.TableRateLimit{preloadedTeam.RateLimit})
 	rec.SetAfter(auditTeam(preloadedTeam))
 	SendJSON(ctx, map[string]interface{}{

@@ -8,6 +8,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -97,6 +98,23 @@ func TestABadLimitLeavesNoTeamOrCustomerBehind(t *testing.T) {
 	}
 }
 
+// A new team has no budget that an ID could name, so one sent with a budget is left out and the cap is made. A customer's create
+// refuses it.
+func TestABudgetIDSentWithANewTeamIsLeftOut(t *testing.T) {
+	s := newLimitSaves(t)
+	other := createdID(t, s.must(fasthttp.MethodPost, "teams", `{"name":"web","budgets":[{"max_limit":7,"reset_duration":"1d"}]}`), "team")
+	held := s.organizationLimitOf("teams", other).costs["1d"]
+	for name, id := range map[string]string{"nobody's": "nope", "another team's": held.id} {
+		team := createdID(t, s.must(fasthttp.MethodPost, "teams", fmt.Sprintf(`{"name":%q,"budgets":[{"id":%q,"max_limit":5,"reset_duration":"1d"}]}`, name, id)), "team")
+		made := s.organizationLimitOf("teams", team).costs["1d"]
+		require.Equal(t, 5.0, made.cap, name)
+		require.NotEqual(t, id, made.id, name)
+	}
+	require.Equal(t, held, s.organizationLimitOf("teams", other).costs["1d"])
+	status, answer := s.call(fasthttp.MethodPost, "customers", `{"name":"acme","budgets":[{"id":"nope","max_limit":5,"reset_duration":"1d"}]}`)
+	require.Equal(t, fasthttp.StatusBadRequest, status, answer)
+}
+
 // Moving a team to another customer, or out of one, changes no limit of either.
 func TestATeamKeepsItsLimitWhenItsCustomerChanges(t *testing.T) {
 	s := newLimitSaves(t)
@@ -155,10 +173,7 @@ func TestATokenCapSentWithoutItsPeriodKeepsIt(t *testing.T) {
 			s.must(fasthttp.MethodPut, collection+"/"+id, `{"rate_limit":{"token_max_limit":7000}}`)
 			after := s.organizationLimitOf(collection, id)
 			require.Equal(t, &shownCap{id: before.tokens.id, cap: 7000, usage: 100}, after.tokens)
-			var rows []configstoreTables.TableRateLimit
-			require.NoError(t, s.server.Config.ConfigStore.DB().Where("id = ?", before.tokens.id).Find(&rows).Error)
-			require.Len(t, rows, 1)
-			require.Equal(t, "1h", *rows[0].TokenResetDuration)
+			require.Equal(t, "1h", *storedRateLimit(t, s.server, before.tokens.id).TokenResetDuration)
 		})
 	}
 }
@@ -188,7 +203,8 @@ func TestACustomersSingleBudgetFieldEditsItsOnlyCostCap(t *testing.T) {
 }
 
 // Turning a team's or a customer's calendar on keeps the usage of an open period. Turning it off keeps it
-// until the next reset sweep, which clears a cap whose rolling period began after the calendar one.
+// until the next reset sweep, which clears a customer's cap whose rolling period began after the calendar one. A
+// team's cap moves its open period with the switch, so the sweep finds nothing to clear.
 func TestATeamsOrCustomersCalendarSwitchKeepsUsageUntilTheSweep(t *testing.T) {
 	now := time.Now().UTC()
 	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
@@ -201,22 +217,33 @@ func TestATeamsOrCustomersCalendarSwitchKeepsUsageUntilTheSweep(t *testing.T) {
 			"made just before midnight, three days ago": {midnight.Add(-48*time.Hour - time.Millisecond), 7},
 		} {
 			t.Run(collection+"/"+name, func(t *testing.T) {
+				left := tc.left
+				if collection == "teams" {
+					left = 7
+				}
 				s := newLimitSaves(t)
 				id := createdID(t, s.must(fasthttp.MethodPost, collection, `{"name":"ml",`+sentLimit([]sentCap{{cost: 10, period: "1d"}}, nil)+`}`), organizationKinds[collection])
 				caps := s.limitsLeft()
 				require.Len(t, caps, 1)
-				usage := func() float64 { return s.gs.LoadBudget(context.Background(), caps[0]).CurrentUsage }
+				usage := func() float64 { return heldBudget(s.gs, caps[0]).CurrentUsage }
+				sweep := func() {
+					s.gs.ResetExpiredBudgetsInMemory(context.Background(), true)
+					s.gs.ResetExpiredCounters()
+				}
 				require.NoError(t, s.server.Config.ConfigStore.DB().Model(&configstoreTables.TableBudget{}).Where("id IN ?", caps).UpdateColumn("created_at", tc.made).Error)
 				ageLimits(t, s.server, tc.made, caps, nil)
+				if collection == "teams" {
+					require.True(t, countOnLimit(s.gs, caps, governance.CounterUsage{Cost: 7}))
+				}
 
 				s.must(fasthttp.MethodPut, collection+"/"+id, `{"calendar_aligned":true}`)
 				require.Equal(t, 7.0, usage(), "turning the calendar on keeps the usage")
-				s.gs.ResetExpiredBudgetsInMemory(context.Background(), true)
+				sweep()
 				require.Equal(t, 7.0, usage(), "and so does the sweep after it")
 				s.must(fasthttp.MethodPut, collection+"/"+id, `{"calendar_aligned":false}`)
 				require.Equal(t, 7.0, usage(), "turning it off keeps the usage")
-				s.gs.ResetExpiredBudgetsInMemory(context.Background(), true)
-				require.Equal(t, tc.left, usage(), "until the sweep")
+				sweep()
+				require.Equal(t, left, usage(), "until the sweep")
 			})
 		}
 	}

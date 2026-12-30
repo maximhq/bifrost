@@ -303,25 +303,26 @@ func TestWhatAFileTakesFromTheDatabase(t *testing.T) {
 		protected        map[string]bool
 		governed         func(scope, scopeID string) bool
 		want             []string
-		err, left        string // what the start is refused for, and what an ERROR line says it leaves out
+		err              string   // what the start is refused for
+		left             []string // what the ERROR lines say it leaves out, one each
 	}{
 		{name: "stored rows", mode: SourceOfTruthSplit, file: fmt.Sprintf(namesStored, `, "budgets": [], "rate_limits": []`), want: []string{"global model gpt-4 = m2 | b1 1d cost 10 tokens 9"}},
 		{name: "stored rows of sections the file has not", mode: SourceOfTruthConfigJSON, file: fmt.Sprintf(namesStored, ""), want: []string{"global model gpt-4 = m2 | b1 1d cost 10 tokens 9"}},
-		{name: "a stored budget the section leaves out", mode: SourceOfTruthConfigJSON, file: fmt.Sprintf(namesStored, `, "budgets": []`), want: []string{"global model gpt-4 = m2 |  1d tokens 9"}, left: `model config "m2" (global model gpt-4) names budget "b1"`},
-		{name: "a stored rate limit the section leaves out", mode: SourceOfTruthConfigJSON, file: fmt.Sprintf(namesStored, `, "rate_limits": []`), want: []string{"global model gpt-4 = m2 | b1 1d cost 10"}, left: `model config "m2" (global model gpt-4) names rate limit "r1"`},
+		{name: "a stored budget the section leaves out", mode: SourceOfTruthConfigJSON, file: fmt.Sprintf(namesStored, `, "budgets": []`), want: []string{"global model gpt-4 = m2 |  1d tokens 9"}, left: []string{`model config "m2" (global model gpt-4) names budget "b1"`}},
+		{name: "a stored rate limit the section leaves out", mode: SourceOfTruthConfigJSON, file: fmt.Sprintf(namesStored, `, "rate_limits": []`), want: []string{"global model gpt-4 = m2 | b1 1d cost 10"}, left: []string{`model config "m2" (global model gpt-4) names rate limit "r1"`}},
 		{name: "a stored rate limit the section leaves out and a key names", mode: SourceOfTruthConfigJSON, file: `{"rate_limits": [], "virtual_keys": [{"id": "ci", "name": "ci", "value": "sk-bf-ci", "rate_limit_id": "r1"}]}`, want: []string{"virtual_key ci = derived |  1d tokens 9"}},
 		{name: "budgets of stored owners", mode: SourceOfTruthConfigJSON, file: fmt.Sprintf(ofStored, ""), want: all},
 		{name: "budgets of stored owners the file leaves out", mode: SourceOfTruthSplit, file: fmt.Sprintf(ofStored, `, "virtual_keys": [], "teams": []`), want: all},
-		{name: "budgets of owners the start removes", mode: SourceOfTruthConfigJSON, file: fmt.Sprintf(ofStored, `, "virtual_keys": [], "teams": []`), want: all[:1]},
-		{name: "a protected key", mode: SourceOfTruthConfigJSON, file: fmt.Sprintf(ofStored, `, "virtual_keys": [], "teams": []`), protected: map[string]bool{"ci": true}, want: all[:3]},
+		{name: "budgets of owners the start removes", mode: SourceOfTruthConfigJSON, file: fmt.Sprintf(ofStored, `, "virtual_keys": [], "teams": []`), want: all[:1], left: []string{`budget "a" names virtual key "ci"`, `budget "b" names virtual key "ci"`, `budget "d" names team "ml"`}},
+		{name: "a protected key", mode: SourceOfTruthConfigJSON, file: fmt.Sprintf(ofStored, `, "virtual_keys": [], "teams": []`), protected: map[string]bool{"ci": true}, want: all[:3], left: []string{`budget "d" names team "ml"`}},
 		{name: "a key with an access profile", mode: SourceOfTruthSplit, file: fmt.Sprintf(ofStored, ""), governed: keyIs, want: []string{all[0], all[3]}},
 		{name: "a key that does not exist", mode: SourceOfTruthSplit, file: `{"budgets": [{"id": "a", "max_limit": 1, "reset_duration": "1d", "virtual_key_id": "gone"}]}`, err: `virtual key "gone"`},
-		{name: "a provider config that does not exist", mode: SourceOfTruthSplit, file: `{"budgets": [{"id": "a", "max_limit": 1, "reset_duration": "1d", "provider_config_id": 9}]}`, left: `budget "a" names provider config 9`},
+		{name: "a provider config that does not exist", mode: SourceOfTruthSplit, file: `{"budgets": [{"id": "a", "max_limit": 1, "reset_duration": "1d", "provider_config_id": 9}]}`, left: []string{`budget "a" names provider config 9`}},
 		{name: "a model config that does not exist", mode: SourceOfTruthSplit, file: `{"budgets": [{"id": "a", "max_limit": 1, "reset_duration": "1d", "model_config_id": "gone"}]}`, err: `model config "gone"`},
 		{name: "a stored model config the section leaves out", mode: SourceOfTruthConfigJSON, file: fmt.Sprintf(ofStored, `, "model_configs": []`), err: `model config "m1", which does not exist`},
 		{name: "a team that does not exist", mode: SourceOfTruthSplit, file: `{"budgets": [{"id": "a", "max_limit": 1, "reset_duration": "1d", "team_id": "gone"}]}`, err: `team "gone"`},
 		{name: "a customer that does not exist", mode: SourceOfTruthSplit, file: `{"budgets": [{"id": "a", "max_limit": 1, "reset_duration": "1d", "customer_id": "gone"}]}`, err: `customer "gone"`},
-		{name: "a model config of a key that does not exist", mode: SourceOfTruthSplit, file: `{"model_configs": [{"id": "m", "model_name": "*", "scope": "virtual_key", "scope_id": "gone"}]}`, left: `model config "m" names virtual key "gone"`},
+		{name: "a model config of a key that does not exist", mode: SourceOfTruthSplit, file: `{"model_configs": [{"id": "m", "model_name": "*", "scope": "virtual_key", "scope_id": "gone"}]}`, left: []string{`model config "m" names virtual key "gone"`}},
 	} {
 		t.Run(c.mode+"/"+c.name, func(t *testing.T) {
 			var fails []string
@@ -332,8 +333,10 @@ func TestWhatAFileTakesFromTheDatabase(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, c.left != "", len(fails) == 1, "%v", fails)
-			require.Contains(t, strings.Join(fails, ""), c.left)
+			require.Len(t, fails, len(c.left))
+			for i, left := range c.left {
+				require.Contains(t, fails[i], left)
+			}
 			var got []string
 			for _, l := range set.Limits {
 				got = append(got, limitText(l))
@@ -516,7 +519,7 @@ func TestCapsAFileLeavesOut(t *testing.T) {
 				left := storedCaps(t, after)
 				for _, held := range storedCaps(t, stored) {
 					owner, modelConfig := entriesEdited(t, stored, data, held.place)
-					if !declares(held) && !set.keeps(held.place, held.row, owner, modelConfig) {
+					if !declares(held) && !set.keeps(held.place, held.row, owner, modelConfig, false) {
 						removes = append(removes, held.String())
 					}
 					if !slices.ContainsFunc(left, func(l storedCap) bool { return l.String() == held.String() }) {
@@ -624,7 +627,7 @@ func TestCapsAFileHasNoSayIn(t *testing.T) {
 			set, err := declaredLimits(file, stored, c.protected, c.governed, nil, t.Logf, t.Logf)
 			require.NoError(t, err)
 			for _, kind := range []string{"budget", "rate_limit"} {
-				assert.Equal(t, c.want, set.keeps(c.place, tables.TableLimitV2Row{Kind: kind}, false, false), kind)
+				assert.Equal(t, c.want, set.keeps(c.place, tables.TableLimitV2Row{Kind: kind}, false, false, false), kind)
 			}
 		})
 	}
@@ -632,7 +635,8 @@ func TestCapsAFileHasNoSayIn(t *testing.T) {
 
 // TestADescribedOwnersLimitsAreStoredWithWindows checks that the description of a kind of owner is all that decides how its
 // limits are stored: described with windows, a team's and a customer's entries become limits with windows, which a start on
-// the same file leaves alone, an edited cap changes in place, and an entry that is left out takes along.
+// the same file leaves alone, an edited cap changes in place, and an entry that is left out takes along. A budget a team's
+// entry states itself is only made from it (keepsBudgets).
 func TestADescribedOwnersLimitsAreStoredWithWindows(t *testing.T) {
 	was := slices.Clone(limitOwners)
 	t.Cleanup(func() { limitOwners = was })
@@ -649,7 +653,7 @@ func TestADescribedOwnersLimitsAreStoredWithWindows(t *testing.T) {
 }`, cap)
 	}
 	team := func(cap, cost, tokens int) []string {
-		return []string{fmt.Sprintf("listed %d/1M used %d", cap, cost), fmt.Sprintf("own %d/1d used %d", cap, cost), fmt.Sprintf("team-rate %d tokens/1h used %d", cap, tokens)}
+		return []string{fmt.Sprintf("listed %d/1M used %d", cap, cost), fmt.Sprintf("own 10/1d used %d", cost), fmt.Sprintf("team-rate %d tokens/1h used %d", cap, tokens)}
 	}
 	customer := func(cap, cost, tokens int) []string {
 		return []string{fmt.Sprintf("customer-rate %d tokens/1h used %d", cap, tokens), fmt.Sprintf("linked %d/1M used %d", cap, cost)}

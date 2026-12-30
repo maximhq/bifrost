@@ -723,10 +723,13 @@ func TestLoadConfigLoadsGovernanceInBothModes(t *testing.T) {
 		require.Equal(t, "team-1", vk.TeamID, name)
 		require.Equal(t, "platform", gs.GetTeamName(ctx, "team-1"), name)
 
-		budgets := gs.CollectTeamBudgets(ctx, "team-1")
-		require.Len(t, budgets, 1, "%s: the team holds its budget", name)
-		require.Equal(t, "budget-team", budgets[0].ID, name)
-		require.Equal(t, 50.0, budgets[0].MaxLimit, name)
+		ofTeam := gs.TeamLimits("team-1")
+		require.Len(t, ofTeam, 1, "%s: the team holds its limit", name)
+		held, ok := config.LiveStore.Collections.Limits.Get(ofTeam[0].ID)
+		require.True(t, ok, name)
+		require.Len(t, held.Windows, 1, name)
+		require.Equal(t, "budget-team", held.Windows[0].ID, name)
+		require.Equal(t, 50.0, *held.Windows[0].MaxCost, name)
 
 		_, rateLimits, limits := gs.GlobalModelLimits(ctx, schemas.OpenAI, "gpt-4o")
 		require.Empty(t, rateLimits, name)

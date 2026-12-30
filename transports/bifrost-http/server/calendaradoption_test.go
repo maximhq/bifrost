@@ -39,17 +39,6 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 		holds  func(budget *configstoreTables.TableBudget, id string)
 	}
 	owners := map[string]owner{
-		"team": {
-			table: &configstoreTables.TableTeam{},
-			create: func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error {
-				return store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: id, Name: id, RateLimitID: rateLimitID})
-			},
-			reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
-				err := server.ReloadTeam(ctx, id)
-				return err
-			},
-			holds: func(budget *configstoreTables.TableBudget, id string) { budget.TeamID = &id },
-		},
 		"customer": {
 			table: &configstoreTables.TableCustomer{},
 			create: func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error {

@@ -2298,7 +2298,7 @@ func TestGovernanceUpdatesResetUsageAndAdoptTheCalendarBeforeTheirReadBack(t *te
 	}{
 		{"team update", func(t *testing.T, store configstore.ConfigStore) {
 			require.NoError(t, store.CreateTeam(context.Background(), &configstoreTables.TableTeam{ID: "team-1", Name: "Team"}))
-		}, map[string]string{"team_id": "team-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateTeam }, "Team updated", 1},
+		}, map[string]string{"team_id": "team-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateTeam }, "Team updated", 0},
 		{"customer update", func(t *testing.T, store configstore.ConfigStore) {
 			require.NoError(t, store.CreateCustomer(context.Background(), &configstoreTables.TableCustomer{ID: "cust-1", Name: "Customer"}))
 		}, map[string]string{"customer_id": "cust-1"}, func(h *GovernanceHandler) fasthttp.RequestHandler { return h.updateCustomer }, "Customer updated", 1},

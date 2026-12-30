@@ -383,7 +383,7 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	}
 	requireLoaderFillsEveryField(t, "provider key config", schemaKeys, nil)
 
-	// A budget and a rate limit name one holder each: a team, a customer or a
+	// A budget and a rate limit name one holder each: a customer or a
 	// model config, so one of each holder between them fills every holder field.
 	fullRateLimit := func(id string) *tables.TableRateLimit {
 		r := rateLimitRow(id, 5)
@@ -393,9 +393,9 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 		return r
 	}
 	insert(t, db,
-		fullRateLimit("rl-team"), fullRateLimit("rl-cust"), fullRateLimit("rl-mc"),
+		fullRateLimit("rl-cust"), fullRateLimit("rl-mc"),
 		&tables.TableCustomer{ID: "cust-1", Name: "Acme", RateLimitID: ptr("rl-cust"), CalendarAligned: true},
-		&tables.TableTeam{ID: "team-1", Name: "Platform", CustomerID: ptr("cust-1"), RateLimitID: ptr("rl-team"), CalendarAligned: true},
+		&tables.TableTeam{ID: "team-1", Name: "Platform", CustomerID: ptr("cust-1"), CalendarAligned: true},
 		&tables.TableVirtualKey{ID: "vk-1", Name: "vk-1", Value: *secret("sk-vk-1"), TeamID: ptr("team-1"), CalendarAligned: true},
 	)
 	insert(t, db,
@@ -408,23 +408,24 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 		b.ConfigHash = "budget-hash"
 		return b
 	}
-	teamBudget, custBudget, mcBudget, unitBudget := full("b-team"), full("b-cust"), full("b-mc"), full("b-unit")
-	teamBudget.TeamID, custBudget.CustomerID, mcBudget.ModelConfigID, unitBudget.BusinessUnitID = ptr("team-1"), ptr("cust-1"), ptr("mc-1"), ptr("unit-1")
-	insert(t, db, teamBudget, custBudget, mcBudget, unitBudget)
+	custBudget, mcBudget, unitBudget := full("b-cust"), full("b-mc"), full("b-unit")
+	custBudget.CustomerID, mcBudget.ModelConfigID, unitBudget.BusinessUnitID = ptr("cust-1"), ptr("mc-1"), ptr("unit-1")
+	insert(t, db, custBudget, mcBudget, unitBudget)
 
 	limitInput := map[string]string{
 		"CalendarAlignedInput": "a request's calendar setting, which the write moves onto its holder; no column holds it",
 		"VirtualKeyID":         "names the key a limit with windows was made from; such a budget is no record",
 		"ProviderConfigID":     "names the key's provider config a limit with windows was made from; such a budget is no record",
+		"TeamID":               "names the team a limit with windows was made from; such a budget is no record",
 	}
 	rateLimitInput := map[string]string{
 		"CalendarAlignedInput":              limitInput["CalendarAlignedInput"],
 		"KeepStoredExcludeCachedReadTokens": "an update's ask to keep the stored flag under its row lock; no column holds it",
 	}
-	budgets, err := LimitReads{}.BudgetsByID(ctx, db, []string{"b-team", "b-cust", "b-mc", "b-unit"})
+	budgets, err := LimitReads{}.BudgetsByID(ctx, db, []string{"b-cust", "b-mc", "b-unit"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "budget", budgets, limitInput)
-	rateLimits, err := LimitReads{}.RateLimitsByID(ctx, db, []string{"rl-team", "rl-cust", "rl-mc"})
+	rateLimits, err := LimitReads{}.RateLimitsByID(ctx, db, []string{"rl-cust", "rl-mc"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "rate limit", rateLimits, rateLimitInput)
 

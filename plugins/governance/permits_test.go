@@ -121,21 +121,22 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 			VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		}
 	}
-	// ownerLimitsOf asks the store holding the key for what funds it: its own limit first, then the budgets above it.
-	ownerLimitsOf := func(t *testing.T, gs *LocalGovernanceStore, vkID string) ([]schemas.Limit, []schemas.Limit) {
+	// ownerLimitsOf asks the store holding the key for what funds it: the budgets and rate limits above it, and the limits
+	// with windows, its own first.
+	ownerLimitsOf := func(t *testing.T, gs *LocalGovernanceStore, vkID string) (budgets, rateLimits, limits []schemas.Limit) {
 		t.Helper()
 		ctx := emptyCtx()
 		rec, ok := gs.GetVirtualKeyByID(ctx, vkID)
 		require.True(t, ok, "the key is stored")
 		permit := gs.permitForVirtualKey(ctx, rec)
 		_, _, own := gs.PermitModelLimits(ctx, permit, schemas.OpenAI, "gpt-4o")
-		budgets, rateLimits, _ := gs.OwnerLimits(ctx, permit)
-		return append(own, budgets...), rateLimits
+		budgets, rateLimits, limits = gs.OwnerLimits(ctx, permit)
+		return budgets, rateLimits, append(own, limits...)
 	}
 
 	// What sits above a key is answered by OwnerLimits, keyed by the permit's identity: none of it can
 	// tell one provider from another, so load balancing has no use for it.
-	storeWith := func(t *testing.T, vk *configstoreTables.TableVirtualKey) ([]schemas.Limit, []schemas.Limit) {
+	storeWith := func(t *testing.T, vk *configstoreTables.TableVirtualKey) (budgets, rateLimits, limits []schemas.Limit) {
 		t.Helper()
 		gs, err := newTestGovernanceStore(t, NewMockLogger(), orgConfig(vk), nil, nil)
 		require.NoError(t, err)
@@ -147,19 +148,17 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		vk.Budgets = []configstoreTables.TableBudget{{ID: "budget-key"}}
 		vk.TeamID = &team.ID
 
-		budgets, rateLimits := storeWith(t, vk)
+		budgets, rateLimits, limits := storeWith(t, vk)
 
-		require.Len(t, budgets, 3, "the key's own, its team's, and the customer containing that team")
-		assert.Equal(t, []string{keyLimit("vk-1"), "budget-team", "budget-customer"}, limitIDsOf(budgets))
-		assert.Equal(t, []string{
-			string(grant.LimitOwnerVirtualKeyModelConfig), string(grant.LimitOwnerTeam), string(grant.LimitOwnerCustomer),
-		}, ownerKindsOf(budgets))
-		assert.Equal(t, "Platform", budgets[1].OwnerName, "a refusal has to be able to name the team")
-		assert.Equal(t, []string{"rl-team", "rl-customer"}, limitIDsOf(rateLimits))
+		assert.Equal(t, []string{"budget-customer"}, limitIDsOf(budgets), "the customer containing the key's team")
+		assert.Equal(t, []string{"rl-customer"}, limitIDsOf(rateLimits))
+		assert.Equal(t, []string{string(grant.LimitOwnerVirtualKeyModelConfig), string(grant.LimitOwnerTeam)}, ownerKindsOf(limits), "the key's own and its team's")
+		assert.Equal(t, keyLimit("vk-1"), limits[0].ID)
+		assert.Equal(t, "Platform", limits[1].OwnerName, "a refusal has to be able to name the team")
 
 		// None above the key names a provider: they govern every one, and answer for whichever serves.
-		for _, budget := range budgets[1:] {
-			assert.Empty(t, budget.Provider, budget.ID)
+		for _, limit := range slices.Concat(budgets, limits[1:]) {
+			assert.Empty(t, limit.Provider, limit.ID)
 		}
 	})
 
@@ -167,9 +166,10 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		vk := buildVirtualKey("vk-2", "sk-bf-direct", "Direct Key", true)
 		vk.CustomerID = &customer.ID
 
-		budgets, rateLimits := storeWith(t, vk)
+		budgets, rateLimits, limits := storeWith(t, vk)
 
-		assert.Equal(t, []string{"budget-customer"}, limitIDsOf(budgets), "no team in the chain")
+		assert.Empty(t, limits, "no team in the chain, and no limit of the key's own")
+		assert.Equal(t, []string{"budget-customer"}, limitIDsOf(budgets))
 		assert.Equal(t, []string{"rl-customer"}, limitIDsOf(rateLimits))
 	})
 
@@ -184,9 +184,10 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		require.NoError(t, h.db.Model(&configstoreTables.TableVirtualKey{}).Where("id = ?", vk.ID).UpdateColumn("customer_id", other.ID).Error)
 		h.refresh(livestore.Ref{Kind: livestore.KindVirtualKey, ID: vk.ID})
 		gs := h.mustGovernanceStore(NewMockLogger(), nil)
-		budgets, _ := ownerLimitsOf(t, gs, vk.ID)
+		budgets, _, limits := ownerLimitsOf(t, gs, vk.ID)
 
-		assert.Equal(t, []string{"budget-team", "budget-other"}, limitIDsOf(budgets),
+		assert.Equal(t, []string{"team-1"}, []string{limits[0].OwnerID})
+		assert.Equal(t, []string{"budget-other"}, limitIDsOf(budgets),
 			"the customer the key names, not the one its team belongs to")
 	})
 
@@ -194,9 +195,10 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		vk := buildVirtualKey("vk-4", "sk-bf-lonely", "Lonely Key", true)
 		vk.Budgets = []configstoreTables.TableBudget{{ID: "budget-key"}}
 
-		budgets, _ := storeWith(t, vk)
+		budgets, _, limits := storeWith(t, vk)
 
-		assert.Equal(t, []string{keyLimit("vk-4")}, limitIDsOf(budgets))
+		assert.Empty(t, budgets)
+		assert.Equal(t, []string{keyLimit("vk-4")}, limitIDsOf(limits))
 	})
 
 	t.Run("a team the store has never heard of contributes nothing", func(t *testing.T) {
@@ -211,10 +213,11 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		h := newLiveHarness(t, cfg, nil)
 		h.refresh(livestore.Ref{Kind: livestore.KindTeam, ID: missing, Remove: true})
 		gs := h.mustGovernanceStore(NewMockLogger(), nil)
-		budgets, rateLimits := ownerLimitsOf(t, gs, vk.ID)
+		budgets, rateLimits, limits := ownerLimitsOf(t, gs, vk.ID)
 
 		assert.Empty(t, budgets)
 		assert.Empty(t, rateLimits)
+		assert.Empty(t, limits)
 	})
 
 	t.Run("a permit that is not a key's is funded by nothing here", func(t *testing.T) {

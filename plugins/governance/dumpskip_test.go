@@ -72,12 +72,12 @@ func newDumpSkipFixture(t *testing.T) *dumpSkipFixture {
 
 	now := time.Now().UTC().Truncate(time.Second)
 	hour := "1h"
-	// The live store loads the limits something holds, so team i holds budget i and rate limit i.
-	var holders []configstoreTables.TableTeam
+	// The live store loads the limits something holds, so model config i holds budget i and rate limit i.
+	var holders []configstoreTables.TableModelConfig
 	for i, id := range []string{"b1", "b2", "b3"} {
 		b := buildBudgetWithUsage(id, 1000, 10, "24h")
 		b.CreatedAt, b.UpdatedAt, b.LastReset = now, now, now
-		holders = append(holders, *buildTeam(fmt.Sprintf("team-%d", i+1), fmt.Sprintf("dumpskip %d", i+1), b))
+		holders = append(holders, modelConfigHolding(fmt.Sprintf("config-%d", i+1), nil, *b))
 	}
 	for i, id := range []string{"r1", "r2", "r3"} {
 		rl := buildRateLimitWithUsage(id, 1_000_000, 5, 1_000, 1)
@@ -87,7 +87,7 @@ func newDumpSkipFixture(t *testing.T) *dumpSkipFixture {
 		rateLimitID := id
 		holders[i].RateLimitID = &rateLimitID
 	}
-	h, err := openLiveHarness(t, inner, &configstore.GovernanceConfig{Teams: holders}, nil)
+	h, err := openLiveHarness(t, inner, &configstore.GovernanceConfig{ModelConfigs: holders}, nil)
 	require.NoError(t, err)
 
 	f := &dumpSkipFixture{configStore: &failingTxConfigStore{ConfigStore: inner}}

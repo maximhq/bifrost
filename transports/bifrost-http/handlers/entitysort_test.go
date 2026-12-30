@@ -113,18 +113,11 @@ func TestGetCustomers_Sort(t *testing.T) {
 func TestGetTeams_Sort(t *testing.T) {
 	store := newTestConfigStore(t)
 	h := &GovernanceHandler{configStore: store}
-	ctx := context.Background()
-	seed := func(id, name string, rl *configstoreTables.TableRateLimit) {
-		team := &configstoreTables.TableTeam{ID: id, Name: name}
-		if rl != nil {
-			require.NoError(t, store.CreateRateLimit(ctx, rl))
-			team.RateLimitID = &rl.ID
-		}
-		require.NoError(t, store.CreateTeam(ctx, team))
+	for id, name := range map[string]string{"t-a": "Ops", "t-b": "data", "t-c": "Eng"} {
+		require.NoError(t, store.CreateTeam(context.Background(), &configstoreTables.TableTeam{ID: id, Name: name}))
 	}
-	seed("t-a", "Ops", tokenLimit("rl-a", 900, 1000))
-	seed("t-b", "data", requestLimit("rl-b", 20, 100))
-	seed("t-c", "Eng", nil)
+	storeTeamLimit(t, store, "t-a", configstoreTables.TableLimitWindow{ID: "w-a", ResetPeriod: "1h", MaxTokens: new(int64(1000))}, configstoreTables.TableLimitCounter{Tokens: 900})
+	storeTeamLimit(t, store, "t-b", configstoreTables.TableLimitWindow{ID: "w-b", ResetPeriod: "1h", MaxRequests: new(int64(100))}, configstoreTables.TableLimitCounter{Requests: 20})
 
 	const path = "/api/governance/teams"
 	ids, total, _ := listIDs(t, h.getTeams, path, "teams", "sort_by=rate_limit_used&order=desc&limit=25")

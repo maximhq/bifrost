@@ -86,11 +86,11 @@ func atPlaces(places ...limitPlace) func(limitPlace) bool {
 	return func(at limitPlace) bool { return slices.Contains(places, at) }
 }
 
-// limitForms are the ways the tests here store their limits. The deployment and a key hold limits with windows
-// only, a team and a customer budgets and a rate limit only.
+// limitForms are the ways the tests here store their limits. The deployment, a key and a team hold limits with windows
+// only, a customer budgets and a rate limit only.
 var limitForms = []limitForm{
-	{"the deployment's and the key's with windows", atPlaces(onProviderModel, onModel, onProvider, onEverything, onOtherProvider, onOtherModel,
-		onKeyProviderModel, onKeyModel, onKeyProvider, onKey, onKeyOtherProvider, onKeyOtherProviderModel, onOtherKey)},
+	{"the deployment's, the key's and the teams' with windows", atPlaces(onProviderModel, onModel, onProvider, onEverything, onOtherProvider, onOtherModel,
+		onKeyProviderModel, onKeyModel, onKeyProvider, onKey, onKeyOtherProvider, onKeyOtherProviderModel, onOtherKey, onTeam, onOtherTeam)},
 }
 
 // inEveryForm runs test once for each of limitForms.
@@ -238,14 +238,10 @@ func placeLimits(t *testing.T, form limitForm, fixture *liveFixture, limits ...p
 			}
 			cfg.RateLimits = append(cfg.RateLimits, *rateLimit)
 		}
-		modelLimit := func(keyID, model string, provider *string) {
+		windowed := func(scope, scopeID, model string, provider *string) {
 			require.True(t, form.hasWindows(limit.at), "%s holds limits with windows only", limit.at)
-			scope := configstoreTables.ModelConfigScopeGlobal
-			if keyID != "" {
-				scope = configstoreTables.ModelConfigScopeVirtualKey
-			}
 			putWindowed = append(putWindowed, func(store *LocalGovernanceStore) {
-				row, windows := limit.windowed(scope, keyID, model, provider, now)
+				row, windows := limit.windowed(scope, scopeID, model, provider, now)
 				putLimit(t, store, row, windows...)
 				for i, w := range windows {
 					used := CounterUsage{Tokens: limit.tokensUsed, Requests: limit.requestsUsed}
@@ -256,13 +252,14 @@ func placeLimits(t *testing.T, form limitForm, fixture *liveFixture, limits ...p
 				}
 			})
 		}
-		ownRateLimit := func(owner *configstoreTables.TableTeam) {
-			owner.Budgets = budgets
-			if rateLimit != nil {
-				owner.RateLimitID, owner.RateLimit = &rateLimit.ID, rateLimit
+		modelLimit := func(keyID, model string, provider *string) {
+			scope := configstoreTables.ModelConfigScopeGlobal
+			if keyID != "" {
+				scope = configstoreTables.ModelConfigScopeVirtualKey
 			}
+			windowed(scope, keyID, model, provider)
 		}
-		if slices.Contains([]limitPlace{onTeam, onOtherTeam, onCustomer}, limit.at) {
+		if limit.at == onCustomer {
 			require.False(t, form.hasWindows(limit.at), "%s holds no limit with windows", limit.at)
 		}
 		switch limit.at {
@@ -293,9 +290,9 @@ func placeLimits(t *testing.T, form limitForm, fixture *liveFixture, limits ...p
 		case onOtherKey:
 			modelLimit("vk-other", "*", nil)
 		case onTeam:
-			ownRateLimit(team)
+			windowed(configstoreTables.LimitScopeTeam, team.ID, "*", nil)
 		case onOtherTeam:
-			ownRateLimit(otherTeam)
+			windowed(configstoreTables.LimitScopeTeam, otherTeam.ID, "*", nil)
 		case onCustomer:
 			customer.Budgets = budgets
 			if rateLimit != nil {

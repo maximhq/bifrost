@@ -10,8 +10,8 @@ import (
 )
 
 // TestTeamsAndCustomersPageAndRecord checks that team and customer pages walk every row in ID
-// order, that a record carries its customer, rate limit ID, budget IDs in creation order,
-// calendar flag and tri-state content-logging decision, that an ID with no row is left out, and
+// order, that a customer's record carries its rate limit ID, budget IDs in creation order and
+// calendar flag, and a team's its customer and tri-state content-logging decision, that an ID with no row is left out, and
 // that TeamsByCustomers finds a customer's teams.
 func TestTeamsAndCustomersPageAndRecord(t *testing.T) {
 	ctx := context.Background()
@@ -26,11 +26,10 @@ func TestTeamsAndCustomersPageAndRecord(t *testing.T) {
 		&tables.TableTeam{ID: "team-a", Name: "Apps", CustomerID: ptr("cust-a"), RateLimitID: ptr("rl-team"), CalendarAligned: true, DisableContentLogging: ptr(true)},
 		&tables.TableTeam{ID: "team-b", Name: "Billing", CustomerID: ptr("cust-a")},
 	)
-	later, earlier, custBudget := budgetRow("tb-1", 1), budgetRow("tb-2", 2), budgetRow("cb-1", 3)
-	later.TeamID, later.CreatedAt = ptr("team-a"), now
-	earlier.TeamID, earlier.CreatedAt = ptr("team-a"), now.Add(-time.Hour)
-	custBudget.CustomerID = ptr("cust-a")
-	insert(t, db, later, earlier, custBudget)
+	later, earlier := budgetRow("cb-1", 1), budgetRow("cb-2", 2)
+	later.CustomerID, later.CreatedAt = ptr("cust-a"), now
+	earlier.CustomerID, earlier.CreatedAt = ptr("cust-a"), now.Add(-time.Hour)
+	insert(t, db, later, earlier)
 
 	var teams []*Team
 	after := ""
@@ -46,14 +45,12 @@ func TestTeamsAndCustomersPageAndRecord(t *testing.T) {
 	require.Len(t, teams, 3)
 	require.Equal(t, []string{"team-a", "team-b", "team-c"}, []string{TeamID(teams[0]), TeamID(teams[1]), TeamID(teams[2])})
 	require.Equal(t, &Team{
-		ID: "team-a", Name: "Apps", CustomerID: "cust-a", RateLimitID: "rl-team",
-		BudgetIDs: []string{"tb-2", "tb-1"}, CalendarAligned: true, DisableContentLogging: ptr(true),
-	}, teams[0], "budgets in the order they were created")
+		ID: "team-a", Name: "Apps", CustomerID: "cust-a", DisableContentLogging: ptr(true),
+	}, teams[0])
 	require.Nil(t, teams[1].DisableContentLogging, "a team that inherits")
 	require.Equal(t, ptr(false), teams[2].DisableContentLogging, "a team that keeps content on")
 	require.Equal(t, "cust-a", TeamCustomerID(teams[1]))
 	require.Empty(t, TeamCustomerID(teams[2]))
-	require.Empty(t, teams[2].BudgetIDs)
 
 	var customers []*Customer
 	after = ""
@@ -68,7 +65,7 @@ func TestTeamsAndCustomersPageAndRecord(t *testing.T) {
 	}
 	require.Len(t, customers, 3)
 	require.Equal(t, []string{"cust-a", "cust-b", "cust-c"}, []string{CustomerID(customers[0]), CustomerID(customers[1]), CustomerID(customers[2])})
-	require.Equal(t, &Customer{ID: "cust-a", Name: "Alpha", RateLimitID: "rl-cust", BudgetIDs: []string{"cb-1"}, CalendarAligned: true}, customers[0])
+	require.Equal(t, &Customer{ID: "cust-a", Name: "Alpha", RateLimitID: "rl-cust", BudgetIDs: []string{"cb-2", "cb-1"}, CalendarAligned: true}, customers[0], "budgets in the order they were created")
 
 	gotTeams, err := TeamsByID(ctx, db, []string{"team-b", "missing"})
 	require.NoError(t, err)

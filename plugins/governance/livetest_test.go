@@ -218,7 +218,7 @@ func limitsShown(tb testing.TB, from GovernanceStore) *GovernanceSnapshot {
 	var rows []configstoreTables.TableLimitV2Row
 	require.NoError(tb, harnessDB(tb, store).Find(&rows).Error)
 	store.live.Collections.Limits.Range(func(limit *registry.Limit) bool {
-		if !configstore.ModelConfigsAreLimits(limit.Scope) {
+		if !configstore.ShownAsBudgets(limit.Scope) {
 			return true
 		}
 		_, windows := store.LimitUse(schemas.LimitRef{ID: limit.ID}, nil)
@@ -506,6 +506,9 @@ func (h *liveHarness) deleteVirtualKey(id string) {
 func (h *liveHarness) putTeam(team *configstoreTables.TableTeam) {
 	h.t.Helper()
 	h.must(h.writeTeam(team, nil, nil), "write team "+team.ID)
+	for _, store := range h.stores {
+		h.must(h.holdSavedCounters(store), "load the counters of "+team.ID)
+	}
 	h.refresh(livestore.Ref{Kind: livestore.KindTeam, ID: team.ID})
 }
 
@@ -789,7 +792,7 @@ func (h *liveHarness) writeGovernance(cfg *configstore.GovernanceConfig) error {
 	// and legacy model config columns reference them.
 	var heldListed []configstoreTables.TableBudget
 	for _, b := range cfg.Budgets {
-		if nested[b.ID] {
+		if nested[b.ID] || b.TeamID != nil {
 			continue
 		}
 		if budgetHolderCount(&b) == 0 {
@@ -896,22 +899,28 @@ func (h *liveHarness) writeCustomer(c *configstoreTables.TableCustomer, listedBu
 	return h.writeHeldBudgets(c.Budgets, listedBudgets, func(b *configstoreTables.TableBudget) { b.CustomerID = &id })
 }
 
-// writeTeam writes a team with its rate limit and budgets.
+// writeTeam writes a team and the limit its rate limit and budgets make, the listed budgets that name it included.
 func (h *liveHarness) writeTeam(t *configstoreTables.TableTeam, listedBudgets map[string]configstoreTables.TableBudget, listedRateLimits map[string]configstoreTables.TableRateLimit) error {
 	row := *t
-	rlID, err := h.writeRateLimitOf(t.RateLimitID, t.RateLimit, listedRateLimits)
-	if err != nil {
-		return err
-	}
-	row.RateLimitID = rlID
+	row.RateLimitID = nil
 	if err := h.upsertByID(&row, row.ID); err != nil {
 		return err
 	}
-	if err := h.db.Where("team_id = ?", t.ID).Delete(&configstoreTables.TableBudget{}).Error; err != nil {
-		return err
+	source := configstoreTables.V2LimitSource{CalendarAligned: t.CalendarAligned, RateLimit: listedRateLimit(t.RateLimitID, t.RateLimit, listedRateLimits)}
+	budgets := slices.Clone(t.Budgets)
+	for _, b := range listedBudgets {
+		if b.TeamID != nil && *b.TeamID == t.ID && !slices.ContainsFunc(budgets, func(own configstoreTables.TableBudget) bool { return own.ID == b.ID }) {
+			budgets = append(budgets, b)
+		}
 	}
-	id := t.ID
-	return h.writeHeldBudgets(t.Budgets, listedBudgets, func(b *configstoreTables.TableBudget) { b.TeamID = &id })
+	for _, b := range budgets {
+		if l, ok := listedBudgets[b.ID]; ok {
+			b = l
+		}
+		source.Budgets = append(source.Budgets, b)
+	}
+	place := configstoreTables.LimitPlace{Scope: configstoreTables.LimitScopeTeam, ScopeID: t.ID, Model: configstoreTables.ModelConfigAllModels}
+	return h.writeLimit(place.DerivedLimitID(), place, source)
 }
 
 // writeModelConfig writes a model config with its rate limit and budgets.

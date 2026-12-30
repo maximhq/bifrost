@@ -26,12 +26,10 @@ import (
 // the budgets and the rate limits the store holds, by ID.
 func TestLocalGovernanceStore_GetGovernanceUsageDataExcludesUnrelatedState(t *testing.T) {
 	logger := NewMockLogger()
-	// The live store loads only the limits something holds, so the team holds both.
-	team := buildTeam("team1", "Team 1", nil)
-	team.Budgets = []configstoreTables.TableBudget{{ID: "budget1", ResetDuration: "1d"}}
-	team.RateLimit = &configstoreTables.TableRateLimit{ID: "rate-limit1"}
+	// The live store loads only the limits something holds, so the model config holds both.
+	holder := modelConfigHolding("config1", &configstoreTables.TableRateLimit{ID: "rate-limit1"}, configstoreTables.TableBudget{ID: "budget1", ResetDuration: "1d"})
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
-		Teams: []configstoreTables.TableTeam{*team},
+		ModelConfigs: []configstoreTables.TableModelConfig{holder},
 	}, nil, nil)
 	require.NoError(t, err)
 
@@ -733,35 +731,23 @@ func TestGovernanceStore_TeamCalendarAlignmentSurvivesColdLoad(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	for _, budget := range []configstoreTables.TableBudget{dailyBudget, weeklyBudget} {
-		loadedBudget := loadBudget(t, store, budget.ID)
-		require.NotNil(t, loadedBudget)
-		assert.True(t, loadedBudget.IsCalendarAligned)
+	limits := store.TeamLimits(teamID)
+	require.Len(t, limits, 1)
+	assert.Equal(t, []string{"team", teamID, "Calendar aligned team"}, []string{limits[0].OwnerKind, limits[0].OwnerID, limits[0].OwnerName})
+	limit, windows := store.LimitUse(schemas.LimitRef{ID: limits[0].ID}, nil)
+	require.NotNil(t, limit)
+	assert.True(t, limit.CalendarAligned)
+	used := map[string][]any{}
+	for _, w := range windows {
+		used[w.ID] = []any{w.Cost, w.Start.UTC()}
 	}
+	assert.Equal(t, []any{42.0, lastReset.UTC()}, used[weeklyBudget.ID], "a calendar period does not end with the rolling one counted from its creation")
+	assert.Equal(t, []any{dailyBudget.CurrentUsage, dailyBudget.LastReset.UTC()}, used[dailyBudget.ID], "the listed budget counts, not the copy under the team")
 
-	loadedDailyBudget := loadBudget(t, store, dailyBudget.ID)
-	require.NotNil(t, loadedDailyBudget)
-	assert.Equal(t, dailyBudget.CurrentUsage, loadedDailyBudget.CurrentUsage)
-	assert.WithinDuration(t, dailyBudget.LastReset, loadedDailyBudget.LastReset, 0)
-
-	loadedWeeklyBudget := loadBudget(t, store, weeklyBudget.ID)
-	assert.Equal(t, 42.0, loadedWeeklyBudget.CurrentUsage)
-	assert.WithinDuration(t, lastReset, loadedWeeklyBudget.LastReset, 0)
-	assert.Empty(t, store.ResetExpiredBudgetsInMemory(context.Background(), true, weeklyBudget.ID),
-		"cold-loaded calendar budget must not reset on its creation-time rolling window")
-
-	collectedBudgets := store.CollectTeamBudgets(context.Background(), teamID)
-	require.Len(t, collectedBudgets, 2)
-	collectedIDs := []string{collectedBudgets[0].ID, collectedBudgets[1].ID}
-	assert.ElementsMatch(t, []string{dailyBudget.ID, weeklyBudget.ID}, collectedIDs)
-
-	loadedRateLimit := loadRateLimit(t, store, rateLimit.ID)
+	loadedRateLimit := limitsShown(t, store).RateLimits[rateLimit.ID]
 	require.NotNil(t, loadedRateLimit)
-	assert.True(t, loadedRateLimit.IsCalendarAligned)
 	assert.Equal(t, rateLimit.TokenCurrentUsage, loadedRateLimit.TokenCurrentUsage)
 	assert.Equal(t, rateLimit.RequestCurrentUsage, loadedRateLimit.RequestCurrentUsage)
-	assert.WithinDuration(t, rateLimit.TokenLastReset, loadedRateLimit.TokenLastReset, 0)
-	assert.WithinDuration(t, rateLimit.RequestLastReset, loadedRateLimit.RequestLastReset, 0)
 }
 
 // TestGovernanceStore_MultiBudget_InMemoryCreateAndDelete tests that writing a key and refreshing it,
@@ -1227,8 +1213,8 @@ func TestGovernanceStore_ResetExpiredRateLimits(t *testing.T) {
 	}
 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
-		Teams:      []configstoreTables.TableTeam{*buildTeamWithRateLimit("team1", "Test team", rateLimit)},
-		RateLimits: []configstoreTables.TableRateLimit{*rateLimit},
+		ModelConfigs: []configstoreTables.TableModelConfig{modelConfigHolding("config1", rateLimit)},
+		RateLimits:   []configstoreTables.TableRateLimit{*rateLimit},
 	}, nil, nil)
 	require.NoError(t, err)
 
@@ -1258,8 +1244,8 @@ func TestGovernanceStore_ResetExpiredBudgets(t *testing.T) {
 	}
 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
-		Teams:   []configstoreTables.TableTeam{*buildTeam("team1", "Test team", budget)},
-		Budgets: []configstoreTables.TableBudget{*budget},
+		ModelConfigs: []configstoreTables.TableModelConfig{modelConfigHolding("config1", nil, *budget)},
+		Budgets:      []configstoreTables.TableBudget{*budget},
 	}, nil, nil)
 	require.NoError(t, err)
 
@@ -1331,11 +1317,11 @@ func TestGovernanceStoreResetPersistsOverrideLifecycle(t *testing.T) {
 	configStore, err := newTestConfigStore(t)
 	require.NoError(t, err)
 
-	// The live store loads only the budgets something holds, so a team holds this one.
-	teamID := "persisted-override-team"
-	require.NoError(t, configStore.CreateTeam(ctx, &configstoreTables.TableTeam{ID: teamID, Name: "Persisted override team"}))
+	// The live store loads only the budgets something holds, so a customer holds this one.
+	customerID := "persisted-override-customer"
+	require.NoError(t, configStore.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: customerID, Name: "Persisted override customer"}))
 	budget := buildBudgetWithUsage("persisted-override", 100, 75, "1d")
-	budget.TeamID = &teamID
+	budget.CustomerID = &customerID
 	require.NoError(t, budget.SetOverride(25, configstoreTables.BudgetOverrideModeCycles, 2))
 	require.NoError(t, configStore.CreateBudget(ctx, budget))
 
@@ -1812,6 +1798,7 @@ func TestSettledLimitsAreWhatIsAccounted(t *testing.T) {
 	logger := NewMockLogger()
 	providerLimit := configstoreTables.LimitPlace{Scope: configstoreTables.ModelConfigScopeGlobal, Provider: "openai"}.DerivedLimitID()
 	keyLimit := configstoreTables.LimitPlace{Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: "vk1"}.DerivedLimitID()
+	teamLimit := configstoreTables.LimitPlace{Scope: configstoreTables.LimitScopeTeam, ScopeID: "team1"}.DerivedLimitID()
 	// Every limit settled, whichever form it is held in.
 	settledIDs := func(limits schemas.Limits) []string {
 		return append(limitIDsOf(limits.Budgets()), limitIDsOf(limits.Limits())...)
@@ -1860,7 +1847,7 @@ func TestSettledLimitsAreWhatIsAccounted(t *testing.T) {
 		budgetIDs := settledIDs(settle(t, schemas.OpenAI, "gpt-4o"))
 
 		assert.ElementsMatch(t,
-			[]string{providerLimit, "mc1", keyLimit, "b-team", "b-customer"}, budgetIDs,
+			[]string{providerLimit, "mc1", keyLimit, teamLimit, "b-customer"}, budgetIDs,
 			"the owner chain, plus the provider and model config this attempt draws on")
 	})
 
@@ -1906,6 +1893,7 @@ func TestResolveLimits(t *testing.T) {
 	onOpenAI, onBedrock := onKey, onKey
 	onOpenAI.Provider, onBedrock.Provider = "openai", "bedrock"
 	keyLimit, openaiLimit, bedrockLimit := onKey.DerivedLimitID(), onOpenAI.DerivedLimitID(), onBedrock.DerivedLimitID()
+	teamLimit := configstoreTables.LimitPlace{Scope: configstoreTables.LimitScopeTeam, ScopeID: "team1"}.DerivedLimitID()
 	// Every limit settled, whichever form it is held in.
 	settledIDs := func(limits schemas.Limits) []string {
 		return append(limitIDsOf(limits.Budgets()), limitIDsOf(limits.Limits())...)
@@ -1962,7 +1950,7 @@ func TestResolveLimits(t *testing.T) {
 
 		require.NotNil(t, settled)
 		assert.ElementsMatch(t,
-			[]string{providerLimit, "mc1", keyLimit, openaiLimit, "b-team"},
+			[]string{providerLimit, "mc1", keyLimit, openaiLimit, teamLimit},
 			settledIDs(settled))
 		assert.NotContains(t, settledIDs(settled), bedrockLimit,
 			"a provider this request is not using is not funding it")
@@ -3187,8 +3175,8 @@ func TestGovernanceStore_CreateTeamRefreshesKeysThatArrivedFirst(t *testing.T) {
 }
 
 // TestGovernanceStore_ResetDoesNotRevertAConcurrentTeamEdit checks a team edit keeps the usage
-// memory holds ahead of its budget's row, and a budget reset after the edit keeps the edit and still
-// applies the reset: the reset touches the budget's usage only.
+// memory holds ahead of its counter's row, and a clear of its limit after the edit keeps the edit and still
+// applies: it touches the usage only.
 func TestGovernanceStore_ResetDoesNotRevertAConcurrentTeamEdit(t *testing.T) {
 	ctx := context.Background()
 	budget := buildBudgetWithUsage("team-budget", 100.0, 40.0, "1d")
@@ -3203,24 +3191,24 @@ func TestGovernanceStore_ResetDoesNotRevertAConcurrentTeamEdit(t *testing.T) {
 		Customers: []configstoreTables.TableCustomer{*customerA, *customerB},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
-	require.NoError(t, store.BumpBudgetUsageBy(ctx, "team-budget", 5))
+	limits := store.TeamLimits("team")
+	store.ChargeLimits(ctx, limits, CounterUsage{Cost: 5})
+	used := func() float64 { return limitsShown(t, store).Budgets["team-budget"].CurrentUsage }
 
 	edited := *team
 	edited.CustomerID = &customerB.ID
 	edited.Customer = customerB
 	h.putTeam(&edited)
-	afterEdit := loadBudget(t, store, "team-budget")
-	require.NotNil(t, afterEdit)
-	require.Equal(t, 45.0, afterEdit.CurrentUsage, "the team edit keeps the usage memory holds ahead of the row")
-	_, ok := store.ResetBudgetUsageInMemory(ctx, "team-budget")
-	require.True(t, ok)
+	require.Equal(t, 45.0, used(), "the team edit keeps the usage memory holds ahead of the row")
+	require.True(t, store.UpdateLimitCounter(CounterKey{WindowID: "team-budget"}, func(st CounterState) CounterState {
+		st.TotalUsage = CounterUsage{}
+		return st
+	}))
 
 	final, ok := store.live.Collections.Teams.Get("team")
 	require.True(t, ok)
 	assert.Equal(t, "customer-b", final.CustomerID, "the edit is kept")
-	reset := loadBudget(t, store, "team-budget")
-	require.NotNil(t, reset)
-	assert.Zero(t, reset.CurrentUsage, "and the reset still applies")
+	assert.Zero(t, used(), "and the reset still applies")
 }
 
 // TestModelConfigRefreshPreservesRateLimitResetEvidence checks that a stale
@@ -3261,12 +3249,12 @@ func TestModelConfigRefreshPreservesRateLimitResetEvidence(t *testing.T) {
 	require.Equal(t, rate.RequestUsageResetEpoch, live.RequestUsageResetEpoch)
 }
 
-// TestConfigRefreshPreservesBudgetAndTeamAccounting checks that stale
+// TestConfigRefreshPreservesBudgetAndCustomerAccounting checks that stale
 // persisted settings can change limits without changing the live accounting tuple.
 // A model config's and a provider's budgets and rate limit are re-read with them
 // and handed to the store as limit rows, which take the row's settings and the
 // holder's calendar flag and keep the usage counted in memory.
-func TestConfigRefreshPreservesBudgetAndTeamAccounting(t *testing.T) {
+func TestConfigRefreshPreservesBudgetAndCustomerAccounting(t *testing.T) {
 	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 	boundary := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
@@ -3284,24 +3272,24 @@ func TestConfigRefreshPreservesBudgetAndTeamAccounting(t *testing.T) {
 	requireLimitAccounting(t, &expectedModelBudget, nil, liveModelBudget, nil)
 	require.True(t, liveModelBudget.IsCalendarAligned, "the budget follows its model config's calendar flag")
 
-	teamBudget := buildBudgetWithUsage("team-budget", 100, 9, "1M")
-	teamBudget.LastReset, teamBudget.UsageResetEpoch = boundary, boundary.UnixNano()
-	putBudget(t, store, teamBudget.ID, teamBudget)
-	rate := buildRateLimit("team-rate", 1000, 1000)
+	customerBudget := buildBudgetWithUsage("customer-budget", 100, 9, "1M")
+	customerBudget.LastReset, customerBudget.UsageResetEpoch = boundary, boundary.UnixNano()
+	putBudget(t, store, customerBudget.ID, customerBudget)
+	rate := buildRateLimit("customer-rate", 1000, 1000)
 	rate.TokenLastReset = boundary
 	rate.RequestLastReset = boundary.Add(-time.Hour)
 	rate.TokenUsageResetEpoch, rate.RequestUsageResetEpoch = rate.TokenLastReset.UnixNano(), rate.RequestLastReset.UnixNano()
 	rate.TokenCurrentUsage, rate.RequestCurrentUsage = 17, 19
 	putRateLimit(t, store, rate.ID, rate)
 
-	staleBudget := buildBudgetWithUsage(teamBudget.ID, 200, 42, "1M")
+	staleBudget := buildBudgetWithUsage(customerBudget.ID, 200, 42, "1M")
 	staleRate := buildRateLimit(rate.ID, 2000, 3000)
-	h.putTeam(&configstoreTables.TableTeam{ID: "team", Name: "team", Budgets: []configstoreTables.TableBudget{*staleBudget}, RateLimitID: &staleRate.ID, RateLimit: staleRate})
-	expectedTeamBudget := *teamBudget
-	expectedTeamBudget.MaxLimit = staleBudget.MaxLimit
+	h.putCustomer(&configstoreTables.TableCustomer{ID: "customer", Name: "customer", Budgets: []configstoreTables.TableBudget{*staleBudget}, RateLimitID: &staleRate.ID, RateLimit: staleRate})
+	expectedCustomerBudget := *customerBudget
+	expectedCustomerBudget.MaxLimit = staleBudget.MaxLimit
 	expectedRate := *rate
 	expectedRate.TokenMaxLimit, expectedRate.RequestMaxLimit = staleRate.TokenMaxLimit, staleRate.RequestMaxLimit
-	requireLimitAccounting(t, &expectedTeamBudget, &expectedRate, loadBudget(t, store, teamBudget.ID), loadRateLimit(t, store, rate.ID))
+	requireLimitAccounting(t, &expectedCustomerBudget, &expectedRate, loadBudget(t, store, customerBudget.ID), loadRateLimit(t, store, rate.ID))
 }
 
 // TestUsageResetEpochsIgnoreAdoption verifies retained usage never produces reset
@@ -3483,9 +3471,6 @@ type calendarOwner func(h *liveHarness, aligned bool, budget configstoreTables.T
 // with windows takes its owner's switch with the row (TestACalendarSwitchCarriesTheOpenPeriodOver).
 func calendarOwners() map[string]calendarOwner {
 	return map[string]calendarOwner{
-		"team": func(h *liveHarness, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
-			h.putTeam(&configstoreTables.TableTeam{ID: "owner", Name: "owner", CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate})
-		},
 		"customer": func(h *liveHarness, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
 			h.putCustomer(&configstoreTables.TableCustomer{ID: "owner", Name: "owner", CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate})
 		},

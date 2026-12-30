@@ -198,7 +198,7 @@ func limitOwnerRows() []limitOwnerRow {
 		{
 			name: "team",
 			create: func(t *testing.T, server *BifrostHTTPServer, r *router.Router) limitOwner {
-				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/teams", `{"name":"Platform","budgets":[`+budget(10, "1M")+`],"rate_limit":`+contractRateLimit(100)+`}`)
+				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/teams", strings.ReplaceAll(`{"name":"Platform","budgets":[`+budget(10, "1M")+`],"rate_limit":`+contractRateLimit(100)+`}`, "1M", "1Y"))
 				require.Equal(t, fasthttp.StatusOK, status, body)
 				id := createdID(t, body, "team")
 				read := func(t *testing.T) *configstoreTables.TableTeam {
@@ -206,8 +206,10 @@ func limitOwnerRows() []limitOwnerRow {
 					require.NoError(t, err)
 					return team
 				}
+				opened, boundary := openedLastYear()
 				return limitOwner{
-					path: "/api/governance/teams/" + id,
+					path:   "/api/governance/teams/" + id,
+					opened: opened, boundary: boundary,
 					limits: func(t *testing.T) ([]string, []string) {
 						team := read(t)
 						return limitsOf(team.Budgets, team.RateLimitID)
@@ -851,7 +853,7 @@ func TestAUsageResetAnswersTheUsageTheResetLeft(t *testing.T) {
 	}
 	// The reset clears a whole window of a limit with windows, the tokens and requests a budget's window counts too, so
 	// these owners' rate limits have a period of their own.
-	for i, ownPeriod := range map[int]string{0: "1w", 3: "1w", 4: "1w"} {
+	for i, ownPeriod := range map[int]string{0: "1w", 1: "1w", 3: "1w", 4: "1w"} {
 		for _, body := range []*string{&rows[i].createBody, &rows[i].updateBody} {
 			budgets, rateLimit, _ := strings.Cut(*body, `"rate_limit"`)
 			*body = budgets + `"rate_limit"` + strings.ReplaceAll(rateLimit, "1M", ownPeriod)

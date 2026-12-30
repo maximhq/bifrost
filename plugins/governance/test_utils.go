@@ -181,13 +181,6 @@ func buildTeam(id, name string, budget *configstoreTables.TableBudget) *configst
 	return team
 }
 
-// buildTeamWithRateLimit is a team that names rateLimit.
-func buildTeamWithRateLimit(id, name string, rateLimit *configstoreTables.TableRateLimit) *configstoreTables.TableTeam {
-	team := buildTeam(id, name, nil)
-	team.RateLimit, team.RateLimitID = rateLimit, &rateLimit.ID
-	return team
-}
-
 func buildCustomer(id, name string, budget *configstoreTables.TableBudget) *configstoreTables.TableCustomer {
 	customer := &configstoreTables.TableCustomer{
 		ID:   id,

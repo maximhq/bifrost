@@ -30,6 +30,13 @@ type limitOwner struct {
 	// allBudgets is whether its entry lists every budget it has, so an entry that is applied removes the others. Otherwise
 	// governance.budgets says which of the others stay.
 	allBudgets bool
+	// keepsBudgets and keepsRateLimit are whether a budget, or the rate limit, its entry states itself keeps the caps and the
+	// periods it is stored with, so the entry only gives new ones. What governance.budgets and governance.rate_limits state
+	// follows the file as for any owner.
+	keepsBudgets, keepsRateLimit bool
+	// keepsListed is whether, where the file decides, a budget that is stored on an owner whose entry states it stays there
+	// when governance.budgets lists it for another owner.
+	keepsListed bool
 	// entries lists the owners of the kind a config has. An entry points into the config, so what is set through it changes
 	// the config.
 	entries func(*configstore.GovernanceConfig) []ownerEntry
@@ -81,24 +88,12 @@ func (l *ownerLimits) clear() {
 // ownerID names one owner: LimitPlace's Scope and ScopeID.
 type ownerID struct{ scope, id string }
 
-// limitOwners are the kinds of owner there are, in the order their entries are read: a budget that two of them have goes
-// to the later one.
+// limitOwners are the kinds of owner there are, in the order their entries are read: a budget that the entries of two kinds
+// have goes to the later kind, as a rate limit does (LimitPlace.Compare), and of one kind to the later entry.
 var limitOwners = []limitOwner{
 	{
-		scope: configstoreTables.LimitScopeTeam, noun: "team", section: "teams", lockedAt: 2,
-		table: configstoreTables.TableTeam{}.TableName(), link: configstoreTables.V2LinkTeam,
-		entries: func(g *configstore.GovernanceConfig) []ownerEntry {
-			return entriesOf(g.Teams, func(t *configstoreTables.TableTeam) ownerEntry {
-				return ownerEntry{id: t.ID, name: t.Name, aligned: &t.CalendarAligned,
-					limits: []ownerLimits{{budgets: &t.Budgets, rateLimitID: &t.RateLimitID, rateLimit: &t.RateLimit}}}
-			})
-		},
-		detach: func(g *configstore.GovernanceConfig) { g.Teams = slices.Clone(g.Teams) },
-		budget: func(b *configstoreTables.TableBudget) **string { return &b.TeamID },
-	},
-	{
 		scope: configstoreTables.LimitScopeCustomer, noun: "customer", section: "customers", lockedAt: 1,
-		table: configstoreTables.TableCustomer{}.TableName(), link: configstoreTables.V2LinkCustomer, allBudgets: true,
+		table: configstoreTables.TableCustomer{}.TableName(), link: configstoreTables.V2LinkCustomer, allBudgets: true, keepsListed: true,
 		entries: func(g *configstore.GovernanceConfig) []ownerEntry {
 			return entriesOf(g.Customers, func(c *configstoreTables.TableCustomer) ownerEntry {
 				return ownerEntry{id: c.ID, name: c.Name, aligned: &c.CalendarAligned,
@@ -107,6 +102,28 @@ var limitOwners = []limitOwner{
 		},
 		detach: func(g *configstore.GovernanceConfig) { g.Customers = slices.Clone(g.Customers) },
 		budget: func(b *configstoreTables.TableBudget) **string { return &b.CustomerID },
+	},
+	{
+		scope: configstoreTables.LimitScopeTeam, noun: "team", section: "teams", lockedAt: 2,
+		table: configstoreTables.TableTeam{}.TableName(), link: configstoreTables.V2LinkTeam, windows: true, keepsBudgets: true, keepsRateLimit: true,
+		entries: func(g *configstore.GovernanceConfig) []ownerEntry {
+			entry := func(t *configstoreTables.TableTeam) ownerEntry {
+				return ownerEntry{id: t.ID, name: t.Name, aligned: &t.CalendarAligned,
+					limits: []ownerLimits{{budgets: &t.Budgets, rateLimitID: &t.RateLimitID, rateLimit: &t.RateLimit}}}
+			}
+			teams := entriesOf(g.Teams, entry)
+			for i := range g.Customers { // a customer's entry can hold teams, which are created with it
+				teams = append(teams, entriesOf(g.Customers[i].Teams, entry)...)
+			}
+			return teams
+		},
+		detach: func(g *configstore.GovernanceConfig) {
+			g.Teams, g.Customers = slices.Clone(g.Teams), slices.Clone(g.Customers)
+			for i := range g.Customers {
+				g.Customers[i].Teams = slices.Clone(g.Customers[i].Teams)
+			}
+		},
+		budget: func(b *configstoreTables.TableBudget) **string { return &b.TeamID },
 	},
 	{
 		scope: configstoreTables.ModelConfigScopeVirtualKey, noun: "virtual key", section: "virtual_keys", lockedAt: 3,

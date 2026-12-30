@@ -555,6 +555,10 @@ func TestConvertV2TeamAndCustomerLimits(t *testing.T) {
 		s.rate("r-empty", "", 0, "", 0, hour)
 		team("empty", "r-empty", true)
 		customer("empty", "", true)
+		// Nor does a rate limit with an empty ID, which held nobody.
+		s.rate("", "1h", 5, "", 0, hour)
+		s.create(&tables.TableTeam{ID: "no-id", Name: "no-id", RateLimitID: new(string), CreatedAt: s.now, UpdatedAt: s.now})
+		s.create(&tables.TableCustomer{ID: "no-id", Name: "no-id", RateLimitID: new(string), CreatedAt: s.now, UpdatedAt: s.now})
 		// A rate limit a key, a team and a customer name, and one of two teams and two customers.
 		s.rate("r-key", "1h", 11, "", 0, 10*time.Minute)
 		require.NoError(t, db.Table("governance_virtual_keys").Create(map[string]any{"id": "zz", "name": "zz", "value": "sk", "value_hash": "zz", "rate_limit_id": "r-key", "created_at": s.now, "updated_at": s.now}).Error)

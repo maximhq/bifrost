@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const resetBenchmarkTeams = 5000
+const resetBenchmarkConfigs = 5000
 
 // scaleTimingBudget widens a wall-clock budget when the race detector is on,
 // since it slows execution 2-20x. The regressions these budgets guard are
@@ -39,7 +39,7 @@ const timingBudgetAttempts = 3
 // regular test so it executes in CI via go test / make test-governance.
 func TestRequestTimeRateLimitResetPerformance(t *testing.T) {
 	ctx := context.Background()
-	store, rateLimitID := seedResetBenchmarkTeams(t, resetBenchmarkTeams)
+	store, rateLimitID := seedResetBenchmarkConfigs(t, resetBenchmarkConfigs)
 
 	const iterations = 1000
 	// Request-time reset must stay O(1). With the reference-refresh regression
@@ -74,7 +74,7 @@ func TestRequestTimeRateLimitResetPerformance(t *testing.T) {
 // are seeded once, since each seeded store lives until the benchmark ends.
 func BenchmarkSingleRequestTimeRateLimitResetDoesNotRefreshReferences(b *testing.B) {
 	ctx := context.Background()
-	store, rateLimitID := seedResetBenchmarkTeams(b, resetBenchmarkTeams)
+	store, rateLimitID := seedResetBenchmarkConfigs(b, resetBenchmarkConfigs)
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -92,7 +92,7 @@ func BenchmarkSingleRequestTimeRateLimitResetDoesNotRefreshReferences(b *testing
 // keep canonical side effects and leave the keys naming the rate limit as they were.
 func TestRequestTimeRateLimitResetSkipsReferenceRefresh(t *testing.T) {
 	ctx := context.Background()
-	store, rateLimitID := seedResetBenchmarkTeams(t, 10)
+	store, rateLimitID := seedResetBenchmarkConfigs(t, 10)
 	staleRateLimit := store.LoadRateLimit(ctx, rateLimitID)
 	markRequestRateLimitExpired(store, rateLimitID)
 
@@ -132,13 +132,13 @@ func TestRequestTimeRateLimitResetSkipsReferenceRefresh(t *testing.T) {
 		t.Fatalf("expected request LastDB baseline to reset to 0, got %d", lastDBRequests)
 	}
 
-	team, ok := store.live.Collections.Teams.Get("reset-team-00000")
+	config, ok := store.live.Collections.ModelConfigs.Get("reset-config-00000")
 	if !ok {
-		t.Fatal("expected the seeded team to remain loaded")
+		t.Fatal("expected the seeded model config to remain loaded")
 	}
-	// The team names its rate limit by ID and holds no copy of it, so a reset has nothing on the
-	// team to refresh: the mapping is all there is, and it must survive.
-	if team.RateLimitID != rateLimitID {
+	// The model config names its rate limit by ID and holds no copy of it, so a reset has nothing on the
+	// model config to refresh: the mapping is all there is, and it must survive.
+	if config.RateLimitID != rateLimitID {
 		t.Fatal("expected request-time reset to preserve owner-to-rate-limit ID mapping")
 	}
 }
@@ -215,11 +215,11 @@ func TestRequestTimeRateLimitResetClearsOnlyOverdueCounters(t *testing.T) {
 	}
 }
 
-// TestBackgroundRateLimitResetRefreshesReferences verifies a team reads the canonical reset rate
+// TestBackgroundRateLimitResetRefreshesReferences verifies a model config reads the canonical reset rate
 // limit after a background reset.
 func TestBackgroundRateLimitResetRefreshesReferences(t *testing.T) {
 	ctx := context.Background()
-	store, rateLimitID := seedResetBenchmarkTeams(t, 10)
+	store, rateLimitID := seedResetBenchmarkConfigs(t, 10)
 	staleRateLimit := store.LoadRateLimit(ctx, rateLimitID)
 	markRequestRateLimitExpired(store, rateLimitID)
 
@@ -228,20 +228,20 @@ func TestBackgroundRateLimitResetRefreshesReferences(t *testing.T) {
 		t.Fatalf("expected one background reset, got %d", len(resetRateLimits))
 	}
 
-	team, ok := store.live.Collections.Teams.Get("reset-team-00000")
+	config, ok := store.live.Collections.ModelConfigs.Get("reset-config-00000")
 	if !ok {
-		t.Fatal("expected the seeded team to remain loaded")
+		t.Fatal("expected the seeded model config to remain loaded")
 	}
-	teamRateLimit := store.LoadRateLimit(ctx, team.RateLimitID)
-	if teamRateLimit == nil {
-		t.Fatal("expected the team's rate limit to resolve after a background reset")
+	configRateLimit := store.LoadRateLimit(ctx, config.RateLimitID)
+	if configRateLimit == nil {
+		t.Fatal("expected the model config's rate limit to resolve after a background reset")
 	}
-	// Reads hand out copies, so the team resolving to the reset rate limit means reading back what
+	// Reads hand out copies, so the model config resolving to the reset rate limit means reading back what
 	// the reset stored.
-	if !reflect.DeepEqual(*teamRateLimit, *resetRateLimits[0].TableRateLimit) {
-		t.Fatal("expected the team to resolve to the canonical reset object")
+	if !reflect.DeepEqual(*configRateLimit, *resetRateLimits[0].TableRateLimit) {
+		t.Fatal("expected the model config to resolve to the canonical reset object")
 	}
-	if team.RateLimitID != rateLimitID {
+	if config.RateLimitID != rateLimitID {
 		t.Fatal("expected background reset to preserve owner-to-rate-limit ID mapping")
 	}
 	if reflect.DeepEqual(*resetRateLimits[0].TableRateLimit, *staleRateLimit) {
@@ -431,8 +431,8 @@ func TestBumpBudgetUsageCalendarAlignedSubDayDurationTerminates(t *testing.T) {
 	}
 }
 
-// TestBackgroundBudgetResetRefreshesReferences verifies a background sweep as every owner type (a team with two budgets,
-// team, customer) reads it: one sweep must reset the budgets each owner names, only the budgets
+// TestBackgroundBudgetResetRefreshesReferences verifies a background sweep as an owner of two budgets and an owner of
+// one read it: one sweep must reset the budgets each owner names, only the budgets
 // that actually reset, and leave unexpired sibling budgets untouched.
 func TestBackgroundBudgetResetRefreshesReferences(t *testing.T) {
 	ctx := context.Background()
@@ -444,26 +444,22 @@ func TestBackgroundBudgetResetRefreshesReferences(t *testing.T) {
 	expired.LastReset = now.Add(-2 * time.Hour)
 	fresh := buildBudgetWithUsage("bg-budget-fresh", 100, 7, "1h")
 	fresh.LastReset = now.Add(-10 * time.Minute)
-	owner := buildTeam("bg-two-budgets", "Budget refresh team with two", nil)
+	owner := buildCustomer("bg-two-budgets", "Budget refresh customer with two", nil)
 	owner.Budgets = []configstoreTables.TableBudget{*expired, *fresh}
-	h.putTeam(owner)
-
-	teamBudget := buildBudgetWithUsage("bg-team-budget", 200, 33, "1h")
-	teamBudget.LastReset = now.Add(-2 * time.Hour)
-	h.putTeam(buildTeam("bg-team", "Budget refresh team", teamBudget))
+	h.putCustomer(owner)
 
 	customerBudget := buildBudgetWithUsage("bg-customer-budget", 300, 21, "1h")
 	customerBudget.LastReset = now.Add(-2 * time.Hour)
 	h.putCustomer(buildCustomer("bg-customer", "Budget refresh customer", customerBudget))
 
 	reset := store.ResetExpiredBudgetsInMemory(ctx, true)
-	if len(reset) != 3 {
-		t.Fatalf("expected 3 expired budgets to reset (two teams, customer), got %d", len(reset))
+	if len(reset) != 2 {
+		t.Fatalf("expected 2 expired budgets to reset (one per customer), got %d", len(reset))
 	}
 
-	gotOwner, ok := store.live.Collections.Teams.Get("bg-two-budgets")
+	gotOwner, ok := store.live.Collections.Customers.Get("bg-two-budgets")
 	if !ok {
-		t.Fatal("expected the team with two budgets to remain loaded")
+		t.Fatal("expected the customer with two budgets to remain loaded")
 	}
 	var gotExpired, gotFresh *configstoreTables.TableBudget
 	for _, id := range gotOwner.BudgetIDs {
@@ -478,21 +474,13 @@ func TestBackgroundBudgetResetRefreshesReferences(t *testing.T) {
 		t.Fatal("expected both of its budgets to survive the sweep")
 	}
 	if gotExpired.CurrentUsage != 0 {
-		t.Fatalf("expected embedded expired team budget zeroed after background refresh, got %f", gotExpired.CurrentUsage)
+		t.Fatalf("expected embedded expired customer budget zeroed after background refresh, got %f", gotExpired.CurrentUsage)
 	}
 	if !gotExpired.LastReset.After(now.Add(-2 * time.Hour)) {
-		t.Fatalf("expected embedded expired team budget LastReset to advance, got %v", gotExpired.LastReset)
+		t.Fatalf("expected embedded expired customer budget LastReset to advance, got %v", gotExpired.LastReset)
 	}
 	if gotFresh.CurrentUsage != 7 {
 		t.Fatalf("expected unexpired sibling budget untouched at 7, got %f", gotFresh.CurrentUsage)
-	}
-
-	gotTeam, ok := store.live.Collections.Teams.Get("bg-team")
-	if !ok || gotTeam == nil {
-		t.Fatal("expected team to remain loaded")
-	}
-	if teamBudgets := store.CollectTeamBudgets(ctx, gotTeam.ID); len(teamBudgets) != 1 || teamBudgets[0].CurrentUsage != 0 {
-		t.Fatalf("expected team budget zeroed after background reset, got %+v", teamBudgets)
 	}
 
 	gotCustomer, ok := store.live.Collections.Customers.Get("bg-customer")
@@ -739,15 +727,15 @@ func BenchmarkCheckRateLimit(b *testing.B) {
 // tick would become minutes of CPU - permanent 100% CPU without any infinite loop.
 func TestBackgroundResetReferenceRefreshScales(t *testing.T) {
 	ctx := context.Background()
-	const teamCount = 3000
+	const configCount = 3000
 
 	cfg := &configstore.GovernanceConfig{}
-	for i := 0; i < teamCount; i++ {
+	for i := 0; i < configCount; i++ {
 		rl := buildRateLimit(fmt.Sprintf("scale-rl-%06d", i), 1_000_000, 1_000_000)
 		rl.RequestCurrentUsage = 9
 		rl.RequestLastReset = time.Now().Add(-2 * time.Minute) // "1m" window: expired
 		rl.TokenLastReset = time.Now().Add(-2 * time.Minute)
-		cfg.Teams = append(cfg.Teams, *buildTeamWithRateLimit(fmt.Sprintf("scale-team-%06d", i), fmt.Sprintf("Scale team %06d", i), rl))
+		cfg.ModelConfigs = append(cfg.ModelConfigs, modelConfigHolding(fmt.Sprintf("scale-config-%06d", i), rl))
 	}
 	store := resetTestRecordsStore(t, cfg)
 
@@ -758,7 +746,7 @@ func TestBackgroundResetReferenceRefreshScales(t *testing.T) {
 	var bestPerReset time.Duration
 	for attempt := 0; attempt < timingBudgetAttempts; attempt++ {
 		if attempt > 0 {
-			for i := 0; i < teamCount; i++ {
+			for i := 0; i < configCount; i++ {
 				markRequestRateLimitExpired(store, fmt.Sprintf("scale-rl-%06d", i))
 			}
 		}
@@ -766,10 +754,10 @@ func TestBackgroundResetReferenceRefreshScales(t *testing.T) {
 		reset := store.ResetExpiredRateLimitsInMemory(ctx, true) // background/ticker path
 		elapsed := time.Since(start)
 
-		if len(reset) != teamCount {
-			t.Fatalf("expected all %d expired rate limits to reset, got %d", teamCount, len(reset))
+		if len(reset) != configCount {
+			t.Fatalf("expected all %d expired rate limits to reset, got %d", configCount, len(reset))
 		}
-		perReset := elapsed / teamCount
+		perReset := elapsed / configCount
 		if bestPerReset == 0 || perReset < bestPerReset {
 			bestPerReset = perReset
 		}
@@ -778,7 +766,7 @@ func TestBackgroundResetReferenceRefreshScales(t *testing.T) {
 		}
 	}
 	// Reset accuracy at scale: spot-check that counters actually zeroed.
-	for _, i := range []int{0, teamCount / 2, teamCount - 1} {
+	for _, i := range []int{0, configCount / 2, configCount - 1} {
 		rl := store.LoadRateLimit(ctx, fmt.Sprintf("scale-rl-%06d", i))
 		if rl.RequestCurrentUsage != 0 {
 			t.Fatalf("rate limit %06d not zeroed after background reset: %d", i, rl.RequestCurrentUsage)
@@ -786,38 +774,37 @@ func TestBackgroundResetReferenceRefreshScales(t *testing.T) {
 	}
 
 	if bestPerReset > maxPerReset {
-		t.Fatalf("background reset cost %v per reset (budget %v) with %d teams across %d attempts; cost scales linearly with their count, so at 100k one sweep is roughly %v of CPU every 10s tick - the reference refresh needs an O(owners) index or one batched pass per tick",
-			bestPerReset, maxPerReset, teamCount, timingBudgetAttempts,
-			time.Duration(int64(bestPerReset)*int64(100_000/teamCount))*100_000)
+		t.Fatalf("background reset cost %v per reset (budget %v) with %d model configs across %d attempts; cost scales linearly with their count, so at 100k one sweep is roughly %v of CPU every 10s tick - the reference refresh needs an O(owners) index or one batched pass per tick",
+			bestPerReset, maxPerReset, configCount, timingBudgetAttempts,
+			time.Duration(int64(bestPerReset)*int64(100_000/configCount))*100_000)
 	}
-	t.Logf("background reset: %v per reset for %d rate limits, one per team", bestPerReset, teamCount)
+	t.Logf("background reset: %v per reset for %d rate limits, one per model config", bestPerReset, configCount)
 }
 
-// seed100kBudgetTeam adds to cfg one team owning one budget with the given duration,
+// seed100kBudgetConfig adds to cfg one model config owning one budget with the given duration,
 // alignment and last-reset, returning the budget ID.
-func seed100kBudgetTeam(cfg *configstore.GovernanceConfig, i int, duration string, calendarAligned bool, lastReset time.Time, usage float64) string {
+func seed100kBudgetConfig(cfg *configstore.GovernanceConfig, i int, duration string, calendarAligned bool, lastReset time.Time, usage float64) string {
 	budgetID := fmt.Sprintf("acc-budget-%06d", i)
 	budget := buildBudgetWithUsage(budgetID, 1_000_000, usage, duration)
 	budget.LastReset = lastReset
-	team := buildTeam(fmt.Sprintf("acc-team-%06d", i), fmt.Sprintf("Accuracy team %06d", i), nil)
+	config := modelConfigHolding(fmt.Sprintf("acc-config-%06d", i), nil, *budget)
 	// Alignment lives on the OWNER: loading stamps IsCalendarAligned onto
-	// stored budgets from team.CalendarAligned, exactly like production config
+	// stored budgets from config.CalendarAligned, exactly like production config
 	// loading. Setting it on the budget alone is lost.
-	team.CalendarAligned = calendarAligned
-	team.Budgets = []configstoreTables.TableBudget{*budget}
-	cfg.Teams = append(cfg.Teams, *team)
+	config.CalendarAligned = calendarAligned
+	cfg.ModelConfigs = append(cfg.ModelConfigs, config)
 	return budgetID
 }
 
-// TestBudgetResetAccuracyAt100kTeamsAllDue seeds 100k teams, every one owning a
+// TestBudgetResetAccuracyAt100kModelConfigsAllDue seeds 100k model configs, every one owning a
 // budget on a proper calendar-scale duration (1d/1w/1M, alternating rolling
 // and calendar-aligned), all expired, then runs ONE background sweep and
-// verifies reset accuracy on every single team: usage zeroed, rolling
+// verifies reset accuracy on every single model config: usage zeroed, rolling
 // LastReset advanced past the stale value, calendar LastReset snapped exactly
-// to the period start, and every team still naming its budget.
-func TestBudgetResetAccuracyAt100kTeamsAllDue(t *testing.T) {
+// to the period start, and every model config still naming its budget.
+func TestBudgetResetAccuracyAt100kModelConfigsAllDue(t *testing.T) {
 	ctx := context.Background()
-	const teamCount = 100_000
+	const configCount = 100_000
 	durations := []string{"1d", "1w", "1M"}
 	// Stale offsets guaranteed expired for both rolling and calendar semantics.
 	staleOffsets := map[string]time.Duration{
@@ -827,13 +814,13 @@ func TestBudgetResetAccuracyAt100kTeamsAllDue(t *testing.T) {
 	}
 
 	seedNow := time.Now()
-	staleResets := make([]time.Time, teamCount)
+	staleResets := make([]time.Time, configCount)
 	cfg := &configstore.GovernanceConfig{}
-	for i := 0; i < teamCount; i++ {
+	for i := 0; i < configCount; i++ {
 		duration := durations[i%3]
 		stale := seedNow.Add(staleOffsets[duration])
 		staleResets[i] = stale
-		seed100kBudgetTeam(cfg, i, duration, i%2 == 0, stale, float64(i%997)+1)
+		seed100kBudgetConfig(cfg, i, duration, i%2 == 0, stale, float64(i%997)+1)
 	}
 	store := resetTestRecordsStore(t, cfg)
 
@@ -844,7 +831,7 @@ func TestBudgetResetAccuracyAt100kTeamsAllDue(t *testing.T) {
 	var beforeSweep, afterSweep time.Time
 	for attempt := 0; attempt < timingBudgetAttempts; attempt++ {
 		if attempt > 0 {
-			for i := 0; i < teamCount; i++ {
+			for i := 0; i < configCount; i++ {
 				id := fmt.Sprintf("acc-budget-%06d", i)
 				if !store.UpdateBudgetState(id, func(s LimitState) (LimitState, bool) {
 					s.setLastReset(BudgetSlot, staleResets[i])
@@ -860,8 +847,8 @@ func TestBudgetResetAccuracyAt100kTeamsAllDue(t *testing.T) {
 		elapsed := time.Since(beforeSweep)
 		afterSweep = time.Now()
 
-		if len(reset) != teamCount {
-			t.Fatalf("expected all %d budgets to reset, got %d", teamCount, len(reset))
+		if len(reset) != configCount {
+			t.Fatalf("expected all %d budgets to reset, got %d", configCount, len(reset))
 		}
 		if bestElapsed == 0 || elapsed < bestElapsed {
 			bestElapsed = elapsed
@@ -870,7 +857,7 @@ func TestBudgetResetAccuracyAt100kTeamsAllDue(t *testing.T) {
 			break
 		}
 	}
-	for i := 0; i < teamCount; i++ {
+	for i := 0; i < configCount; i++ {
 		duration := durations[i%3]
 		budget := store.LoadBudget(ctx, fmt.Sprintf("acc-budget-%06d", i))
 		if budget == nil {
@@ -891,47 +878,47 @@ func TestBudgetResetAccuracyAt100kTeamsAllDue(t *testing.T) {
 		} else if !budget.LastReset.After(staleResets[i]) {
 			t.Fatalf("budget %06d (%s, rolling) LastReset did not advance: %v", i, duration, budget.LastReset)
 		}
-		team, ok := store.live.Collections.Teams.Get(fmt.Sprintf("acc-team-%06d", i))
+		config, ok := store.live.Collections.ModelConfigs.Get(fmt.Sprintf("acc-config-%06d", i))
 		if !ok {
-			t.Fatalf("team %06d missing after sweep", i)
+			t.Fatalf("model config %06d missing after sweep", i)
 		}
-		if len(team.BudgetIDs) != 1 || team.BudgetIDs[0] != fmt.Sprintf("acc-budget-%06d", i) {
-			t.Fatalf("team %06d no longer names its budget: %+v", i, team.BudgetIDs)
+		if len(config.BudgetIDs) != 1 || config.BudgetIDs[0] != fmt.Sprintf("acc-budget-%06d", i) {
+			t.Fatalf("model config %06d no longer names its budget: %+v", i, config.BudgetIDs)
 		}
 	}
-	t.Logf("dense sweep: %d budgets reset in %v (%v per reset)", teamCount, bestElapsed, bestElapsed/teamCount)
+	t.Logf("dense sweep: %d budgets reset in %v (%v per reset)", configCount, bestElapsed, bestElapsed/configCount)
 	if bestElapsed > sweepBudget {
 		t.Fatalf("dense 100k sweep took %v (budget %v) across %d attempts; the background tick budget is 10s", bestElapsed, sweepBudget, timingBudgetAttempts)
 	}
 }
 
-// TestBudgetResetAccuracyAt100kTeamsSparse covers the sparse structure: 100k
-// teams where 10%% own no budget at all, and only ~1%% of the budgeted teams are
+// TestBudgetResetAccuracyAt100kModelConfigsSparse covers the sparse structure: 100k
+// model configs where 10%% own no budget at all, and only ~1%% of the budgeted model configs are
 // actually due. The sweep must reset exactly the due set, leave every
 // untouched budget byte-identical in usage and LastReset, and stay fast.
-func TestBudgetResetAccuracyAt100kTeamsSparse(t *testing.T) {
+func TestBudgetResetAccuracyAt100kModelConfigsSparse(t *testing.T) {
 	ctx := context.Background()
-	const teamCount = 100_000
+	const configCount = 100_000
 
 	seedNow := time.Now()
 	staleWeek := seedNow.Add(-8 * 24 * time.Hour)
-	freshResets := make([]time.Time, teamCount)
+	freshResets := make([]time.Time, configCount)
 	dueCount := 0
 	cfg := &configstore.GovernanceConfig{}
-	for i := 0; i < teamCount; i++ {
-		if i%10 == 7 { // sparse ownership: every 10th team has no budget
-			cfg.Teams = append(cfg.Teams, *buildTeam(fmt.Sprintf("acc-team-%06d", i), fmt.Sprintf("Accuracy team %06d", i), nil))
+	for i := 0; i < configCount; i++ {
+		if i%10 == 7 { // sparse ownership: every 10th model config has no budget
+			cfg.ModelConfigs = append(cfg.ModelConfigs, modelConfigHolding(fmt.Sprintf("acc-config-%06d", i), nil))
 			continue
 		}
 		if i%100 == 0 { // ~1% due: rolling weekly, expired
-			seed100kBudgetTeam(cfg, i, "1w", false, staleWeek, 500)
+			seed100kBudgetConfig(cfg, i, "1w", false, staleWeek, 500)
 			dueCount++
 			continue
 		}
-		// Not due: rolling weekly, reset recently, distinct usage per team.
+		// Not due: rolling weekly, reset recently, distinct usage per config.
 		fresh := seedNow.Add(-time.Duration(i%5000+1) * time.Minute)
 		freshResets[i] = fresh
-		seed100kBudgetTeam(cfg, i, "1w", false, fresh, float64(i%997)+1)
+		seed100kBudgetConfig(cfg, i, "1w", false, fresh, float64(i%997)+1)
 	}
 	store := resetTestRecordsStore(t, cfg)
 
@@ -941,7 +928,7 @@ func TestBudgetResetAccuracyAt100kTeamsSparse(t *testing.T) {
 	var bestElapsed time.Duration
 	for attempt := 0; attempt < timingBudgetAttempts; attempt++ {
 		if attempt > 0 {
-			for i := 0; i < teamCount; i += 100 {
+			for i := 0; i < configCount; i += 100 {
 				id := fmt.Sprintf("acc-budget-%06d", i)
 				if !store.UpdateBudgetState(id, func(s LimitState) (LimitState, bool) {
 					s.setLastReset(BudgetSlot, staleWeek)
@@ -966,7 +953,7 @@ func TestBudgetResetAccuracyAt100kTeamsSparse(t *testing.T) {
 			break
 		}
 	}
-	for i := 0; i < teamCount; i++ {
+	for i := 0; i < configCount; i++ {
 		if i%10 == 7 {
 			continue
 		}
@@ -987,26 +974,36 @@ func TestBudgetResetAccuracyAt100kTeamsSparse(t *testing.T) {
 			t.Fatalf("untouched budget %06d LastReset changed: got %v want %v", i, budget.LastReset, freshResets[i])
 		}
 	}
-	t.Logf("sparse sweep: %d/%d budgets reset in %v", dueCount, teamCount, bestElapsed)
+	t.Logf("sparse sweep: %d/%d budgets reset in %v", dueCount, configCount, bestElapsed)
 	if bestElapsed > sweepBudget {
 		t.Fatalf("sparse 100k sweep took %v (budget %v) across %d attempts; expected well under the 10s tick", bestElapsed, sweepBudget, timingBudgetAttempts)
 	}
 }
 
-// seedResetBenchmarkTeams builds a store holding many teams that name one rate limit, so
+// seedResetBenchmarkConfigs builds a store holding many model configs that name one rate limit, so
 // the benchmark guards against reintroducing global owner scans, and returns it with the
 // rate limit's ID.
-func seedResetBenchmarkTeams(tb testing.TB, teams int) (*LocalGovernanceStore, string) {
+func seedResetBenchmarkConfigs(tb testing.TB, configs int) (*LocalGovernanceStore, string) {
 	tb.Helper()
 	rateLimitID := "request-reset-rate-limit"
 	rateLimit := buildRateLimit(rateLimitID, 1_000_000_000, 1_000_000_000)
 
 	cfg := &configstore.GovernanceConfig{RateLimits: []configstoreTables.TableRateLimit{*rateLimit}}
-	for i := 0; i < teams; i++ {
-		cfg.Teams = append(cfg.Teams, *buildTeamWithRateLimit(fmt.Sprintf("reset-team-%05d", i), fmt.Sprintf("Reset team %05d", i), rateLimit))
+	for i := 0; i < configs; i++ {
+		cfg.ModelConfigs = append(cfg.ModelConfigs, modelConfigHolding(fmt.Sprintf("reset-config-%05d", i), rateLimit))
 	}
 
 	return resetTestRecordsStore(tb, cfg), rateLimitID
+}
+
+// modelConfigHolding is a user's model config with this rate limit, nil for none, and these budgets, which it holds as
+// rows of their own.
+func modelConfigHolding(id string, rateLimit *configstoreTables.TableRateLimit, budgets ...configstoreTables.TableBudget) configstoreTables.TableModelConfig {
+	config := configstoreTables.TableModelConfig{ID: id, ModelName: "gpt-4o", Scope: userScope, ScopeID: &id, Budgets: budgets, RateLimit: rateLimit}
+	if rateLimit != nil {
+		config.RateLimitID = &rateLimit.ID
+	}
+	return config
 }
 
 // resetTestRecordsStore is a governance store over a live store loaded from the records cfg

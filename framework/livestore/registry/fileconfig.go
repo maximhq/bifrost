@@ -31,7 +31,7 @@ type FileRecords struct {
 	Budgets      []*Budget
 	RateLimits   []*RateLimit
 	ModelConfigs []*ModelConfig
-	Limits       []*Limit // what global model configs, providers and virtual keys are held to
+	Limits       []*Limit // what global model configs, providers, virtual keys and teams are held to
 	// PricingOverrides are the pricing overrides governance lists.
 	PricingOverrides []*PricingOverride
 	Plugins          []*Plugin
@@ -44,7 +44,7 @@ type FileRecords struct {
 // those nested under it and the listed budgets naming it; a model config's are those nested under
 // it, or else the listed budgets naming it. Global model configs, and the budget and rate limit governance gives a
 // provider, are one limit with windows per provider and model, and so are a key's model configs with what the key and
-// its provider configs hold (fileLimits). A holder's rate limit is the one its rate_limit_id
+// its provider configs hold; a team's budgets and rate limit are one (fileLimits). A holder's rate limit is the one its rate_limit_id
 // names, listed or nested under it. A listed budget or rate limit replaces a nested one with the
 // same ID, and a listed one nothing holds is still loaded, with no holder. Providers come in name
 // order.
@@ -229,6 +229,16 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) {
 		place := tables.LimitPlace{Scope: tables.ModelConfigScopeGlobal, Provider: p.Name, Model: tables.ModelConfigAllModels}
 		placed.add(place, source(false, budgets, p.RateLimitID, p.RateLimit))
 	}
+	for i := range cfg.Teams {
+		t := &cfg.Teams[i]
+		budgets := slices.Clone(t.Budgets)
+		for _, b := range cfg.Budgets {
+			if deref(b.TeamID) == t.ID && !slices.ContainsFunc(t.Budgets, func(own tables.TableBudget) bool { return own.ID == b.ID }) {
+				budgets = append(budgets, b)
+			}
+		}
+		placed.add(tables.LimitPlace{Scope: tables.LimitScopeTeam, ScopeID: t.ID, Model: tables.ModelConfigAllModels}, source(t.CalendarAligned, budgets, t.RateLimitID, t.RateLimit))
+	}
 	for i := range cfg.VirtualKeys {
 		vk := &cfg.VirtualKeys[i]
 		place := tables.LimitPlace{Scope: tables.ModelConfigScopeVirtualKey, ScopeID: vk.ID, Model: tables.ModelConfigAllModels}
@@ -296,20 +306,7 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) {
 	}
 	for i := range cfg.Teams {
 		t := &cfg.Teams[i]
-		nested := append([]tables.TableBudget(nil), t.Budgets...)
-		seen := make(map[string]bool, len(nested))
-		for _, b := range nested {
-			seen[b.ID] = true
-		}
-		for _, b := range cfg.Budgets {
-			if b.TeamID != nil && *b.TeamID == t.ID && !seen[b.ID] {
-				nested = append(nested, b)
-			}
-		}
-		rec := &Team{ID: t.ID, Name: t.Name, CustomerID: deref(t.CustomerID), CalendarAligned: t.CalendarAligned, DisableContentLogging: t.DisableContentLogging}
-		rec.BudgetIDs = holdBudgets(nested, t.CalendarAligned, func(b *Budget) { b.TeamID = &t.ID })
-		rec.RateLimitID = holdRateLimit(t.RateLimitID, t.RateLimit, t.CalendarAligned, func(r *RateLimit) { r.TeamID = t.ID })
-		g.Teams = append(g.Teams, rec)
+		g.Teams = append(g.Teams, &Team{ID: t.ID, Name: t.Name, CustomerID: deref(t.CustomerID), DisableContentLogging: t.DisableContentLogging})
 	}
 	for i := range cfg.ModelConfigs {
 		mc := &cfg.ModelConfigs[i]

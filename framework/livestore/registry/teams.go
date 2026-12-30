@@ -13,14 +13,11 @@ import (
 // CustomerByName names the customer collection's name index, for GetBy.
 const CustomerByName = "name"
 
-// Team is one team as request handling reads it: its name, the customer it belongs to, its
-// budgets and rate limit by ID, and its own content-logging decision.
+// Team is one team as request handling reads it: its name, the customer it belongs to, and its own
+// content-logging decision. What it may use is its limit, a record of its own (LimitByScope).
 type Team struct {
-	ID, Name        string
-	CustomerID      string
-	RateLimitID     string
-	BudgetIDs       []string
-	CalendarAligned bool
+	ID, Name   string
+	CustomerID string
 	// DisableContentLogging is the team's own say on content logging: nil inherits, true turns
 	// content off, false keeps it on.
 	DisableContentLogging *bool
@@ -110,25 +107,17 @@ func TeamsByCustomers(ctx context.Context, db *gorm.DB, customerIDs []string) ([
 	return readTeams(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "customer_id", customerIDs)) })
 }
 
-// readTeams loads the team rows where selects, with the IDs of their budgets.
+// readTeams loads the team rows where selects.
 func readTeams(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB) ([]*Team, error) {
 	var rows []orgRow
-	q := db.WithContext(ctx).Table("governance_teams").Select("id, name, customer_id, rate_limit_id, calendar_aligned, disable_content_logging")
+	q := db.WithContext(ctx).Table("governance_teams").Select("id, name, customer_id, disable_content_logging")
 	if err := where(q).Scan(&rows).Error; err != nil {
-		return nil, err
-	}
-	if err := dropLostRateLimits(ctx, db, rows); err != nil {
-		return nil, err
-	}
-	budgets, err := budgetIDsBy(ctx, db, "team_id", orgIDs(rows))
-	if err != nil {
 		return nil, err
 	}
 	out := make([]*Team, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, &Team{
-			ID: r.ID, Name: r.Name, CustomerID: deref(r.CustomerID), RateLimitID: deref(r.RateLimitID),
-			BudgetIDs: budgets[r.ID], CalendarAligned: r.CalendarAligned, DisableContentLogging: r.DisableContentLogging,
+			ID: r.ID, Name: r.Name, CustomerID: deref(r.CustomerID), DisableContentLogging: r.DisableContentLogging,
 		})
 	}
 	return out, nil

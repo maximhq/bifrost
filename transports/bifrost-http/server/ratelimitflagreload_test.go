@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/fasthttp/router"
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
@@ -15,20 +16,27 @@ import (
 	"gorm.io/gorm"
 )
 
-// failReadsAfterTeamWrite is a config store that arms read failures once a team update has
-// written its row, so every read after the write, which is the reload's, fails as configured
-// while the update's own reads and writes go through.
+// failReadsAfterTeamWrite is a config store that arms read failures once an update of a team has committed, so
+// every read after that, which is the reload's, fails as configured while the update's own reads and writes go through.
 type failReadsAfterTeamWrite struct {
 	configstore.ConfigStore
-	reads *readFailures
-	arm   int32 // reads to fail once armed; below zero, every read
+	reads   *readFailures
+	arm     int32 // reads to fail once armed; below zero, every read
+	updated bool  // the team's row is written
 }
 
-// UpdateTeam writes the team, then arms the read failures.
+// UpdateTeam writes the team.
 func (s *failReadsAfterTeamWrite) UpdateTeam(ctx context.Context, team *configstoreTables.TableTeam, tx ...*gorm.DB) error {
-	if err := s.ConfigStore.UpdateTeam(ctx, team, tx...); err != nil {
+	s.updated = true
+	return s.ConfigStore.UpdateTeam(ctx, team, tx...)
+}
+
+// ExecuteTransaction runs fn, then arms the read failures when it committed a team's update.
+func (s *failReadsAfterTeamWrite) ExecuteTransaction(ctx context.Context, fn func(tx *gorm.DB) error) error {
+	if err := s.ConfigStore.ExecuteTransaction(ctx, fn); err != nil || !s.updated {
 		return err
 	}
+	s.updated = false
 	s.reads.left.Store(s.arm)
 	return nil
 }
@@ -112,7 +120,7 @@ func TestTeamRateLimitFlagUpdateWhoseReloadFailsKeepsTheLiveRecord(t *testing.T)
 			require.NoError(t, json.Unmarshal(body, &created))
 			require.NotNil(t, created.Team.RateLimitID, "%s", body)
 			rateLimitID := *created.Team.RateLimitID
-			before, ok := server.Config.LiveStore.Collections.RateLimits.Get(rateLimitID)
+			before, ok := server.Config.LiveStore.Collections.Limits.Get(rateLimitID)
 			require.True(t, ok, "the created limit is live")
 
 			status, body = serveGovernanceRoute(t, r, fasthttp.MethodPut, "/api/governance/teams/"+created.Team.ID, `{"rate_limit":`+tc.update+`}`)
@@ -122,21 +130,23 @@ func TestTeamRateLimitFlagUpdateWhoseReloadFailsKeepsTheLiveRecord(t *testing.T)
 				require.Contains(t, string(body), handlers.SavedNotAppliedCode, "the answer says the update was saved but not applied")
 			}
 
-			stored, err := server.Config.ConfigStore.GetRateLimit(ctx, rateLimitID)
+			team, err := server.Config.ConfigStore.GetTeam(ctx, created.Team.ID)
 			require.NoError(t, err)
+			stored := team.RateLimit
+			require.NotNil(t, stored)
 			require.Equal(t, tc.wantStoredFlag, stored.ExcludeCachedReadTokens, "the database holds the update's flag")
 			require.NotNil(t, stored.TokenMaxLimit)
 			require.Equal(t, tc.wantStoredCap, *stored.TokenMaxLimit, "the database holds the update's cap")
 
-			live, ok := server.Config.LiveStore.Collections.RateLimits.Get(rateLimitID)
+			live, ok := server.Config.LiveStore.Collections.Limits.Get(rateLimitID)
 			require.True(t, ok)
 			require.Equal(t, tc.wantLiveFlag, live.ExcludeCachedReadTokens, "the live record's flag")
-			require.NotNil(t, live.TokenMaxLimit)
-			require.Equal(t, tc.wantLiveCap, *live.TokenMaxLimit, "the live record's cap")
+			require.Len(t, live.Windows, 1)
+			require.Equal(t, tc.wantLiveCap, *live.Windows[0].MaxTokens, "the live record's cap")
 			if tc.wantStatus != fasthttp.StatusOK {
 				require.Same(t, before, live, "a failed re-read keeps the previous live record")
 			}
-			charged := gs.LoadRateLimit(ctx, rateLimitID)
+			charged, _ := gs.LimitUse(schemas.LimitRef{ID: rateLimitID}, nil)
 			require.NotNil(t, charged)
 			require.Equal(t, tc.wantLiveFlag, charged.ExcludeCachedReadTokens, "governance charges against the live record's flag")
 		})
