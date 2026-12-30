@@ -6902,6 +6902,9 @@ const INF91 = folder("INF-91 Decision-model discovery ranker", `Setup: the runne
     "pm.expect(rows[0].provider + '/' + rows[0].model).to.equal('openai/mock-model');",
     "pm.expect(rows[0].metadata.internal_request).to.equal('code_mode_discovery_ranker');",
     "pm.expect(rows[0].virtual_key_id || null).to.equal(null);",
+    // 10 input tokens at 0.000001 and 5 output tokens at 0.000002; the mock provider is no data residency endpoint.
+    "pm.expect(rows[0].cost).to.be.closeTo(0.00002, 1e-12);",
+    "pm.expect(rows[0]).to.not.have.property('inference_geo');",
   ]),
   // Per-tool filters narrow what the decision model ranks: an include-tools filter, a VK grant, and both together
   // each leave dr's search_messages and send_message, and create_issue is never offered to the model.

@@ -18,8 +18,10 @@ import (
 	"unicode/utf8"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	bifrost "github.com/maximhq/bifrost/core"
 	coremcp "github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/network/proxytest"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -2401,6 +2403,96 @@ func TestPostMCPHookPricesRegionalDiscoveryRankerCalls(t *testing.T) {
 			t.Errorf("%s: inference_geo = %q, want %q", tc.name, geo, tc.wantGeo)
 		}
 	}
+}
+
+// codeModeAccount is a streamAccount that configures one MCP client.
+type codeModeAccount struct {
+	*streamAccount
+	client *schemas.MCPClientConfig
+}
+
+func (a *codeModeAccount) GetConfiguredMCPClients() ([]string, error) {
+	return []string{a.client.ID}, nil
+}
+
+func (a *codeModeAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return a.client, nil
+}
+
+func (a *codeModeAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return a.client, nil
+}
+
+// A listToolFiles query ranked by a model on an OpenAI data residency endpoint is logged with that
+// endpoint's region and priced with its uplift: the region comes from the provider's base URL and is
+// carried by the served answer through the ranker to the row.
+func TestDiscoveryRankerOnARegionalProviderLogsItsRegion(t *testing.T) {
+	const choice = "servers/alpha/echo.pyi"
+	args, err := json.Marshal(map[string]any{
+		"relevant_tool":       map[string]any{"choice": choice, "confidence": 0.9, "probabilities": map[string]float64{choice: 1}},
+		"tools_cover_request": map[string]any{"value": 0.9},
+	})
+	require.NoError(t, err)
+	answer, err := json.Marshal(map[string]any{
+		"id": "resp_1", "object": "response", "created_at": 1, "model": "gpt-4o-mini", "status": "completed",
+		"output": []any{map[string]any{"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "emit_decision", "arguments": string(args), "status": "completed"}},
+		"usage":  map[string]any{"input_tokens": 412, "output_tokens": 9, "total_tokens": 421},
+	})
+	require.NoError(t, err)
+	proxy := proxytest.ForwardProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Host != "eu.api.openai.com" || r.URL.Path != "/v1/responses" {
+			http.Error(w, "unexpected request to "+r.URL.String(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(answer)
+	})
+
+	logger, store := testLogger{}, newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, logger, store, nil, livestoretest.Loaded(t), newTestPricingManager(t), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+	upstream := server.NewMCPServer("alpha", "1.0.0", server.WithToolCapabilities(true))
+	upstream.AddTool(mcpgo.NewTool("echo", mcpgo.WithDescription("Echo a text")), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: &codeModeAccount{
+			streamAccount: &streamAccount{provider: schemas.OpenAI, config: schemas.ProviderConfig{
+				NetworkConfig:            schemas.NetworkConfig{BaseURL: "http://eu.api.openai.com", DefaultRequestTimeoutInSeconds: 30},
+				ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 16},
+				ProxyConfig:              &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(proxy.URL)},
+			}},
+			client: &schemas.MCPClientConfig{ID: "alpha", Name: "alpha", ConnectionType: schemas.MCPConnectionTypeInProcess, InProcessServer: upstream, ToolsToExecute: schemas.WhiteList{"*"}, IsCodeModeClient: true},
+		},
+		Logger: logger, MCPConfig: &schemas.MCPConfig{}, MCPPlugins: []schemas.MCPPlugin{plugin},
+		CodeModeDiscoveryRanker: &schemas.MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-4o-mini"},
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	client.ConnectConfiguredMCPClients(context.Background(), nil)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-ranked")
+	msg, bifrostErr := client.ExecuteChatMCPTool(ctx, &schemas.ChatAssistantMessageToolCall{
+		ID: new("c1"), Type: new("function"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: new("listToolFiles"), Arguments: `{"query":"echo this text back"}`},
+	})
+	require.Nil(t, bifrostErr)
+	require.Contains(t, *msg.Content.ContentStr, "(discovery ranker)", "the regional model ranked the listing")
+
+	var row logstore.Log
+	require.Eventually(t, func() bool {
+		found, err := store.SearchLogs(context.Background(), logstore.SearchFilters{Objects: []string{string(schemas.DecisionRequest)}}, logstore.PaginationOptions{Limit: 10})
+		if err != nil || len(found.Logs) != 1 {
+			return false
+		}
+		row = found.Logs[0]
+		return true
+	}, 10*time.Second, 20*time.Millisecond, "the ranker call has one row")
+	require.Equal(t, new(schemas.InferenceGeoEU), row.InferenceGeo)
+	require.NotNil(t, row.Cost)
+	require.InDelta(t, (412*1.5e-07+9*6e-07)*1.1, *row.Cost, 1e-12)
 }
 
 // logMCPToolCall runs deploy-ask_environment through plugin's MCP hooks on ctx as logID, with upstream as
