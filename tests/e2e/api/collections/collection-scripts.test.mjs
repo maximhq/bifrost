@@ -1144,12 +1144,10 @@ test("routing-wiring: the alias-collision case checks each key's alias target on
   assert.deepStrictEqual([...pinned].sort(), ["k1-{{run_id}}", "k2-{{run_id}}"]);
 });
 
-const catalogWiring = JSON.parse(readFileSync(join(here, "bifrost-model-catalog-wiring.postman_collection.json"), "utf8"));
-
 const semanticWiring = JSON.parse(readFileSync(join(here, "bifrost-semantic-cache-wiring.postman_collection.json"), "utf8"));
 
 test("wiring: validate the whole provider list before scheduling a purge", () => {
-  for (const collection of [catalogWiring, routingWiring, semanticWiring]) {
+  for (const collection of [routingWiring, semanticWiring]) {
     const check = new Function("pm", listenScript(collection.item[0].item[0], "test"));
     const verify = (providers, disposable, responseCode = 200) => {
       const { pm, state, vars } = sandbox({ responseBody: JSON.stringify({ providers }), responseCode });
@@ -1187,7 +1185,7 @@ test("wiring: validate the whole provider list before scheduling a purge", () =>
 });
 
 test("wiring: a lost list or delete response blocks scenario requests", () => {
-  for (const collection of [catalogWiring, routingWiring, semanticWiring]) {
+  for (const collection of [routingWiring, semanticWiring]) {
     for (const step of collection.item[0].item) {
       const { pm, state } = sandbox({ variables: { run_id: "run7", __purge_target: "gnani" } });
       delete pm.response;

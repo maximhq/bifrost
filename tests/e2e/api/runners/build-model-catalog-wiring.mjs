@@ -190,9 +190,9 @@ function inferenceAssertLines(resolvedModel, provider, expectedKey) {
 // aggregate also waits on every other configured provider, so that bound holds
 // only on a server the runner booted clean (`clean_server` is "true", set by
 // the runner's --binary mode); on an existing gateway it is skipped.
-function listAllModelsAssertLines(sid, { subset = [], failedStatus = false, minResponseMs = 0, maxResponseMs = 0 }) {
+function listAllModelsAssertLines(providerName, { subset = [], failedStatus = false, minResponseMs = 0, maxResponseMs = 0 }) {
   return [
-    `var providerName = ${jsProviderName(sid)};`,
+    `var providerName = ${providerName};`,
     `var expectSubset = ${JSON.stringify(subset)};`,
     `var expectFailedStatus = ${failedStatus ? "true" : "false"};`,
     `var minResponseMs = ${minResponseMs};`,
@@ -312,7 +312,7 @@ function expandScenario(sc) {
       case "assertListAllModels": {
         const name = uniq(step.label);
         items.push(item(nextId("assert-list-all-models"), name, request("GET", url(["v1", "models"]), null),
-          events(null, singleTest(name, listAllModelsAssertLines(sid, step), cleanupName))));
+          events(null, singleTest(name, listAllModelsAssertLines(jsName, step), cleanupName))));
         break;
       }
       case "captureModel": {

@@ -3339,7 +3339,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-weightless-vk-allowlist-via-logs-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-weightless-vk-a-4e0f355e-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -3423,7 +3423,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-weightless-vk-allowlist-via-logs-b-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-weightless-vk-a-192801cb-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -4053,7 +4053,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-governance-lb-distributes-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-governance-lb-d-24ea5378-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -4137,7 +4137,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-governance-lb-distributes-b-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-governance-lb-d-c6d33130-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -5043,7 +5043,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=gnani&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=gnani&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -5059,6 +5059,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -5789,7 +5793,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=gnani&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=gnani&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -5805,6 +5809,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -6544,7 +6552,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=gnani&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=gnani&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -6560,6 +6568,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -6766,7 +6778,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-gnani-bare-alias-peer-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-gnani-bare-alias-peer-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -6782,6 +6794,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -7960,7 +7976,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-alias-case-insensitive-fallback-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-alias-case-inse-de062fd5-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -10426,7 +10442,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-cross-provider-same-model-openai-azure-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-cross-provider--99fad673-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -11626,7 +11642,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-explicit-allowed-key-cant-serve-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-explicit-all-b2fcb0c2-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -11992,7 +12008,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-key-gate-beats-key-weight-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-key-gate-beats--0bd9dfec-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -12801,7 +12817,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-key-blacklist-intersection-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-key-blacklist-i-7c75ef2f-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -13792,7 +13808,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-partial-exclusion-3-providers-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-partial-excl-8f06af94-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -13876,7 +13892,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-partial-exclusion-3-providers-b-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-partial-excl-2493560e-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -13960,7 +13976,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-partial-exclusion-3-providers-c-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-partial-excl-92429cff-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -15110,7 +15126,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-model-gated-provider-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-model--a02c6cb2-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -15194,7 +15210,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-model-gated-provider-b-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-model--9b601ee7-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -16206,7 +16222,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-blacklisted-provider-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-blackl-fd6c640c-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -16290,7 +16306,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-blacklisted-provider-b-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-blackl-b9fc1d71-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -17302,7 +17318,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-disabled-key-provider-b-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-disabl-f646ef34-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -18398,7 +18414,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-cross-provider-allowlist-b-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-cross-provider--99fa00b0-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -19036,7 +19052,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-cross-provider-same-model-lb-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-cross-provider--6dfb8b6b-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -19899,7 +19915,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-cross-provider-b-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-cross--daeaedb9-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -20396,7 +20412,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-chain-first-healthy-wins-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-chain--bc735004-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -20480,7 +20496,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-chain-first-healthy-wins-b-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-chain--5b6aa81c-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -20564,7 +20580,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-chain-first-healthy-wins-c-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-chain--3d678723-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -21303,7 +21319,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-pruned-by-vk-allowlist-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-pruned-f1646a07-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -21387,7 +21403,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-pruned-by-vk-allowlist-b-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-pruned-64b2cc2f-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -21828,7 +21844,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-exhausted-fallback-headers-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-exhausted-fallb-2faab706-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -21912,7 +21928,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-exhausted-fallback-headers-b-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-exhausted-fallb-5467025d-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -22555,7 +22571,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-anthropic-route-catalog-candidates-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-anthropic-route-95c28a4a-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -22639,7 +22655,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-anthropic-route-catalog-candidates-b-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-anthropic-route-b987eac9-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -23180,7 +23196,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-auto-attached-fallback-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-auto-attache-cb252f6d-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -23264,7 +23280,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-auto-attached-fallback-b-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-auto-attache-a2937163-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -24866,7 +24882,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-allowed-models-exclude-provider-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-allowed-mode-f76e74e4-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -24950,7 +24966,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-allowed-models-exclude-provider-b-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-allowed-mode-e1e20e77-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -26099,7 +26115,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-named-provider-skips-load-balancing-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-named-provider--24a03784-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -26183,7 +26199,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-named-provider--3d6de299-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -29061,7 +29077,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-wildcard-bounded-by-key-gate-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-wildcard-bou-fe1d22ad-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -29383,7 +29399,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-catalog-gate-blocks-no-vk-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-catalog-gate-bl-bf2b37ee-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -29718,7 +29734,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-alias-whitelisted-by-name-{{run_id}}&limit=1000&include_deprecated=true",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-alias-whitelist-1c4aab5d-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
