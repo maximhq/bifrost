@@ -49,7 +49,7 @@ interface Props {
 	form: UseFormReturn<any>;
 }
 
-// Batch API form field for all providers. filesOnly relabels it for providers that have files but no batch API.
+// Batch API form field for all providers. filesOnly swaps the help text for providers that have files but no batch API.
 function BatchAPIFormField({ control, filesOnly = false }: { control: Control<any>; form: UseFormReturn<any>; filesOnly?: boolean }) {
 	const { t } = useTranslation("models");
 	return (
@@ -59,7 +59,7 @@ function BatchAPIFormField({ control, filesOnly = false }: { control: Control<an
 			render={({ field }) => (
 				<FormItem className="flex flex-row items-center justify-between rounded-sm border p-2">
 					<div className="space-y-1.5">
-						<FormLabel>{filesOnly ? t("providers.keys.useForFiles") : t("providers.keys.useForBatch")}</FormLabel>
+						<FormLabel>{t("providers.keys.useForBatch")}</FormLabel>
 						<FormDescription>{filesOnly ? t("providers.keys.useForFilesHelp") : t("providers.keys.useForBatchHelp")}</FormDescription>
 					</div>
 					<FormControl>

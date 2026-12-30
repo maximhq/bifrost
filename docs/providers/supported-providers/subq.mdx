@@ -44,7 +44,7 @@ Configure Subq with a bearer API key.
 2. Click **Add Key** or edit an existing key.
 3. Paste your API key or use an environment variable (for example, `env.SUBQ_API_KEY`).
 4. Set **Allowed Models** to **All Models** or the models this key should serve (`subq-savant-1.4`, `subq-snap-1.3`).
-5. To use the Files API, enable **Use for Files API** on the key.
+5. To upload files, enable **Use for Batch APIs** on the key (this flag also gates file uploads).
 6. Save the provider configuration.
 
 </Tab>
@@ -142,7 +142,7 @@ Snap models are recognized as native decision models, so they can also classify 
 
 # 4. Files
 
-Supported: upload, list, retrieve, delete. Only keys with `use_for_batch_api` enabled serve file operations.
+Supported: upload, list, retrieve, delete. Only keys with `use_for_batch_api` enabled can upload files.
 
 Bifrost forces `purpose=assistants`, the only value Subq accepts. The upload keeps the MIME type you send in the `content_type` form field or on the file part. Without one, or with `application/octet-stream`, Subq detects the type from the file's bytes and name.
 

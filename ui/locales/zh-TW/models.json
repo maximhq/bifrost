@@ -583,8 +583,7 @@
 		"keys": {
 			"useForBatch": "用於 Batch API",
 			"useForBatchHelp": "為此金鑰啟用 batch API 操作。只有啟用此項的金鑰才會用於 batch 請求。",
-			"useForFiles": "用於 Files API",
-			"useForFilesHelp": "為此金鑰啟用檔案操作。只有啟用此項的金鑰才會用於檔案請求。",
+			"useForFilesHelp": "為此金鑰啟用檔案上傳。只有啟用此項的金鑰才能上傳檔案。",
 			"serviceTier": "服務層級",
 			"serviceTierHelp": "在 chat 與 responses 請求中傳送，取代請求本身指定的任何服務層級。各供應商只轉送其模型支援的層級。",
 			"serviceTierNotSet": "未設定",

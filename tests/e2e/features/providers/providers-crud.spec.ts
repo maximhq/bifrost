@@ -851,7 +851,9 @@ test.describe("Providers", () => {
       // Subq has no batch API, but its file operations only use keys with this flag.
       const batchSwitch = page.getByTestId("apikey-use-for-batch-switch");
       await expect(batchSwitch).toBeVisible();
-      await expect(batchSwitch).toHaveAccessibleName("Use for Files API");
+      await expect(
+        providersPage.keyForm.getByText("Only keys with this enabled can upload files."),
+      ).toBeVisible();
       await batchSwitch.click();
       await expect(batchSwitch).toBeChecked();
 

@@ -583,8 +583,7 @@
 		"keys": {
 			"useForBatch": "Uso para las API de lotes",
 			"useForBatchHelp": "Habilitar esta clave para las operaciones de la API de lotes. Sólo las claves con esto se habilitarán para las solicitudes de lotes.",
-			"useForFiles": "Usar para la Files API",
-			"useForFilesHelp": "Habilita esta clave para operaciones con archivos. Solo las claves con esta opción habilitada se usarán para solicitudes de archivos.",
+			"useForFilesHelp": "Habilita esta clave para subir archivos. Solo las claves con esta opción habilitada pueden subir archivos.",
 			"serviceTier": "Nivel de servicio",
 			"serviceTierHelp": "Se envía en las solicitudes de chat y responses en lugar de cualquier nivel de servicio que indique la solicitud. Cada proveedor solo reenvía los niveles que admite su modelo.",
 			"serviceTierNotSet": "Sin definir",

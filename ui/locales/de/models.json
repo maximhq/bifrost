@@ -583,8 +583,7 @@
 		"keys": {
 			"useForBatch": "Für Batch-APIs verwenden",
 			"useForBatchHelp": "Aktiviere diesen Schlüssel für Batch-API-Operationen. Nur Schlüssel mit dieser aktivierten Option werden für Batch-Anfragen verwendet.",
-			"useForFiles": "Für die Files API verwenden",
-			"useForFilesHelp": "Aktiviere diesen Schlüssel für Dateioperationen. Nur Schlüssel mit dieser aktivierten Option werden für Dateianfragen verwendet.",
+			"useForFilesHelp": "Aktiviere diesen Schlüssel für Datei-Uploads. Nur Schlüssel mit dieser aktivierten Option können Dateien hochladen.",
 			"serviceTier": "Service-Tier",
 			"serviceTierHelp": "Wird bei Chat- und Responses-Anfragen gesendet und ersetzt jeden Service-Tier, den die Anfrage festlegt. Jeder Anbieter leitet nur die Tiers weiter, die sein Modell unterstützt.",
 			"serviceTierNotSet": "Nicht festgelegt",
