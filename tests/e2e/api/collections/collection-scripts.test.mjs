@@ -1316,6 +1316,19 @@ test("catalog-wiring: custom provider details reject foreign rows even while dis
   }
 });
 
+test("routing-wiring: Gnani chat requires a nonempty choices array", () => {
+  const folder = routingWiring.item.find((f) => f.name.startsWith("Gnani routes a concrete regex alias"));
+  const row = folder.item.find((r) => r.name.includes("key serves the expanded alias (OpenAI chat)"));
+  const routing_info = { provider: "gnani", key: "catwiring-rt-gnani-pattern-alias-route-k1-run7", resolved_key_alias: { model_id: "evon-v3.5" } };
+  for (const choices of [[{}], [], {}, "invalid"]) {
+    const responseBody = JSON.stringify({ choices, extra_fields: { routing_info } });
+    const { pm, state } = sandbox({ responseBody, variables: { run_id: "run7" } });
+    pm.execution.setNextRequest = () => {};
+    new Function("pm", listenScript(row, "test"))(pm);
+    assert.deepEqual(state.tests.map((t) => t.passed), [Array.isArray(choices) && choices.length > 0]);
+  }
+});
+
 test("native provider teardown distinguishes a saved create from a rejected create", () => {
   for (const [collection, title] of [[catalogWiring, "Gnani lists concrete aliases"], [routingWiring, "Gnani routes a concrete regex alias"], [routingWiring, "Wildcard blacklist and key deletion"]]) {
     const folder = collection.item.find((item) => item.name.startsWith(title));
@@ -1641,6 +1654,21 @@ function streamExpect(actual, message) {
 }
 
 const providerHarness = JSON.parse(readFileSync(join(here, "provider-harness.json"), "utf8"));
+
+test("Gnani search streams require a clean terminator after the answer", () => {
+  const folder = providerHarness.item.find((f) => f.name.includes("Gnani AI"));
+  const row = folder.item.find((r) => r.name.includes("chat streams sources before the answer"));
+  const source = { citations: ["https://example.org"], search_results: [{ url: "https://example.org" }] };
+  const text = { choices: [{ delta: { content: "answer" } }] };
+  const error = { error: { message: "upstream failed" } };
+  for (const [tail, valid] of [[["[DONE]"], true], [[], false], [[error], false], [[error, "[DONE]"], false]]) {
+    const responseBody = [source, text, ...tail].map((v) => "data: " + (v === "[DONE]" ? v : JSON.stringify(v))).join("\n\n");
+    const { pm, state } = sandbox({ responseBody, strictExpect: true });
+    new Function("pm", listenScript(row, "test"))(pm);
+    assert.equal(state.tests.every((t) => t.passed), valid);
+  }
+});
+
 const idleFolder = providerHarness.item.find((f) => f.name.includes("Stream idle timeout excludes consumer processing"));
 assert.ok(idleFolder, "stream idle regression folder missing");
 

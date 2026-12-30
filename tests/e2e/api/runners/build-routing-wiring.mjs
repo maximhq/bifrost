@@ -230,7 +230,7 @@ function routeAssertLines(sid, step, jsNameOf) {
       "var body = pm.response.json();",
       step.responses
         ? "if (!Array.isArray(body.output) || body.output.length === 0) { throw new Error('no response output'); }"
-        : "if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+        : "if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
       "var ri = (body.extra_fields || {}).routing_info || {};",
       ...routeHeaderLines(step, jsNameOf),
     ];
@@ -917,7 +917,7 @@ function evonKey(enabled) {
   return key({ id: "k1", enabled, models: [GNANI_ROUTE_ALIAS, PROVIDERS.gnani.model], blacklisted: [GNANI_ROUTE_ALIAS], aliases: GNANI_ROUTE_ALIASES });
 }
 
-function gnaniEntryPoints(step) {
+function routeEntryPoints(step) {
   return [
     step,
     { ...step, responses: true, label: step.label + " (Responses)" },
@@ -1050,10 +1050,10 @@ const SCENARIOS = [
       { type: "addProvider", providerType: "gnani", keys: [
         key({ id: "k1", models: [GNANI_ROUTE_ALIAS], aliases: GNANI_ROUTE_ALIASES }),
       ] },
-      ...gnaniEntryPoints({ type: "route", model: GNANI_ROUTE_ALIAS, useVk: false, expectStatus: 200, expectKeyId: "k1", expectResolvedModelId: PROVIDERS.gnani.model, label: "key serves the expanded alias" }),
-      ...gnaniEntryPoints(refusedGnaniRoute(PROVIDERS.gnani.model, "key rejects a direct request for the target")),
+      ...routeEntryPoints({ type: "route", model: GNANI_ROUTE_ALIAS, useVk: false, expectStatus: 200, expectKeyId: "k1", expectResolvedModelId: PROVIDERS.gnani.model, label: "key serves the expanded alias" }),
+      ...routeEntryPoints(refusedGnaniRoute(PROVIDERS.gnani.model, "key rejects a direct request for the target")),
       { type: "updateKey", key: evonKey(true), label: "blacklist the alias and allow direct Evon requests" },
-      ...gnaniEntryPoints(refusedGnaniRoute(GNANI_ROUTE_ALIAS, "updated key rejects the blacklisted alias")),
+      ...routeEntryPoints(refusedGnaniRoute(GNANI_ROUTE_ALIAS, "updated key rejects the blacklisted alias")),
       { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 200, expectKeyId: "k1", expectDirectModel: true, label: "updated key serves Evon directly" },
       { type: "updateKey", key: evonKey(false), label: "disable the Evon key" },
       refusedGnaniRoute(PROVIDERS.gnani.model, "the disabled key immediately refuses Evon"),
@@ -1411,14 +1411,20 @@ const SCENARIOS = [
   {
     id: "exhausted-fallback-headers",
     title: "An exhausted chain returns the primary's error and headers, on /v1 and /openai",
-    description: "The primary is an OpenAI-backed provider asked for a model that does not exist; its fallback is an Anthropic-backed provider asked for another missing model. Both fail, so the caller gets OpenAI's 404, the routing-info provider header names the primary, and no anthropic-* header from the fallback leaks into the response. The fallback's own log row, under the request as its parent, shows it was tried. Run on /v1/chat/completions and on the /openai drop-in route.",
+    description: "The primary is an OpenAI-backed provider asked for a model that does not exist; its fallback is an Anthropic-backed provider asked for another missing model. Both fail, so the caller gets OpenAI's 404, the routing-info provider header names the primary, and no anthropic-* header from the fallback leaks into the response. The fallback's own log row, under the request as its parent, shows it was tried. Run chat and Responses on both the native and OpenAI routes.",
     steps: [
       { type: "addProvider", ref: "self", providerType: "openai", keys: [key({ id: "ko", models: ["*"] })] },
       { type: "addProvider", ref: "b", providerType: "anthropic", keys: [key({ id: "ka", models: ["*"] })] },
-      { type: "route", model: "gpt-harness-missing-model", routeRef: "self", useVk: false, requestId: true, fallbacks: [{ providerRef: "b", model: "claude-harness-missing-model" }], expectStatus: 404, expectErrorSubstr: "gpt-harness-missing-model", expectHeaderProviderRef: "self", expectNoHeaderPrefix: "anthropic-", label: "/v1: both fail; OpenAI's 404 with the primary's headers and no anthropic-* header" },
-      { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "error", model: "claude-harness-missing-model", waitSeconds: 2, label: "/v1: the Anthropic fallback was tried and failed (fallback_index 1)" },
-      { type: "route", endpoint: "openai", model: "gpt-harness-missing-model", routeRef: "self", useVk: false, requestId: true, fallbacks: [{ providerRef: "b", model: "claude-harness-missing-model" }], expectStatus: 404, expectErrorSubstr: "gpt-harness-missing-model", expectHeaderProviderRef: "self", expectNoHeaderPrefix: "anthropic-", label: "/openai: both fail; OpenAI's 404 with the primary's headers and no anthropic-* header" },
-      { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "error", model: "claude-harness-missing-model", waitSeconds: 2, label: "/openai: the Anthropic fallback was tried and failed (fallback_index 1)" },
+      ...routeEntryPoints({
+        type: "route", model: "gpt-harness-missing-model", routeRef: "self", useVk: false, requestId: true,
+        fallbacks: [{ providerRef: "b", model: "claude-harness-missing-model" }],
+        expectStatus: 404, expectErrorSubstr: "gpt-harness-missing-model", expectHeaderProviderRef: "self",
+        expectNoHeaderPrefix: "anthropic-", label: "both fail with OpenAI's 404 and only the primary's headers",
+      }).flatMap((step) => [
+        step,
+        { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "error", model: "claude-harness-missing-model", waitSeconds: 2,
+          label: (step.endpoint || "v1") + (step.responses ? " Responses" : " chat") + ": the Anthropic fallback was tried and failed (fallback_index 1)" },
+      ]),
       { type: "cleanup" },
     ],
   },
