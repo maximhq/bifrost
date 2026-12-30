@@ -73,7 +73,15 @@ export default function LivePlayground() {
 							onSubmit={(event) => {
 								event.preventDefault();
 								if (!busy && model.trim() && voice.trim())
-									start({ virtualKey: virtualKey.trim(), model: model.trim(), video, voice: voice.trim(), instructions, backendModel, webSearch });
+									start({
+										virtualKey: virtualKey.trim(),
+										model: model.trim(),
+										video,
+										voice: voice.trim(),
+										instructions,
+										backendModel,
+										webSearch,
+									});
 							}}
 						>
 							<div className="space-y-2">
