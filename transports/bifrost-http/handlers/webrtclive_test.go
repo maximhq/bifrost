@@ -39,6 +39,38 @@ func TestLiveWebRTCCreateRejectsMalformedRequests(t *testing.T) {
 			h.handleCreate(ctx)
 			assert.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode())
 			assert.Contains(t, string(ctx.Response.Body()), tc.want)
+			assert.Equal(t, "gateway", string(ctx.Response.Header.Peek("X-Bifrost-Error-Source")))
+		})
+	}
+}
+
+// TestLiveWebRTCRawHTTPError verifies status, bytes and diagnostic headers are not rebuilt.
+// 中文：验证原始上游状态码、报错字节和诊断头不会被二次封装。
+func TestLiveWebRTCRawHTTPError(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, contentType, body string
+		status                  int
+	}{
+		{"json", "application/json", "{ \"error\": {\"code\": \"rate_limit_exceeded\", \"future\": 2} }\n", 429},
+		{"text", "text/plain", "upstream unavailable\n", 503},
+		{"empty", "application/json", "", 401},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			bifrostErr := newRealtimeWireBifrostError(tc.status, "server_error", "normalized detail")
+			bifrostErr.LiveWebRTCResponse = &schemas.LiveWebRTCErrorResponse{
+				StatusCode: tc.status,
+				Body:       []byte(tc.body),
+				Headers:    map[string]string{"Content-Type": tc.contentType, "X-Request-Id": "req_123", "Retry-After": "9"},
+			}
+			sendLiveWebRTCError(ctx, bifrostErr)
+			assert.Equal(t, tc.status, ctx.Response.StatusCode())
+			assert.Equal(t, tc.body, string(ctx.Response.Body()))
+			assert.Equal(t, tc.contentType, string(ctx.Response.Header.ContentType()))
+			assert.Equal(t, "req_123", string(ctx.Response.Header.Peek("X-Request-Id")))
+			assert.Equal(t, "9", string(ctx.Response.Header.Peek("Retry-After")))
+			assert.Equal(t, "upstream", string(ctx.Response.Header.Peek("X-Bifrost-Error-Source")))
 		})
 	}
 }
@@ -432,6 +464,12 @@ func TestLiveWebRTCRelayEndToEnd(t *testing.T) {
 	usage := `{"type":"session.usage.updated","usage":{"seconds":31}}`
 	openai.send(t, usage)
 	assert.Equal(t, usage, browser.next(t))
+
+	// A provider error is forwarded exactly, including fields Bifrost does not recognize.
+	// 中文：上游错误含未知字段也按原始字节交给下游。
+	providerError := `{ "type":"error", "event_id":"evt_123", "error":{"type":"invalid_request_error","code":"future_code","message":"provider detail","future":{"reason":"x"}} }`
+	openai.send(t, providerError)
+	assert.Equal(t, providerError, browser.next(t))
 
 	// A backend switch the session key cannot serve is refused and never reaches OpenAI.
 	browser.send(t, `{"type":"session.update","session":{"delegation":{"type":"responses","responses":{"model":"gpt-5.6-sol"}}}}`)

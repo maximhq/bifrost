@@ -107,6 +107,9 @@ func TestCreateLiveWebRTCSession(t *testing.T) {
 			t.Errorf("unexpected request %s %s auth=%q type=%q body=%s", r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("Content-Type"), got)
 		}
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-ID", "req_live_error")
+		w.Header().Set("Retry-After", "9")
+		w.Header().Set("Set-Cookie", "upstream_session=private")
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(reply))
 	}))
@@ -127,11 +130,24 @@ func TestCreateLiveWebRTCSession(t *testing.T) {
 		t.Fatalf("CreateLiveWebRTCSession() = %+v", created)
 	}
 
-	status, reply = http.StatusBadRequest, `{"error":{"type":"invalid_request_error","message":"Invalid SDP offer."}}`
+	status, reply = http.StatusBadRequest, `{ "error": {"type":"invalid_request_error","message":"Invalid SDP offer.","future": {"value": 1}} }`+"\n"
 	_, bifrostErr = provider.CreateLiveWebRTCSession(newCtx(), key, body)
 	if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusBadRequest ||
 		bifrostErr.ExtraFields.RequestType != schemas.LiveRequest || bifrostErr.Error.Message != "Invalid SDP offer." {
 		t.Fatalf("upstream error = %+v", bifrostErr)
+	}
+
+	// Raw bytes survive the response pool and retain fields unknown to the parser.
+	// 中文：响应池释放后，原始报错的字节、未知字段和诊断头仍须可用。
+	raw := bifrostErr.LiveWebRTCResponse
+	if raw == nil || raw.StatusCode != status || string(raw.Body) != reply ||
+		raw.Headers["X-Request-Id"] != "req_live_error" || raw.Headers["Retry-After"] != "9" ||
+		raw.Headers["Set-Cookie"] != "" {
+		t.Fatalf("original upstream response = %+v", raw)
+	}
+	encoded, err := schemas.Marshal(bifrostErr)
+	if err != nil || bytes.Contains(encoded, []byte("LiveWebRTCResponse")) {
+		t.Fatalf("raw transport response leaked into normalized JSON: %s, %v", encoded, err)
 	}
 
 	// A 201 is a created, billable session even when its answer is unusable: the caller settles it.

@@ -382,10 +382,17 @@ const (
 	startupErrorMessage = "Stored Live sessions are not available yet."
 )
 
+// Use deliberately unusual JSON formatting and an unknown field to detect normalization.
+// 中文：刻意保留空白和未知字段，用于检测网关是否改写了错误。
+const rawWebRTCRefusal = "{ \"error\": {\"type\": \"invalid_request_error\", \"code\": \"server_error\", \"message\": \"the provider refused the session\", \"future\": {\"retry\":true}} }\n"
+
 // serveWebRTCCreate answers Bifrost's SDP offer with a pion peer and waits for its data channel.
 func (f *fakeOpenAI) serveWebRTCCreate(w http.ResponseWriter, r *http.Request, upstream string) {
 	if status := int(f.refuseStatus.Load()); status != 0 {
-		writeOpenAIError(w, status, "server_error", "the provider refused the session")
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", "req_live_refusal")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(rawWebRTCRefusal))
 		return
 	}
 	var body struct {

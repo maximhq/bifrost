@@ -107,3 +107,23 @@ Every test skips when the gateway does not answer `/health`.
 | `real_test.go` | the paid smoke set: delegation, client delegation and the voice-model guard on both transports, WebRTC recording and sideband; the 15-minute conversation (`LIVE_LONG=1`) |
 | `sdk_test.go`, `python/` | the OpenAI Python SDK's live client through the drop-in route |
 | `fakeopenai_test.go`, `client_test.go`, `gateway_test.go`, `speech_test.go` | the fake upstream, the test client, the gateway API helpers, speech synthesis |
+
+### WebRTC error relay (fake provider)
+
+`TestAdmission_LiveWebRTCErrors` verifies that an upstream HTTP create failure retains
+its original status and body and that an established session forwards provider error
+events without re-serializing them. The gateway uses its own normal error response
+when no upstream HTTP response exists; `X-Bifrost-Error-Source` distinguishes
+`upstream` from `gateway` on session creation. Diagnostic headers such as request ID
+and Retry-After are preserved; hop-by-hop headers, cookies and auth headers are not.
+A terminal transport failure is sent before teardown when the downstream channel
+is still usable. An explicit `allowed_server_events` list is still respected.
+
+中文：握手阶段保留上游原始状态码与响应内容，并用响应头区分上游和网关错误；
+会话期间按原始字节转发上游错误事件，只遵循客户端明确要求的事件筛选规则。
+连接已经完全断开时无法保证送达。以下测试不消耗 OpenAI 额度。
+
+```bash
+make test-live TESTCASE=TestAdmission_LiveWebRTCErrors
+(cd transports && go test ./bifrost-http/handlers -run 'TestLiveWebRTC(RawHTTPError|RelayEndToEnd)|TestWebRTCRelayQueues' -count=1)
+```

@@ -501,7 +501,7 @@ func (r *liveWSRelay) pumpUpstream() {
 	for {
 		messageType, message, err := r.upstream.ReadMessage()
 		if err != nil {
-			r.upstreamEndedEarly()
+			r.upstreamEndedEarly("")
 			return
 		}
 		if messageType != ws.TextMessage {

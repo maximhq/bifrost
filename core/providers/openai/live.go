@@ -77,6 +77,14 @@ func (provider *OpenAIProvider) CreateLiveWebRTCSession(ctx *schemas.BifrostCont
 	}
 	if resp.StatusCode() < fasthttp.StatusOK || resp.StatusCode() >= fasthttp.StatusMultipleChoices {
 		upstreamErr := ParseOpenAIError(resp)
+		// Keep the exact wire response for Live WebRTC while retaining the parsed error
+		// for accounting and hooks. Copy before releasing fasthttp's pooled response.
+		// 中文：计费/日志仍使用解析后的错误，客户端使用响应池释放前复制的原始响应。
+		upstreamErr.LiveWebRTCResponse = &schemas.LiveWebRTCErrorResponse{
+			StatusCode: resp.StatusCode(),
+			Headers:    liveWebRTCErrorHeaders(&resp.Header),
+			Body:       append([]byte(nil), resp.Body()...),
+		}
 		upstreamErr.ExtraFields.RequestType = schemas.LiveRequest
 		upstreamErr.ExtraFields.RoutingInfo.Provider = provider.GetProviderKey()
 		upstreamErr.ExtraFields.Provider = provider.GetProviderKey()
@@ -96,6 +104,25 @@ func (provider *OpenAIProvider) CreateLiveWebRTCSession(ctx *schemas.BifrostCont
 		return nil, providerUtils.NewBifrostOperationError("live session create response has no session id", nil)
 	}
 	return &created, nil
+}
+
+// liveWebRTCErrorHeaders copies only representation and diagnostic headers. The relay
+// owns connection framing and must not pass cookies, credentials or hop-by-hop headers.
+// 中文：仅传递解释响应内容和诊断请求所需的头；不转发 Cookie、认证凭据或逐跳头。
+func liveWebRTCErrorHeaders(header *fasthttp.ResponseHeader) map[string]string {
+	headers := make(map[string]string)
+	header.VisitAll(func(k, v []byte) {
+		name := strings.ToLower(string(k))
+		switch name {
+		case "content-type", "content-encoding", "retry-after", "x-request-id", "openai-request-id":
+			headers[string(k)] = string(v)
+		default:
+			if strings.HasPrefix(name, "x-ratelimit-") {
+				headers[string(k)] = string(v)
+			}
+		}
+	})
+	return headers
 }
 
 // LiveSessionContent downloads a stored session's recording from

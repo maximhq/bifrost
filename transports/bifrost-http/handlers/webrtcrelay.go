@@ -89,6 +89,7 @@ type webrtcRelay struct {
 
 	channelMu                sync.Mutex
 	closing                  bool        // guarded by channelMu
+	failure                  string      // first client-safe transport failure, guarded by channelMu
 	upstreamDrainTimer       *time.Timer // terminal transport state waits for the channel reader
 	pendingToUpstream        []queuedDataChannelMessage
 	pendingToDownstream      []queuedDataChannelMessage
@@ -270,6 +271,11 @@ func (r *webrtcRelay) onUpstreamState(state webrtc.PeerConnectionState) {
 		default:
 		}
 	case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
+		if state == webrtc.PeerConnectionStateFailed {
+			r.channelMu.Lock()
+			r.recordFailureLocked("upstream WebRTC connection failed")
+			r.channelMu.Unlock()
+		}
 		select {
 		case r.upstreamConnectedOrError <- fmt.Errorf("peer connection state %s", state.String()):
 		default:
@@ -357,6 +363,9 @@ func (r *webrtcRelay) bindUpstreamChannel(dc *webrtc.DataChannel) {
 	dc.OnClose(func() { r.close() })
 	dc.OnError(func(err error) {
 		logger.Warn("upstream WebRTC data channel error: %v", err)
+		r.channelMu.Lock()
+		r.recordFailureLocked("upstream WebRTC data channel failed")
+		r.channelMu.Unlock()
 		r.close()
 	})
 }
@@ -467,11 +476,15 @@ func (r *webrtcRelay) sendUpstream(payload []byte, isString bool) {
 	r.channelMu.Lock()
 	defer r.channelMu.Unlock()
 	if isDataChannelOpen(r.upstreamChannel) {
-		sendDataChannelMessage(r.upstreamChannel, payload, isString)
+		if err := sendDataChannelMessage(r.upstreamChannel, payload, isString); err != nil {
+			r.recordFailureLocked("failed to send a WebRTC event upstream")
+			go r.close()
+		}
 		return
 	}
 	if len(r.pendingToUpstream) >= webrtcMaxPendingMessages {
 		logger.Warn("upstream pending buffer exceeded %d messages, closing relay", webrtcMaxPendingMessages)
+		r.recordFailureLocked("WebRTC upstream event queue is full")
 		go r.close()
 		return
 	}
@@ -482,11 +495,21 @@ func (r *webrtcRelay) sendDownstream(payload []byte, isString bool) {
 	r.channelMu.Lock()
 	defer r.channelMu.Unlock()
 	if isDataChannelOpen(r.downstreamChannel) {
-		sendDataChannelMessage(r.downstreamChannel, payload, isString)
+		if err := sendDataChannelMessage(r.downstreamChannel, payload, isString); err != nil {
+			r.recordFailureLocked("failed to send a WebRTC event downstream")
+			go r.close()
+		}
 		return
 	}
 	if len(r.pendingToDownstream) >= webrtcMaxPendingMessages {
+		// Reserve exactly one extra slot for a final error while closing a full queue.
+		// 中文：下游队列已满时，仅为关闭前的最后一条错误预留一个位置。
+		if r.closing && len(r.pendingToDownstream) == webrtcMaxPendingMessages && dataChannelEventType(payload) == "error" {
+			r.pendingToDownstream = append(r.pendingToDownstream, queuedDataChannelMessage{payload: append([]byte(nil), payload...), isString: isString})
+			return
+		}
 		logger.Warn("downstream pending buffer exceeded %d messages, closing relay", webrtcMaxPendingMessages)
+		r.recordFailureLocked("WebRTC downstream event queue is full")
 		go r.close()
 		return
 	}
@@ -499,16 +522,39 @@ func (r *webrtcRelay) flushPending() {
 
 	if isDataChannelOpen(r.upstreamChannel) && len(r.pendingToUpstream) > 0 {
 		for _, msg := range r.pendingToUpstream {
-			sendDataChannelMessage(r.upstreamChannel, msg.payload, msg.isString)
+			if err := sendDataChannelMessage(r.upstreamChannel, msg.payload, msg.isString); err != nil {
+				r.recordFailureLocked("failed to send a queued WebRTC event upstream")
+				go r.close()
+				break
+			}
 		}
 		r.pendingToUpstream = nil
 	}
 	if isDataChannelOpen(r.downstreamChannel) && len(r.pendingToDownstream) > 0 {
 		for _, msg := range r.pendingToDownstream {
-			sendDataChannelMessage(r.downstreamChannel, msg.payload, msg.isString)
+			if err := sendDataChannelMessage(r.downstreamChannel, msg.payload, msg.isString); err != nil {
+				r.recordFailureLocked("failed to send a queued WebRTC event downstream")
+				go r.close()
+				break
+			}
 		}
 		r.pendingToDownstream = nil
 	}
+}
+
+// recordFailureLocked keeps the first concrete failure rather than replacing it with
+// a later generic connection closed error. The caller holds channelMu.
+// 中文：优先保留最早出现的可公开错误，避免后续的连接关闭信息覆盖真正原因。
+func (r *webrtcRelay) recordFailureLocked(message string) {
+	if r.failure == "" && !r.closing {
+		r.failure = message
+	}
+}
+
+func (r *webrtcRelay) failureReason() string {
+	r.channelMu.Lock()
+	defer r.channelMu.Unlock()
+	return r.failure
 }
 
 func (r *webrtcRelay) close() {
@@ -727,9 +773,9 @@ func constrainSDPMaxMessageSize(upstreamOffer string, browserOffer string) strin
 	return setSDPMaxMessageSize(upstreamOffer, browserMax)
 }
 
-func sendDataChannelMessage(dc *webrtc.DataChannel, payload []byte, isString bool) {
+func sendDataChannelMessage(dc *webrtc.DataChannel, payload []byte, isString bool) error {
 	if dc == nil {
-		return
+		return errors.New("WebRTC data channel is not available")
 	}
 	var err error
 	if isString {
@@ -741,8 +787,9 @@ func sendDataChannelMessage(dc *webrtc.DataChannel, payload []byte, isString boo
 		eventType := dataChannelEventType(payload)
 		if eventType != "" {
 			logger.Warn("failed to send WebRTC data channel message: type=%s size=%d bytes err=%v", eventType, len(payload), err)
-			return
+			return err
 		}
 		logger.Warn("failed to send WebRTC data channel message: size=%d bytes err=%v", len(payload), err)
 	}
+	return err
 }

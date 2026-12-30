@@ -197,6 +197,7 @@ func TestWebRTCRelayQueuesUntilChannelOpensAndCapsTheQueue(t *testing.T) {
 	relay.sendUpstream([]byte(`{}`), true)
 	waitSignal(t, handler.done, "relay close on queue overflow")
 	assert.Len(t, relay.pendingToUpstream, webrtcMaxPendingMessages, "the overflowing message is dropped")
+	assert.Equal(t, "WebRTC upstream event queue is full", relay.failureReason(), "keep the concrete gateway failure")
 
 	// The downstream queue has the same cap.
 	relay = &webrtcRelay{handler: newFakeWebRTCHandler()}
@@ -206,6 +207,12 @@ func TestWebRTCRelayQueuesUntilChannelOpensAndCapsTheQueue(t *testing.T) {
 	relay.sendDownstream([]byte(`{}`), false)
 	waitSignal(t, relay.handler.(*fakeWebRTCHandler).done, "relay close on downstream overflow")
 	assert.False(t, relay.pendingToDownstream[0].isString)
+
+	// A closing relay can still queue its final error when the browser is connecting.
+	// 中文：浏览器 DataChannel 尚未打开且队列已满，关闭时仍能保留最后一条错误。
+	relay.sendDownstream([]byte(`{"type":"error","error":{"message":"queue full"}}`), true)
+	assert.Len(t, relay.pendingToDownstream, webrtcMaxPendingMessages+1)
+	assert.Equal(t, "error", dataChannelEventType(relay.pendingToDownstream[webrtcMaxPendingMessages].payload))
 }
 
 // TestWebRTCRelayRoutesPeerEndings pins the asymmetry: the browser ending is the handler's call,

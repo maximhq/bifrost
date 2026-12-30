@@ -316,6 +316,15 @@ type LiveCreateResponse struct {
 	Transport *LiveTransport `json:"transport"`
 }
 
+// LiveWebRTCErrorResponse retains the provider's HTTP failure for the WebRTC create handler.
+// 中文：保留真实上游 HTTP 错误，避免对 JSON、文本或压缩响应重新序列化。
+// This is separate from parsed BifrostError and is not part of its JSON representation.
+type LiveWebRTCErrorResponse struct {
+	StatusCode int
+	Headers    map[string]string
+	Body       []byte
+}
+
 // LiveTransport is the media transport of a Live session; its SDP is an offer in the request
 // and an answer in the response.
 type LiveTransport struct {

@@ -324,3 +324,36 @@ func TestAdmission_LiveWebRTCVideoRTP(t *testing.T) {
 		})
 	}
 }
+
+// TestAdmission_LiveWebRTCErrors checks both HTTP creation and established data-channel errors.
+// 中文：同一测试覆盖会话创建失败与建立后的错误，验证实际网关不重写上游报错。
+func TestAdmission_LiveWebRTCErrors(t *testing.T) {
+	requireFake(t)
+	for _, path := range []string{"/v1/live/sessions", "/openai/v1/live/sessions"} {
+		t.Run(path, func(t *testing.T) {
+			vk := createVirtualKey(t, virtualKeySpec{})
+			opts := clientOptions{path: path, headers: vkHeaders(vk), session: sessionFor(t, voiceModel, backendModel, nil)}
+			fake.SetRefuse(http.StatusTooManyRequests)
+			t.Cleanup(func() { fake.SetRefuse(0) })
+			c, status, body := offerWebRTCSession(t, opts)
+			fake.SetRefuse(0)
+			require.Nil(t, c)
+			require.Equal(t, http.StatusTooManyRequests, status)
+			require.Equal(t, rawWebRTCRefusal, string(body))
+
+			c = createWebRTCSession(t, opts)
+			s := fake.WaitSession(t, opts.session["instructions"].(string))
+			s.WaitConnections(t, 1)
+			event := `{ "type":"error", "event_id":"evt_raw", "error":{"type":"invalid_request_error","code":"future_code","message":"original","unknown":{"value":7}} }`
+			s.Emit(event)
+			require.Equal(t, event, c.WaitFor("error").Raw)
+			s.Drop()
+			// A gateway-detected transport ending also reaches the client before teardown.
+			// 中文：连接非正常结束时，网关会尽力先送达自己的错误事件，再关闭下游。
+			local := c.WaitFor("error")
+			assert.NotEmpty(t, errorMessage(local))
+			assert.NotEqual(t, event, local.Raw)
+			c.WaitGone()
+		})
+	}
+}

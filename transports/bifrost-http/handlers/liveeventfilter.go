@@ -124,6 +124,11 @@ func (f *liveWebRTCEventFilter) clientMessage(message []byte) ([]byte, error) {
 	if !f.allows(message) {
 		return nil, nil
 	}
+	// Errors are opaque provider events, even if a future error includes a session snapshot.
+	// 中文：错误事件视为上游原始数据；只执行客户端的事件权限，不改写错误内容。
+	if kind := schemas.LiveEventTypeOf(message); kind == schemas.LiveEventError || kind == schemas.LiveEventTransportFailed {
+		return message, nil
+	}
 	if f == nil || !providerUtils.JSONFieldExists(message, liveServerEventsPath) {
 		return message, nil
 	}

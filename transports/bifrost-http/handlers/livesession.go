@@ -863,12 +863,15 @@ func (c *liveSessionController) upstreamEnded() {
 
 // upstreamEndedEarly is upstreamEnded for an upstream that ended without session.closed: a
 // client still connected is told, since nothing else will tell it. Reports whether it was.
-func (c *liveSessionController) upstreamEndedEarly() bool {
+func (c *liveSessionController) upstreamEndedEarly(message string) bool {
 	c.upstreamEnded()
 	if c.clientGone.Load() || c.sessionClosed.Load() || c.startFailed.Load() {
 		return false
 	}
-	c.sendError(newRealtimeWireBifrostError(502, "server_error", "the live session's upstream connection ended before session.closed"))
+	if message == "" {
+		message = "the live session's upstream connection ended before session.closed"
+	}
+	c.sendError(newRealtimeWireBifrostError(502, "server_error", message))
 	return true
 }
 
