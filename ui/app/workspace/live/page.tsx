@@ -6,7 +6,7 @@ import { Label } from "@/components/ui/label";
 import { ModelSelector } from "@/components/ui/modelSelector";
 import { Textarea } from "@/components/ui/textarea";
 import { useLiveSession } from "@/hooks/useLiveSession";
-import { LIVE_MODELS, supportsVideo } from "@/lib/live/protocol";
+import { LIVE_MODELS, modelVideoCapability } from "@/lib/live/protocol";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import LiveMedia from "./views/liveMedia";
@@ -18,10 +18,13 @@ export default function LivePlayground() {
 	const { state, events, transcript, historyLimited, start, end, setMuted, setCamera } = useLiveSession();
 	const [virtualKey, setVirtualKey] = useState("");
 	const [model, setModel] = useState<string>(LIVE_MODELS[0].id);
+	const [customVideo, setCustomVideo] = useState(false);
 	const [voice, setVoice] = useState("marin");
 	const [instructions, setInstructions] = useState("");
 	const [backendModel, setBackendModel] = useState("");
 	const [webSearch, setWebSearch] = useState(false);
+	const knownVideo = modelVideoCapability(model.trim());
+	const video = knownVideo ?? customVideo;
 	const busy = state.status === "connecting" || state.status === "connected" || state.status === "closing";
 	// The API has no end-of-turn marker. Sort fragments by the server's timeline and
 	// group adjacent fragments from one speaker for display, without inserting spaces.
@@ -69,8 +72,8 @@ export default function LivePlayground() {
 							className="space-y-4"
 							onSubmit={(event) => {
 								event.preventDefault();
-								if (!busy && virtualKey.trim().startsWith("sk-bf-") && voice.trim())
-									start({ virtualKey: virtualKey.trim(), model, voice: voice.trim(), instructions, backendModel, webSearch });
+								if (!busy && model.trim() && voice.trim())
+									start({ virtualKey: virtualKey.trim(), model: model.trim(), video, voice: voice.trim(), instructions, backendModel, webSearch });
 							}}
 						>
 							<div className="space-y-2">
@@ -83,7 +86,6 @@ export default function LivePlayground() {
 									value={virtualKey}
 									onChange={(event) => setVirtualKey(event.target.value)}
 									disabled={busy}
-									required
 								/>
 								<p className="text-muted-foreground text-xs">{t("keyHint")}</p>
 							</div>
@@ -93,18 +95,29 @@ export default function LivePlayground() {
 									provider="openai"
 									inputId="live-model"
 									value={model}
-									onChange={setModel}
+									onChange={(next) => {
+										setModel(next);
+										setCustomVideo(false);
+									}}
 									disabled={busy}
 									extraOptions={liveModelOptions}
 									disableDeprecated={false}
 									openWithEmptySearch
-									getOptionState={(option) =>
-										LIVE_MODELS.some(({ id }) => id === option.value)
-											? { disabled: false }
-											: { disabled: true, disabledReason: t("unsupportedModel") }
-									}
+									allowCustomModel
 								/>
-								<p className="text-muted-foreground text-xs">{t(supportsVideo(model) ? "videoModel" : "voiceModel")}</p>
+								{knownVideo === undefined && (
+									<div className="flex items-center gap-2">
+										<input
+											id="live-custom-video"
+											type="checkbox"
+											checked={customVideo}
+											onChange={(event) => setCustomVideo(event.target.checked)}
+											disabled={busy}
+										/>
+										<Label htmlFor="live-custom-video">{t("enableVideo")}</Label>
+									</div>
+								)}
+								<p className="text-muted-foreground text-xs">{t(video ? "videoModel" : "voiceModel")}</p>
 							</div>
 							<div className="space-y-2">
 								<Label htmlFor="live-voice">{t("voice")}</Label>
@@ -163,7 +176,7 @@ export default function LivePlayground() {
 							</details>
 							<p className="text-muted-foreground text-xs">{t("billingHint")}</p>
 							<div className="flex flex-wrap gap-2">
-								<Button type="submit" disabled={busy || !virtualKey.trim().startsWith("sk-bf-") || !voice.trim()}>
+								<Button type="submit" disabled={busy || !model.trim() || !voice.trim()}>
 									{t("start")}
 								</Button>
 								<Button type="button" variant="destructive" disabled={!busy || state.status === "closing"} onClick={end}>

@@ -8978,3 +8978,23 @@ func TestCalculateCost_LiveUsageBreakdown(t *testing.T) {
 	usage := &schemas.BifrostLLMUsage{AudioSeconds: new(60.0), LiveUsage: breakdown}
 	assert.InDelta(t, want, s.CalculateCostForUsage(usage, schemas.RoutingInfo{Provider: schemas.OpenAI, Model: pricing.Model}, schemas.LiveRequest, nil), 1e-12)
 }
+
+func TestCalculateCost_LiveStandbyRateForVersions(t *testing.T) {
+	for _, model := range []string{"gpt-live-1", "gpt-live-1.1", "gpt-live-1.2"} {
+		t.Run(model, func(t *testing.T) {
+			pricing := configstoreTables.TableModelPricing{
+				Model: model, Provider: "openai", Mode: "live", InputCostPerSecond: new(0.05 / 60),
+			}
+			s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+				makeKeyNormalized(pricing.Model, pricing.Provider, pricing.Mode): pricing,
+			})
+			resp := liveVoiceWindow(model, 60)
+			breakdown := &schemas.LiveSessionUsage{Seconds: 60, ActiveSeconds: new(30.0), PausedSeconds: new(30.0)}
+			resp.ResponsesResponse.Usage.LiveUsage = breakdown
+			want := (30*0.05 + 30*0.02) / 60
+			assert.InDelta(t, want, s.CalculateCost(resp, nil), 1e-12)
+			usage := &schemas.BifrostLLMUsage{AudioSeconds: new(60.0), LiveUsage: breakdown}
+			assert.InDelta(t, want, s.CalculateCostForUsage(usage, schemas.RoutingInfo{Provider: schemas.OpenAI, Model: model}, schemas.LiveRequest, nil), 1e-12)
+		})
+	}
+}

@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createLiveSession, LiveHTTPError, transcriptFragment, type LiveConfig } from "./protocol";
+import { createLiveSession, LiveHTTPError, modelVideoCapability, transcriptFragment, type LiveConfig } from "./protocol";
 import { LiveSession, type LiveEvent, type LiveState } from "./session";
 
 const config: LiveConfig = {
 	virtualKey: "sk-bf-test",
 	model: "gpt-live-1.2",
+	video: true,
 	voice: "marin",
 	instructions: "Reply briefly.",
 	backendModel: "",
@@ -96,6 +97,7 @@ afterEach(() => {
 	session?.dispose();
 	session = undefined;
 	vi.unstubAllGlobals();
+	vi.useRealTimers();
 });
 
 function setup() {
@@ -173,12 +175,58 @@ describe("Live WebRTC playground", () => {
 
 	it.each(["gpt-live-1", "gpt-live-1.1"])("keeps %s audio only", async (model) => {
 		const view = setup();
-		await view.controller.start({ ...config, model });
+		await view.controller.start({ ...config, model, video: false });
 		peer.channel.receive('{"type":"session.started"}');
 		expect(peer.addTransceiver).not.toHaveBeenCalled();
 		expect(view.state()?.canShare).toBe(false);
 		await view.controller.setCamera(true);
 		expect(getUserMedia).toHaveBeenCalledTimes(1);
+	});
+
+	it("lets the gateway validate credentials and custom model names", async () => {
+		const custom = { ...config, virtualKey: "", model: "custom-live-model", video: false };
+		await createLiveSession(custom, "offer", new AbortController().signal);
+		expect(http.mock.calls[0][1].headers).toEqual({ "Content-Type": "application/json" });
+		expect(JSON.parse(http.mock.calls[0][1].body).session.model).toBe(custom.model);
+		await createLiveSession({ ...custom, virtualKey: "configured-credential" }, "offer", new AbortController().signal);
+		expect(http.mock.calls[1][1].headers["x-bf-vk"]).toBe("configured-credential");
+	});
+
+	it.each([false, true])("allows custom model video negotiation: %s", async (video) => {
+		expect(modelVideoCapability("custom-live-model")).toBeUndefined();
+		expect(modelVideoCapability("gpt-live-1")).toBe(false);
+		expect(modelVideoCapability("gpt-live-1.1")).toBe(false);
+		expect(modelVideoCapability("gpt-live-1.2")).toBe(true);
+		const view = setup();
+		await view.controller.start({ ...config, model: "custom-live-model", video });
+		peer.channel.receive('{"type":"session.started"}');
+		expect(peer.addTransceiver).toHaveBeenCalledTimes(video ? 1 : 0);
+		expect(view.state()?.canShare).toBe(video);
+	});
+
+	it.each(["close", "timeout"])("retains the raw upstream error after %s", async (failure) => {
+		vi.useFakeTimers();
+		const view = setup();
+		await view.controller.start(config);
+		if (failure === "close") peer.channel.receive('{"type":"session.started"}');
+		const raw = '{ "type": "error", "error": {"message": "upstream failure", "extra": 42} }';
+		peer.channel.receive(raw);
+		if (failure === "close") peer.channel.close();
+		else vi.advanceTimersByTime(45_000);
+		expect(view.state()).toMatchObject({ status: "failed", issue: { code: "upstream", detail: raw } });
+		expect(view.events.at(-1)?.raw).toBe(raw);
+	});
+
+	it("clears a camera error after a successful retry", async () => {
+		const view = setup();
+		await view.controller.start(config);
+		peer.channel.receive('{"type":"session.started"}');
+		getUserMedia.mockRejectedValueOnce(new Error("Camera unavailable"));
+		await view.controller.setCamera(true);
+		expect(view.state()?.issue?.code).toBe("camera");
+		await view.controller.setCamera(true);
+		expect(view.state()?.issue).toBeUndefined();
+		expect(view.state()?.camera).not.toBeNull();
 	});
 
 	it("preserves a non-JSON HTTP error and releases the microphone", async () => {

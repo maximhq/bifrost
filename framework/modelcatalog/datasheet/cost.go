@@ -2198,7 +2198,7 @@ func computeLiveCost(pricing *configstoreTables.TableModelPricing, seconds *floa
 	// 中文：当前目录没有独立待机价格字段，只在这里为官方已知模型补充公开价格。
 	if pricing.Provider == "openai" {
 		switch pricing.Model {
-		case "gpt-live-1.1", "gpt-live-1.2":
+		case "gpt-live-1", "gpt-live-1.1", "gpt-live-1.2":
 			pausedRate = 0.02 / 60
 		}
 		if pricing.Model == "gpt-live-1.2" {

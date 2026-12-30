@@ -1,20 +1,21 @@
 import { withBasePath } from "@/lib/utils/basePath";
 
-// Keep model capabilities in one place so a newly supported Live model only needs one entry.
-// 将模型能力集中定义；未来新增 Live 版本时，不必修改会话或 UI 的连接逻辑。
+// Defaults for known models, not an allowlist. Custom model names can opt in to video.
+// 集中维护已知模型的默认能力，而非准入白名单；自定义模型可手动开启视频协商。
 export const LIVE_MODELS = [
 	{ id: "gpt-live-1.2", video: true },
 	{ id: "gpt-live-1.1", video: false },
 	{ id: "gpt-live-1", video: false },
 ] as const;
 
-export function supportsVideo(model: string): boolean {
-	return LIVE_MODELS.some((entry) => entry.id === model && entry.video);
+export function modelVideoCapability(model: string): boolean | undefined {
+	return LIVE_MODELS.find((entry) => entry.id === model)?.video;
 }
 
 export interface LiveConfig {
 	virtualKey: string;
 	model: string;
+	video: boolean;
 	voice: string;
 	instructions: string;
 	backendModel: string;
@@ -48,7 +49,6 @@ export class LiveHTTPError extends Error {
 // upstream connection stay on the gateway. Do not send SDP or credentials to a logger.
 // 浏览器只访问 Bifrost 同源接口；上游密钥由网关管理，不记录 SDP 或任何密钥。
 export async function createLiveSession(config: LiveConfig, sdp: string, signal: AbortSignal) {
-	if (!config.virtualKey.startsWith("sk-bf-")) throw new Error("Invalid Bifrost virtual key");
 	const session: LivePayload = { model: config.model, audio: { output: { voice: config.voice } } };
 	if (config.instructions.trim()) session.instructions = config.instructions.trim();
 	if (config.backendModel.trim()) {
@@ -62,7 +62,9 @@ export async function createLiveSession(config: LiveConfig, sdp: string, signal:
 	}
 	const response = await fetch(withBasePath("/openai/v1/live/sessions"), {
 		method: "POST",
-		headers: { "Content-Type": "application/json", "x-bf-vk": config.virtualKey },
+		// Let the gateway enforce its configured authentication policy.
+		// 是否需要虚拟密钥及其有效性，交由网关按自身配置判断。
+		headers: { "Content-Type": "application/json", ...(config.virtualKey ? { "x-bf-vk": config.virtualKey } : {}) },
 		body: JSON.stringify({ session, transport: { type: "webrtc", sdp } }),
 		credentials: "omit",
 		redirect: "error",

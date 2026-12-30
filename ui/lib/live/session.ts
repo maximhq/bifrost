@@ -1,4 +1,4 @@
-import { createLiveSession, LiveHTTPError, parseEvent, supportsVideo, type LiveConfig, type LivePayload } from "./protocol";
+import { createLiveSession, LiveHTTPError, parseEvent, type LiveConfig, type LivePayload } from "./protocol";
 
 export type LiveStatus = "idle" | "connecting" | "connected" | "closing" | "closed" | "failed";
 export type LiveIssue = "connection" | "camera" | "insecure" | "incomplete" | "upstream" | "timeout";
@@ -102,7 +102,13 @@ export class LiveSession {
 
 	private fail(code: LiveIssue, detail?: string) {
 		if (!this.active) return;
-		this.patch({ status: "failed", issue: { code, detail } });
+		// A generic transport failure must not hide the upstream event explaining it.
+		// 通用的断线或超时提示不能覆盖已经收到的上游原始错误。
+		const issue =
+			!detail && (code === "incomplete" || code === "timeout") && this.state.issue?.code === "upstream"
+				? this.state.issue
+				: { code, detail };
+		this.patch({ status: "failed", issue });
 		this.release();
 	}
 
@@ -110,6 +116,7 @@ export class LiveSession {
 		const payload = parseEvent(raw);
 		if (!this.disposed)
 			this.onEvent({ direction, raw, payload, type: type ?? (typeof payload?.type === "string" ? payload.type : "unknown") });
+		return payload;
 	}
 
 	async start(config: LiveConfig) {
@@ -136,8 +143,8 @@ export class LiveSession {
 			for (const track of microphone.getAudioTracks()) peer.addTrack(track, microphone);
 
 			// Reserve a send-only video m-line before the offer; request camera permission later.
-			// 仅在支持的视频模型上预协商 H264 轨道，实际打开摄像头时不重建会话。
-			if (supportsVideo(config.model)) {
+			// 根据会话设置预协商 H264 轨道，实际打开摄像头时不重建会话。
+			if (config.video) {
 				const h264 = RTCRtpSender.getCapabilities?.("video")?.codecs.filter((codec) => codec.mimeType.toLowerCase() === "video/h264");
 				if (h264?.length) {
 					this.video = peer.addTransceiver("video", { direction: "sendonly" });
@@ -174,8 +181,7 @@ export class LiveSession {
 	}
 
 	private receive(raw: string) {
-		this.emit("in", raw);
-		const event = parseEvent(raw);
+		const event = this.emit("in", raw);
 		if (!event) return;
 		switch (event.type) {
 			case "session.started":
@@ -249,7 +255,7 @@ export class LiveSession {
 				await sender.replaceTrack(null);
 			}
 			if (this.active && this.state.status === "connected") {
-				this.patch({ camera: this.camera ?? null });
+				this.patch({ camera: this.camera ?? null, ...(this.state.issue?.code === "camera" ? { issue: undefined } : {}) });
 				this.reportCamera(sharing);
 			}
 		} catch (error) {
