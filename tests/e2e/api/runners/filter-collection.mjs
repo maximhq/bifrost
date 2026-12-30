@@ -342,6 +342,13 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   const chatQuery = /\/chat\/completions\/?$/.test(requestPath(url)) && (Array.isArray(url?.query)
     ? url.query.some((field) => !field.disabled && field.key === "provider")
     : /[?&]provider=/.test(raw));
+  // Ignored provider parameters must not become keywords in a second shard.
+  const query = Array.isArray(url?.query) ? url.query : undefined;
+  if (!declared && (/[?&]provider=/.test(raw) || query?.some((field) => field.key === "provider"))) {
+    const clean = raw.replace(/([?&])provider=[^&#]*/g, "$1");
+    const route = typeof url === "string" ? clean : { ...url, raw: clean, query: query?.filter((field) => field.key !== "provider") };
+    item = { ...item, request: { ...item.request, url: route } };
+  }
   const model = requestModel(item.request, chatQuery);
   const prefix = model?.includes("/") ? model.split("/", 1)[0] : undefined;
   if (chatQuery && prefix && (prefix === "gnani" || Object.hasOwn(PROVIDER_KEYWORDS, prefix))) return prefix === provider;
