@@ -1266,6 +1266,9 @@ func restoreNativeAnthropicRequestSurface(ctx *schemas.BifrostContext, req *Anth
 	// layer explicitly set ParallelToolCalls, that decision wins.
 	// Like applyParallelToolUse, only disable_parallel_tool_use: true is written
 	// (false is the API default, so we never synthesize an auto tool_choice for it).
+	// Note: extra_fields.dropped_compat_plugin_params intentionally continues
+	// to report the pre-restore compat drop of parallel_tool_calls; adjusting
+	// that metadata is left for a follow-up.
 	if surface.DisableParallelToolUse &&
 		isClaudeHostProvider(provider) &&
 		dropped["parallel_tool_calls"] &&

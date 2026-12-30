@@ -262131,6 +262131,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "// Note: relies on claude-sonnet-5 omitting supports_parallel_function_calling in the datasheet; this compat-drop assertion will fail if that flag is added later.",
                   "pm.test('232.38 exact success status', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
@@ -262196,6 +262197,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "// Note: relies on claude-sonnet-5 omitting supports_parallel_function_calling in the datasheet; this compat-drop assertion will fail if that flag is added later.",
                   "pm.test('232.39 exact success status', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
@@ -262241,7 +262243,7 @@
                   "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
                   "    var row = (!err && res.code === 200) ? res.json() : null;",
                   "    var rr = row ? rawOf(row) : null;",
-                  "    if (rr && typeof rr === 'object') {",
+                  "    if (rr && typeof rr === 'object' && compatDroppedParallelToolCalls(row)) {",
                   "      pm.test('232.39 compat dropped parallel_tool_calls before restore', function () {",
                   "        pm.expect(compatDroppedParallelToolCalls(row), 'compat drop missing from plugin_logs: ' + JSON.stringify(row.plugin_logs || null).slice(0, 800)).to.equal(true);",
                   "      });",
@@ -262252,8 +262254,11 @@
                   "      return;",
                   "    }",
                   "    if (attempt < 10) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
-                  "    pm.test('232.39 log row carries streaming raw_request', function () {",
-                  "      pm.expect.fail('log ' + reqId + ' never carried a parseable raw_request: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 500))));",
+                  "    pm.test('232.39 log row carries streaming raw_request and compat drop', function () {",
+                  "      var hasRaw = Boolean(rr && typeof rr === 'object');",
+                  "      var hasCompatDrop = Boolean(row && compatDroppedParallelToolCalls(row));",
+                  "      var detail = err ? String(err) : ('status=' + res.code + ' raw_request_ok=' + hasRaw + ' compat_drop_ok=' + hasCompatDrop + ' body=' + res.text().slice(0, 500));",
+                  "      pm.expect.fail('log ' + reqId + ' never carried both a parseable raw_request and plugin_logs.compat parallel_tool_calls drop (note: relies on claude-sonnet-5 omitting supports_parallel_function_calling in the datasheet): ' + detail);",
                   "    });",
                   "  });",
                   "}",
