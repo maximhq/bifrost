@@ -3652,6 +3652,16 @@ func TestHandleProviderAPIErrorRootMessage(t *testing.T) {
 			body:            `{"detail":[{"loc":["body"],"msg":"field required"}]}`,
 			expectedMessage: "",
 		},
+		{
+			name:            "blank root detail is ignored",
+			body:            `{"detail":"   "}`,
+			expectedMessage: "",
+		},
+		{
+			name:            "message takes precedence over detail when both are present",
+			body:            `{"message":"primary error","detail":"secondary error"}`,
+			expectedMessage: "primary error",
+		},
 	}
 
 	for _, tt := range tests {

@@ -27,6 +27,7 @@ const completionResponse = (model, extraUsage = {}) => ({
 });
 
 const behaviours = {
+	"upstream-blank-message": () => ({ status: 400, headers: {}, body: JSON.stringify({ detail: "context length exceeded", error: { message: "   " } }) }),
 	"upstream-400-detail": () => ({ status: 400, headers: {}, body: JSON.stringify({ detail: 'Error: 400 - Bad Request - {"object":"error","message":"The input exceeds context length.","type":"BadRequestError","code":400}' }) }),
 	"upstream-500": () => ({ status: 500, headers: {}, body: errorBody("internal server error", "server_error", "internal_error") }),
 	"upstream-503": () => ({ status: 503, headers: {}, body: errorBody("service unavailable", "server_error", "service_unavailable") }),
