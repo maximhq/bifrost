@@ -261,27 +261,28 @@ func (d *Dispatcher) run() {
 // picked up by a later scan. Endpoints at their cap are left out of the scan:
 // the batch is bounded and ordered oldest first, so the backlog of one slow
 // endpoint would otherwise fill every batch and keep due jobs of other
-// endpoints waiting. An endpoint that reaches its cap during the pass is left
-// out of a rescan, so each rescan excludes at least one more endpoint. A
-// rescan can return jobs this pass already handed off but whose claim has not
-// committed yet; those are skipped so they do not take a second slot.
+// endpoints waiting. An endpoint that reaches its cap during the pass, or
+// fills a whole batch on its own, is left out of a rescan, so each rescan
+// leaves out at least one more endpoint. A rescan can return jobs this pass
+// already handed off but whose claim has not committed yet; those are skipped
+// so they do not take a second slot.
 func (d *Dispatcher) dispatchOnce() {
-	atLimit := d.endpointsAtLimit()
+	leftOut := d.endpointsAtLimit()
 	handedOff := make(map[string]struct{})
 	for {
-		jobs, err := d.configStore.ListDueWebhookJobs(d.baseCtx, scanBatchSize, atLimit...)
+		jobs, err := d.configStore.ListDueWebhookJobs(d.baseCtx, scanBatchSize, leftOut...)
 		if err != nil {
 			d.logger.Warn("webhooks: listing due jobs failed: %v", err)
 			return
 		}
-		excluded := len(atLimit)
+		before := len(leftOut)
 		for _, job := range jobs {
 			if _, ok := handedOff[job.ID]; ok {
 				continue
 			}
 			if !d.reserveEndpointSlot(job.EndpointID, d.concurrencyLimitFor(job.EndpointID)) {
-				if !slices.Contains(atLimit, job.EndpointID) {
-					atLimit = append(atLimit, job.EndpointID)
+				if !slices.Contains(leftOut, job.EndpointID) {
+					leftOut = append(leftOut, job.EndpointID)
 				}
 				continue
 			}
@@ -293,12 +294,28 @@ func (d *Dispatcher) dispatchOnce() {
 				d.processDue(job)
 			}(job)
 		}
-		// A short batch held every due job, and without a newly capped endpoint
-		// a rescan would return the same jobs.
-		if len(jobs) < scanBatchSize || len(atLimit) == excluded {
+		// A short batch held every due job.
+		if len(jobs) < scanBatchSize {
+			return
+		}
+		// An endpoint whose cap is at least a batch can fill one without
+		// reaching the cap.
+		if len(leftOut) == before && fromOneEndpoint(jobs) {
+			leftOut = append(leftOut, jobs[0].EndpointID)
+		}
+		// With nothing new to leave out, a rescan would return the same jobs.
+		if len(leftOut) == before {
 			return
 		}
 	}
+}
+
+// fromOneEndpoint reports whether every job in a non-empty batch belongs to
+// the same endpoint.
+func fromOneEndpoint(jobs []tables.TableWebhookJob) bool {
+	return !slices.ContainsFunc(jobs, func(job tables.TableWebhookJob) bool {
+		return job.EndpointID != jobs[0].EndpointID
+	})
 }
 
 // endpointsAtLimit returns the endpoints whose in-flight deliveries already

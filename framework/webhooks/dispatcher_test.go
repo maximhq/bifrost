@@ -967,6 +967,33 @@ func TestSlowEndpointBacklogDoesNotBlockOtherEndpoints(t *testing.T) {
 	assert.Equal(t, defaultMaxConcurrentDeliveries, inFlight, "the slow endpoint keeps its own cap")
 }
 
+// TestHighCapEndpointBacklogDoesNotBlockOtherEndpoints covers an endpoint whose
+// cap is larger than a scan batch: it fills the batch without reaching its cap,
+// and the healthy endpoint's job must still go out in the same pass.
+func TestHighCapEndpointBacklogDoesNotBlockOtherEndpoints(t *testing.T) {
+	var received atomic.Int64
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { received.Add(1) }))
+	defer healthy.Close()
+	busy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer busy.Close()
+
+	highCap := testEndpoint("ep-busy", busy.URL)
+	highCap.MaxConcurrentDeliveries = 2 * scanBatchSize
+	f := newFixture(t, highCap, testEndpoint("ep-healthy", healthy.URL))
+	ctx := context.Background()
+	for i := range scanBatchSize + 1 {
+		job := dueWebhookJob(fmt.Sprintf("busy-%d", i), "ep-busy", "job-busy")
+		job.NextAttemptAt = time.Now().Add(-time.Hour)
+		require.NoError(t, f.configStore.CreateWebhookJob(ctx, job))
+	}
+	require.NoError(t, f.configStore.CreateWebhookJob(ctx, dueWebhookJob("healthy", "ep-healthy", "job-healthy")))
+
+	f.dispatcher.dispatchOnce()
+	f.dispatcher.wg.Wait()
+	assert.Nil(t, f.configStore.job("healthy"), "the healthy job must go out in the same pass")
+	assert.EqualValues(t, 1, received.Load())
+}
+
 // TestRescanDoesNotReserveAJobTwice holds every claim back while one pass scans
 // twice. The rescan returns the healthy jobs of the first batch again; they
 // must not take a second slot, or the healthy jobs behind them would find their
