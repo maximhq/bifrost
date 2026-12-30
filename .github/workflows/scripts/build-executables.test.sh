@@ -37,14 +37,21 @@ check_pin "${REPO_ROOT}/transports/Dockerfile.redhat" 2
 # post-v1 CPU would otherwise get code for. Skipped when no C compiler.
 CC_BIN="${CC:-cc}"
 if command -v "$CC_BIN" >/dev/null 2>&1; then
+  probe_err="$(mktemp)"
   # shellcheck disable=SC2086
-  macros="$("$CC_BIN" -mbmi2 -mavx2 $PIN -dM -E - </dev/null 2>/dev/null || true)"
-  for macro in __BMI2__ __AVX2__ __AVX__ __SSE3__ __SSSE3__ __SSE4_1__ __SSE4_2__ __POPCNT__ __BMI__ __FMA__ __F16C__ __LZCNT__ __MOVBE__; do
-    if printf '%s\n' "$macros" | grep -q "^#define ${macro} "; then
-      echo "FAIL: pin leaves ${macro} defined under inherited -mbmi2 -mavx2" >&2
-      fail=1
-    fi
-  done
+  if macros="$("$CC_BIN" -mbmi2 -mavx2 $PIN -dM -E - </dev/null 2>"$probe_err")"; then
+    for macro in __BMI2__ __AVX2__ __AVX__ __SSE3__ __SSSE3__ __SSE4_1__ __SSE4_2__ __POPCNT__ __BMI__ __FMA__ __F16C__ __LZCNT__ __MOVBE__; do
+      if printf '%s\n' "$macros" | grep -q "^#define ${macro} "; then
+        echo "FAIL: pin leaves ${macro} defined under inherited -mbmi2 -mavx2" >&2
+        fail=1
+      fi
+    done
+  else
+    echo "FAIL: ISA macro probe compiler failed: $CC_BIN" >&2
+    cat "$probe_err" >&2
+    fail=1
+  fi
+  rm -f "$probe_err"
 else
   echo "SKIP: no C compiler for ISA macro probe"
 fi
