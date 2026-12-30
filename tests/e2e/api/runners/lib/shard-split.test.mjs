@@ -918,11 +918,13 @@ test("raw and structured requests use the same provider as the handler", () => {
   const chat = rows("v1/chat/completions", { model: "openai/gpt-4o-mini" });
   const batch = rows("openai/v1/batches", { provider: "anthropic", model: "claude-haiku-4-5" });
   const override = rows("openai/batches", { provider: "azure", model: "gpt-4o" });
-  const item = [{ name: "451. Gnani AI", item: chat }, ...batch, ...override];
+  const generate = rows("genai/v1beta/models/gemini-2.5-flash:generateContent", {});
+  const item = [{ name: "451. Gnani AI", item: chat }, ...batch, ...override, ...generate];
   writeFileSync(source, JSON.stringify({ info: { name: "providers" }, item }));
   assert.deepEqual(runFilter(["--provider", "openai"], { source }), chat.map((r) => r.name));
   assert.deepEqual(runFilter(["--provider", "anthropic"], { source }), batch.map((r) => r.name));
   assert.deepEqual(runFilter(["--provider", "azure"], { source }), override.map((r) => r.name));
+  assert.deepEqual(runFilter(["--provider", "gemini"], { source }), generate.map((r) => r.name));
   assert.deepEqual(runFilter(["--provider", "gnani"], { source }), []);
 });
 
