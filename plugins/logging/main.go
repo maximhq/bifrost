@@ -4511,7 +4511,7 @@ func (p *LoggerPlugin) logDiscoveryRankerCalls(ctx *schemas.BifrostContext) {
 					Usage: &usage,
 					ExtraFields: schemas.BifrostResponseExtraFields{
 						RequestType: schemas.DecisionRequest,
-						RoutingInfo: schemas.RoutingInfo{Provider: call.Provider, Model: model, ResolvedKeyAlias: call.KeyAlias},
+						RoutingInfo: schemas.RoutingInfo{Provider: call.Provider, Model: model, ResolvedKeyAlias: call.KeyAlias, ProcessingRegion: call.ProcessingRegion},
 					},
 				}}
 				// The split is kept on the row's usage, as on an ordinary row, so
@@ -4527,6 +4527,7 @@ func (p *LoggerPlugin) logDiscoveryRankerCalls(ctx *schemas.BifrostContext) {
 				entry.Cost = &cost
 			}
 		}
+		applyRoutingInferenceGeo(entry, call.ProcessingRegion)
 		if call.Error != nil {
 			entry.Status = logStatusError
 			entry.ErrorDetailsParsed = sanitizeErrorForLogging(call.Error, contentVisible, false)

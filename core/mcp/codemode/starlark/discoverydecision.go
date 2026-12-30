@@ -211,7 +211,8 @@ func (r *decisionDiscoveryRanker) rank(ctx context.Context, query string, candid
 // that served it, else the asked ones, and its usage, which for a failed call
 // is what the provider billed anyway. When a key alias served the call, the
 // model is the alias's wire model, not the alias name, and the alias is kept,
-// so the row is priced by its canonical model name, as an ordinary row is.
+// so the row is priced by its canonical model name, as an ordinary row is. The
+// processing region is kept too, for its price uplift.
 func rankerCall(asked schemas.Fallback, started time.Time, resp *schemas.BifrostDecisionResponse, bifrostErr *schemas.BifrostError) schemas.MCPDiscoveryRankerCall {
 	call := schemas.MCPDiscoveryRankerCall{Provider: asked.Provider, Model: asked.Model, StartedAt: started, Latency: time.Since(started)}
 	var served schemas.RoutingInfo
@@ -227,6 +228,7 @@ func rankerCall(asked schemas.Fallback, started time.Time, resp *schemas.Bifrost
 	}
 	if served.Provider != "" && model != "" {
 		call.Provider, call.Model, call.KeyAlias = served.Provider, model, served.ResolvedKeyAlias
+		call.ProcessingRegion = served.ProcessingRegion
 	}
 	return call
 }

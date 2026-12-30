@@ -423,6 +423,16 @@ func TestListToolFilesDecisionRankerRecordsCalls(t *testing.T) {
 			},
 			want: schemas.MCPDiscoveryRankerCall{Provider: "openai", Model: "dep-01", KeyAlias: servedAlias, Usage: usage},
 		},
+		// A data residency endpoint served it, so the row is priced with that region's uplift.
+		"answered in a region": {
+			answer: func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+				resp := decisionAnswers(map[string]float64{"servers/github/create_issue.pyi": 1}, nil)
+				resp.Usage = usage
+				resp.ExtraFields.RoutingInfo = schemas.RoutingInfo{Provider: "openai", Model: "gpt-5-nano", ProcessingRegion: schemas.ProcessingRegionEU}
+				return resp, nil
+			},
+			want: schemas.MCPDiscoveryRankerCall{Provider: "openai", Model: "gpt-5-nano", ProcessingRegion: schemas.ProcessingRegionEU, Usage: usage},
+		},
 		// A failed call is still recorded, with what the provider billed for it.
 		"failed after billing": {
 			answer: func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
@@ -493,7 +503,7 @@ func TestListToolFilesDecisionRankerRecordsCalls(t *testing.T) {
 				t.Fatalf("expected one recorded decision call, got %d", len(calls))
 			}
 			got := calls[0]
-			if got.Provider != tc.want.Provider || got.Model != tc.want.Model || got.KeyAlias != tc.want.KeyAlias || got.Usage != tc.want.Usage {
+			if got.Provider != tc.want.Provider || got.Model != tc.want.Model || got.KeyAlias != tc.want.KeyAlias || got.ProcessingRegion != tc.want.ProcessingRegion || got.Usage != tc.want.Usage {
 				t.Fatalf("recorded %+v, want %+v", got, tc.want)
 			}
 			if tc.wantError != "" {

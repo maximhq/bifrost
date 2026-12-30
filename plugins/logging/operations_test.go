@@ -2345,6 +2345,64 @@ func TestPostMCPHookPricesAliasedDiscoveryRankerCalls(t *testing.T) {
 	}
 }
 
+// A ranker call sent to a data residency endpoint is priced with the region's
+// uplift, and its row keeps the region for repricing, as an ordinary row does. A
+// failed call the provider billed is priced the same way.
+func TestPostMCPHookPricesRegionalDiscoveryRankerCalls(t *testing.T) {
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 3), writerConfig: (&logstore.WriterConfig{}).WithDefaults(), pricingManager: newTestPricingManager(t)}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-list-tool-files")
+	base := 412*1.5e-07 + 9*6e-07
+	cases := []struct {
+		name     string
+		region   schemas.ProcessingRegion
+		err      *schemas.BifrostError
+		wantGeo  string
+		wantCost float64
+	}{
+		{name: "no region", wantCost: base},
+		{name: "EU endpoint", region: schemas.ProcessingRegionEU, wantGeo: schemas.InferenceGeoEU, wantCost: base * 1.1},
+		{name: "failed on an EU endpoint", region: schemas.ProcessingRegionEU, err: &schemas.BifrostError{Error: &schemas.ErrorField{Message: "boom"}}, wantGeo: schemas.InferenceGeoEU, wantCost: base * 1.1},
+	}
+	for _, tc := range cases {
+		schemas.AppendMCPDiscoveryRankerCallOnContext(ctx, schemas.MCPDiscoveryRankerCall{
+			Provider:         "openai",
+			Model:            "gpt-4o-mini",
+			ProcessingRegion: tc.region,
+			Usage:            &schemas.BifrostLLMUsage{PromptTokens: 412, CompletionTokens: 9, TotalTokens: 421},
+			StartedAt:        time.Now(),
+			Latency:          time.Second,
+			Error:            tc.err,
+		})
+	}
+	result := "servers/github/create_issue.pyi"
+	if _, _, err := plugin.PostMCPHook(ctx, &schemas.BifrostMCPResponse{
+		ChatMessage: &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: &result}},
+		ExtraFields: schemas.BifrostMCPResponseExtraFields{MCPRequestType: schemas.MCPRequestTypeChatToolCall, ToolName: "listToolFiles"},
+	}, nil); err != nil {
+		t.Fatalf("PostMCPHook() error = %v", err)
+	}
+	if len(plugin.writeQueue) != len(cases) {
+		t.Fatalf("expected %d decision rows, got %d", len(cases), len(plugin.writeQueue))
+	}
+	for _, tc := range cases {
+		row := (<-plugin.writeQueue).log
+		geo := ""
+		if row.InferenceGeo != nil {
+			geo = *row.InferenceGeo
+		}
+		if row.Cost == nil {
+			t.Fatalf("%s: the row has no cost", tc.name)
+		}
+		if math.Abs(*row.Cost-tc.wantCost) > 1e-12 {
+			t.Errorf("%s: cost = %v, want %v", tc.name, *row.Cost, tc.wantCost)
+		}
+		if geo != tc.wantGeo {
+			t.Errorf("%s: inference_geo = %q, want %q", tc.name, geo, tc.wantGeo)
+		}
+	}
+}
+
 // logMCPToolCall runs deploy-ask_environment through plugin's MCP hooks on ctx as logID, with upstream as
 // the tool's result.
 func logMCPToolCall(t *testing.T, plugin *LoggerPlugin, logID string, ctx *schemas.BifrostContext, upstream *mcpgo.CallToolResult, text string) {
