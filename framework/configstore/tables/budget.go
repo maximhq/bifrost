@@ -2,6 +2,7 @@ package tables
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -40,9 +41,12 @@ type BudgetResetConfig struct {
 type TableBudget struct {
 	ID            string    `gorm:"primaryKey;type:varchar(255)" json:"id"`
 	MaxLimit      float64   `gorm:"not null" json:"max_limit"`                       // Maximum budget in dollars
-	ResetDuration string    `gorm:"type:varchar(50);not null" json:"reset_duration"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y"
+	ResetDuration string    `gorm:"type:varchar(50);not null" json:"reset_duration"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y", or "never"
 	LastReset     time.Time `gorm:"index" json:"last_reset"`                         // Last time budget was reset
 	CurrentUsage  float64   `gorm:"default:0" json:"current_usage"`                  // Current usage in dollars
+
+	// UsageResetEpoch records window-clearing resets in Unix nanoseconds; zero means unknown.
+	UsageResetEpoch int64 `gorm:"type:bigint;not null;default:0" json:"usage_reset_epoch"`
 
 	// OverrideAmount is added to MaxLimit while the override is active.
 	OverrideAmount float64 `gorm:"not null;default:0" json:"override_amount,omitempty"`
@@ -98,18 +102,20 @@ type TableBudget struct {
 	// with no error anywhere to show for it.
 	ResetConfig *BudgetResetConfig `gorm:"-" json:"reset_config,omitempty"`
 
-	// Owner FKs: a budget belongs to at most one Team, VK, ProviderConfig, ModelConfig, or Customer
+	// Owner FKs: a budget belongs to at most one Team, VK, ProviderConfig, ModelConfig, Customer or
+	// Business Unit. The business unit column is an index only: the config loader may write a budget
+	// before the unit it names exists, so no database constraint ties the two.
 	TeamID           *string `gorm:"type:varchar(255);index" json:"team_id,omitempty"`
 	VirtualKeyID     *string `gorm:"type:varchar(255);index" json:"virtual_key_id,omitempty"`
 	ProviderConfigID *uint   `gorm:"index" json:"provider_config_id,omitempty"`
 	ModelConfigID    *string `gorm:"type:varchar(255);index" json:"model_config_id,omitempty"`
 	CustomerID       *string `gorm:"type:varchar(255);index" json:"customer_id,omitempty"`
+	BusinessUnitID   *string `gorm:"type:varchar(255);index" json:"business_unit_id,omitempty"`
 
 	// Deprecated: set calendar_aligned on the parent access profile / VK / team
 	// instead. Kept for backward compatibility with older config.json files;
-	// the OSS applyV1Compat path and the enterprise access-profile reconciler
-	// promote any true value here to the owner's top-level CalendarAligned at
-	// load time.
+	// loading config.json promotes any true value here to the owner's top-level
+	// CalendarAligned.
 	CalendarAlignedInput *bool `gorm:"-" json:"calendar_aligned,omitempty"`
 
 	// Derived from the owning entity (VK / PC's parent VK / Team). Populated by
@@ -215,13 +221,13 @@ func (b *TableBudget) AfterFind(tx *gorm.DB) error {
 // happens for budgets that were loaded straight from a config file and never
 // round-tripped through the database. Such a budget still resets on a stable
 // cadence; it just anchors on its own last reset rather than its creation.
-// Returns LastReset unchanged when the duration is missing, unparseable or
-// non-positive, so callers comparing against LastReset see "not due".
+// Returns LastReset unchanged when the duration is missing, "never", unparseable
+// or non-positive, so callers comparing against LastReset see "not due".
 func (b *TableBudget) WindowStart(now time.Time) time.Time {
 	if b == nil {
 		return time.Time{}
 	}
-	if b.ResetDuration == "" {
+	if b.ResetDuration == "" || IsNeverResetDuration(b.ResetDuration) {
 		return b.LastReset
 	}
 	if b.IsCalendarAligned && IsCalendarAlignableDuration(b.ResetDuration) {
@@ -270,6 +276,14 @@ func (b *TableBudget) AdoptCalendarAlignment(now time.Time) bool {
 	}
 	b.LastReset = start
 	return true
+}
+
+// RollingWindowEnded reports whether the budget's window has already run out on its rolling schedule, so
+// its usage belongs to a period that is over. A caller that applies a calendar switch made while no node
+// ran leaves such a window to the reset sweep: AdoptCalendarAlignment would carry its usage into the
+// calendar period.
+func (b *TableBudget) RollingWindowEnded(now time.Time) bool {
+	return b != nil && rollingWindowEnded(b.ResetDuration, b.CreatedAt, b.LastReset, now)
 }
 
 // StampCalendarAlignment copies an owner's calendar-alignment flag onto the
@@ -335,6 +349,9 @@ func (b *TableBudget) SetOverrideAt(amount float64, mode BudgetOverrideMode, cyc
 	if b == nil {
 		return fmt.Errorf("budget is required")
 	}
+	if mode == BudgetOverrideModeCycles && IsNeverResetDuration(b.ResetDuration) {
+		return ErrCyclesOverrideOnNeverBudget
+	}
 	previousAmount := b.OverrideAmount
 	previousMode := b.OverrideMode
 	previousCyclesRemaining := b.OverrideCyclesRemaining
@@ -375,6 +392,22 @@ func (b *TableBudget) ClearOverride() {
 	b.OverrideCyclesRemaining = 0
 	b.OverrideCyclesTotal = 0
 	b.OverrideAnchorReset = nil
+}
+
+// ErrCyclesOverrideOnNeverBudget rejects a cycles override on a budget that never resets.
+var ErrCyclesOverrideOnNeverBudget = errors.New("a budget that never resets only takes an override until removed")
+
+// LockNeverOverride turns a cycles override on a budget that never resets into one that lasts
+// until removed, keeping its amount, and reports whether it changed anything.
+func (b *TableBudget) LockNeverOverride() bool {
+	if b == nil || !IsNeverResetDuration(b.ResetDuration) || b.OverrideMode != BudgetOverrideModeCycles {
+		return false
+	}
+	b.OverrideMode = BudgetOverrideModeForever
+	b.OverrideCyclesRemaining = 0
+	b.OverrideCyclesTotal = 0
+	b.OverrideAnchorReset = nil
+	return true
 }
 
 // boundaryJitterTolerance absorbs sub-millisecond noise when counting whole
@@ -520,8 +553,11 @@ func (b *TableBudget) BeforeSave(tx *gorm.DB) error {
 	if b.CustomerID != nil {
 		owners++
 	}
+	if b.BusinessUnitID != nil {
+		owners++
+	}
 	if owners > 1 {
-		return fmt.Errorf("budget cannot have more than one owner (team/virtual key/provider config/model config/customer)")
+		return fmt.Errorf("budget cannot have more than one owner (team/virtual key/provider config/model config/customer/business unit)")
 	}
 	// Validate that ResetDuration is in correct format (e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Q", "1Y")
 	if d, err := ParseDuration(b.ResetDuration); err != nil {
@@ -533,6 +569,7 @@ func (b *TableBudget) BeforeSave(tx *gorm.DB) error {
 	if b.MaxLimit < 0 {
 		return fmt.Errorf("budget max_limit cannot be negative: %.2f", b.MaxLimit)
 	}
+	b.LockNeverOverride()
 	if err := b.validateOverride(); err != nil {
 		return err
 	}

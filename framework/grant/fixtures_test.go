@@ -30,7 +30,7 @@ type permitSpec struct {
 
 // newPermit builds a Permit from a named spec.
 func newPermit(spec permitSpec) *Permit {
-	return NewPermit(spec.Type, spec.ID, spec.Name, spec.IsActive, spec.IsExpired, spec.ProviderPermits, spec.MCPPermits)
+	return NewPermit(spec.Type, spec.ID, spec.Name, spec.IsActive, spec.IsExpired, WithProviderPermits(spec.ProviderPermits), WithMCPPermits(spec.MCPPermits))
 }
 
 // held wraps the permits a caller holds for NewAccess, in the order given. A nil entry is passed
@@ -61,7 +61,7 @@ func catalogMatcher(catalog *modelcatalog.ModelCatalog, source *fakeProviderConf
 		if ok {
 			cfgPtr = &cfg
 		}
-		return catalog.IsModelAllowedForProvider(schemas.ModelProvider(provider), model, cfgPtr, schemas.WhiteList(allowed))
+		return catalog.IsModelAllowedForProvider(schemas.ModelProvider(provider), model, cfgPtr, nil, schemas.WhiteList(allowed))
 	}
 }
 
@@ -75,25 +75,35 @@ func permitWithProviders(permitType PermitType, id, name string, providers ...st
 			KeyIDs:        []string{"*"},
 		})
 	}
-	return NewPermit(permitType, id, name, true, false, providerPermits, nil)
+	return NewPermit(permitType, id, name, true, false, WithProviderPermits(providerPermits))
 }
 
 // permitWithModels builds a permit permitting exactly the listed models on provider.
 func permitWithModels(permitType PermitType, id, name, provider string, models ...string) *Permit {
-	return NewPermit(permitType, id, name, true, false, []schemas.ProviderPermit{{
+	return NewPermit(permitType, id, name, true, false, WithProviderPermits([]schemas.ProviderPermit{{
 		Provider:      provider,
 		AllowedModels: models,
 		KeyIDs:        []string{"*"},
-	}}, nil)
+	}}))
+}
+
+// permitWithBlacklist builds a permit allowing the listed models of one provider and blocking others.
+func permitWithBlacklist(permitType PermitType, id, name, provider string, allowed []string, blocked ...string) *Permit {
+	return NewPermit(permitType, id, name, true, false, WithProviderPermits([]schemas.ProviderPermit{{
+		Provider:          provider,
+		AllowedModels:     allowed,
+		BlacklistedModels: blocked,
+		KeyIDs:            []string{"*"},
+	}}))
 }
 
 // permitWithTools builds a permit permitting the listed tools of one MCP client.
 func permitWithTools(permitType PermitType, id, name, client string, tools ...string) *Permit {
-	return NewPermit(permitType, id, name, true, false, nil, []schemas.MCPPermit{{
+	return NewPermit(permitType, id, name, true, false, WithMCPPermits([]schemas.MCPPermit{{
 		Client:     client + "-id",
 		ClientName: client,
 		Tools:      tools,
-	}})
+	}}))
 }
 
 func limitIDs(limits []schemas.Limit) []string {

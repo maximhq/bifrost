@@ -16,18 +16,33 @@ echo "🔨 Building CLI executables with version: $VERSION"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
+# Read the release platforms (one <os>/<arch> per line, # comments and blank lines
+# ignored) and refuse an empty list or a malformed entry before anything is built.
+# The read loop works on Bash 3.2 (macOS) and reads a last line without a newline.
+PLATFORMS_FILE="$SCRIPT_DIR/cli-platforms.txt"
+skip_line='^[[:space:]]*(#|$)'
+platform_entry='^[a-z0-9]+/[a-z0-9]+$'
+platforms=()
+if [[ -f "$PLATFORMS_FILE" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ $skip_line ]] && continue
+    platforms+=("$line")
+  done < "$PLATFORMS_FILE"
+fi
+if [[ "${#platforms[@]}" -eq 0 ]]; then
+  echo "No platforms found in $PLATFORMS_FILE" >&2
+  exit 1
+fi
+for platform in "${platforms[@]}"; do
+  if [[ ! "$platform" =~ $platform_entry ]]; then
+    echo "Platform '$platform' in $PLATFORMS_FILE is not <os>/<arch>" >&2
+    exit 1
+  fi
+done
+
 # Clean and create dist directory
 rm -rf "$PROJECT_ROOT/dist"
 mkdir -p "$PROJECT_ROOT/dist"
-
-# Define platforms
-platforms=(
-  "darwin/amd64"
-  "darwin/arm64"
-  "linux/amd64"
-  "linux/arm64"
-  "windows/amd64"
-)
 
 MODULE_PATH="$PROJECT_ROOT/cli"
 COMMIT="${GITHUB_SHA:-$(git rev-parse HEAD 2>/dev/null || echo 'unknown')}"

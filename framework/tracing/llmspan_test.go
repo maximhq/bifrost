@@ -1,6 +1,7 @@
 package tracing
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -1038,5 +1039,316 @@ func TestPopulateErrorAttributes_StatusOnlyError(t *testing.T) {
 func TestPopulateErrorAttributes_NilError(t *testing.T) {
 	if attrs := PopulateErrorAttributes(nil); len(attrs) != 0 {
 		t.Errorf("attrs = %v, want empty for a nil error", attrs)
+	}
+}
+
+// A failed request carries its own raw bodies on BifrostError.ExtraFields. They used to
+// be dropped entirely: ApplyResponse only reached buildResponseSide when resp != nil, and
+// the raw assignment lived only there, so the provider's error body — the most useful
+// thing to see for a failure — never reached a connector.
+func TestRawPayloadsCapturedOnFailedRequest(t *testing.T) {
+	newErr := func() *schemas.BifrostError {
+		e := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "model_not_found"}}
+		e.ExtraFields.RawRequest = map[string]any{"prompt": "failed-request-body"}
+		e.ExtraFields.RawResponse = map[string]any{"error": "failed-response-body"}
+		return e
+	}
+
+	t.Run("captured under demand with no response", func(t *testing.T) {
+		d := BuildLLMSpanData(nil, nil, newErr(), SpanBuildOptions{WantRawPayloads: true})
+		if !strings.Contains(d.RawRequest, "failed-request-body") {
+			t.Errorf("raw request not captured on failure: %q", d.RawRequest)
+		}
+		if !strings.Contains(d.RawResponse, "failed-response-body") {
+			t.Errorf("raw response not captured on failure: %q", d.RawResponse)
+		}
+	})
+
+	t.Run("still gated on demand", func(t *testing.T) {
+		d := BuildLLMSpanData(nil, nil, newErr(), SpanBuildOptions{})
+		if d.RawRequest != "" || d.RawResponse != "" {
+			t.Errorf("raw built without demand: req=%q resp=%q", d.RawRequest, d.RawResponse)
+		}
+	})
+
+	t.Run("via ApplyResponse, the live two-pass path", func(t *testing.T) {
+		d := BuildLLMSpanData(nil, nil, nil, SpanBuildOptions{WantRawPayloads: true})
+		ApplyResponse(d, nil, newErr(), SpanBuildOptions{WantRawPayloads: true})
+		if !strings.Contains(d.RawRequest, "failed-request-body") {
+			t.Errorf("raw request not captured via ApplyResponse: %q", d.RawRequest)
+		}
+		if !strings.Contains(d.RawResponse, "failed-response-body") {
+			t.Errorf("raw response not captured via ApplyResponse: %q", d.RawResponse)
+		}
+	})
+
+	// A cancelled stream arrives with BOTH an accumulated response and an error. The
+	// response side runs first and has the richer bodies; the error side must not
+	// overwrite them with its own.
+	t.Run("does not clobber payloads the response side already set", func(t *testing.T) {
+		resp := &schemas.BifrostResponse{
+			ChatResponse: &schemas.BifrostChatResponse{ID: "c1", Model: "gpt-4o-mini"},
+		}
+		resp.ChatResponse.ExtraFields.RawRequest = map[string]any{"prompt": "accumulated-request"}
+		resp.ChatResponse.ExtraFields.RawResponse = map[string]any{"text": "accumulated-response"}
+
+		d := BuildLLMSpanData(nil, resp, newErr(), SpanBuildOptions{WantRawPayloads: true})
+		if !strings.Contains(d.RawRequest, "accumulated-request") {
+			t.Errorf("response-side raw request was overwritten: %q", d.RawRequest)
+		}
+		if !strings.Contains(d.RawResponse, "accumulated-response") {
+			t.Errorf("response-side raw response was overwritten: %q", d.RawResponse)
+		}
+	})
+}
+
+// A chat request carried every other parameter onto the span but never its tools, so
+// gen_ai.request.tools was absent on chat while Responses emitted it — the connector e2e
+// failed this on kafka, pubsub and otel at once.
+func TestChatRequestExportsTools(t *testing.T) {
+	desc := "Look up the weather"
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Params: &schemas.ChatParameters{
+				Tools: []schemas.ChatTool{
+					{Type: "function", Function: &schemas.ChatToolFunction{Name: "get_weather", Description: &desc}},
+					{Type: "function", Function: &schemas.ChatToolFunction{Name: "get_time"}},
+					{Type: "web_search"}, // built-in: no function, falls back to the type
+				},
+			},
+		},
+	}
+
+	attrs := BuildLLMSpanData(req, nil, nil, SpanBuildOptions{WantContent: true}).Attributes()
+
+	raw, ok := attrs[schemas.AttrTools].(string)
+	if !ok {
+		t.Fatalf("%s missing or not a string: %#v", schemas.AttrTools, attrs[schemas.AttrTools])
+	}
+	var got []schemas.ToolSummary
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("%s is not valid JSON: %v (%s)", schemas.AttrTools, err, raw)
+	}
+	want := []schemas.ToolSummary{
+		{Name: "get_weather", Description: "Look up the weather"},
+		{Name: "get_time"},
+		{Name: "web_search"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d tools, want %d: %s", len(got), len(want), raw)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("tool %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+// A chat request without tools must not emit an empty tools attribute.
+func TestChatRequestWithoutToolsOmitsAttribute(t *testing.T) {
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{Params: &schemas.ChatParameters{}},
+	}
+	attrs := BuildLLMSpanData(req, nil, nil, SpanBuildOptions{WantContent: true}).Attributes()
+	if _, present := attrs[schemas.AttrTools]; present {
+		t.Errorf("%s present with no tools configured", schemas.AttrTools)
+	}
+}
+
+// TestPopulateFileUploadRequestAttributesReportsUploadedSize asserts the traced upload size is the
+// size of what is uploaded: FileSource is used instead of File, as the providers send it, so a
+// request carrying both reports the source's size; File alone is reported by its length.
+func TestPopulateFileUploadRequestAttributesReportsUploadedSize(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  *schemas.BifrostFileUploadRequest
+		want int
+	}{
+		{"both set: source wins", &schemas.BifrostFileUploadRequest{File: []byte("old"), FileSource: schemas.NewBytesBodySource(make([]byte, 100))}, 100},
+		{"file only", &schemas.BifrostFileUploadRequest{File: []byte("abc")}, 3},
+		{"source only", &schemas.BifrostFileUploadRequest{FileSource: schemas.NewBytesBodySource(make([]byte, 42))}, 42},
+	} {
+		attrs := map[string]any{}
+		PopulateFileUploadRequestAttributes(tc.req, attrs)
+		if got := attrs[schemas.AttrFileBytes]; got != tc.want {
+			t.Errorf("%s: %s = %v, want %d", tc.name, schemas.AttrFileBytes, got, tc.want)
+		}
+	}
+}
+
+// Anthropic, Gemini, and Bedrock return thinking as reasoning_text content
+// blocks with an empty summary; both streamed and non-streamed responses use
+// that shape, so it must reach gen_ai.output.messages.
+func TestSpanAttributesCarryReasoningTextContentBlocks(t *testing.T) {
+	const thinking = "221 factors as 13 times 17, so it is not prime."
+	resp := &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
+		ID:    schemas.Ptr("resp_1"),
+		Model: "claude-haiku-5-5",
+		Output: []schemas.ResponsesMessage{
+			{
+				ID:   schemas.Ptr("msg_1_reasoning_0"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+					Type:      schemas.ResponsesOutputMessageContentTypeReasoning,
+					Text:      schemas.Ptr(thinking),
+					Signature: schemas.Ptr("sig"),
+				}}},
+				ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}},
+			},
+			{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+					Type: schemas.ResponsesOutputMessageContentTypeText,
+					Text: schemas.Ptr("No, 221 = 13 x 17."),
+				}}},
+			},
+		},
+	}}
+	req := &schemas.BifrostRequest{RequestType: schemas.ResponsesStreamRequest}
+
+	attrs := BuildLLMSpanData(req, resp, nil, SpanBuildOptions{WantContent: true}).Attributes()
+	raw, _ := attrs[schemas.AttrOutputMessages].(string)
+	if !strings.Contains(raw, `"reasoning":"`+thinking+`"`) {
+		t.Fatalf("%s = %s, want the reasoning_text block as reasoning", schemas.AttrOutputMessages, raw)
+	}
+
+	replayed := extractResponsesInputMessages(resp.ResponsesResponse.Output)
+	if len(replayed) != 2 || replayed[0].Reasoning != thinking {
+		t.Fatalf("input summaries = %+v, want the replayed reasoning item kept", replayed)
+	}
+}
+
+// A reasoning item with both a summary and reasoning_text blocks reports the
+// summary once instead of concatenating two renderings of the same thinking.
+func TestResponsesReasoningPrefersSummaryOverContentBlocks(t *testing.T) {
+	got := extractResponsesOutputMessages(&schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+			Type: schemas.ResponsesOutputMessageContentTypeReasoning,
+			Text: schemas.Ptr("raw chain of thought"),
+		}}},
+		ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{{
+			Type: schemas.ResponsesReasoningContentBlockTypeSummaryText,
+			Text: "short summary",
+		}}},
+	}}})
+	if len(got) != 1 || got[0].Reasoning != "short summary" {
+		t.Fatalf("got = %+v, want only the summary", got)
+	}
+}
+
+// Several reasoning_text blocks are joined with "\n", as the chat bridge in
+// core/schemas/mux.go and joinReasoningBlocks do, so the trace reads like what
+// the client sees. Empty blocks add no separator.
+func TestResponsesReasoningJoinsContentBlocksWithNewline(t *testing.T) {
+	block := func(text string) schemas.ResponsesMessageContentBlock {
+		return schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr(text)}
+	}
+	tests := []struct {
+		name   string
+		blocks []schemas.ResponsesMessageContentBlock
+		want   string
+	}{
+		{"one block", []schemas.ResponsesMessageContentBlock{block("not prime.")}, "not prime."},
+		{"two blocks", []schemas.ResponsesMessageContentBlock{block("not prime."), block("Next, 223.")}, "not prime.\nNext, 223."},
+		{"empty block skipped", []schemas.ResponsesMessageContentBlock{block("not prime."), block(""), block("Next, 223.")}, "not prime.\nNext, 223."},
+		{"no blocks", nil, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := extractResponsesReasoningItem(&schemas.ResponsesMessage{
+				Type:               schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+				Content:            &schemas.ResponsesMessageContent{ContentBlocks: tt.blocks},
+				ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}},
+			})
+			if got != tt.want {
+				t.Fatalf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// responsesReasoningBenchResponse is a Responses output with one reasoning item
+// and one answer message. withSummary sets the reasoning summary as OpenAI
+// does; without it the thinking is only in reasoning_text content blocks, as
+// Anthropic, Gemini and Bedrock return it.
+func responsesReasoningBenchResponse(withSummary bool) *schemas.BifrostResponse {
+	reasoning := &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}}
+	if withSummary {
+		reasoning.Summary = []schemas.ResponsesReasoningSummary{{
+			Type: schemas.ResponsesReasoningContentBlockTypeSummaryText,
+			Text: "The number factors as 13 times 17.",
+		}}
+	}
+	return &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
+		ID:    schemas.Ptr("resp_bench"),
+		Model: "claude-haiku-5-5",
+		Output: []schemas.ResponsesMessage{
+			{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+					{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("221 factors as 13 times 17.")},
+					{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("So it is not prime.")},
+				}},
+				ResponsesReasoning: reasoning,
+			},
+			{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+					Type: schemas.ResponsesOutputMessageContentTypeText,
+					Text: schemas.Ptr("No, 221 = 13 x 17."),
+				}}},
+			},
+		},
+	}}
+}
+
+func benchmarkResponsesReasoningSpan(b *testing.B, withSummary bool) {
+	resp := responsesReasoningBenchResponse(withSummary)
+	req := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest}
+	opts := SpanBuildOptions{WantContent: true}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = BuildLLMSpanData(req, resp, nil, opts).Attributes()
+	}
+}
+
+func BenchmarkBuildLLMSpanDataResponsesReasoningTextBlocks(b *testing.B) {
+	benchmarkResponsesReasoningSpan(b, false)
+}
+
+func BenchmarkBuildLLMSpanDataResponsesReasoningSummary(b *testing.B) {
+	benchmarkResponsesReasoningSpan(b, true)
+}
+
+// TestResponsesSummariesTagVideoReadItems pins that video_read items appear in span summaries as
+// tags, and that a client-run output's frames never reach the span.
+func TestResponsesSummariesTagVideoReadItems(t *testing.T) {
+	var items []schemas.ResponsesMessage
+	if err := schemas.Unmarshal([]byte(`[
+		{"type":"video_read_call","id":"vr_1","call_id":"call_1","execution":"client","video_id":"vid_1"},
+		{"type":"video_read_call_output","call_id":"call_1","execution":"client","output":{"frames":[{"timestamp_seconds":0,"image_url":"data:image/jpeg;base64,AAAA"}]}}
+	]`), &items); err != nil {
+		t.Fatal(err)
+	}
+	got := extractResponsesInputMessages(items)
+	if len(got) != 2 {
+		t.Fatalf("len = %d, want 2: %+v", len(got), got)
+	}
+	if got[0].Role != "assistant" || got[0].Content != "[video_read_call]" {
+		t.Fatalf("call summary = %+v", got[0])
+	}
+	if got[1].Role != "tool" || got[1].Content != "[video_read_call_output]" || got[1].ToolCallID != "call_1" {
+		t.Fatalf("output summary = %+v", got[1])
+	}
+	out := extractResponsesOutputMessages(&schemas.BifrostResponsesResponse{Output: items[:1]})
+	if len(out) != 1 || out[0].Content != "[video_read_call]" {
+		t.Fatalf("output side = %+v", out)
 	}
 }

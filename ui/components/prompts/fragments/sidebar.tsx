@@ -25,7 +25,9 @@ import {
 	Trash2,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { usePromptContext } from "../context";
+import { prefetchFolderSheet, prefetchPromptSheet } from "../components/sheets";
 
 /**
  * Renders the prompt-manager sidebar including search, folder hierarchy, root prompts, and drag-and-drop reorganization.
@@ -35,6 +37,7 @@ import { usePromptContext } from "../context";
  * @returns The sidebar React element containing the search input, folder list, root prompt drop zone, and drag-and-drop provider.
  */
 export function PromptSidebar() {
+	const { t } = useTranslation("config");
 	const {
 		folders,
 		prompts,
@@ -182,7 +185,7 @@ export function PromptSidebar() {
 					<div className="relative grow">
 						<Search className="text-muted-foreground absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2" />
 						<Input
-							placeholder="Search prompts..."
+							placeholder={t("promptRepo.searchPrompts")}
 							value={searchQuery}
 							onChange={(e) => setSearchQuery(e.target.value)}
 							data-testid="sidebar-search"
@@ -196,7 +199,7 @@ export function PromptSidebar() {
 									variant="outline"
 									className="h-8 w-8 shrink-0 bg-transparent"
 									data-testid="sidebar-create-menu"
-									aria-label="Add prompt or folder"
+									aria-label={t("promptRepo.createPromptOrFolderAria")}
 								>
 									<PlusIcon className="h-3.5 w-3.5" />
 								</Button>
@@ -204,21 +207,25 @@ export function PromptSidebar() {
 							<DropdownMenuContent align="end">
 								<DropdownMenuItem
 									data-testid="sidebar-create-prompt"
+									onMouseEnter={prefetchPromptSheet}
+									onFocus={prefetchPromptSheet}
 									onClick={(e) => {
 										e.stopPropagation();
 										onCreatePrompt();
 									}}
 								>
-									Add Prompt
+									{t("promptRepo.newPrompt")}
 								</DropdownMenuItem>
 								<DropdownMenuItem
 									data-testid="sidebar-create-folder"
+									onMouseEnter={prefetchFolderSheet}
+									onFocus={prefetchFolderSheet}
 									onClick={(e) => {
 										e.stopPropagation();
 										onCreateFolder();
 									}}
 								>
-									Add Folder
+									{t("promptRepo.newFolder")}
 								</DropdownMenuItem>
 							</DropdownMenuContent>
 						</DropdownMenu>
@@ -228,7 +235,9 @@ export function PromptSidebar() {
 				<ScrollArea className="grow overflow-y-auto" viewportClassName="no-table viewport-table-height-full">
 					<div className="flex flex-col p-2 px-3">
 						{filteredData.folders.length === 0 && filteredData.rootPrompts.length === 0 ? (
-							<div className="text-muted-foreground py-8 text-center text-sm">{searchQuery ? "No results found" : "No prompts yet"}</div>
+							<div className="text-muted-foreground py-8 text-center text-sm">
+								{searchQuery ? t("promptRepo.noResultsFound") : t("promptRepo.noPromptsYet")}
+							</div>
 						) : (
 							<>
 								{filteredData.folders.map((folder) => (
@@ -379,6 +388,7 @@ function DroppableFolder({
 	canUpdate,
 	canDelete,
 }: DroppableFolderProps) {
+	const { t } = useTranslation("config");
 	const { ref } = useDroppable({ id: `folder-${folder.id}` });
 	const showActions = canCreate || canUpdate || canDelete;
 
@@ -393,7 +403,7 @@ function DroppableFolder({
 				onClick={onToggle}
 				data-testid={`sidebar-folder-${folder.id}`}
 			>
-				<button className="flex shrink-0 items-center" aria-label="Toggle folder">
+				<button className="flex shrink-0 items-center" aria-label={t("promptRepo.toggleFolderAria")}>
 					{isExpanded ? (
 						<ChevronDown className="text-muted-foreground h-4 w-4" />
 					) : (
@@ -415,7 +425,7 @@ function DroppableFolder({
 								size="icon"
 								className="h-6 w-6 shrink-0 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
 								data-testid={`sidebar-folder-actions-${folder.id}`}
-								aria-label="Folder actions"
+								aria-label={t("promptRepo.folderActionsAria")}
 							>
 								<MoreHorizontal className="h-4 w-4" />
 							</Button>
@@ -430,7 +440,7 @@ function DroppableFolder({
 									}}
 								>
 									<Plus className="mr-2 h-4 w-4" />
-									Add Prompt
+									{t("promptRepo.newPrompt")}
 								</DropdownMenuItem>
 							)}
 							{canCreate && (canUpdate || canDelete) && <DropdownMenuSeparator />}
@@ -443,7 +453,7 @@ function DroppableFolder({
 									}}
 								>
 									<Pencil className="h-4 w-4" />
-									Edit Folder
+									{t("promptRepo.editFolder")}
 								</DropdownMenuItem>
 							)}
 							{canDelete && (
@@ -456,7 +466,7 @@ function DroppableFolder({
 									}}
 								>
 									<Trash2 className="h-4 w-4" />
-									Delete Folder
+									{t("promptRepo.deleteFolder")}
 								</DropdownMenuItem>
 							)}
 						</DropdownMenuContent>
@@ -467,7 +477,9 @@ function DroppableFolder({
 			{isExpanded && (
 				<div className="ml-4 border-l pl-2">
 					{prompts.length === 0 ? (
-						<div className="text-muted-foreground py-2 pl-4 text-xs">{isDragOver ? "Drop here" : "No prompts"}</div>
+						<div className="text-muted-foreground py-2 pl-4 text-xs">
+							{isDragOver ? t("promptRepo.dropHere") : t("promptRepo.noPrompts")}
+						</div>
 					) : (
 						prompts.map((prompt) => (
 							<DraggablePromptItem
@@ -513,6 +525,8 @@ interface DraggablePromptItemProps {
  * @returns The rendered prompt item JSX element.
  */
 function DraggablePromptItem({ prompt, isSelected, onSelect, onEdit, onDelete, canUpdate, canDelete }: DraggablePromptItemProps) {
+	const { t } = useTranslation("config");
+	const { t: tc } = useTranslation("common");
 	const { ref, isDragging } = useDraggable({
 		id: `prompt-${prompt.id}`,
 		disabled: !canUpdate,
@@ -554,7 +568,7 @@ function DraggablePromptItem({ prompt, isSelected, onSelect, onEdit, onDelete, c
 							size="icon"
 							className="h-6 w-6 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
 							data-testid={`sidebar-prompt-actions-${prompt.id}`}
-							aria-label="Prompt actions"
+							aria-label={t("promptRepo.promptActionsAria")}
 						>
 							<MoreHorizontal className="h-4 w-4" />
 						</Button>
@@ -570,7 +584,7 @@ function DraggablePromptItem({ prompt, isSelected, onSelect, onEdit, onDelete, c
 								}}
 							>
 								<Pencil className="h-4 w-4" />
-								Rename
+								{t("promptRepo.rename")}
 							</DropdownMenuItem>
 						)}
 						{canDelete && (
@@ -584,7 +598,7 @@ function DraggablePromptItem({ prompt, isSelected, onSelect, onEdit, onDelete, c
 								}}
 							>
 								<Trash2 className="h-4 w-4" />
-								Delete
+								{tc("delete")}
 							</DropdownMenuItem>
 						)}
 					</DropdownMenuContent>

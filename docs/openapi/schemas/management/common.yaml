@@ -45,3 +45,62 @@ EnvVar:
           type: string
           enum: [plain_text, env, vault]
           description: Source type of the value
+
+AWSSigV4Config:
+  type: object
+  required: [region]
+  properties:
+    region:
+      $ref: '#/EnvVar'
+      description: |
+        AWS region requests are signed for, such as us-east-1 or us-gov-west-1.
+        Supports env.VAR_NAME and vault.path references. A value from a
+        reference is redacted in API responses; a literal is returned as set.
+    service:
+      type: string
+      enum: ['', bedrock-agentcore, aws-mcp, lambda, execute-api]
+      description: |
+        SigV4 signing name. Empty: bedrock-agentcore (AgentCore Gateway).
+        aws-mcp for the AWS MCP Server, lambda for Lambda function URLs,
+        execute-api for API Gateway.
+    role_arn:
+      $ref: '#/EnvVar'
+      description: |
+        IAM role to assume before signing. Omitted: requests are signed with
+        Bifrost's own identity from the default credential chain (environment,
+        EKS Pod Identity, IRSA, instance profile). Supports env.VAR_NAME and
+        vault.path references.
+    external_id:
+      $ref: '#/EnvVar'
+      description: |
+        External ID for the AssumeRole call, when the role's trust policy
+        requires one. Requires role_arn. Supports env.VAR_NAME and vault.path
+        references. Always masked in API responses, also when entered as a
+        literal. On update, sending the mask back keeps the stored value, also
+        when role_arn changes; send the new external ID when the new role needs
+        a different one. On create, send the value itself or a reference.
+    session_name:
+      $ref: '#/EnvVar'
+      description: |
+        Role session name, 2 to 64 of letters, digits and +=,.@_-. Empty:
+        bifrost-session. Requires role_arn. Supports env.VAR_NAME and
+        vault.path references.
+  allOf:
+    - if:
+        anyOf:
+          - required: [external_id]
+            properties: {external_id: {$ref: './mcp.yaml#/MCPSecretSet'}}
+          - required: [session_name]
+            properties: {session_name: {$ref: './mcp.yaml#/MCPSecretSet'}}
+      then:
+        required: [role_arn]
+        properties:
+          role_arn: {$ref: './mcp.yaml#/MCPSecretSet'}
+      description: external_id and session_name apply to role_arn.
+  additionalProperties: false
+  description: |
+    AWS SigV4 signing for auth type "aws_sigv4". There are no static keys: the
+    credentials come from the environment Bifrost runs in. region, role_arn,
+    external_id and session_name accept a bare string on input and are returned
+    as `{value, ref, type}` objects in API responses. external_id is always
+    redacted; the other fields are redacted when held in a reference.

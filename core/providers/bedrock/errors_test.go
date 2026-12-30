@@ -266,3 +266,23 @@ func TestParseBedrockHTTPError_NoTypeFallsBack(t *testing.T) {
 	assert.Equal(t, "InternalServerError", bedrockErr.Type)
 	assert.Equal(t, "something went wrong", bedrockErr.Message)
 }
+
+// TestExecuteBedrockRequest_CarriesAWSRequestID pins that a Bedrock error keeps AWS's own ID for
+// the request through the net/http path, so the retry logs can name it.
+func TestExecuteBedrockRequest_CarriesAWSRequestID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("x-amzn-RequestId", "1b7e0c2a-aws")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"messages.2.content.0: Content that preceded this block when it was created is missing from this request"}`))
+	}))
+	defer server.Close()
+
+	req, err := http.NewRequest(http.MethodPost, server.URL, nil)
+	require.NoError(t, err)
+
+	provider := &BedrockProvider{client: server.Client()}
+	_, _, _, bifrostErr := provider.executeBedrockRequest(req)
+
+	require.NotNil(t, bifrostErr)
+	assert.Equal(t, map[string]string{"x-amzn-requestid": "1b7e0c2a-aws"}, bifrostErr.ExtraFields.ProviderRequestIDs)
+}

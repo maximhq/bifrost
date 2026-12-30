@@ -14,9 +14,16 @@ package openai
 //	go test ./core/providers/openai/ -bench ChatRequest -benchmem
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/valyala/fasthttp"
 )
 
 // A payload representative of what an SDK sends: a short multi-turn
@@ -143,6 +150,54 @@ func BenchmarkToOpenAIChatRequest(b *testing.B) {
 	}
 }
 
+// Tool images are reused by the converter; only ordinary final serialization
+// should scale with their payload size. The placeholder runs go to Groq, whose
+// models have no image default, to measure the text-only path.
+func BenchmarkToOpenAIChatRequestToolImages(b *testing.B) {
+	for _, size := range []struct {
+		name  string
+		bytes int
+	}{{"64KiB", 64 << 10}, {"1MiB", 1 << 20}} {
+		ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+		hoisted := benchOpenAIChatRequest(b).ToBifrostChatRequest(ctx)
+		hoisted.Input[3].Content = &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("chart below")},
+			{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "data:image/png;base64," + strings.Repeat("A", size.bytes*4/3)}},
+		}}
+		placeholder := *hoisted
+		placeholder.Provider = schemas.Groq
+		for _, serialize := range []bool{false, true} {
+			for _, path := range []struct {
+				name string
+				req  *schemas.BifrostChatRequest
+			}{{"hoisted", hoisted}, {"placeholder", &placeholder}} {
+				benchToolImages(b, ctx, path.req, size.name+"/"+path.name, serialize)
+			}
+		}
+	}
+}
+
+func benchToolImages(b *testing.B, ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest, name string, serialize bool) {
+	name += "/convert"
+	if serialize {
+		name += "-and-serialize"
+	}
+	b.Run(name, func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			out := ToOpenAIChatRequest(ctx, req)
+			if out == nil {
+				b.Fatal("nil OpenAI request")
+			}
+			if serialize {
+				if _, err := schemas.MarshalSorted(out); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	})
+}
+
 // BenchmarkToOpenAIChatRequestGroq exercises a provider whose conversion runs
 // the compatibility filters (unsupported parameters dropped, assistant
 // reasoning renamed) rather than returning early like OpenAI itself.
@@ -151,6 +206,30 @@ func BenchmarkToOpenAIChatRequestGroq(b *testing.B) {
 	bifrostReq := benchOpenAIChatRequest(b).ToBifrostChatRequest(ctx)
 	bifrostReq.Provider = schemas.Groq
 	bifrostReq.Model = "llama-3.3-70b-versatile"
+	b.ReportAllocs()
+	for b.Loop() {
+		if out := ToOpenAIChatRequest(ctx, bifrostReq); out == nil {
+			b.Fatal("nil OpenAI request")
+		}
+	}
+}
+
+// BenchmarkToOpenAIChatRequestMistral exercises the Mistral compatibility pass
+// with a reasoning effort set and a datasheet effort ladder in place.
+func BenchmarkToOpenAIChatRequestMistral(b *testing.B) {
+	ladder := &schemas.ModelCapabilities{ReasoningEffortLevels: []string{"low", "high", "max"}}
+	schemas.SetCapabilityResolver(func(p schemas.ModelProvider, m string) *schemas.ModelCapabilities {
+		if p == schemas.Mistral && m == "zai-glm-5-3" {
+			return ladder
+		}
+		return nil
+	})
+	b.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	bifrostReq := benchOpenAIChatRequest(b).ToBifrostChatRequest(ctx)
+	bifrostReq.Provider = schemas.Mistral
+	bifrostReq.Model = "zai-glm-5-3"
+	bifrostReq.Params.Reasoning = &schemas.ChatReasoning{Effort: schemas.Ptr("max")}
 	b.ReportAllocs()
 	for b.Loop() {
 		if out := ToOpenAIChatRequest(ctx, bifrostReq); out == nil {
@@ -201,6 +280,101 @@ func BenchmarkOpenAIChatRequestRoundTrip(b *testing.B) {
 		}
 		if len(payload) == 0 {
 			b.Fatal("empty payload")
+		}
+	}
+}
+
+func newBenchOpenAIStreamingClient() *fasthttp.Client {
+	base := &fasthttp.Client{
+		ReadTimeout:         30 * time.Second,
+		WriteTimeout:        30 * time.Second,
+		MaxConnsPerHost:     64,
+		MaxIdleConnDuration: 30 * time.Second,
+		MaxConnWaitTimeout:  30 * time.Second,
+		MaxConnDuration:     300 * time.Second,
+		ConnPoolStrategy:    fasthttp.FIFO,
+	}
+	base = providerUtils.ConfigureDialer(base, true)
+	return providerUtils.BuildStreamingClient(base)
+}
+
+// BenchmarkHandleOpenAIChatCompletionStreaming measures sequential chat SSE
+// streams ending with data: [DONE] over a shared streaming client.
+func BenchmarkHandleOpenAIChatCompletionStreaming(b *testing.B) {
+	stop := "stop"
+	frame := []byte(chatChunk("hello", nil) + chatChunk("", &stop))
+	doneFrame := []byte("data: [DONE]\n\n")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		_, _ = w.Write(frame)
+		flusher.Flush()
+		_, _ = w.Write(doneFrame)
+		flusher.Flush()
+	}))
+	b.Cleanup(srv.Close)
+
+	client := newBenchOpenAIStreamingClient()
+	req := basicChatRequest()
+
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		stream, bifrostErr := HandleOpenAIChatCompletionStreaming(
+			ctx, client, srv.URL, req, nil, nil, 30,
+			false, false, schemas.OpenAI, passthroughPostHook,
+			nil, nil, nil, nil, nil, nil, testNoopLogger{}, nil,
+		)
+		if bifrostErr != nil {
+			b.Fatalf("stream setup failed: %v", bifrostErr)
+		}
+		for chunk := range stream {
+			if chunk != nil && chunk.BifrostError != nil {
+				b.Fatalf("stream chunk error: %v", chunk.BifrostError)
+			}
+		}
+	}
+}
+
+// BenchmarkHandleOpenAITextCompletionStreaming measures sequential text-completion
+// SSE streams ending with data: [DONE] over a shared streaming client.
+func BenchmarkHandleOpenAITextCompletionStreaming(b *testing.B) {
+	frame := []byte(`data: {"id":"cmpl-bench","object":"text_completion","created":1,"model":"repro-model","choices":[{"index":0,"text":"hello","finish_reason":"stop"}]}` + "\n\n")
+	doneFrame := []byte("data: [DONE]\n\n")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		_, _ = w.Write(frame)
+		flusher.Flush()
+		_, _ = w.Write(doneFrame)
+		flusher.Flush()
+	}))
+	b.Cleanup(srv.Close)
+
+	client := newBenchOpenAIStreamingClient()
+	req := &schemas.BifrostTextCompletionRequest{
+		Provider: schemas.OpenAI,
+		Model:    "repro-model",
+		Input:    &schemas.TextCompletionInput{PromptStr: schemas.Ptr("hi")},
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		stream, bifrostErr := HandleOpenAITextCompletionStreaming(
+			ctx, client, srv.URL, req, nil, nil, 30,
+			false, false, schemas.OpenAI, nil, passthroughPostHook,
+			nil, nil, testNoopLogger{}, nil,
+		)
+		if bifrostErr != nil {
+			b.Fatalf("stream setup failed: %v", bifrostErr)
+		}
+		for chunk := range stream {
+			if chunk != nil && chunk.BifrostError != nil {
+				b.Fatalf("stream chunk error: %v", chunk.BifrostError)
+			}
 		}
 	}
 }

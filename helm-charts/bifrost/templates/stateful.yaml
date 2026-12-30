@@ -51,9 +51,9 @@ spec:
       {{- if .Values.terminationGracePeriodSeconds }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- end }}
-      {{- with .Values.initContainers }}
+      {{- with include "bifrost.initContainers" . }}
       initContainers:
-        {{- toYaml . | nindent 8 }}
+        {{- . | nindent 8 }}
       {{- end }}
       containers:
         - name: {{ .Chart.Name }}
@@ -142,6 +142,14 @@ spec:
                   name: {{ .Values.vectorStore.redis.external.existingSecret }}
                   key: {{ .Values.vectorStore.redis.external.passwordKey | default "password" }}
             {{- end }}
+            {{- /* pgvector password from existing secret, for its external database */ -}}
+            {{- if and .Values.vectorStore.enabled (eq .Values.vectorStore.type "pgvector") (dig "pgvector" "external" "enabled" false .Values.vectorStore) (dig "pgvector" "external" "existingSecret" "" .Values.vectorStore) }}
+            - name: BIFROST_PGVECTOR_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.vectorStore.pgvector.external.existingSecret }}
+                  key: {{ .Values.vectorStore.pgvector.external.passwordKey | default "password" }}
+            {{- end }}
             {{- /* Weaviate API key from existing secret */ -}}
             {{- if and .Values.vectorStore.enabled (eq .Values.vectorStore.type "weaviate") .Values.vectorStore.weaviate.external.enabled .Values.vectorStore.weaviate.external.existingSecret }}
             - name: BIFROST_WEAVIATE_API_KEY
@@ -200,6 +208,13 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.storage.logsStore.objectStorage.existingSecret }}
                   key: {{ .Values.storage.logsStore.objectStorage.credentialsJsonKey | default "credentials-json" }}
+            {{- end }}
+            {{- if eq .Values.storage.logsStore.objectStorage.type "azure" }}
+            - name: BIFROST_OBJECT_STORAGE_CONNECTION_STRING
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.storage.logsStore.objectStorage.existingSecret }}
+                  key: {{ .Values.storage.logsStore.objectStorage.connectionStringKey | default "connection-string" }}
             {{- end }}
             {{- end }}
             {{- /* Maxim API key from existing secret */ -}}
@@ -288,6 +303,9 @@ spec:
             {{- with .Values.volumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+        {{- with .Values.extraContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       volumes:
         - name: config
           configMap:
@@ -302,6 +320,10 @@ spec:
       {{- with .Values.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- include "bifrost.topologySpreadConstraints" . | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

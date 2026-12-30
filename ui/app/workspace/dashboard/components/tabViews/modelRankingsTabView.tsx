@@ -4,8 +4,8 @@ import {
 	useLazyGetLogsModelHistogramQuery,
 	useLazyGetModelRankingsQuery,
 } from "@/lib/store";
-import type { LogFilters, ModelRankingsResponse } from "@/lib/types/logs";
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useState } from "react";
+import type { LogFilters, ModelGroupBy, ModelRankingsResponse } from "@/lib/types/logs";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import type { DashboardData } from "../../utils/exportUtils";
 import { DASHBOARD_RANKINGS_LIMIT } from "../../utils/rankings";
 import { ModelRankingsTab } from "../modelRankingsTab";
@@ -22,16 +22,18 @@ interface ModelRankingsTabViewProps {
 	endTime: number;
 	/** While a PDF export is rendering, show the uncapped export snapshot instead of the capped view. */
 	pdfMode?: boolean;
+	groupBy: ModelGroupBy;
+	onGroupByChange: (groupBy: ModelGroupBy) => void;
 }
 
 export const ModelRankingsTabView = forwardRef<ModelRankingsTabViewHandle, ModelRankingsTabViewProps>(function ModelRankingsTabView(
-	{ filters, active, startTime, endTime, pdfMode },
+	{ filters, active, startTime, endTime, pdfMode, groupBy, onGroupByChange },
 	ref,
 ) {
-	const fetchArg = useMemo(() => ({ filters }), [filters]);
-	const rankingsArg = useMemo(() => ({ filters, limit: DASHBOARD_RANKINGS_LIMIT }), [filters]);
+	const fetchArg = useMemo(() => ({ filters, groupBy }), [filters, groupBy]);
+	const rankingsArg = useMemo(() => ({ filters, limit: DASHBOARD_RANKINGS_LIMIT, groupBy }), [filters, groupBy]);
 	// Exports are never truncated: they ask for every ranked model.
-	const rankingsExportArg = useMemo(() => ({ filters, all: true }), [filters]);
+	const rankingsExportArg = useMemo(() => ({ filters, all: true, groupBy }), [filters, groupBy]);
 	const skipOpts = useMemo(() => ({ skip: !active }), [active]);
 
 	const { data: rankingsData, isLoading: loadingRankings } = useGetModelRankingsQuery(rankingsArg, skipOpts);
@@ -41,8 +43,12 @@ export const ModelRankingsTabView = forwardRef<ModelRankingsTabViewHandle, Model
 	const [triggerModels] = useLazyGetLogsModelHistogramQuery();
 	const [rankingsExportData, setRankingsExportData] = useState<ModelRankingsResponse | null>(null);
 
-	// A snapshot belongs to the filters it was fetched with - drop it when those change.
-	useEffect(() => setRankingsExportData(null), [rankingsExportArg]);
+	// A snapshot belongs to the filters and grouping it was fetched with - drop it when those change.
+	const latestExportArg = useRef(rankingsExportArg);
+	useEffect(() => {
+		latestExportArg.current = rankingsExportArg;
+		setRankingsExportData(null);
+	}, [rankingsExportArg]);
 
 	const loadData = useCallback(async () => {
 		const [rankings] = await Promise.all([
@@ -52,19 +58,20 @@ export const ModelRankingsTabView = forwardRef<ModelRankingsTabViewHandle, Model
 				.catch(() => null),
 			triggerModels(fetchArg, true),
 		]);
-		setRankingsExportData(rankings);
+		// A request that finished after the filters or grouping changed belongs to the old view.
+		if (latestExportArg.current === rankingsExportArg) setRankingsExportData(rankings);
 	}, [fetchArg, rankingsExportArg, triggerRankings, triggerModels]);
 
 	useImperativeHandle(
 		ref,
 		() => ({
+			// modelData stays with Overview: this tab's histogram follows groupBy and would overwrite it in an all-tabs export.
 			getData: () => ({
 				rankingsData: rankingsExportData ?? rankingsData ?? null,
-				modelData: modelData ?? null,
 			}),
 			loadData,
 		}),
-		[rankingsData, rankingsExportData, modelData, loadData],
+		[rankingsData, rankingsExportData, loadData],
 	);
 
 	return (
@@ -75,6 +82,8 @@ export const ModelRankingsTabView = forwardRef<ModelRankingsTabViewHandle, Model
 			loadingModels={loadingModels}
 			startTime={startTime}
 			endTime={endTime}
+			groupBy={groupBy}
+			onGroupByChange={onGroupByChange}
 		/>
 	);
 });

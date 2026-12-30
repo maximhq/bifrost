@@ -148,6 +148,12 @@ APIKeyCreatedResponse:
         The full key value, shown only once. Send it in the `Authorization` header
         as `Bearer <key>`.
       example: bfst-A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2
+    loaded:
+      type: boolean
+      description: |
+        Whether the gateway applied the new key. `false` when the key is saved but not usable yet: the full
+        key value is still returned, and the key starts authenticating once it is saved again or Bifrost
+        restarts.
 
 APIKeyList:
   type: object

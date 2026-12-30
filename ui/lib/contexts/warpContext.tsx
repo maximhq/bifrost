@@ -4,7 +4,7 @@ import { WarpStreamSession } from "@/components/warp/warpStreamSession";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { FEATURE_FLAGS } from "@/lib/constants/featureFlags";
-import { createContext, useCallback, useContext, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
 /** One turn in an Warp conversation. */
 export interface WarpTurn {
@@ -117,6 +117,12 @@ interface WarpContextValue {
 	 */
 	selectedModelKey: string | null;
 	selectModel: (key: string) => void;
+	/** Opens the dock and hands it a question to send, for callers outside the panel such as the ⌘K palette. */
+	ask: (text: string) => void;
+	/** Bumped by each ask, so a mounted panel knows to call takeHandoff. */
+	handoffSeq: number;
+	/** Returns the oldest handed-over question and removes it, so each can be sent only once. */
+	takeHandoff: () => string | null;
 }
 
 const WarpContext = createContext<WarpContextValue | null>(null);
@@ -135,8 +141,8 @@ const WarpContext = createContext<WarpContextValue | null>(null);
  * which is the point of the dock, but not a reload. Server-side persistence is a
  * separate feature with its own storage and retention questions.
  *
- * While the "warp" feature flag is off, or the caller lacks WarpSession View or
- * Warp View, the provider publishes null, which every consumer already treats
+ * While the "warp" feature flag is off, or the caller lacks WarpSession View,
+ * Warp View or Logs ViewContent, the provider publishes null, which every consumer already treats
  * as "no Warp here": the launcher, the ⌘I shortcut and the dock all stand down.
  * The provider itself stays mounted either way - swapping it for a bare
  * fragment would change the element type above the whole dashboard and remount
@@ -147,12 +153,18 @@ export function WarpProvider({ children }: { children: React.ReactNode }) {
 	const hasWarpSessionAccess = useRbac(RbacResource.WarpSession, RbacOperation.View);
 	// The panel reads GET /api/warp/config to tell "not set up" from "ready", which is gated on Warp View.
 	const hasWarpConfigReadAccess = useRbac(RbacResource.Warp, RbacOperation.View);
-	const isWarpEnabled = isWarpFlagOn && hasWarpSessionAccess && hasWarpConfigReadAccess;
+	// Chat quotes log content, so the server refuses it without Logs ViewContent.
+	const hasLogContentAccess = useRbac(RbacResource.Logs, RbacOperation.ViewContent);
+	const isWarpEnabled = isWarpFlagOn && hasWarpSessionAccess && hasWarpConfigReadAccess && hasLogContentAccess;
 	const [isOpen, setIsOpen] = useState(false);
 	const [turns, setTurns] = useState<WarpTurn[]>([]);
 	const [conversationId, setConversationIdState] = useState("");
 	const [question, setQuestion] = useState<WarpQuestion | null>(null);
 	const [selectedModelKey, setSelectedModelKey] = useState<string | null>(readStoredWarpModelKey);
+	// A ref, not state: taking one must remove it at once, or a second effect pass sees it again and sends it twice.
+	// A list, so a second question asked while the first waits for a busy panel is not overwritten.
+	const handoff = useRef<string[]>([]);
+	const [handoffSeq, setHandoffSeq] = useState(0);
 	// One session for the provider's lifetime. The sink only closes over state
 	// setters, which are stable, so nothing here goes stale across renders.
 	const [stream] = useState(
@@ -175,6 +187,18 @@ export function WarpProvider({ children }: { children: React.ReactNode }) {
 	const toggle = useCallback(() => setIsOpen((current) => !current), []);
 	const appendTurn = useCallback((turn: WarpTurn) => setTurns((current) => [...current, turn]), []);
 	const replaceTurns = useCallback((next: WarpTurn[]) => setTurns(next), []);
+	const ask = useCallback((text: string) => {
+		handoff.current.push(text);
+		setHandoffSeq((n) => n + 1);
+		setIsOpen(true);
+	}, []);
+	const takeHandoff = useCallback(() => {
+		return handoff.current.shift() ?? null;
+	}, []);
+	// Closing the dock before the panel sent it drops the question, so it can't fire on some later open.
+	useEffect(() => {
+		if (!isOpen) handoff.current = [];
+	}, [isOpen]);
 	const selectModel = useCallback((key: string) => {
 		setSelectedModelKey(key);
 		storeWarpModelKey(key);
@@ -208,6 +232,9 @@ export function WarpProvider({ children }: { children: React.ReactNode }) {
 			setQuestion,
 			selectedModelKey,
 			selectModel,
+			ask,
+			handoffSeq,
+			takeHandoff,
 		}),
 		[
 			isOpen,
@@ -224,6 +251,9 @@ export function WarpProvider({ children }: { children: React.ReactNode }) {
 			question,
 			selectedModelKey,
 			selectModel,
+			ask,
+			handoffSeq,
+			takeHandoff,
 		],
 	);
 	return <WarpContext.Provider value={isWarpEnabled ? value : null}>{children}</WarpContext.Provider>;

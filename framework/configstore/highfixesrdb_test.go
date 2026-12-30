@@ -175,13 +175,16 @@ func buildProviderFixture(t *testing.T, s *RDBConfigStore, n int) providerFixtur
 	ctx := context.Background()
 	db := s.DB()
 	require.NoError(t, s.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{
-		"openai": {Keys: []schemas.Key{
+		"openai":    {},
+		"anthropic": {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		"openai": {
 			{ID: "k1", Name: "k1", Value: *schemas.NewSecretVar("sk-1"), Weight: 1},
 			{ID: "k2", Name: "k2", Value: *schemas.NewSecretVar("sk-2"), Weight: 1},
-		}},
-		"anthropic": {Keys: []schemas.Key{
+		},
+		"anthropic": {
 			{ID: "a1", Name: "a1", Value: *schemas.NewSecretVar("sk-a1"), Weight: 1},
-		}},
+		},
 	}))
 	var keys []tables.TableKey
 	require.NoError(t, db.Find(&keys).Error)
@@ -260,9 +263,10 @@ func TestHighFixDeleteProviderCleansProviderConfigsSetBased(t *testing.T) {
 	}
 }
 
-// TestHighFixUpdateProviderRemovedKeysSetBased pins H14's UpdateProvider path:
-// dropping a key removes its join rows from every VK provider config of that
-// provider in one statement, and keeps the join rows of surviving keys.
+// TestHighFixUpdateProviderRemovedKeysSetBased pins what became of H14's UpdateProvider path:
+// UpdateProvider writes settings only, so a key list without a key deletes neither the key nor its
+// join rows, and the key's own delete removes its join rows from every VK provider config of that
+// provider while keeping the join rows of other keys.
 func TestHighFixUpdateProviderRemovedKeysSetBased(t *testing.T) {
 	for _, ns := range highFixStores(t) {
 		t.Run(ns.name, func(t *testing.T) {
@@ -273,11 +277,13 @@ func TestHighFixUpdateProviderRemovedKeysSetBased(t *testing.T) {
 			joinDeletes := countStatements(t, db, func(sql string) bool {
 				return deleteTarget(sql) == "GOVERNANCE_VIRTUAL_KEY_PROVIDER_CONFIG_KEYS"
 			})
-			require.NoError(t, ns.store.UpdateProvider(ctx, "openai", ProviderConfig{Keys: []schemas.Key{
-				{ID: "k1", Name: "k1", Value: *schemas.NewSecretVar("sk-1"), Weight: 1},
-			}}))
-			require.LessOrEqual(t, joinDeletes.count(), int64(1), "join rows must be deleted set-based, not one statement per provider config")
+			require.NoError(t, ns.store.UpdateProvider(ctx, "openai", ProviderConfig{}))
+			require.Zero(t, joinDeletes.count(), "a settings save deletes no join rows")
+			require.EqualValues(t, 10, countTableRows(t, db, "governance_virtual_key_provider_config_keys", "table_key_id = ?", fx.keyIDs["k2"]))
+			require.EqualValues(t, 1, countTableRows(t, db, "config_keys", "key_id = ?", "k2"))
 
+			require.NoError(t, ns.store.DeleteProviderKey(ctx, "openai", "k2"))
+			require.LessOrEqual(t, joinDeletes.count(), int64(1), "join rows must be deleted set-based, not one statement per provider config")
 			require.Zero(t, countTableRows(t, db, "governance_virtual_key_provider_config_keys", "table_key_id = ?", fx.keyIDs["k2"]))
 			require.EqualValues(t, 10, countTableRows(t, db, "governance_virtual_key_provider_config_keys", "table_key_id = ?", fx.keyIDs["k1"]))
 			require.EqualValues(t, 10, countTableRows(t, db, "governance_virtual_key_provider_config_keys", "table_key_id = ?", fx.keyIDs["a1"]))
@@ -777,4 +783,27 @@ func TestHighFixReconcileLockOrderMatchesPerVKPath(t *testing.T) {
 	var statuses []string
 	require.NoError(t, db.Model(&tables.TableMCPOauthToken{}).Order("id").Pluck("status", &statuses).Error)
 	require.Equal(t, []string{"active", "orphaned"}, statuses, "the orphaned grant comes back and the revoked one is orphaned")
+}
+
+// TestProviderConfigKeyLinkDeletesReachTheDeleteCallbacks checks that removing a virtual key
+// provider config's key links, on a provider config delete and on a virtual key delete, is a GORM
+// delete, so the delete callbacks registered on the config store pool see it.
+func TestProviderConfigKeyLinkDeletesReachTheDeleteCallbacks(t *testing.T) {
+	ctx := context.Background()
+	s := setupRDBTestStore(t)
+	fx := buildProviderFixture(t, s, 1)
+	var linkDeletes atomic.Int64
+	require.NoError(t, s.DB().Callback().Delete().After("gorm:delete").Register("test:count_key_link_deletes", func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "governance_virtual_key_provider_config_keys" {
+			linkDeletes.Add(1)
+		}
+	}))
+
+	require.NoError(t, s.DeleteVirtualKeyProviderConfig(ctx, fx.targetVKPCs[0]))
+	require.EqualValues(t, 1, linkDeletes.Load(), "a provider config delete removes its key links through GORM")
+	require.Zero(t, countTableRows(t, s.DB(), "governance_virtual_key_provider_config_keys", "table_virtual_key_provider_config_id = ?", fx.targetVKPCs[0]))
+
+	require.NoError(t, s.DeleteVirtualKey(ctx, "vk-p-00"))
+	require.EqualValues(t, 2, linkDeletes.Load(), "a virtual key delete removes its provider configs' key links through GORM")
+	require.Zero(t, countTableRows(t, s.DB(), "governance_virtual_key_provider_config_keys", ""))
 }

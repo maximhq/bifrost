@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,7 +31,7 @@ func TestListToolFiles_ServerBinding(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, httpClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -75,7 +76,7 @@ func TestListToolFiles_ToolBinding(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, httpClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -121,7 +122,7 @@ func TestListToolFiles_WithFiltering(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, httpClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -169,7 +170,7 @@ func TestListToolFiles_MultipleServers(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, httpClient, sseClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -216,7 +217,7 @@ func TestReadToolFile_Basic(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, httpClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -265,7 +266,7 @@ func TestReadToolFile_WithFiltering(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, httpClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -304,7 +305,7 @@ func TestReadToolFile_NotFound(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, httpClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -355,7 +356,7 @@ func TestReadToolFile_TypescriptDefinitions(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, httpClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -410,7 +411,7 @@ func TestCodeModeFiles_ListInCode(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, httpClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -469,7 +470,7 @@ func TestCodeModeFiles_ReadInCode(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -530,7 +531,7 @@ func TestCodeModeFiles_ChatFormat(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, httpClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -573,7 +574,7 @@ func TestCodeModeFiles_ResponsesFormat(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, httpClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -619,7 +620,7 @@ func TestCodeModeFiles_FullWorkflow(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, codeModeClient2)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 

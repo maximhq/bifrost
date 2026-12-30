@@ -5,6 +5,7 @@
 
 import { resolveProviderIconKey, type ProviderIconType } from "@/lib/constants/icons";
 import { getProviderLabel } from "@/lib/constants/logs";
+import { cn } from "@/lib/utils";
 import type React from "react";
 
 /** One row in the dropdown, after the consumer has had a say in it. */
@@ -31,4 +32,31 @@ export type ProviderSelectorValue = string | ProviderSelectorOption;
 export function normalizeValueOption(value: ProviderSelectorValue): ProviderSelectorOption {
 	if (typeof value !== "string") return value;
 	return { value, label: getProviderLabel(value), iconKey: resolveProviderIconKey(value) };
+}
+
+/** Heading over the `isCustom` rows: the caller's label, else the translated "Custom providers". */
+export function customGroupHeading(customGroupLabel: string | undefined, defaultLabel: string): string {
+	return customGroupLabel ?? defaultLabel;
+}
+
+/** The list's classes. A caller's max-h replaces the 300px default rather than stacking with it. */
+export function providerListClassName(listClassName?: string): string {
+	return cn("max-h-[300px]", listClassName);
+}
+
+/**
+ * A typed classifier deployment is offered only once the server has confirmed the exact
+ * name being shown, compared without surrounding whitespace on both sides.
+ */
+export function classifierScoreConfirmed(trimmedSearch: string, querySearch: string, supported: boolean | undefined): boolean {
+	return trimmedSearch === querySearch.trim() && supported === true;
+}
+
+/**
+ * While a classifier list loads its next page, RTK Query clears currentData. The rows already
+ * shown stay put when only the page size changed, and are dropped when any filter changed.
+ */
+export function retainedPage<T>(filterKey: string, current: T | undefined, previous: { key: string; data: T } | null): T | undefined {
+	if (current !== undefined) return current;
+	return previous?.key === filterKey ? previous.data : undefined;
 }
