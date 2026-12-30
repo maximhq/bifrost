@@ -31,6 +31,18 @@ The suite creates its own virtual keys and pricing overrides through the API and
 
 `TestBilling_WebRTCFilteredEvents` checks restricted `session.client.data_channel.allowed_server_events` on both create routes, including an empty list and nested Responses selectors. The fake enforces the upstream filter, while sidebands receive all events. Bifrost requests the events its session controller needs upstream, accounts for them, then applies the browser's original filter before sending or queueing events downstream. The tests verify voice and backend costs, budget debits, transcripts and delegations with zero or two sidebands, and assert that no unrequested event or expanded permission list reaches the browser. Browser command permissions stay unchanged. Omission and `"all"` retain the default behavior documented in [OpenAI's Live create reference](https://developers.openai.com/api/reference/resources/live/methods/create).
 
+### Video input relay (fake provider)
+
+`TestAdmission_LiveWebRTCVideoRTP` covers both Live WebRTC create routes with a synthetic H.264 RTP packet on `gpt-live-1.2`. It checks that the packet reaches the fake provider without changing the encoded payload, sequence number or timestamp. It does not validate camera image recognition or codec performance. This is an experimental transport change: Bifrost's existing Live meter still accounts for voice seconds, not separate video usage; provider charges remain independent.
+
+```bash
+make test-live TESTCASE=TestAdmission_LiveWebRTCVideoRTP
+(cd transports && go test ./bifrost-http/handlers -run 'TestLive(WebRTCVideoRTPRelay|VideoCodecSelection|VideoAnswerReceives)' -count=1)
+(cd transports && go test ./bifrost-http/handlers -run '^$' -bench '^BenchmarkSelectLiveVideoCodec$' -benchmem)
+```
+
+中文：第一条命令通过真实的网关 HTTP 路由、模拟上游和 H.264 RTP 数据包验证视频转发，无需真实 API Key 或摄像头。后两条命令验证中继、编码和上游 SDP，并测量视频协商开销。初始版本只支持一路 H.264 Constrained Baseline（42e01f，packetization-mode=1）输入；音频仍使用原有的 Opus 转发。当前未验证真实摄像头理解和网络部署；Bifrost 原有用量统计仍按语音秒数计算，未补充视频计费，OpenAI 的实际账单独立计算。
+
 ### Real mode
 
 Start the gateway with a real OpenAI key in scope (the Python integration profile works), then:

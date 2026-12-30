@@ -132,6 +132,7 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 		handler:          messages,
 		dataChannelLabel: liveWebRTCDataChannelLabel,
 		browserOffer:     create.Transport.SDP,
+		selectVideoCodec: selectLiveVideoCodec,
 		handshakeCtx:     admission.ctx,
 		exchangeSDP: func(upstreamOffer string) (string, *schemas.BifrostError) {
 			created, messages.serverEvents, bifrostErr = createLiveWebRTCSession(admission, body, upstreamOffer)
@@ -203,8 +204,8 @@ func createLiveWebRTCSession(admission *liveAdmission, body []byte, upstreamOffe
 	return created, filter, nil
 }
 
-// liveWebRTCMessages carries a live session's data channel through the session controller. Audio
-// travels on the media tracks and never reaches it.
+// liveWebRTCMessages carries a live session's data channel through the session controller.
+// Audio and video travel on their media tracks and never reach it.
 type liveWebRTCMessages struct {
 	*liveSessionController
 	relay        *webrtcRelay
@@ -263,4 +264,33 @@ func (m *liveWebRTCMessages) closed() {
 		return
 	}
 	m.upstreamEndedEarly()
+}
+
+// selectLiveVideoCodec expresses the Live API's input codec policy, separately from the relay.
+// A single H.264 Constrained Baseline, packetization-mode=1 track is negotiated on both legs.
+// 中文：编码选择属于 Live API 适配层，而不是转发层。先支持浏览器常用的 H.264
+// Constrained Baseline（42e01f，packetization-mode=1），两段使用同一编码以避免转码。
+func selectLiveVideoCodec(codecs []webrtc.RTPCodecParameters) (webrtc.RTPCodecParameters, bool) {
+	for _, codec := range codecs {
+		if !strings.EqualFold(codec.MimeType, webrtc.MimeTypeH264) || codec.ClockRate != 90000 {
+			continue
+		}
+		var packetizationMode, profile string
+		for _, parameter := range strings.Split(codec.SDPFmtpLine, ";") {
+			key, value, ok := strings.Cut(strings.TrimSpace(parameter), "=")
+			if !ok {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(key)) {
+			case "packetization-mode":
+				packetizationMode = strings.TrimSpace(value)
+			case "profile-level-id":
+				profile = strings.TrimSpace(value)
+			}
+		}
+		if packetizationMode == "1" && strings.EqualFold(profile, "42e01f") {
+			return codec, true
+		}
+	}
+	return webrtc.RTPCodecParameters{}, false
 }

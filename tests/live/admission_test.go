@@ -4,7 +4,10 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/pion/rtp"
+	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -263,4 +266,61 @@ func TestAdmission_ProviderWithoutLiveIsRefusedAsUnsupported(t *testing.T) {
 		}
 		assert.Equal(t, 0, fake.SessionCount(session["instructions"].(string)), "nothing reaches the provider")
 	})
+}
+
+// TestAdmission_LiveWebRTCVideoRTP uses the real gateway HTTP routes and a fake provider.
+// 中文：通过实际的 Bifrost HTTP 接口建立会话，模拟上游接收 RTP，不消耗任何 OpenAI 额度。
+// A received identical payload proves the camera track is not dropped or transcoded by the gateway.
+func TestAdmission_LiveWebRTCVideoRTP(t *testing.T) {
+	requireFake(t)
+	for _, path := range []string{"/v1/live/sessions", "/openai/v1/live/sessions"} {
+		t.Run(path, func(t *testing.T) {
+			vk := createVirtualKey(t, virtualKeySpec{})
+			camera, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{
+				MimeType:    webrtc.MimeTypeH264,
+				ClockRate:   90000,
+				SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+			}, "camera", "live-e2e")
+			require.NoError(t, err)
+			session := sessionFor(t, "openai/gpt-live-1.2", backendModel, nil)
+			c := createWebRTCSession(t, clientOptions{
+				path:    path,
+				headers: vkHeaders(vk),
+				session: session,
+				camera:  camera,
+			})
+			s := fake.WaitSession(t, session["instructions"].(string))
+			assert.Equal(t, "gpt-live-1.2", s.StartModel())
+			s.WaitConnections(t, 1)
+			payload := []byte{0x65, 0xab, 0xcd, 0x10}
+			ticker := time.NewTicker(30 * time.Millisecond)
+			defer ticker.Stop()
+			deadline := time.NewTimer(5 * time.Second)
+			defer deadline.Stop()
+			var got *rtp.Packet
+			var sequence uint16
+			for got == nil {
+				select {
+				case got = <-s.videoPackets:
+				case <-ticker.C:
+					sequence++
+					require.NoError(t, camera.WriteRTP(&rtp.Packet{
+						Header: rtp.Header{
+							Version:        2,
+							Marker:         true,
+							SequenceNumber: sequence,
+							Timestamp:      uint32(sequence) * 3000,
+						},
+						Payload: payload,
+					}))
+				case <-deadline.C:
+					t.Fatal("camera RTP did not reach the fake OpenAI provider")
+				}
+			}
+			assert.Equal(t, payload, got.Payload)
+			assert.True(t, got.Marker)
+			assert.Equal(t, uint32(got.SequenceNumber)*3000, got.Timestamp)
+			c.CloseSession()
+		})
+	}
 }

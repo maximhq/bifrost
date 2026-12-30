@@ -1,0 +1,201 @@
+package handlers
+
+import (
+	"strconv"
+	"sync/atomic"
+
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/pion/rtcp"
+	"github.com/pion/webrtc/v4"
+	"github.com/valyala/fasthttp"
+)
+
+// webrtcVideoInput owns one optional browser-to-provider video track. The codec policy belongs
+// to the API handler; this media component only negotiates and forwards the selected codec.
+// 中文：管理一路可选的浏览器到上游视频轨道。编码策略由 API 处理器决定；
+// 此模块只负责协商、RTP 转发和 RTCP 反馈，不知道具体模型或业务事件。
+type webrtcVideoInput struct {
+	track       *webrtc.TrackLocalStaticRTP
+	receiver    *webrtc.RTPReceiver
+	payloadType webrtc.PayloadType
+	source      atomic.Pointer[webrtc.TrackRemote]
+}
+
+// configureVideoInput runs after the browser offer is applied and before the upstream offer.
+// With no sending video transceiver it leaves the audio-only session unchanged.
+// 中文：必须在浏览器 Offer 生效后、上游 Offer 创建前调用；没有视频输入时保持原来
+// 的音频行为。收到多路视频或无法直接转发的编码时明确报错，而不是在 VPS 上转码。
+func (r *webrtcRelay) configureVideoInput(setup webrtcRelaySetup) *schemas.BifrostError {
+	var incoming *webrtc.RTPTransceiver
+	for _, transceiver := range r.downstreamPC.GetTransceivers() {
+		if transceiver.Kind() != webrtc.RTPCodecTypeVideo {
+			continue
+		}
+		direction := transceiver.Direction()
+		if direction != webrtc.RTPTransceiverDirectionRecvonly && direction != webrtc.RTPTransceiverDirectionSendrecv {
+			continue
+		}
+		if incoming != nil {
+			return setup.fail(fasthttp.StatusBadRequest, "invalid_request_error", "only one video input track is supported", nil)
+		}
+		incoming = transceiver
+	}
+	if incoming == nil {
+		return nil
+	}
+	receiver := incoming.Receiver()
+	if receiver == nil {
+		return setup.fail(fasthttp.StatusBadRequest, "invalid_request_error", "video input has no receiver", nil)
+	}
+	codec, ok := setup.selectVideoCodec(receiver.GetParameters().Codecs)
+	if !ok {
+		return setup.fail(fasthttp.StatusBadRequest, "invalid_request_error", "browser offer has no supported video input codec", nil)
+	}
+	if err := incoming.SetCodecPreferences([]webrtc.RTPCodecParameters{codec}); err != nil {
+		return setup.fail(fasthttp.StatusBadRequest, "invalid_request_error", "failed to negotiate the browser video codec", err)
+	}
+
+	track, err := webrtc.NewTrackLocalStaticRTP(codec.RTPCodecCapability, "video", "bifrost-browser-video")
+	if err != nil {
+		return setup.fail(fasthttp.StatusInternalServerError, "server_error", "failed to create provider video track", err)
+	}
+	outgoing, err := r.upstreamPC.AddTransceiverFromTrack(track, webrtc.RTPTransceiverInit{
+		Direction: webrtc.RTPTransceiverDirectionSendonly,
+	})
+	if err != nil {
+		return setup.fail(fasthttp.StatusInternalServerError, "server_error", "failed to attach provider video track", err)
+	}
+
+	// Payload type numbers are local to an SDP negotiation. Let Pion choose the upstream
+	// payload type for the exact same codec; do not copy the browser's numeric identifier.
+	// 中文：Payload Type 编号只在各自的 SDP 会话中有效，编码格式保持不变，
+	// 由 Pion 为上游连接分配编号，避免与该连接中的 Opus 等轨道发生冲突。
+	browserPayloadType := codec.PayloadType
+	codec.PayloadType = 0
+	if err := outgoing.SetCodecPreferences([]webrtc.RTPCodecParameters{codec}); err != nil {
+		return setup.fail(fasthttp.StatusInternalServerError, "server_error", "failed to negotiate the provider video codec", err)
+	}
+
+	r.videoInput = &webrtcVideoInput{track: track, receiver: receiver, payloadType: browserPayloadType}
+	go r.videoInput.forwardFeedback(outgoing.Sender(), r.downstreamPC)
+	return nil
+}
+
+// videoAnswerReceives checks that the upstream SDP accepts the offered video codec and direction.
+// A successful ICE handshake by itself does not prove video was accepted.
+// 中文：ICE 连接成功不代表视频通道已被接受。上游 SDP 必须同时接受视频方向和编码；
+// 否则返回明确错误，避免会话只有声音、却让客户端误以为摄像头已连接。
+func videoAnswerReceives(answer string, selectCodec func([]webrtc.RTPCodecParameters) (webrtc.RTPCodecParameters, bool)) bool {
+	description := webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}
+	parsed, err := description.Unmarshal()
+	if err != nil {
+		return false
+	}
+	for _, media := range parsed.MediaDescriptions {
+		if media.MediaName.Media != "video" || media.MediaName.Port.Value == 0 {
+			continue
+		}
+		_, recvonly := media.Attribute("recvonly")
+		_, sendrecv := media.Attribute("sendrecv")
+		if !recvonly && !sendrecv {
+			if _, ok := media.Attribute("sendonly"); ok {
+				continue
+			}
+			if _, ok := media.Attribute("inactive"); ok {
+				continue
+			}
+			// Session-level direction applies if the media section has no direction.
+			// 中文：媒体段未声明方向时继承会话方向，两级均省略则默认为 sendrecv。
+			if _, ok := parsed.Attribute("sendonly"); ok {
+				continue
+			}
+			if _, ok := parsed.Attribute("inactive"); ok {
+				continue
+			}
+		}
+		for _, format := range media.MediaName.Formats {
+			pt, err := strconv.ParseUint(format, 10, 8)
+			if err != nil {
+				continue
+			}
+			codec, err := parsed.GetCodecForPayloadType(uint8(pt))
+			if err != nil {
+				continue
+			}
+			if _, ok := selectCodec([]webrtc.RTPCodecParameters{{
+				RTPCodecCapability: webrtc.RTPCodecCapability{
+					MimeType:    "video/" + codec.Name,
+					ClockRate:   codec.ClockRate,
+					SDPFmtpLine: codec.Fmtp,
+				},
+				PayloadType: webrtc.PayloadType(pt),
+			}}); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// forwardTrack forwards compressed video RTP without decoding or re-encoding. Restrict the
+// input to the negotiated receiver and one active source, so simulcast streams are not mixed.
+// 中文：只接受已协商的接收器以及一路活跃源，避免将不同视频流的 RTP 包混到同一轨道。
+// 保留压缩后的媒体载荷、时间戳和序号；每段 WebRTC 自己负责加密和传输控制。
+func (v *webrtcVideoInput) forwardTrack(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+	if receiver != v.receiver || !v.source.CompareAndSwap(nil, track) {
+		return
+	}
+	defer v.source.CompareAndSwap(track, nil)
+	for {
+		packet, _, err := track.ReadRTP()
+		if err != nil {
+			return
+		}
+		// Only the negotiated codec's payload type is valid on this input track.
+		// 中文：只转发已协商的编码，避免将意外的其它编码当作当前格式发送。
+		if packet.PayloadType != uint8(v.payloadType) {
+			continue
+		}
+		// Header extension IDs are negotiated per peer connection (MID, TWCC, etc.).
+		// Drop incoming extensions rather than leaking mismatched IDs to the other leg.
+		// 中文：扩展头编号（MID、TWCC 等）是每段连接独立协商的，不能直接复制；
+		// 丢弃入站扩展头，让上游连接按自己的协议重新生成，媒体数据本身不变。
+		packet.Extension = false
+		packet.ExtensionProfile = 0
+		packet.Extensions = nil
+		if err := v.track.WriteRTP(packet); err != nil {
+			return
+		}
+	}
+}
+
+// forwardFeedback translates upstream keyframe requests to the source SSRC. Other RTCP
+// (receiver reports, congestion feedback, retransmission) is handled per WebRTC leg by Pion.
+// 中文：两段连接的 SSRC 不同，上游 PLI/FIR 必须换成浏览器视频源的 SSRC 才能请求关键帧。
+// 其它 RTCP（接收报告、拥塞控制、重传等）由各自连接处理，不能盲目跨连接透传。
+func (v *webrtcVideoInput) forwardFeedback(sender *webrtc.RTPSender, downstreamPC *webrtc.PeerConnection) {
+	if sender == nil {
+		return
+	}
+	buf := make([]byte, 1500)
+	for {
+		n, _, err := sender.Read(buf)
+		if err != nil {
+			return
+		}
+		packets, err := rtcp.Unmarshal(buf[:n])
+		if err != nil {
+			continue
+		}
+		for _, packet := range packets {
+			switch packet.(type) {
+			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+				if source := v.source.Load(); source != nil {
+					_ = downstreamPC.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{
+						MediaSSRC: uint32(source.SSRC()),
+					}})
+				}
+			}
+		}
+	}
+}

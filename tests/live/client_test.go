@@ -56,6 +56,9 @@ type clientOptions struct {
 	// microphone keeps 24 kHz PCM flowing on a WebSocket session, silence when nothing is
 	// queued; OpenAI stalls a session whose audio stops.
 	microphone bool
+	// camera is optional test RTP from a browser-style sendonly video track.
+	// 中文：仅视频测试提供此可选轨道，原有纯音频测试不受影响。
+	camera *webrtc.TrackLocalStaticRTP
 }
 
 // sessionFor is a session.start session object: the two models, and the test's marker as instructions.
@@ -527,6 +530,10 @@ func offerWebRTCSession(t *testing.T, opts clientOptions) (*liveClient, int, []b
 	require.NoError(t, err)
 	_, err = pc.AddTrack(microphone)
 	require.NoError(t, err)
+	if opts.camera != nil {
+		_, err = pc.AddTransceiverFromTrack(opts.camera, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+		require.NoError(t, err)
+	}
 	pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		for {
 			if _, _, err := track.ReadRTP(); err != nil {

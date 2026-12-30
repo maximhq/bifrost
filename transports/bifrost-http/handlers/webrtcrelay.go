@@ -36,7 +36,7 @@ var defaultAudioCodec = webrtc.RTPCodecCapability{
 var sdpMaxMessageSizePattern = regexp.MustCompile(`(?m)^a=max-message-size:(\d+)\s*$`)
 
 // webrtcMessageHandler is what an API plugs into a WebRTC relay. The relay owns the peer
-// connections, audio tracks and data-channel queueing; the handler owns the API's events.
+// connections, media tracks and data-channel queueing; the handler owns the API's events.
 type webrtcMessageHandler interface {
 	// fromBrowser and fromProvider receive each data-channel message and decide what is sent on.
 	fromBrowser(relay *webrtcRelay, msg webrtc.DataChannelMessage)
@@ -54,6 +54,9 @@ type webrtcRelaySetup struct {
 	dataChannelLabel string // empty for an API without a data channel
 	browserOffer     string
 	handshakeCtx     context.Context
+	// selectVideoCodec is nil for audio-only APIs. A Live adapter may opt in to one inbound video track.
+	// 中文：纯音频 API 保持 nil；Live 适配器可选择启用一路视频输入并决定支持的编码。
+	selectVideoCodec func([]webrtc.RTPCodecParameters) (webrtc.RTPCodecParameters, bool)
 	// exchangeSDP sends the relay's upstream offer to the provider and returns its SDP answer.
 	exchangeSDP func(upstreamOffer string) (string, *schemas.BifrostError)
 	// onCreate registers the relay as soon as it exists, so shutdown can reach it mid-handshake.
@@ -63,7 +66,8 @@ type webrtcRelaySetup struct {
 }
 
 // webrtcRelay terminates WebRTC on both sides: one peer connection to the browser, one to the
-// provider. Audio RTP is forwarded as packets and never decoded.
+// provider. Media RTP is forwarded as packets and never decoded.
+// 中文：两段 WebRTC 各自协商和加密，媒体编码数据直接转发，不做解码或转码。
 type webrtcRelay struct {
 	downstreamPC *webrtc.PeerConnection
 	upstreamPC   *webrtc.PeerConnection
@@ -73,6 +77,7 @@ type webrtcRelay struct {
 
 	providerToBrowserTrack *webrtc.TrackLocalStaticRTP
 	browserToProviderTrack *webrtc.TrackLocalStaticRTP
+	videoInput             *webrtcVideoInput
 
 	handler          webrtcMessageHandler
 	dataChannelLabel string
@@ -149,7 +154,6 @@ func establishWebRTCRelay(setup webrtcRelaySetup) (string, *schemas.BifrostError
 	relay.browserToProviderTrack = browserToProviderTrack
 	go relay.forwardRTCP(browserToProviderSender, downstreamPC)
 
-	relay.installTrackForwarders()
 	if err := relay.installDataChannelRelay(); err != nil {
 		relay.close()
 		return "", setup.fail(fasthttp.StatusInternalServerError, "server_error", "failed to create upstream data channel", err)
@@ -162,6 +166,16 @@ func establishWebRTCRelay(setup webrtcRelaySetup) (string, *schemas.BifrostError
 		relay.close()
 		return "", setup.fail(fasthttp.StatusBadRequest, "invalid_request_error", "invalid browser SDP offer", err)
 	}
+
+	// Inspect the browser offer before creating the upstream offer so both legs agree on video.
+	// 中文：先读取浏览器已协商的媒体能力，再创建上游 Offer，保证两段连接可使用相同的视频编码。
+	if setup.selectVideoCodec != nil {
+		if videoErr := relay.configureVideoInput(setup); videoErr != nil {
+			relay.close()
+			return "", videoErr
+		}
+	}
+	relay.installTrackForwarders()
 
 	upstreamOffer, err := relay.createOffer(upstreamPC)
 	if err != nil {
@@ -182,6 +196,11 @@ func establishWebRTCRelay(setup webrtcRelaySetup) (string, *schemas.BifrostError
 	}); err != nil {
 		relay.close()
 		return "", setup.fail(fasthttp.StatusBadGateway, "upstream_connection_error", "invalid upstream SDP answer", err)
+	}
+
+	if relay.videoInput != nil && !videoAnswerReceives(upstreamAnswer, setup.selectVideoCodec) {
+		relay.close()
+		return "", setup.fail(fasthttp.StatusBadGateway, "upstream_connection_error", "upstream did not accept the video track", nil)
 	}
 
 	waitCtx, waitCancel := context.WithTimeout(setup.handshakeCtx, webrtcHandshakeTimeout)
@@ -289,11 +308,15 @@ func (r *webrtcRelay) onDownstreamState(state webrtc.PeerConnectionState) {
 }
 
 func (r *webrtcRelay) installTrackForwarders() {
-	r.downstreamPC.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-		if track.Kind() != webrtc.RTPCodecTypeAudio {
-			return
+	r.downstreamPC.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+		switch track.Kind() {
+		case webrtc.RTPCodecTypeAudio:
+			r.forwardRTPTrack(track, r.browserToProviderTrack)
+		case webrtc.RTPCodecTypeVideo:
+			if r.videoInput != nil {
+				r.videoInput.forwardTrack(track, receiver)
+			}
 		}
-		r.forwardRTPTrack(track, r.browserToProviderTrack)
 	})
 
 	r.upstreamPC.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {

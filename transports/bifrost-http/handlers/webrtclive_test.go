@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -404,6 +406,7 @@ func TestLiveWebRTCRelayEndToEnd(t *testing.T) {
 		handler:          messages,
 		dataChannelLabel: liveWebRTCDataChannelLabel,
 		browserOffer:     browserOffer,
+		selectVideoCodec: selectLiveVideoCodec,
 		handshakeCtx:     handshakeCtx,
 		exchangeSDP: func(upstreamOffer string) (string, *schemas.BifrostError) {
 			require.NoError(t, openai.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: upstreamOffer}))
@@ -416,6 +419,7 @@ func TestLiveWebRTCRelayEndToEnd(t *testing.T) {
 		cancel:   cancel,
 	})
 	require.Nil(t, bifrostErr)
+	assert.Nil(t, messages.relay.videoInput, "audio-only offers must not create a video relay")
 	require.NoError(t, browser.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}))
 	browser.waitOpen(t)
 	openai.waitOpen(t)
@@ -792,5 +796,209 @@ func BenchmarkLiveWebRTCFromBrowser(b *testing.B) {
 				messages.relay.pendingToDownstream = messages.relay.pendingToDownstream[:0]
 			}
 		})
+	}
+}
+
+// TestLiveVideoCodecSelection pins the initial codec and packetization policy.
+// 中文：只允许能够直接转发的 H.264 格式，不将 VP8/H.265 或不同封包模式误当成 H.264。
+func TestLiveVideoCodecSelection(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		mime string
+		fmtp string
+		want bool
+	}{
+		{"baseline", webrtc.MimeTypeH264, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", true},
+		{"parameter order", webrtc.MimeTypeH264, "profile-level-id=42E01F; packetization-mode=1", true},
+		{"packetization mode zero", webrtc.MimeTypeH264, "packetization-mode=0;profile-level-id=42e01f", false},
+		{"different profile", webrtc.MimeTypeH264, "packetization-mode=1;profile-level-id=64001f", false},
+		{"VP8", webrtc.MimeTypeVP8, "", false},
+		{"H265", "video/H265", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codec := webrtc.RTPCodecParameters{
+				RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: tc.mime, ClockRate: 90000, SDPFmtpLine: tc.fmtp},
+				PayloadType:        102,
+			}
+			got, ok := selectLiveVideoCodec([]webrtc.RTPCodecParameters{codec})
+			assert.Equal(t, tc.want, ok)
+			if ok {
+				assert.Equal(t, codec, got)
+			}
+		})
+	}
+}
+
+func BenchmarkSelectLiveVideoCodec(b *testing.B) {
+	codecs := []webrtc.RTPCodecParameters{
+		{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}, PayloadType: 96},
+		{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "packetization-mode=1;profile-level-id=42e01f"}, PayloadType: 106},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		selectLiveVideoCodec(codecs)
+	}
+}
+
+func TestLiveVideoAnswerReceives(t *testing.T) {
+	t.Parallel()
+
+	const header = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+	const video = "m=video 9 UDP/TLS/RTP/SAVPF 106\r\nc=IN IP4 0.0.0.0\r\na=rtpmap:106 H264/90000\r\na=fmtp:106 packetization-mode=1;profile-level-id=42e01f\r\n"
+	for _, tc := range []struct {
+		name string
+		sdp  string
+		want bool
+	}{
+		{"recvonly", header + video + "a=recvonly\r\n", true},
+		{"inactive", header + video + "a=inactive\r\n", false},
+		{"sendonly", header + video + "a=sendonly\r\n", false},
+		{"rejected", header + strings.Replace(video, "m=video 9", "m=video 0", 1) + "a=recvonly\r\n", false},
+		{"session direction", header + "a=inactive\r\n" + video, false},
+		{"incompatible codec", header + strings.Replace(video, "profile-level-id=42e01f", "profile-level-id=64001f", 1) + "a=recvonly\r\n", false},
+		{"no video", header + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, videoAnswerReceives(tc.sdp, selectLiveVideoCodec))
+		})
+	}
+}
+
+// TestLiveWebRTCVideoRTPRelay uses real Pion peers on both sides, but no paid provider.
+// A synthetic H.264 RTP payload is sufficient to prove that the relay does not transcode;
+// it is not an image-quality or OpenAI model test.
+// 中文：使用两个真实的 Pion 对端模拟浏览器和 OpenAI，不消耗 API 额度。
+// 检查实际 RTP 载荷、序号、时间戳及关键帧反馈；这里并不宣称验证了真实图像理解。
+func TestLiveWebRTCVideoRTPRelay(t *testing.T) {
+	SetLogger(&mockLogger{})
+	browser := newWebRTCTestPeer(t)
+	_, err := browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+
+	camera, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{
+		MimeType:     webrtc.MimeTypeH264,
+		ClockRate:    90000,
+		SDPFmtpLine:  "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+		RTCPFeedback: []webrtc.RTCPFeedback{{Type: "nack", Parameter: "pli"}},
+	}, "camera", "live-video-test")
+	require.NoError(t, err)
+	cameraTransceiver, err := browser.pc.AddTransceiverFromTrack(camera, webrtc.RTPTransceiverInit{
+		Direction: webrtc.RTPTransceiverDirectionSendonly,
+	})
+	require.NoError(t, err)
+	cameraSender := cameraTransceiver.Sender()
+	require.NotNil(t, cameraSender)
+	codec, ok := selectLiveVideoCodec(cameraSender.GetParameters().Codecs)
+	require.True(t, ok)
+	require.NoError(t, cameraTransceiver.SetCodecPreferences([]webrtc.RTPCodecParameters{codec}))
+
+	browserDC, err := browser.pc.CreateDataChannel(liveWebRTCDataChannelLabel, nil)
+	require.NoError(t, err)
+	browser.bind(browserDC)
+
+	provider := newWebRTCTestPeer(t)
+	provider.pc.OnDataChannel(provider.bind)
+	received := make(chan *rtp.Packet, 1)
+	provider.pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		if track.Kind() != webrtc.RTPCodecTypeVideo {
+			return
+		}
+		packet, _, readErr := track.ReadRTP()
+		if readErr == nil {
+			received <- packet
+		}
+	})
+
+	offer, err := browser.pc.CreateOffer(nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	var relay *webrtcRelay
+	answer, bifrostErr := establishWebRTCRelay(webrtcRelaySetup{
+		requestType:      schemas.LiveRequest,
+		handler:          newFakeWebRTCHandler(),
+		dataChannelLabel: liveWebRTCDataChannelLabel,
+		browserOffer:     gatheredSDP(t, browser.pc, offer),
+		handshakeCtx:     ctx,
+		selectVideoCodec: selectLiveVideoCodec,
+		exchangeSDP: func(upstreamOffer string) (string, *schemas.BifrostError) {
+			require.Contains(t, upstreamOffer, "m=video ")
+			require.NoError(t, provider.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: upstreamOffer}))
+			providerAnswer, answerErr := provider.pc.CreateAnswer(nil)
+			require.NoError(t, answerErr)
+			return gatheredSDP(t, provider.pc, providerAnswer), nil
+		},
+		onCreate: func(r *webrtcRelay) {
+			relay = r
+			t.Cleanup(relay.close)
+		},
+		cancel: cancel,
+	})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, relay.videoInput)
+	require.NoError(t, browser.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}))
+	browser.waitOpen(t)
+	provider.waitOpen(t)
+
+	// This is a test NAL payload, not a decodable camera frame. Preserve it byte for byte.
+	// 中文：这里用测试 NAL 数据包检查位级一致性，不需要真正的摄像头或编码器。
+	payload := []byte{0x65, 0x88, 0x84, 0x21}
+	ticker := time.NewTicker(30 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	var got *rtp.Packet
+	var sequence uint16
+	for got == nil {
+		select {
+		case got = <-received:
+		case <-ticker.C:
+			sequence++
+			require.NoError(t, camera.WriteRTP(&rtp.Packet{
+				Header: rtp.Header{
+					Version:        2,
+					Marker:         true,
+					SequenceNumber: sequence,
+					Timestamp:      uint32(sequence) * 3000,
+				},
+				Payload: payload,
+			}))
+		case <-deadline.C:
+			t.Fatal("provider did not receive camera RTP")
+		}
+	}
+	assert.Equal(t, payload, got.Payload)
+	assert.True(t, got.Marker)
+	assert.Positive(t, got.SequenceNumber)
+	assert.Equal(t, uint32(got.SequenceNumber)*3000, got.Timestamp)
+
+	// Upstream and downstream SSRCs are independent. A PLI must reach the browser's sender.
+	// 中文：上游关键帧请求使用中继轨道的 SSRC，转发到浏览器时必须换成摄像头轨道的 SSRC。
+	feedback := make(chan *rtcp.PictureLossIndication, 1)
+	go func() {
+		for {
+			packets, _, readErr := cameraSender.ReadRTCP()
+			if readErr != nil {
+				return
+			}
+			for _, packet := range packets {
+				if pli, found := packet.(*rtcp.PictureLossIndication); found {
+					select {
+					case feedback <- pli:
+					default:
+					}
+				}
+			}
+		}
+	}()
+	cameraSSRC := uint32(cameraSender.GetParameters().Encodings[0].SSRC)
+	require.NoError(t, provider.pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: got.SSRC}}))
+	select {
+	case pli := <-feedback:
+		assert.Equal(t, cameraSSRC, pli.MediaSSRC)
+	case <-time.After(5 * time.Second):
+		t.Fatal("camera did not receive the translated keyframe request")
 	}
 }

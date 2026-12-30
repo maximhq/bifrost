@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 	"github.com/tidwall/gjson"
 )
@@ -56,6 +57,9 @@ type fakeSession struct {
 	conns   []fakeConn
 	frames  []gjson.Result
 	seconds float64
+	// videoPackets observes at most one pending test packet without blocking the media reader.
+	// 中文：测试只需观察少量数据包，缓冲满时丢弃观测数据，不阻塞实际的媒体读取。
+	videoPackets chan *rtp.Packet
 
 	recordingBytes int           // a recording of this size replaces the one-second default
 	recordingPace  time.Duration // pause between 1 MiB chunks of a large recording
@@ -264,6 +268,7 @@ func (f *fakeOpenAI) newSession(transport, upstream, auth string, session gjson.
 		clientConfig: json.RawMessage(session.Get("client").Raw),
 		auth:         auth,
 		createdAt:    time.Now(),
+		videoPackets: make(chan *rtp.Packet, 1),
 	}
 	f.sessions[s.id] = s
 	if ch, ok := f.waiters[s.marker]; ok {
@@ -419,8 +424,15 @@ func (f *fakeOpenAI) serveWebRTCCreate(w http.ResponseWriter, r *http.Request, u
 	}
 	pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		for {
-			if _, _, err := track.ReadRTP(); err != nil {
+			packet, _, err := track.ReadRTP()
+			if err != nil {
 				return
+			}
+			if track.Kind() == webrtc.RTPCodecTypeVideo {
+				select {
+				case s.videoPackets <- packet:
+				default:
+				}
 			}
 		}
 	})
