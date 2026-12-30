@@ -1343,7 +1343,7 @@ func BenchmarkWithGatewayToolSearch_NoDeferredTools(b *testing.B) {
 func vertexDeclarations(t *testing.T, turn *schemas.BifrostResponsesRequest) []string {
 	t.Helper()
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Vertex}, schemas.Key{}, turn)
+	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Vertex}, schemas.Key{}, turn, schemas.ResponsesRequest)
 	require.Nil(t, bifrostErr)
 	geminiReq, err := gemini.ToGeminiResponsesRequest(ctx, prepared)
 	require.NoError(t, err)
@@ -1494,7 +1494,7 @@ func TestGatewayToolSearch_CodexDeferredNamespaceOnVertex(t *testing.T) {
 
 	toGemini := func(turn *schemas.BifrostResponsesRequest) *gemini.GeminiGenerationRequest {
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-		prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Vertex}, schemas.Key{}, turn)
+		prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Vertex}, schemas.Key{}, turn, schemas.ResponsesRequest)
 		require.Nil(t, bifrostErr)
 		geminiReq, err := gemini.ToGeminiResponsesRequest(ctx, prepared)
 		require.NoError(t, err)

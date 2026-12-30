@@ -457,7 +457,7 @@ should be re-tested through passthrough since the translation layer is bypassed.
   - **428.1** pauses the synchronous provider post-hook after reading the first chat chunk. The upstream sends the remaining chunks while the hook is held for three idle windows. The hook records the measured pause and the second write's completion in the first SSE data event. The assertion requires both chunks and a complete `[DONE]` frame.
   - **428.2** sends an SSE error on a streamed Responses retrieval and keeps the upstream body open. The fixture checks that the upstream stays connected during the error post-hook, that the response ends with the structured error, and that the upstream disconnects after the hook returns.
 
-  Run from the repository root with Go 1.27.4, Node, and a local Go workspace:
+  Run from the repository root with Go 1.27.5, Node, and a local Go workspace:
 
   ```sh
   BIFROST_TEST_STREAM_IDLE_HARNESS=1 go test ./transports/bifrost-http/handlers -run '^TestStreamIdleHarnessFixture$' -count=1 -v

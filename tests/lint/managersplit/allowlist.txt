@@ -32,12 +32,15 @@ managerverb	handlers	AgentManager.AgentProtocolHandler	runtime: the handler the 
 managerverb	handlers	AgentManager.AgentRESTHandler	runtime: the handler the agent runtime serves REST through
 managerverb	handlers	AgentManager.AgentRequestHandler	runtime: the handler the agent runtime serves requests through
 managerverb	handlers	AgentManager.DeleteAgentPushConfig	runtime: the agent push store is the runtime's own
+managerverb	handlers	ComplexitySuggestionManager.CancelComplexityImpactCheck	action: cancels an impact check job
 managerverb	handlers	ComplexitySuggestionManager.CancelComplexitySuggestionRun	action: cancels a suggestion run
+managerverb	handlers	ComplexitySuggestionManager.ComplexityImpactCheck	read: an impact check job's record
 managerverb	handlers	ComplexitySuggestionManager.ComplexitySuggestionImpact	read: a suggestion's impact
 managerverb	handlers	ComplexitySuggestionManager.ComplexitySuggestionRouter	read: the router suggestions run against
 managerverb	handlers	ComplexitySuggestionManager.ComplexitySuggestionStore	read: the store suggestion runs keep
 managerverb	handlers	ComplexitySuggestionManager.ComplexitySuggestionTexts	read: the texts a suggestion run scores
 managerverb	handlers	ComplexitySuggestionManager.RoutingPluginLoaded	read: whether the routing plugin runs
+managerverb	handlers	ComplexitySuggestionManager.StartComplexityImpactCheck	action: queues an impact check job
 managerverb	handlers	ComplexitySuggestionManager.StartComplexitySuggestionRun	action: starts a suggestion run
 managerverb	handlers	ConfigManager.ForceReloadPricing	action: syncs pricing from its source
 managerverb	handlers	GovernanceManager.AdoptCalendarAlignmentInMemory	usage: moves open windows onto the calendar grid after the owner's reload

@@ -89,6 +89,7 @@ type UpstreamAuth struct {
 	Type            MCPAuthType          `json:"type"`
 	Headers         map[string]SecretVar `json:"headers,omitempty"`
 	OAuth           *UpstreamOAuthConfig `json:"oauth,omitempty"`
+	AWSSigV4        *AWSSigV4Config      `json:"aws_sigv4,omitempty"` // required when Type is aws_sigv4
 	SecuritySchemes []string             `json:"security_schemes,omitempty"`
 	Advanced        bool                 `json:"advanced,omitempty"`
 	TLS             *UpstreamTLSConfig   `json:"tls,omitempty"`
@@ -113,6 +114,11 @@ type UpstreamTLSConfig struct {
 	ClientKeyPEM       *SecretVar `json:"client_key_pem,omitempty"`
 }
 
+// UsesAWSSigV4 reports whether requests are signed with Bifrost's AWS identity.
+func (a *UpstreamAuth) UsesAWSSigV4() bool {
+	return a != nil && a.Type == MCPAuthTypeAWSSigV4
+}
+
 // Redacted returns a copy of a with every credential masked, for management reads.
 func (a *UpstreamAuth) Redacted() *UpstreamAuth {
 	if a == nil {
@@ -131,6 +137,7 @@ func (a *UpstreamAuth) Redacted() *UpstreamAuth {
 		oauth.Scopes = slices.Clone(a.OAuth.Scopes)
 		copy.OAuth = &oauth
 	}
+	copy.AWSSigV4 = a.AWSSigV4.Redacted()
 	if a.TLS != nil {
 		tlsConfig := *a.TLS
 		tlsConfig.CACertPEM = a.TLS.CACertPEM.FullyRedacted()
@@ -176,6 +183,17 @@ func (a *UpstreamAuth) MergeRedacted(stored *UpstreamAuth) error {
 				a.OAuth.ClientSecret = stored.OAuth.ClientSecret
 			}
 		}
+	}
+	if block := a.AWSSigV4; block != nil {
+		var kept AWSSigV4Config
+		if stored != nil && stored.AWSSigV4 != nil {
+			kept = *stored.AWSSigV4
+		}
+		if block.Region.IsMaskedPlaceholder() && kept.Region == nil || block.RoleARN.IsMaskedPlaceholder() && kept.RoleARN == nil ||
+			block.ExternalID.IsMaskedPlaceholder() && kept.ExternalID == nil || block.SessionName.IsMaskedPlaceholder() && kept.SessionName == nil {
+			return errors.New("cannot preserve missing upstream aws_sigv4 settings")
+		}
+		block.KeepMaskedFrom(&kept)
 	}
 	if a.TLS != nil {
 		var storedTLS UpstreamTLSConfig
