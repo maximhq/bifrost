@@ -783,16 +783,16 @@ func (p *MockerPlugin) calculateRequestSizeFast(req *schemas.BifrostRequest) int
 		}
 	}
 
-	if req.ChatRequest.Input != nil {
+	if req.ChatRequest != nil {
 		for _, message := range req.ChatRequest.Input {
-			if message.Content.ContentStr != nil {
+			if message.Content != nil && message.Content.ContentStr != nil {
 				size += len(*message.Content.ContentStr)
 			}
 			size += 50 // Approximate overhead for message structure
 		}
 	}
 
-	if req.ResponsesRequest.Input != nil {
+	if req.ResponsesRequest != nil {
 		for _, message := range req.ResponsesRequest.Input {
 			if message.Content != nil && message.Content.ContentStr != nil {
 				size += len(*message.Content.ContentStr)

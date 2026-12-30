@@ -2,6 +2,7 @@ package mocker
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
@@ -561,6 +562,76 @@ func TestMockerPlugin_ValidationErrors(t *testing.T) {
 			}
 			if !tt.expectError && err != nil {
 				t.Errorf("Expected no error but got: %v", err)
+			}
+		})
+	}
+}
+
+// TestMockerPlugin_RequestSizeCondition verifies that a rule with a request_size condition is
+// evaluated for chat and responses requests, including messages that carry no content.
+func TestMockerPlugin_RequestSizeCondition(t *testing.T) {
+	long := strings.Repeat("x", 1000)
+	requests := map[string]func(text *string) *schemas.BifrostRequest{
+		"chat": func(text *string) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: &schemas.BifrostChatRequest{
+					Provider: schemas.OpenAI,
+					Model:    "gpt-4",
+					Input: []schemas.ChatMessage{
+						{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: text}},
+						{Role: schemas.ChatMessageRoleAssistant}, // tool call turns have no content
+					},
+				},
+			}
+		},
+		"responses": func(text *string) *schemas.BifrostRequest {
+			return &schemas.BifrostRequest{
+				RequestType: schemas.ResponsesRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Provider: schemas.OpenAI,
+					Model:    "gpt-4",
+					Input: []schemas.ResponsesMessage{
+						{Content: &schemas.ResponsesMessageContent{ContentStr: text}},
+						{Type: bifrost.Ptr(schemas.ResponsesMessageTypeFunctionCall)},
+					},
+				},
+			}
+		},
+	}
+
+	plugin, err := Init(MockerConfig{
+		Enabled: true,
+		Rules: []MockRule{{
+			Name:        "large-requests",
+			Enabled:     true,
+			Probability: 1.0,
+			Conditions:  Conditions{RequestSize: &SizeRange{Min: 1000, Max: 5000}},
+			Responses:   []Response{{Type: ResponseTypeSuccess, Content: &SuccessResponse{Message: "mocked"}}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Expected no error creating plugin, got: %v", err)
+	}
+
+	for name, newRequest := range requests {
+		t.Run(name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+			_, shortCircuit, err := plugin.PreLLMHook(ctx, newRequest(&long))
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			if shortCircuit == nil {
+				t.Error("Expected a request inside the size range to be mocked")
+			}
+
+			_, shortCircuit, err = plugin.PreLLMHook(ctx, newRequest(bifrost.Ptr("hi")))
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			if shortCircuit != nil {
+				t.Error("Expected a request below the size range to pass through")
 			}
 		})
 	}
