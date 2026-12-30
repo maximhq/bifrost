@@ -343,7 +343,7 @@ func TestRealtimeAdmissionCarriesProviderKeyRestriction(t *testing.T) {
 	defer cancel()
 	permit := modelLimitedTestPermit{provider: schemas.Gnani, model: "prisma-v3.0", keyIDs: schemas.WhiteList{"selected"}}
 	ctx.Grant().SetAccess(grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil))
-	if err := refuseUngrantedRealtimeModel(ctx, permit.provider, permit.model); err != nil {
+	if err := refuseUngrantedRealtimeModel(ctx, &lib.Config{}, permit.provider, permit.model); err != nil {
 		t.Fatal(err)
 	}
 	values := snapshotRealtimeMiddlewareValuesWithContext(&fasthttp.RequestCtx{}, ctx)
