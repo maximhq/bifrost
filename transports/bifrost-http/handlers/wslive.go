@@ -347,14 +347,14 @@ func readLiveSessionStart(clientConn *realtimeClientConn) ([]byte, *schemas.Live
 	if schemas.LiveEventTypeOf(message) != schemas.LiveEventSessionStart {
 		return nil, nil, errors.New("the first event of a live session must be session.start")
 	}
-	event, err := schemas.ParseLiveEvent(message)
+	session, err := liveStartRouting(message)
 	if err != nil {
-		return nil, nil, errors.New("failed to parse session.start JSON")
+		return nil, nil, fmt.Errorf("failed to parse session.start JSON: %w", err)
 	}
-	if event.Session == nil || strings.TrimSpace(event.Session.Model) == "" {
+	if session == nil || strings.TrimSpace(session.Model) == "" {
 		return nil, nil, errors.New("session.start requires session.model")
 	}
-	return message, event.Session, nil
+	return message, session, nil
 }
 
 // liveWSRelay carries a live session over WebSockets. Frames pass through untouched; the
@@ -498,6 +498,10 @@ func (r *liveSidebandRelay) pumpClient() {
 		}
 		if messageType != ws.TextMessage {
 			r.clientConn.writeRealtimeError(newRealtimeWireBifrostError(400, "invalid_request_error", "live sessions only accept text messages"))
+			continue
+		}
+		if !liveUniqueFields(gjson.ParseBytes(message), "type") {
+			r.clientConn.writeRealtimeError(newRealtimeWireBifrostError(400, "invalid_request_error", "duplicate event type"))
 			continue
 		}
 		if schemas.LiveEventTypeOf(message) == schemas.LiveEventSessionUpdate {

@@ -486,6 +486,78 @@ func liveBackendModel(start *schemas.LiveSession, providerKey schemas.ModelProvi
 	return model, nil
 }
 
+// liveStartRouting projects only fields required for provider/key selection and model aliases.
+// Decode once at session establishment, not for every media/event packet. The rest of the JSON
+// remains opaque so added or changed provider configuration fields don't block an otherwise
+// valid request before reaching the provider.
+// 中文：启动时仅提取路由、鉴权和模型别名必需的字段，其余配置不解析、不重组，
+// 由上游按实际模型版本验证；有效的新字段不会因本地旧结构体而被拒绝。
+func liveStartRouting(body []byte) (*schemas.LiveSession, error) {
+	if !gjson.ValidBytes(body) {
+		return nil, errors.New("invalid session JSON")
+	}
+	if !liveRoutingFieldsUnique(body) {
+		return nil, errors.New("duplicate session routing or transport field")
+	}
+	session := providerUtils.GetJSONField(body, "session")
+	if !session.IsObject() {
+		return nil, nil
+	}
+	start := &schemas.LiveSession{Model: session.Get("model").Str}
+	delegation := session.Get("delegation")
+	if delegation.IsObject() {
+		start.Delegation = &schemas.LiveDelegationConfig{Type: schemas.LiveDelegationType(delegation.Get("type").Str)}
+		responses := delegation.Get("responses")
+		if responses.IsObject() {
+			start.Delegation.Responses = &schemas.LiveResponsesDelegation{Model: responses.Get("model").Str}
+		}
+	}
+	return start, nil
+}
+
+// liveUniqueFields checks only fields that Bifrost interprets. JSON decoders disagree
+// on duplicate keys; do not authorize the first value and then send a different last
+// value to the provider. Other fields remain opaque.
+// 中文：只检查网关参与处理的字段，防止重复键使网关和上游使用不同的值；其他字段仍透传。
+func liveUniqueFields(object gjson.Result, fields ...string) bool {
+	if !object.IsObject() {
+		return true
+	}
+	var seen uint64
+	unique := true
+	object.ForEach(func(key, _ gjson.Result) bool {
+		for i, field := range fields {
+			if key.Str == field {
+				bit := uint64(1) << i
+				if seen&bit != 0 {
+					unique = false
+					return false
+				}
+				seen |= bit
+				break
+			}
+		}
+		return true
+	})
+	return unique
+}
+
+func liveRoutingFieldsUnique(body []byte) bool {
+	root := gjson.ParseBytes(body)
+	session := root.Get("session")
+	delegation := session.Get("delegation")
+	client := session.Get("client")
+	return liveUniqueFields(root, "type", "session", "transport") &&
+		liveUniqueFields(session, "model", "delegation", "client", "wake_policy") &&
+		liveUniqueFields(delegation, "type", "responses", "decisions") &&
+		liveUniqueFields(delegation.Get("responses"), "model") &&
+		liveUniqueFields(delegation.Get("decisions"), "model") &&
+		liveUniqueFields(client, "data_channel") &&
+		liveUniqueFields(client.Get("data_channel"), "allowed_client_events", "allowed_server_events") &&
+		liveUniqueFields(session.Get("wake_policy"), "type") &&
+		liveUniqueFields(root.Get("transport"), "type", "sdp", "dcid")
+}
+
 // rewriteLiveModels sends OpenAI the bare, alias-resolved model names; other bytes stay as sent.
 // It serves both the session.start frame and the WebRTC create body, which share these paths.
 func rewriteLiveModels(payload []byte, start *schemas.LiveSession, key schemas.Key, voiceModel, backendModel string) ([]byte, error) {
@@ -545,6 +617,9 @@ type liveUpdatePolicy struct {
 // check returns the frame to forward with model names resolved, and the backend model it
 // switches to, if any.
 func (p liveUpdatePolicy) check(message []byte) ([]byte, string, *schemas.BifrostError) {
+	if !liveRoutingFieldsUnique(message) {
+		return nil, "", newRealtimeWireBifrostError(400, "invalid_request_error", "duplicate session routing or transport field")
+	}
 	sent := providerUtils.GetJSONField(message, "session.delegation.responses.model").Str
 	if strings.TrimSpace(sent) == "" {
 		return message, "", nil
@@ -705,6 +780,10 @@ func (c *liveSessionController) takeDelegation(id string) ([]schemas.ResponsesMe
 // fromClient returns the client frame to forward upstream, or false when it was refused (the
 // client has been told why) and must be dropped.
 func (c *liveSessionController) fromClient(message []byte) ([]byte, bool) {
+	if !liveUniqueFields(gjson.ParseBytes(message), "type") {
+		c.sendError(newRealtimeWireBifrostError(400, "invalid_request_error", "duplicate event type"))
+		return nil, false
+	}
 	switch schemas.LiveEventTypeOf(message) {
 	case schemas.LiveEventSessionUpdate:
 		checked, bifrostErr := c.admitSessionUpdate(message)

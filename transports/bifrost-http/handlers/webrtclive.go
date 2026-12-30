@@ -61,7 +61,6 @@ func (h *WebRTCLiveHandler) Close() {
 // liveCreateRequest is the WebRTC create body. It is relayed as sent, apart from model names and
 // the SDP offer, which Bifrost replaces with its own.
 type liveCreateRequest struct {
-	Session   *schemas.LiveSession   `json:"session"`
 	Transport *schemas.LiveTransport `json:"transport"`
 }
 
@@ -77,7 +76,12 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 		sendLiveHTTPError(ctx, newRealtimeWireBifrostError(400, "invalid_request_error", `transport must be {"type": "webrtc", "sdp": "<SDP offer>"}`))
 		return
 	}
-	if create.Session == nil || strings.TrimSpace(create.Session.Model) == "" {
+	session, err := liveStartRouting(body)
+	if err != nil {
+		sendLiveHTTPError(ctx, newRealtimeWireBifrostError(400, "invalid_request_error", err.Error()))
+		return
+	}
+	if session == nil || strings.TrimSpace(session.Model) == "" {
 		sendLiveHTTPError(ctx, newRealtimeWireBifrostError(400, "invalid_request_error", "session.model is required"))
 		return
 	}
@@ -109,7 +113,7 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 	populateRealtimeRequestContext(ctx, preReqCtx)
 	middlewareValues := snapshotRealtimeMiddlewareValues(ctx)
 
-	target, bifrostErr := h.gateway.resolveTarget(preReqCtx, path, create.Session)
+	target, bifrostErr := h.gateway.resolveTarget(preReqCtx, path, session)
 	if bifrostErr != nil {
 		sendLiveHTTPError(ctx, bifrostErr)
 		return
@@ -121,7 +125,7 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	admission.meter.setTransport("webrtc")
-	body, err := rewriteLiveModels(body, create.Session, admission.key, target.voiceModel, target.backendModel)
+	body, err = rewriteLiveModels(body, session, admission.key, target.voiceModel, target.backendModel)
 	if err != nil {
 		bifrostErr := newRealtimeWireBifrostError(500, "server_error", "failed to prepare the session: "+err.Error())
 		admission.meter.abort(bifrostErr)
