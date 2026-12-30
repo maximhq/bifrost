@@ -46,6 +46,7 @@ ModelProvider:
     - soniox
     - coreweave_forge
     - alchemy
+    - sidehop
 
 Fallback:
   type: object

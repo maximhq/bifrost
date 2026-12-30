@@ -79,6 +79,7 @@ export const ModelPlaceholders = {
 	typesafe: "e.g. jev-1.13.0, jev-latest, jev-preview",
 	soniox: "e.g. stt-async-v6, stt-rt-v6, tts-rt-v2",
 	coreweave_forge: "e.g. meta-llama/Llama-3.3-70B-Instruct",
+	sidehop: "e.g. glm-5.3, deepseek-v4.1-flash-1214-uncensored, qwen4-35b-a3b",
 };
 
 export const isKeyRequiredByProvider: Record<ProviderName, boolean> = {
@@ -125,6 +126,7 @@ export const isKeyRequiredByProvider: Record<ProviderName, boolean> = {
 	typesafe: true,
 	soniox: true,
 	coreweave_forge: true,
+	sidehop: true,
 };
 
 export const DefaultNetworkConfig = {

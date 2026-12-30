@@ -1,0 +1,154 @@
+---
+title: "Sidehop"
+description: "Sidehop API conversion guide - OpenAI-compatible format, streaming, tool calling, and structured output"
+icon: "s"
+---
+
+## Overview
+
+[Sidehop](https://sidehop.com) is an **OpenAI-compatible provider** that serves open-weight models such as DeepSeek, GLM, Kimi and Qwen, including uncensored and abliterated versions. Bifrost delegates to the OpenAI implementation with standard parameter handling. Key characteristics:
+- **OpenAI API compatibility** - Same request and response format as OpenAI
+- **Full streaming support** - Server-Sent Events with usage tracking
+- **Tool calling** - Function definitions and tool choice in the OpenAI schema, on models that support tools
+- **Structured output** - `response_format` with `json_object` or `json_schema`
+- **Responses API** - Converted to Chat Completions
+
+### Supported Operations
+
+| Operation | Non-Streaming | Streaming | Endpoint |
+|-----------|---------------|-----------|----------|
+| Chat Completions | ✅ | ✅ | `/v1/chat/completions` |
+| Responses API | ✅ | ✅ | `/v1/chat/completions` |
+| List Models | ✅ | - | `/v1/models` |
+| Text Completions | ❌ | ❌ | - |
+| Embeddings | ❌ | ❌ | - |
+| Image Generation | ❌ | ❌ | - |
+| Speech (TTS) | ❌ | ❌ | - |
+| Transcriptions (STT) | ❌ | ❌ | - |
+| Files | ❌ | ❌ | - |
+| Batch | ❌ | ❌ | - |
+
+<Note>
+**Unsupported Operations** (❌): these return `UnsupportedOperationError` without calling Sidehop.
+</Note>
+
+## Setup & Configuration
+
+Bifrost calls `https://api.sidehop.com` by default and sends the Sidehop API key as a bearer token. Bifrost appends the `/v1/...` paths itself. To create an API key, see the [Sidehop documentation](https://sidehop.com/docs/authentication/).
+
+<Tabs>
+<Tab title="Web UI">
+
+1. Navigate to **Models** > **Model Providers**. Look for **Sidehop** under **Configured Providers**. If it is missing, click on **Add New Provider** and select **Sidehop**.
+2. Click **Add Key** or edit an existing key.
+3. Set a name for your key.
+4. Paste your API key directly or use an environment variable (for example, `env.SIDEHOP_API_KEY`).
+5. Set **Allowed Models** to **All Models** (default) or the specific model allowlist you want this key to serve.
+6. Save the provider configuration.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "sidehop": {
+      "keys": [
+        {
+          "name": "sidehop-key-1",
+          "value": "env.SIDEHOP_API_KEY",
+          "models": [
+            "*"
+          ],
+          "weight": 1.0
+        }
+      ]
+    }
+  }
+}
+```
+
+</Tab>
+<Tab title="API">
+Refer to the API documentation for [Provider Keys Management](https://docs.getbifrost.ai/api-reference/providers/create-a-key-for-a-provider).
+</Tab>
+<Tab title="Go SDK">
+
+```go
+case schemas.Sidehop:
+    return []schemas.Key{{
+        Name:   "sidehop-key-1",
+        Value:  *schemas.NewSecretVar("env.SIDEHOP_API_KEY"),
+        Models: []string{"*"},
+        Weight: 1.0,
+    }}, nil
+```
+
+</Tab>
+</Tabs>
+
+---
+
+# 1. Chat Completions
+
+## Request Parameters
+
+Sidehop supports the standard OpenAI chat completion parameters. For the full parameter reference and behavior, see [OpenAI Chat Completions](/providers/supported-providers/openai#1-chat-completions).
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "sidehop/glm-5.3",
+    "messages": [{"role": "user", "content": "Hello!"}]
+  }'
+```
+
+### Filtered Parameters
+
+Removed before the request is sent, as for other OpenAI-compatible providers:
+- `prediction`
+- `prompt_cache_key`, `prompt_cache_retention`, `prompt_cache_options`
+- `verbosity`
+- `store`
+- `web_search_options`
+
+### Zero Data Retention
+
+Zero data retention can be turned on for a Sidehop API key in the Sidehop dashboard. Every request Bifrost sends with that key then runs with it, and a model that does not offer it returns a 400 with the code `zdr_unsupported`. See [Zero data retention](https://sidehop.com/docs/api/zero-data-retention/).
+
+---
+
+# 2. Responses API
+
+Converted internally to Chat Completions:
+
+```
+ResponsesRequest → ChatRequest → ChatCompletion → ResponsesResponse
+```
+
+Same parameter support as Chat Completions. `previous_response_id` and `conversation` are not carried over to the chat request, so send the full conversation history in `input`.
+
+---
+
+# 3. List Models
+
+Lists the models from Sidehop's `/v1/models`, prefixed with `sidehop/`.
+
+---
+
+## Caveats
+
+<Accordion title="Tool support varies by model">
+**Severity**: Medium
+**Behavior**: A few models do not accept `tools`, and some treat a forced `tool_choice` as `auto`
+**Impact**: Requests with `tools` to a model without tool support return a 400
+**Fix**: Check the model on Sidehop's [Chat completions](https://sidehop.com/docs/api/chat-completions/) page
+</Accordion>
+
+<Accordion title="Pricing">
+**Severity**: Low
+**Behavior**: Costs are computed from Bifrost's model catalog
+**Impact**: A Sidehop model without a catalog price is not costed
+**Fix**: Add the model's price as a [pricing override](/providers/custom-pricing)
+</Accordion>

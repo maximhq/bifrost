@@ -79,6 +79,7 @@ const PROVIDER_ICON_ASSETS = {
 	typesafe: { light: "/images/providers/typesafe.svg", dark: "/images/providers/typesafe-dark.svg" },
 	soniox: "/images/soniox.svg",
 	coreweave_forge: "/images/coreweave-forge.webp",
+	sidehop: "/images/providers/sidehop.svg",
 } as const satisfies Record<string, ProviderIconAsset>;
 
 export type ProviderIconType = keyof typeof PROVIDER_ICON_ASSETS;
