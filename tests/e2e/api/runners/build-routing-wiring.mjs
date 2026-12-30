@@ -228,7 +228,9 @@ function routeAssertLines(sid, step, jsNameOf) {
     const lines = [
       "if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
       "var body = pm.response.json();",
-      "if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+      step.responses
+        ? "if (!Array.isArray(body.output) || body.output.length === 0) { throw new Error('no response output'); }"
+        : "if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
       "var ri = (body.extra_fields || {}).routing_info || {};",
       ...routeHeaderLines(step, jsNameOf),
     ];
@@ -574,8 +576,9 @@ function expandScenario(sc) {
           // specific provider in a multi-provider scenario (default: self).
           model: step.bareModel ? step.model : `${nameOf(step.routeRef)}/${step.model}`,
           // content replaces the prompt with content parts, for a step whose request names media.
-          messages: [{ role: "user", content: step.content || "Reply with the single word: ok." }],
-          max_tokens: 5,
+          ...(step.responses
+            ? { input: "Reply with the single word: ok.", max_output_tokens: 16 }
+            : { messages: [{ role: "user", content: step.content || "Reply with the single word: ok." }], max_tokens: 5 }),
         };
         // Request-level fallbacks. The /v1 OpenAI-compatible endpoint takes the
         // string "provider/model" form (not the {provider,model} object form).
@@ -584,7 +587,8 @@ function expandScenario(sc) {
         }
         // endpoint: "v1" (default) is /v1/chat/completions, "openai" the OpenAI drop-in route and
         // "anthropic" the Anthropic Messages route (same body: model, messages, max_tokens).
-        const path = { v1: ["v1", "chat", "completions"], openai: ["openai", "v1", "chat", "completions"], anthropic: ["anthropic", "v1", "messages"] }[step.endpoint || "v1"];
+        const operation = step.responses ? ["responses"] : ["chat", "completions"];
+        const path = { v1: ["v1", ...operation], openai: ["openai", "v1", ...operation], anthropic: ["anthropic", "v1", "messages"] }[step.endpoint || "v1"];
         // requestId sends a known x-request-id, kept as reqid_<sid>, so later steps can read this
         // request's own log row (its id) and its fallback attempts' rows (their parent_request_id).
         const pre = step.requestId ? [
@@ -865,6 +869,15 @@ function evonKey(enabled) {
   return key({ id: "k1", enabled, models: [GNANI_ROUTE_ALIAS, PROVIDERS.gnani.model], blacklisted: [GNANI_ROUTE_ALIAS], aliases: GNANI_ROUTE_ALIASES });
 }
 
+function gnaniEntryPoints(step) {
+  return [
+    step,
+    { ...step, responses: true, label: step.label + " (Responses)" },
+    { ...step, endpoint: "openai", label: step.label + " (OpenAI chat)" },
+    { ...step, endpoint: "openai", responses: true, label: step.label + " (OpenAI Responses)" },
+  ];
+}
+
 function refusedGnaniRoute(model, label) {
   return {
     type: "route", model, label, useVk: false, expectStatus: 400,
@@ -971,6 +984,8 @@ const SCENARIOS = [
       refusedGnaniRoute(PROVIDERS.gnani.model, "the blacklist overrides wildcard access"),
       { type: "updateKey", key: key({ id: "k1", models: [PROVIDERS.gnani.model] }), clearBlacklist: true, label: "restore only direct Evon access" },
       { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 200, expectKeyId: "k1", expectDirectModel: true, label: "the updated key serves Evon" },
+      { ...refusedGnaniRoute(GNANI_SIBLING, "the direct-only key refuses the sibling alias"), pinKey: "k1",
+        expectErrorMessage: `no supported key found with id "${keyId("k1")}" for provider: gnani and model: ${GNANI_SIBLING}` },
       { type: "route", model: GNANI_SIBLING, useVk: false, expectStatus: 200, expectKeyId: "k2", expectResolvedModelId: PROVIDERS.gnani.model, label: "the sibling key serves its alias" },
       { type: "deleteKey", id: "k1", label: "delete the direct Evon key" },
       refusedGnaniRoute(PROVIDERS.gnani.model, "the deleted key can no longer serve Evon"),
@@ -987,10 +1002,10 @@ const SCENARIOS = [
       { type: "addProvider", providerType: "gnani", keys: [
         key({ id: "k1", models: [GNANI_ROUTE_ALIAS], aliases: GNANI_ROUTE_ALIASES }),
       ] },
-      { type: "route", model: GNANI_ROUTE_ALIAS, useVk: false, expectStatus: 200, expectKeyId: "k1", expectResolvedModelId: PROVIDERS.gnani.model, label: "key serves the expanded alias" },
-      refusedGnaniRoute(PROVIDERS.gnani.model, "key rejects a direct request for the target"),
+      ...gnaniEntryPoints({ type: "route", model: GNANI_ROUTE_ALIAS, useVk: false, expectStatus: 200, expectKeyId: "k1", expectResolvedModelId: PROVIDERS.gnani.model, label: "key serves the expanded alias" }),
+      ...gnaniEntryPoints(refusedGnaniRoute(PROVIDERS.gnani.model, "key rejects a direct request for the target")),
       { type: "updateKey", key: evonKey(true), label: "blacklist the alias and allow direct Evon requests" },
-      refusedGnaniRoute(GNANI_ROUTE_ALIAS, "updated key rejects the blacklisted alias"),
+      ...gnaniEntryPoints(refusedGnaniRoute(GNANI_ROUTE_ALIAS, "updated key rejects the blacklisted alias")),
       { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 200, expectKeyId: "k1", expectDirectModel: true, label: "updated key serves Evon directly" },
       { type: "updateKey", key: evonKey(false), label: "disable the Evon key" },
       refusedGnaniRoute(PROVIDERS.gnani.model, "the disabled key immediately refuses Evon"),
@@ -1015,7 +1030,7 @@ const SCENARIOS = [
       { type: "addProvider", ref: "peer", providerType: "openai", keys: [
         key({ id: "k2", models: [GNANI_SHARED_ALIAS], aliases: { [GNANI_SHARED_ALIAS]: MODEL_B } }),
       ] },
-      { type: "route", model: GNANI_SHARED_ALIAS, bareModel: true, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["peer"], expectKeyId: "k2", expectResolvedModelId: MODEL_B, label: "the bare alias routes through the catalog" },
+      { type: "route", model: GNANI_SHARED_ALIAS, bareModel: true, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["peer"], expectIsFallback: false, expectKeyId: "k2", expectResolvedModelId: MODEL_B, label: "the bare alias routes through the catalog" },
       { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: [
         "[model-catalog]",
         "No provider specified for model " + GNANI_SHARED_ALIAS + ", found 2 options in model catalog: [" + GNANI_PEER + ", gnani], selected: " + GNANI_PEER,
