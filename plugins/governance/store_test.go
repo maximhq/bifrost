@@ -178,7 +178,7 @@ func TestGovernanceStore_CheckBudget_SingleBudget(t *testing.T) {
 
 			testRec, ok := testStore.GetVirtualKey(context.Background(), "sk-bf-test")
 			require.True(t, ok, "fixture check")
-			_, err = CheckGatheredLimits(emptyCtx(), testStore, grantLimits(testStore, emptyCtx(), testRec, schemas.OpenAI, ""))
+			_, err = testStore.CheckLimits(emptyCtx(), grantLimits(testStore, emptyCtx(), testRec, schemas.OpenAI, ""), nil)
 			if tt.shouldErr {
 				assert.Error(t, err, "Expected error for usage check")
 			} else {
@@ -235,12 +235,12 @@ func TestGovernanceStore_CheckBudget_HierarchyValidation(t *testing.T) {
 	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
 
 	// Test: All budgets under limit should pass
-	_, err = CheckGatheredLimits(emptyCtx(), store, grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""))
+	_, err = store.CheckLimits(emptyCtx(), grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""), nil)
 	assert.NoError(t, err, "Should pass when all budgets are under limit")
 
 	// Test: If VK budget exceeds limit, should fail
-	require.NoError(t, grantLimits(store, context.Background(), rec, schemas.OpenAI, "").charge(store, context.Background(), CounterUsage{Cost: 100}))
-	_, err = CheckGatheredLimits(emptyCtx(), store, grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""))
+	store.ChargeLimits(context.Background(), grantLimits(store, context.Background(), rec, schemas.OpenAI, ""), CounterUsage{Cost: 100})
+	_, err = store.CheckLimits(emptyCtx(), grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""), nil)
 	require.Error(t, err, "Should fail when VK budget exceeds limit")
 }
 
@@ -266,7 +266,7 @@ func TestGovernanceStore_MultiBudget_AllUnderLimit(t *testing.T) {
 	require.NoError(t, err)
 
 	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
-	_, err = CheckGatheredLimits(emptyCtx(), store, grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""))
+	_, err = store.CheckLimits(emptyCtx(), grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""), nil)
 	assert.NoError(t, err, "Should pass when all budgets are under limit")
 }
 
@@ -291,7 +291,7 @@ func TestGovernanceStore_MultiBudget_SmallBudgetExceeded(t *testing.T) {
 	require.NoError(t, err)
 
 	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
-	_, err = CheckGatheredLimits(emptyCtx(), store, grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""))
+	_, err = store.CheckLimits(emptyCtx(), grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""), nil)
 	require.Error(t, err, "Should fail when hourly budget is exceeded even though daily is fine")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -317,7 +317,7 @@ func TestGovernanceStore_MultiBudget_LargeBudgetExceeded(t *testing.T) {
 	require.NoError(t, err)
 
 	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
-	_, err = CheckGatheredLimits(emptyCtx(), store, grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""))
+	_, err = store.CheckLimits(emptyCtx(), grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""), nil)
 	require.Error(t, err, "Should fail when daily budget is exceeded even though hourly is fine")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -344,8 +344,7 @@ func TestGovernanceStore_MultiBudget_UsageUpdatesAllBudgets(t *testing.T) {
 	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
 
 	// Simulate a $3.50 request
-	err = grantLimits(store, context.Background(), rec, schemas.OpenAI, "").charge(store, context.Background(), CounterUsage{Cost: 3.50})
-	require.NoError(t, err)
+	store.ChargeLimits(context.Background(), grantLimits(store, context.Background(), rec, schemas.OpenAI, ""), CounterUsage{Cost: 3.50})
 
 	// Both budgets should reflect the cost
 	hourlyVal := loadBudget(t, store, "hourly")
@@ -357,8 +356,7 @@ func TestGovernanceStore_MultiBudget_UsageUpdatesAllBudgets(t *testing.T) {
 	assert.InDelta(t, 3.50, dailyVal.CurrentUsage, 0.01, "Daily budget should reflect usage")
 
 	// Second request: $7.00 — should push hourly over limit
-	err = grantLimits(store, context.Background(), rec, schemas.OpenAI, "").charge(store, context.Background(), CounterUsage{Cost: 7.00})
-	require.NoError(t, err)
+	store.ChargeLimits(context.Background(), grantLimits(store, context.Background(), rec, schemas.OpenAI, ""), CounterUsage{Cost: 7.00})
 
 	hourlyVal = loadBudget(t, store, "hourly")
 	assert.InDelta(t, 10.50, hourlyVal.CurrentUsage, 0.01, "Hourly budget should accumulate")
@@ -367,7 +365,7 @@ func TestGovernanceStore_MultiBudget_UsageUpdatesAllBudgets(t *testing.T) {
 	assert.InDelta(t, 10.50, dailyVal.CurrentUsage, 0.01, "Daily budget should accumulate")
 
 	// Now CheckBudget should fail (hourly exceeded)
-	_, err = CheckGatheredLimits(emptyCtx(), store, grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""))
+	_, err = store.CheckLimits(emptyCtx(), grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""), nil)
 	require.Error(t, err, "Should fail after usage exceeds hourly budget")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -393,7 +391,7 @@ func TestGovernanceStore_MultiBudget_ProviderConfigBudgets(t *testing.T) {
 	require.NoError(t, err)
 
 	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
-	_, err = CheckGatheredLimits(emptyCtx(), store, grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""))
+	_, err = store.CheckLimits(emptyCtx(), grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""), nil)
 	require.Error(t, err, "Should fail when provider config hourly budget is exceeded")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -424,7 +422,7 @@ func TestGovernanceStore_MultiBudget_VKAndProviderConfigCombined(t *testing.T) {
 	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
 
 	// Provider config budget exceeded → should block even though VK budget is fine
-	_, err = CheckGatheredLimits(emptyCtx(), store, grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""))
+	_, err = store.CheckLimits(emptyCtx(), grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""), nil)
 	require.Error(t, err, "Should fail: provider config budget exceeded even though VK budget is fine")
 	assert.Contains(t, err.Error(), "budget exceeded")
 }
@@ -508,8 +506,7 @@ func TestGovernanceStore_MultiBudget_UsageDrivesBlockAfterRequests(t *testing.T)
 
 	// Request 1: $0.80 — both budgets fine
 	rec, _ := store.GetVirtualKey(context.Background(), "sk-bf-test")
-	err = grantLimits(store, context.Background(), rec, schemas.OpenAI, "").charge(store, context.Background(), CounterUsage{Cost: 0.80})
-	require.NoError(t, err)
+	store.ChargeLimits(context.Background(), grantLimits(store, context.Background(), rec, schemas.OpenAI, ""), CounterUsage{Cost: 0.80})
 
 	ctx := resolverCtx(store, "sk-bf-test")
 	result := evaluateVirtualKey(resolver, ctx, "sk-bf-test", schemas.OpenAI, "gpt-4", schemas.ChatCompletionRequest, false, false)
@@ -517,8 +514,7 @@ func TestGovernanceStore_MultiBudget_UsageDrivesBlockAfterRequests(t *testing.T)
 
 	// Request 2: $0.80 — still fine ($1.60 total)
 	rec, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
-	err = grantLimits(store, context.Background(), rec, schemas.OpenAI, "").charge(store, context.Background(), CounterUsage{Cost: 0.80})
-	require.NoError(t, err)
+	store.ChargeLimits(context.Background(), grantLimits(store, context.Background(), rec, schemas.OpenAI, ""), CounterUsage{Cost: 0.80})
 
 	ctx = resolverCtx(store, "sk-bf-test")
 	result = evaluateVirtualKey(resolver, ctx, "sk-bf-test", schemas.OpenAI, "gpt-4", schemas.ChatCompletionRequest, false, false)
@@ -526,8 +522,7 @@ func TestGovernanceStore_MultiBudget_UsageDrivesBlockAfterRequests(t *testing.T)
 
 	// Request 3: $0.80 — pushes hourly to $2.40 > $2.00 limit → blocked
 	rec, _ = store.GetVirtualKey(context.Background(), "sk-bf-test")
-	err = grantLimits(store, context.Background(), rec, schemas.OpenAI, "").charge(store, context.Background(), CounterUsage{Cost: 0.80})
-	require.NoError(t, err)
+	store.ChargeLimits(context.Background(), grantLimits(store, context.Background(), rec, schemas.OpenAI, ""), CounterUsage{Cost: 0.80})
 
 	ctx = resolverCtx(store, "sk-bf-test")
 	result = evaluateVirtualKey(resolver, ctx, "sk-bf-test", schemas.OpenAI, "gpt-4", schemas.ChatCompletionRequest, false, false)
@@ -579,7 +574,7 @@ func TestGovernanceStore_MultiBudget_CalendarAligned(t *testing.T) {
 	assert.True(t, rec.CalendarAligned, "VK should have calendar_aligned=true")
 
 	// Both under limit — should pass
-	_, err = CheckGatheredLimits(emptyCtx(), store, grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""))
+	_, err = store.CheckLimits(emptyCtx(), grantLimits(store, emptyCtx(), rec, schemas.OpenAI, ""), nil)
 	assert.NoError(t, err)
 }
 
@@ -800,7 +795,7 @@ func TestGovernanceStore_UpdateVirtualKeyInMemory_RotatedValueRemovesOldLookup(t
 	}, nil)
 	store := h.mustGovernanceStore(logger, nil)
 	// Usage in memory runs ahead of the row, which still says 25: the refresh must keep memory's 30.
-	require.NoError(t, grantLimits(store, context.Background(), storedVirtualKey(t, store, "vk1"), schemas.OpenAI, "").charge(store, context.Background(), CounterUsage{Cost: 5}))
+	store.ChargeLimits(context.Background(), grantLimits(store, context.Background(), storedVirtualKey(t, store, "vk1"), schemas.OpenAI, ""), CounterUsage{Cost: 5})
 
 	updated := *vk
 	updated.Value = *schemas.NewSecretVar("sk-bf-new")
@@ -1172,8 +1167,7 @@ func TestGovernanceStore_UpdateRateLimitUsage_TokensAndRequests(t *testing.T) {
 	rec, _ := store.GetVirtualKeyByID(context.Background(), vk.ID)
 
 	// Test updating tokens
-	err = grantLimits(store, context.Background(), rec, schemas.OpenAI, "").charge(store, context.Background(), CounterUsage{Tokens: 500})
-	assert.NoError(t, err, "Rate limit update should succeed")
+	store.ChargeLimits(context.Background(), grantLimits(store, context.Background(), rec, schemas.OpenAI, ""), CounterUsage{Tokens: 500})
 
 	// Retrieve the updated rate limit from the main RateLimits map
 	governanceData := limitsShown(t, store)
@@ -1185,8 +1179,7 @@ func TestGovernanceStore_UpdateRateLimitUsage_TokensAndRequests(t *testing.T) {
 	assert.Equal(t, int64(0), updatedRateLimit.RequestCurrentUsage, "Request usage should not change")
 
 	// Test updating requests
-	err = grantLimits(store, context.Background(), rec, schemas.OpenAI, "").charge(store, context.Background(), CounterUsage{Requests: 1})
-	assert.NoError(t, err, "Rate limit update should succeed")
+	store.ChargeLimits(context.Background(), grantLimits(store, context.Background(), rec, schemas.OpenAI, ""), CounterUsage{Requests: 1})
 
 	// Retrieve the updated rate limit again
 	governanceData = limitsShown(t, store)
@@ -1395,7 +1388,7 @@ func TestGovernanceStore_RateLimitStatus(t *testing.T) {
 			RateLimits: []configstoreTables.TableRateLimit{row},
 		}, nil, nil)
 		require.NoError(t, err)
-		return store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.ModelProvider("openai"), "", nil, nil, nil)
+		return store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.ModelProvider("openai"), "")
 	}
 
 	// Get status
@@ -1433,7 +1426,7 @@ func TestGovernanceStore_StatusWithNoResolvedAccess(t *testing.T) {
 
 	var status *BudgetAndRateLimitStatus
 	require.NotPanics(t, func() {
-		status = store.GetBudgetAndRateLimitStatus(ctx, schemas.ModelProvider("openai"), "gpt-4o", nil, nil, nil)
+		status = store.GetBudgetAndRateLimitStatus(ctx, schemas.ModelProvider("openai"), "gpt-4o")
 	})
 	require.NotNil(t, status)
 	assert.Equal(t, 50.0, status.RateLimitTokenPercentUsed, "the deployment's provider limit applies whoever is asking")
@@ -1463,7 +1456,7 @@ func TestGovernanceStore_BudgetStatus(t *testing.T) {
 			Budgets:   []configstoreTables.TableBudget{row},
 		}, nil, nil)
 		require.NoError(t, err)
-		return store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.ModelProvider("openai"), "", nil, nil, nil)
+		return store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.ModelProvider("openai"), "")
 	}
 
 	// Get status
@@ -1505,7 +1498,7 @@ func TestGetBudgetAndRateLimitStatus_VKScopedModelConfig(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	status := store.GetBudgetAndRateLimitStatus(resolverCtx(store, vkValue), schemas.ModelProvider(providerName), "gpt-5", nil, nil, nil)
+	status := store.GetBudgetAndRateLimitStatus(resolverCtx(store, vkValue), schemas.ModelProvider(providerName), "gpt-5")
 
 	require.NotNil(t, status)
 	assert.Greater(t, status.BudgetPercentUsed, 100.0, "VK-scoped model budget at 120%% must be visible to routing status")
@@ -1534,7 +1527,7 @@ func TestGetBudgetAndRateLimitStatus_VKScopedModelConfig_NoMatchOtherProvider(t 
 	// access for the VK so gatherLimits actually reaches the VK-scoped model config; emptyCtx
 	// leaves access nil, which short-circuits gatherLimits before it ever consults VK-scoped
 	// configs, so the assertion below would pass even if provider isolation were broken.
-	status := store.GetBudgetAndRateLimitStatus(resolverCtx(store, vkValue), schemas.ModelProvider("anthropic"), "claude-3-5-sonnet", nil, nil, nil)
+	status := store.GetBudgetAndRateLimitStatus(resolverCtx(store, vkValue), schemas.ModelProvider("anthropic"), "claude-3-5-sonnet")
 
 	require.NotNil(t, status)
 	assert.Equal(t, 0.0, status.BudgetPercentUsed, "openai VK-scoped budget must not appear for anthropic requests")
@@ -1587,7 +1580,7 @@ func TestGetBudgetAndRateLimitStatus_GlobalModelConfig(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	status := store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.ModelProvider(providerName), "gpt-5", nil, nil, nil)
+	status := store.GetBudgetAndRateLimitStatus(emptyCtx(), schemas.ModelProvider(providerName), "gpt-5")
 
 	require.NotNil(t, status)
 	assert.Equal(t, 75.0, status.BudgetPercentUsed, "global model+provider budget must be visible to routing status")
@@ -1709,10 +1702,7 @@ func TestSettledLimitsAreWhatIsAccounted(t *testing.T) {
 	keyLimit := configstoreTables.LimitPlace{Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: "vk1"}.DerivedLimitID()
 	teamLimit := configstoreTables.LimitPlace{Scope: configstoreTables.LimitScopeTeam, ScopeID: "team1"}.DerivedLimitID()
 	customerLimit := configstoreTables.LimitPlace{Scope: configstoreTables.LimitScopeCustomer, ScopeID: "customer1"}.DerivedLimitID()
-	// Every limit settled, whichever form it is held in.
-	settledIDs := func(limits schemas.Limits) []string {
-		return append(limitIDsOf(limits.Budgets()), limitIDsOf(limits.Limits())...)
-	}
+	settledIDs := func(limits schemas.Limits) []string { return limitIDsOf(limits.Limits()) }
 
 	vkBudget := buildBudget("b-vk", 1000, "1d")
 	teamBudget := buildBudget("b-team", 1000, "1d")
@@ -1765,7 +1755,7 @@ func TestSettledLimitsAreWhatIsAccounted(t *testing.T) {
 		// What a request whose owner is deliberately not being counted is billed. The provider and
 		// the model config are owed whatever granted the request, so they stay.
 		settled := settle(t, schemas.OpenAI, "gpt-4o")
-		kept := append(grant.LimitsFrom(settled.Budgets(), untrackedOwnerKinds...), grant.LimitsFrom(settled.Limits(), untrackedOwnerKinds...)...)
+		kept := grant.LimitsFrom(settled.Limits(), untrackedOwnerKinds...)
 
 		assert.ElementsMatch(t, []string{providerLimit, "mc1"}, limitIDsOf(kept))
 	})
@@ -1804,10 +1794,7 @@ func TestResolveLimits(t *testing.T) {
 	onOpenAI.Provider, onBedrock.Provider = "openai", "bedrock"
 	keyLimit, openaiLimit, bedrockLimit := onKey.DerivedLimitID(), onOpenAI.DerivedLimitID(), onBedrock.DerivedLimitID()
 	teamLimit := configstoreTables.LimitPlace{Scope: configstoreTables.LimitScopeTeam, ScopeID: "team1"}.DerivedLimitID()
-	// Every limit settled, whichever form it is held in.
-	settledIDs := func(limits schemas.Limits) []string {
-		return append(limitIDsOf(limits.Budgets()), limitIDsOf(limits.Limits())...)
-	}
+	settledIDs := func(limits schemas.Limits) []string { return limitIDsOf(limits.Limits()) }
 
 	keyBudget := buildBudget("b-key", 1000, "1d")
 	openaiBudget := buildBudget("b-key-openai", 1000, "1d")
@@ -1846,8 +1833,8 @@ func TestResolveLimits(t *testing.T) {
 		require.NotNil(t, access)
 		require.Len(t, access.Bases(), 1)
 
-		_, _, openaiLimits := store.ProviderScopedModelLimits(ctx, access.Bases()[0], schemas.OpenAI, "")
-		_, _, bedrockLimits := store.ProviderScopedModelLimits(ctx, access.Bases()[0], schemas.Bedrock, "")
+		openaiLimits := store.ProviderScopedModelLimits(ctx, access.Bases()[0], schemas.OpenAI, "")
+		bedrockLimits := store.ProviderScopedModelLimits(ctx, access.Bases()[0], schemas.Bedrock, "")
 		assert.Equal(t, []string{openaiLimit}, limitIDsOf(openaiLimits))
 		assert.Equal(t, []string{bedrockLimit}, limitIDsOf(bedrockLimits))
 		assert.Nil(t, ctx.Grant().Limits(), "nothing is settled yet, which is not the same as nothing applying")
@@ -2031,7 +2018,7 @@ func TestGetBudgetAndRateLimitStatusReachesEverySource(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newStore(t, tc.build)
 
-			status := store.GetBudgetAndRateLimitStatus(resolverCtx(store, vkValue), schemas.OpenAI, "gpt-4o", nil, nil, nil)
+			status := store.GetBudgetAndRateLimitStatus(resolverCtx(store, vkValue), schemas.OpenAI, "gpt-4o")
 
 			require.NotNil(t, status)
 			assert.Equal(t, 40.0, status.BudgetPercentUsed,
@@ -2050,7 +2037,7 @@ func TestGetBudgetAndRateLimitStatusReachesEverySource(t *testing.T) {
 			cfg.Budgets = append(cfg.Budgets, *loose, *tight)
 		})
 
-		status := store.GetBudgetAndRateLimitStatus(resolverCtx(store, vkValue), schemas.OpenAI, "gpt-4o", nil, nil, nil)
+		status := store.GetBudgetAndRateLimitStatus(resolverCtx(store, vkValue), schemas.OpenAI, "gpt-4o")
 
 		assert.Equal(t, 90.0, status.BudgetPercentUsed)
 	})
@@ -2275,14 +2262,13 @@ func TestGovernanceStore_ProviderlessModelLimitMatchesEverySpelling(t *testing.T
 	assert.NoError(t, err)
 }
 
-// collectModelConfigsFor returns every applicable config most specific first: the exact pair, the
+// OwnerLimitsFor returns every applicable limit most specific first: the exact pair, the
 // base-model pair, the exact model on any provider, the base model on any provider, then the two
 // wildcards. A request never satisfies a looser bucket while a tighter one exists for it.
-func TestGovernanceStore_CollectModelConfigsForPrecedence(t *testing.T) {
-	ctx := context.Background()
+func TestGovernanceStore_OwnerLimitsForPrecedence(t *testing.T) {
 	providerName := "openai"
 	mk := func(id, model string, provider *string) *configstoreTables.TableModelConfig {
-		return buildUserModelConfig(id, model, provider, "user-1", buildBudget("b-"+id, 100.0, "1d"), nil)
+		return buildVKScopedModelConfig(id, model, provider, "vk-1", buildBudget("b-"+id, 100.0, "1d"), nil)
 	}
 	store, _ := modelKeyStore(t,
 		mk("exact-pair", "gpt-4o-2024-08-06", &providerName),
@@ -2292,35 +2278,35 @@ func TestGovernanceStore_CollectModelConfigsForPrecedence(t *testing.T) {
 		mk("all-openai", configstoreTables.ModelConfigAllModels, &providerName),
 		mk("all-any", configstoreTables.ModelConfigAllModels, nil),
 	)
-	ids := func(mcs []*registry.ModelConfig) []string {
-		out := make([]string, 0, len(mcs))
-		for _, mc := range mcs {
-			out = append(out, mc.ID)
+	ids := func(limits []*registry.Limit) []string {
+		out := make([]string, 0, len(limits))
+		for _, l := range limits {
+			out = append(out, l.ID)
 		}
 		return out
 	}
-	const scope, userID = userScope, "user-1"
+	const scope, keyID = configstoreTables.ModelConfigScopeVirtualKey, "vk-1"
 
 	// The dated alias on openai reaches every tier. "exact-any" shares its key with "base-any"
 	// (provider-less configs collapse to the base model), so whichever was indexed last answers.
-	got := ids(store.collectModelConfigsFor(ctx, scope, userID, "openai/GPT-4o-2024-08-06", &providerName, nil))
+	got := ids(store.ownerLimitsFor(scope, keyID, &providerName, "openai/GPT-4o-2024-08-06", nil))
 	require.Len(t, got, 5)
 	assert.Equal(t, []string{"exact-pair", "base-pair"}, got[:2])
 	assert.Contains(t, []string{"exact-any", "base-any"}, got[2])
 	assert.Equal(t, []string{"all-openai", "all-any"}, got[3:])
 
 	// The base name skips the dated pair but still finds its own.
-	got = ids(store.collectModelConfigsFor(ctx, scope, userID, "gpt-4o", &providerName, nil))
+	got = ids(store.ownerLimitsFor(scope, keyID, &providerName, "gpt-4o", nil))
 	require.Len(t, got, 4)
 	assert.Equal(t, "base-pair", got[0])
 	assert.Equal(t, []string{"all-openai", "all-any"}, got[2:])
 
 	// A sibling model only reaches the wildcards.
-	assert.Equal(t, []string{"all-openai", "all-any"}, ids(store.collectModelConfigsFor(ctx, scope, userID, "gpt-4o-mini", &providerName, nil)))
+	assert.Equal(t, []string{"all-openai", "all-any"}, ids(store.ownerLimitsFor(scope, keyID, &providerName, "gpt-4o-mini", nil)))
 
 	// Another provider skips the openai-scoped tiers entirely.
 	anthropic := "anthropic"
-	got = ids(store.collectModelConfigsFor(ctx, scope, userID, "gpt-4o-2024-08-06", &anthropic, nil))
+	got = ids(store.ownerLimitsFor(scope, keyID, &anthropic, "gpt-4o-2024-08-06", nil))
 	assert.NotContains(t, got, "exact-pair")
 	assert.NotContains(t, got, "base-pair")
 	assert.NotContains(t, got, "all-openai")
@@ -2330,26 +2316,22 @@ func TestGovernanceStore_CollectModelConfigsForPrecedence(t *testing.T) {
 // A key alias names a model the keys resolve only after governance has run, so a limit set on the
 // model the alias stands for has to reach a request that names the alias. Targets the keys
 // disagree on all apply; a key that key selection never picks for the name does not count.
-func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
+func TestGovernanceStore_OwnerLimitsForKeyAliases(t *testing.T) {
 	ctx := context.Background()
 	provider := "bedrock"
 	const sonnet, opus = "us.anthropic.claude-sonnet-4-6", "us.anthropic.claude-opus-4-6"
 	anyModel := schemas.WhiteList{"*"}
 	mk := func(id, model string) *configstoreTables.TableModelConfig {
-		return buildUserModelConfig(id, model, &provider, "user-1", buildBudget("b-"+id, 100.0, "1d"), nil)
-	}
-	// onKey is mk as a limit of the key, for the entry points that gather a key's limits.
-	onKey := func(id, model string) *configstoreTables.TableModelConfig {
 		return buildVKScopedModelConfig(id, model, &provider, "vk-1", buildBudget("b-"+id, 100.0, "1d"), nil)
 	}
-	ids := func(mcs []*registry.ModelConfig) []string {
-		out := make([]string, 0, len(mcs))
-		for _, mc := range mcs {
-			out = append(out, mc.ID)
+	ids := func(limits []*registry.Limit) []string {
+		out := make([]string, 0, len(limits))
+		for _, l := range limits {
+			out = append(out, l.ID)
 		}
 		return out
 	}
-	const scope, userID, vkID = userScope, "user-1", "vk-1"
+	const scope, vkID = configstoreTables.ModelConfigScopeVirtualKey, "vk-1"
 	key := permitWithProviders(grant.PermitVirtualKey, vkID, "key", provider)
 	// withKeys takes the subtest's t, so a fixture failure is reported by the subtest that hit it.
 	withKeys := func(t *testing.T, keys ...schemas.Key) *LocalGovernanceStore {
@@ -2358,9 +2340,9 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 		return store
 	}
 	off := false
-	// collect resolves the targets the way every entry point does, then walks the user's scope.
-	collect := func(store *LocalGovernanceStore, model string, prov *string) []*registry.ModelConfig {
-		return store.collectModelConfigsFor(ctx, scope, userID, model, prov, store.aliasTargets(ctx, prov, model))
+	// collect resolves the targets the way every entry point does, then walks the key's scope.
+	collect := func(store *LocalGovernanceStore, model string, prov *string) []*registry.Limit {
+		return store.ownerLimitsFor(scope, vkID, prov, model, store.aliasTargets(ctx, prov, model))
 	}
 
 	t.Run("the alias reaches the limit of the model it stands for", func(t *testing.T) {
@@ -2392,11 +2374,11 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 	})
 
 	t.Run("the real entry point finds the limit through the alias", func(t *testing.T) {
-		store, h := modelKeyStore(t, onKey("sonnet-limit", sonnet), onKey("opus-limit", opus))
+		store, h := modelKeyStore(t, mk("sonnet-limit", sonnet), mk("opus-limit", opus))
 		h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{
 			schemas.Bedrock: {{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}}},
 		})
-		_, _, limits := store.PermitModelLimits(ctx, key, schemas.Bedrock, "claude-sonnet")
+		limits := store.PermitModelLimits(ctx, key, schemas.Bedrock, "claude-sonnet")
 		assert.Equal(t, []string{"sonnet-limit"}, limitIDsOf(limits))
 	})
 	t.Run("two keys that agree yield each limit once, and the alias name's own limit stays", func(t *testing.T) {
@@ -2413,15 +2395,15 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 		})
 		assert.Equal(t, []string{"alias-limit", "sonnet-limit"}, ids(collect(store, "claude-sonnet", &provider)))
 	})
-	t.Run("a provider-less config on the target is found", func(t *testing.T) {
-		store, h := modelKeyStore(t, buildUserModelConfig("any-provider", sonnet, nil, userID, buildBudget("b-any", 100.0, "1d"), nil))
+	t.Run("a provider-less limit on the target is found", func(t *testing.T) {
+		store, h := modelKeyStore(t, buildVKScopedModelConfig("any-provider", sonnet, nil, vkID, buildBudget("b-any", 100.0, "1d"), nil))
 		h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{
 			schemas.Bedrock: {{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}}},
 		})
 		assert.Equal(t, []string{"any-provider"}, ids(collect(store, "claude-sonnet", &provider)))
 	})
-	t.Run("a virtual-key-scoped config on the target is found when charging", func(t *testing.T) {
-		store, h := modelKeyStore(t, onKey("vk-sonnet", sonnet))
+	t.Run("a key's limit on the target is found when charging", func(t *testing.T) {
+		store, h := modelKeyStore(t, mk("vk-sonnet", sonnet))
 		h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{
 			schemas.Bedrock: {{Models: anyModel, Aliases: schemas.KeyAliases{"claude-sonnet": {ModelID: sonnet}}}},
 		})
@@ -2459,7 +2441,7 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 
 		routed := context.WithValue(pinned(schemas.BifrostContextKeyAPIKeyID, "k-alias"), schemas.BifrostContextKeyRoutingPinnedAPIKeyID, "k-plain")
 		assert.Nil(t, store.aliasTargets(routed, &provider, "claude-sonnet"), "a routing-rule pin overrides the caller's pin")
-		assert.Empty(t, ids(store.collectModelConfigsFor(routed, scope, userID, "claude-sonnet", &provider, store.aliasTargets(routed, &provider, "claude-sonnet"))))
+		assert.Empty(t, ids(store.ownerLimitsFor(scope, vkID, &provider, "claude-sonnet", store.aliasTargets(routed, &provider, "claude-sonnet"))))
 	})
 
 	// A model that runs at the provider exactly as written is never resolved through a key alias,
@@ -2479,7 +2461,7 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 			"skip key selection":           bifrostCtx(schemas.BifrostContextKeySkipKeySelection, true),
 		} {
 			assert.Nil(t, store.aliasTargets(marked, &provider, "claude-sonnet"), name)
-			assert.Empty(t, ids(store.collectModelConfigsFor(marked, scope, userID, "claude-sonnet", &provider, store.aliasTargets(marked, &provider, "claude-sonnet"))), name)
+			assert.Empty(t, ids(store.ownerLimitsFor(scope, vkID, &provider, "claude-sonnet", store.aliasTargets(marked, &provider, "claude-sonnet"))), name)
 		}
 		assert.Equal(t, []string{sonnet}, store.aliasTargets(bifrostCtx(literalLimitsContextKey, false), &provider, "claude-sonnet"), "an unmarked literal flag leaves the alias in force")
 	})
@@ -2494,10 +2476,10 @@ func TestGovernanceStore_CollectModelConfigsForKeyAliases(t *testing.T) {
 		literal.SetValue(literalLimitsContextKey, true)
 
 		access := grant.NewAccess([]schemas.Permit{key}, "", nil, "", nil)
-		_, _, limits, err := store.GatherLimits(normal, access, schemas.Bedrock, "claude-opus-4-6")
+		limits, err := store.GatherLimits(normal, access, schemas.Bedrock, "claude-opus-4-6")
 		require.NoError(t, err)
 		require.Len(t, limits, 1, "the alias is resolved, so the target's limit applies")
-		_, _, limits, err = store.GatherLimits(literal, access, schemas.Bedrock, "claude-opus-4-6")
+		limits, err = store.GatherLimits(literal, access, schemas.Bedrock, "claude-opus-4-6")
 		require.NoError(t, err)
 		assert.Empty(t, limits, "the name runs as written, so the target's limit does not apply")
 
@@ -2532,7 +2514,7 @@ func TestGovernanceStore_KeyAliasTargetsResolvedOncePerAttempt(t *testing.T) {
 	})
 
 	t.Run("GatherLimits with no access", func(t *testing.T) {
-		_, _, limits, err := store.GatherLimits(ctx, nil, schemas.Bedrock, "claude-sonnet")
+		limits, err := store.GatherLimits(ctx, nil, schemas.Bedrock, "claude-sonnet")
 		require.NoError(t, err)
 		require.Len(t, limits, 1)
 	})
@@ -2541,7 +2523,7 @@ func TestGovernanceStore_KeyAliasTargetsResolvedOncePerAttempt(t *testing.T) {
 			permitWithProviders(grant.PermitVirtualKey, "vk-a", "a", "bedrock"),
 			permitWithProviders(grant.PermitVirtualKey, "vk-b", "b", "bedrock"),
 		}, "", nil, "", nil)
-		_, _, limits, err := store.GatherLimits(ctx, access, schemas.Bedrock, "claude-sonnet")
+		limits, err := store.GatherLimits(ctx, access, schemas.Bedrock, "claude-sonnet")
 		require.NoError(t, err)
 		assert.ElementsMatch(t, []string{"global-sonnet", "vk-a-sonnet", "vk-b-sonnet"}, limitIDsOf(limits))
 	})
@@ -2574,22 +2556,20 @@ func BenchmarkGatherLimits_KeyAliases(b *testing.B) {
 	for _, tc := range []struct {
 		name  string
 		keys  []schemas.Key
-		noMem bool
 		model string
 		want  int
 		set   func(*schemas.BifrostContext)
 	}{
-		// baseline and no_aliases name the canonical model too, so every row does the same limit work and the
+		// no_aliases names the canonical model too, so every row does the same limit work and the
 		// allocation difference between rows is the alias resolution alone.
-		{"baseline_no_store", nil, true, "us.anthropic.claude-sonnet-4-6", 1, nil},
-		{"no_aliases", plain, false, "us.anthropic.claude-sonnet-4-6", 1, nil},
-		{"aliases_unused", withAliases, false, "us.anthropic.claude-sonnet-4-6", 1, nil},
-		{"alias_used", withAliases, false, "claude-sonnet", 1, nil},
+		{"no_aliases", plain, "us.anthropic.claude-sonnet-4-6", 1, nil},
+		{"aliases_unused", withAliases, "us.anthropic.claude-sonnet-4-6", 1, nil},
+		{"alias_used", withAliases, "claude-sonnet", 1, nil},
 		// A pinned key resolves through that key alone; a direct key runs the name as written.
-		{"alias_used_pinned_key", withAliases, false, "claude-sonnet", 1, func(ctx *schemas.BifrostContext) {
+		{"alias_used_pinned_key", withAliases, "claude-sonnet", 1, func(ctx *schemas.BifrostContext) {
 			ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, "k-aliased")
 		}},
-		{"alias_direct_key", withAliases, false, "claude-sonnet", 0, func(ctx *schemas.BifrostContext) {
+		{"alias_direct_key", withAliases, "claude-sonnet", 0, func(ctx *schemas.BifrostContext) {
 			ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct"})
 		}},
 	} {
@@ -2599,20 +2579,15 @@ func BenchmarkGatherLimits_KeyAliases(b *testing.B) {
 			if tc.set != nil {
 				tc.set(ctx)
 			}
-			if tc.noMem {
-				h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, nil)
-				h.deleteProvider(schemas.Bedrock)
-			} else {
-				h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Bedrock: tc.keys})
-			}
-			budgets, _, _, err := store.GatherLimits(ctx, nil, schemas.Bedrock, tc.model)
-			if err != nil || len(budgets) != tc.want {
-				b.Fatalf("%s: %d budgets (err %v), want %d", tc.name, len(budgets), err, tc.want)
+			h.setProviders(map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Bedrock: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Bedrock: tc.keys})
+			limits, err := store.GatherLimits(ctx, nil, schemas.Bedrock, tc.model)
+			if err != nil || len(limits) != tc.want {
+				b.Fatalf("%s: %d limits (err %v), want %d", tc.name, len(limits), err, tc.want)
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				_, _, _, _ = store.GatherLimits(ctx, nil, schemas.Bedrock, tc.model)
+				_, _ = store.GatherLimits(ctx, nil, schemas.Bedrock, tc.model)
 			}
 		})
 	}
@@ -2847,7 +2822,7 @@ func TestGovernanceStore_TeamUpdateMovesKeysToNewCustomer(t *testing.T) {
 		require.True(t, ok)
 		require.Same(t, key, byID, "both lookups serve the same refreshed key")
 		reqCtx := emptyCtx()
-		_, _, limits := store.OwnerLimits(reqCtx, store.permitForVirtualKey(reqCtx, key))
+		limits := store.OwnerLimits(reqCtx, store.permitForVirtualKey(reqCtx, key))
 		for _, l := range limits {
 			if l.OwnerKind == string(grant.LimitOwnerCustomer) {
 				charged = append(charged, l.OwnerID)

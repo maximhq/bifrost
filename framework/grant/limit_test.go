@@ -136,78 +136,50 @@ func TestProjectLimitsSeparateTheProjectFromItsProviderConfig(t *testing.T) {
 // configured, and answering it here would mean learning what a project, a team or a model config
 // is.
 func TestNewLimits(t *testing.T) {
-	budgets := []schemas.Limit{
-		{ID: "b-provider", OwnerKind: string(LimitOwnerModelConfig), OwnerID: "openai", Provider: "openai"},
-		{ID: "b-key", OwnerKind: string(LimitOwnerVirtualKeyModelConfig), OwnerID: "vk1"},
+	given := []schemas.Limit{
+		{ID: "l-provider", OwnerKind: string(LimitOwnerModelConfig), OwnerID: "openai", Provider: "openai"},
+		{ID: "l-key", OwnerKind: string(LimitOwnerVirtualKeyModelConfig), OwnerID: "vk1"},
+		{ID: "l-team", OwnerKind: string(LimitOwnerTeam), OwnerID: "team-1"},
 	}
-	rateLimits := []schemas.Limit{{ID: "r-team", OwnerKind: string(LimitOwnerTeam), OwnerID: "team-1"}}
 
 	t.Run("nothing resolved reads as nothing", func(t *testing.T) {
-		// Nil rather than empty on either list: nothing of that kind applies, which is what a
-		// caller gates on.
-		empty := NewLimits(nil, nil)
-		assert.Nil(t, empty.Budgets())
-		assert.Nil(t, empty.RateLimits())
-
-		assert.Nil(t, NewLimits([]schemas.Limit{}, []schemas.Limit{}).Budgets())
+		// Nil rather than empty: nothing limits the attempt, which is what a caller gates on.
+		assert.Nil(t, NewLimits().Limits())
+		assert.Nil(t, NewLimits([]schemas.Limit{}...).Limits())
 	})
 
 	t.Run("what was resolved is what comes back, in order", func(t *testing.T) {
-		limits := NewLimits(budgets, rateLimits)
-
-		assert.Equal(t, []string{"b-provider", "b-key"}, limitIDs(limits.Budgets()),
+		assert.Equal(t, []string{"l-provider", "l-key", "l-team"}, limitIDs(NewLimits(given...).Limits()),
 			"the order given, which is the order refusals report in")
-		assert.Equal(t, []string{"r-team"}, limitIDs(limits.RateLimits()))
-	})
-
-	t.Run("either list can be resolved on its own", func(t *testing.T) {
-		assert.Nil(t, NewLimits(budgets, nil).RateLimits())
-		assert.Equal(t, []string{"b-provider", "b-key"}, limitIDs(NewLimits(budgets, nil).Budgets()))
-		assert.Nil(t, NewLimits(nil, rateLimits).Budgets())
-		assert.Equal(t, []string{"r-team"}, limitIDs(NewLimits(nil, rateLimits).RateLimits()))
 	})
 
 	t.Run("the caller cannot alter what the attempt is held to", func(t *testing.T) {
-		mine := append([]schemas.Limit(nil), budgets...)
-		limits := NewLimits(mine, nil)
+		mine := append([]schemas.Limit(nil), given...)
+		limits := NewLimits(mine...)
 		mine[0].ID = "mutated"
 
-		assert.Equal(t, "b-provider", limits.Budgets()[0].ID)
+		assert.Equal(t, "l-provider", limits.Limits()[0].ID)
 	})
 
 	t.Run("mutating what a getter returned does not alter what a later reader sees", func(t *testing.T) {
 		// Enforcement, billing, and logging all read one settled Limits for an attempt. A getter
 		// handing back its own slice would let whichever reads first corrupt what the rest read
 		// after it.
-		limits := NewLimits(budgets, rateLimits)
+		limits := NewLimits(given...)
 
-		got := limits.Budgets()
+		got := limits.Limits()
 		got[0].ID = "mutated"
-		assert.Equal(t, "b-provider", limits.Budgets()[0].ID)
-
-		gotRateLimits := limits.RateLimits()
-		gotRateLimits[0].ID = "mutated"
-		assert.Equal(t, "r-team", limits.RateLimits()[0].ID)
+		assert.Equal(t, "l-provider", limits.Limits()[0].ID)
 	})
 
 	t.Run("a limit reached twice is one limit", func(t *testing.T) {
 		// Owners overlap: a team or customer can be reached through two permits, and a customer
-		// can be named directly as well as through its team. Charging the same budget twice for
+		// can be named directly as well as through its team. Charging the same limit twice for
 		// one request is never what that meant.
-		team := schemas.Limit{ID: "b-team", OwnerKind: string(LimitOwnerTeam), OwnerID: "team-1"}
-		limits := NewLimits([]schemas.Limit{
-			{ID: "b-provider", OwnerKind: string(LimitOwnerModelConfig), OwnerID: "openai", Provider: "openai"},
-			team,
-			{ID: "b-key", OwnerKind: string(LimitOwnerVirtualKeyModelConfig), OwnerID: "vk1"},
-			team,
-		}, []schemas.Limit{
-			{ID: "r-team", OwnerKind: string(LimitOwnerTeam), OwnerID: "team-1"},
-			{ID: "r-team", OwnerKind: string(LimitOwnerTeam), OwnerID: "team-1"},
-		})
+		limits := NewLimits(given[0], given[2], given[1], given[2])
 
-		assert.Equal(t, []string{"b-provider", "b-team", "b-key"}, limitIDs(limits.Budgets()),
+		assert.Equal(t, []string{"l-provider", "l-team", "l-key"}, limitIDs(limits.Limits()),
 			"the first occurrence, so the order refusals report in survives")
-		assert.Equal(t, []string{"r-team"}, limitIDs(limits.RateLimits()))
 	})
 
 	t.Run("each consumer of a limit is held to it once", func(t *testing.T) {
@@ -215,43 +187,36 @@ func TestNewLimits(t *testing.T) {
 		held := func(id string) schemas.Limit {
 			return schemas.Limit{ID: "l1", ConsumerType: "consumer", ConsumerID: id}
 		}
-		given := []schemas.Limit{held("a"), held("b"), held("a")}
-		limits := NewLimits(nil, nil, given...)
-		given[0].ID = "mutated"
-		limits.Limits()[1].ID = "mutated"
-
-		assert.Equal(t, []schemas.Limit{held("a"), held("b")}, limits.Limits())
-		assert.Nil(t, NewLimits(budgets, rateLimits).Limits())
+		assert.Equal(t, []schemas.Limit{held("a"), held("b")}, NewLimits(held("a"), held("b"), held("a")).Limits())
 	})
 
 	t.Run("the same limit reached as two owners keeps the first", func(t *testing.T) {
 		// A degenerate configuration, but it has to resolve to something deterministic rather than
 		// to one row billed under two names.
-		limits := NewLimits([]schemas.Limit{
-			{ID: "b-shared", OwnerKind: string(LimitOwnerTeam), OwnerID: "team-1"},
-			{ID: "b-shared", OwnerKind: string(LimitOwnerCustomer), OwnerID: "cust-1"},
-		}, nil)
+		limits := NewLimits(
+			schemas.Limit{ID: "l-shared", OwnerKind: string(LimitOwnerTeam), OwnerID: "team-1"},
+			schemas.Limit{ID: "l-shared", OwnerKind: string(LimitOwnerCustomer), OwnerID: "cust-1"},
+		)
 
-		require.Len(t, limits.Budgets(), 1)
-		assert.Equal(t, string(LimitOwnerTeam), limits.Budgets()[0].OwnerKind)
+		require.Len(t, limits.Limits(), 1)
+		assert.Equal(t, string(LimitOwnerTeam), limits.Limits()[0].OwnerKind)
 	})
 
 	t.Run("an unnamed limit is dropped rather than collapsed", func(t *testing.T) {
 		// Whoever enforces a limit loads it by ID, so one that names no record cannot be enforced,
 		// and deduplicating by ID would otherwise fold every unnamed limit into the first of them.
-		limits := NewLimits([]schemas.Limit{
-			{ID: "", OwnerKind: string(LimitOwnerTeam), OwnerID: "team-1"},
-			{ID: "b-key", OwnerKind: string(LimitOwnerVirtualKeyModelConfig), OwnerID: "vk1"},
-			{ID: "", OwnerKind: string(LimitOwnerCustomer), OwnerID: "cust-1"},
-		}, []schemas.Limit{{ID: ""}, {ID: ""}})
+		limits := NewLimits(
+			schemas.Limit{ID: "", OwnerKind: string(LimitOwnerTeam), OwnerID: "team-1"},
+			given[1],
+			schemas.Limit{ID: "", OwnerKind: string(LimitOwnerCustomer), OwnerID: "cust-1"},
+		)
 
-		assert.Equal(t, []string{"b-key"}, limitIDs(limits.Budgets()))
-		assert.Nil(t, limits.RateLimits(), "nothing named survives, so nothing is resolved")
+		assert.Equal(t, []string{"l-key"}, limitIDs(limits.Limits()))
+		assert.Nil(t, NewLimits(schemas.Limit{}, schemas.Limit{}).Limits(), "nothing named survives, so nothing is resolved")
 	})
 
 	t.Run("no limits answer to nothing", func(t *testing.T) {
 		var missing *Limits
-		assert.Nil(t, missing.Budgets())
-		assert.Nil(t, missing.RateLimits())
+		assert.Nil(t, missing.Limits())
 	})
 }

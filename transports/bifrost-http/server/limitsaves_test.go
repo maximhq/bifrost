@@ -707,9 +707,7 @@ func TestAModelLimitWithoutACapIsNotKept(t *testing.T) {
 	}](t, s.must(fasthttp.MethodPost, "model-configs", `{"model_name":"gpt-4o","provider":"openai"}`), "model_config")
 	require.NotEmpty(t, model.ID)
 
-	budgets, rateLimits, limits := s.gs.GlobalModelLimits(ctx, schemas.OpenAI, "gpt-4o")
-	require.Empty(t, budgets)
-	require.Empty(t, rateLimits)
+	limits := s.gs.GlobalModelLimits(ctx, schemas.OpenAI, "gpt-4o")
 	require.Empty(t, limits)
 	s.gs.ChargeLimits(ctx, []schemas.Limit{{ID: model.ID}}, governance.CounterUsage{Cost: 1, Tokens: 1, Requests: 1})
 	require.NoError(t, s.gs.GetLimitCounterDumper(ctx, nil, nil)(ctx))
@@ -833,10 +831,10 @@ func TestARequestCapOnAPeriodTheLimitHasCountsWhatThatPeriodUsed(t *testing.T) {
 			require.Zero(t, save(100, "2h"), "a new cap on a period without a window starts at zero")
 			uncap()
 
-			decision, _ := governance.CheckGatheredLimits(ctx, s.gs, governance.GatheredLimits{Limits: limits})
+			decision, _ := s.gs.CheckLimits(ctx, limits, nil)
 			require.Equal(t, governance.DecisionAllow, decision)
 			save(30, "1h")
-			decision, _ = governance.CheckGatheredLimits(ctx, s.gs, governance.GatheredLimits{Limits: limits})
+			decision, _ = s.gs.CheckLimits(ctx, limits, nil)
 			require.Equal(t, governance.DecisionRequestLimited, decision, "30 of 30 are used at once")
 		})
 	}

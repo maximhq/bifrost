@@ -2,7 +2,6 @@ package governance
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -202,11 +201,6 @@ func TestAJobSettledAfterItsLimitsWereConvertedChargesThemOnce(t *testing.T) {
 	require.NoError(t, db.Where("id = ?", "job").First(&job).Error)
 	require.NoError(t, db.Where("id = ?", "relay").First(&relay).Error)
 	report := jobaccounting.UsageReport{RequestID: "job", Provider: schemas.OpenAI, Cost: 3, TokensUsed: 50, LimitRefs: job.LimitRefs}
-	for column, ids := range map[*string]*[]string{job.BudgetIDs: &report.BudgetIDs, job.RateLimitIDs: &report.RateLimitIDs} {
-		if column != nil {
-			require.NoError(t, json.Unmarshal([]byte(*column), ids))
-		}
-	}
 	plugin := &GovernancePlugin{store: store, tracker: NewUsageTracker(ctx, store, nil, nil, NewMockLogger()), logger: NewMockLogger()}
 	for range 2 {
 		require.NoError(t, plugin.ReportUsage(ctx, report))

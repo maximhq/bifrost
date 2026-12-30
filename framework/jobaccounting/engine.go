@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/schemas"
 	cstables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -283,10 +282,7 @@ func (e *llmLogsRecord) BeginUsage(ctx context.Context) (context.Context, func()
 	if !ok {
 		return ctx, func() {}
 	}
-	return gate.BeginUsage(ctx,
-		stringSliceFromParsedOrJSON(e.log.BudgetIDsParsed, e.log.BudgetIDs),
-		stringSliceFromParsedOrJSON(e.log.RateLimitIDsParsed, e.log.RateLimitIDs),
-		e.log.LimitRefs)
+	return gate.BeginUsage(ctx, e.log.LimitRefs)
 }
 
 func (e *llmLogsRecord) Report(ctx context.Context) error {
@@ -411,8 +407,6 @@ func usageReportFor(provider schemas.ModelProvider, entry *logstore.Log, out *Ou
 		Model:            entry.Model,
 		TokensUsed:       int64(entry.TotalTokens),
 		CachedReadTokens: cachedReadTokensOf(&out.Usage),
-		BudgetIDs:        stringSliceFromParsedOrJSON(entry.BudgetIDsParsed, entry.BudgetIDs),
-		RateLimitIDs:     stringSliceFromParsedOrJSON(entry.RateLimitIDsParsed, entry.RateLimitIDs),
 		LimitRefs:        entry.LimitRefs,
 	}
 	if entry.UserID != nil {
@@ -464,20 +458,6 @@ func cachedReadTokensOf(usage *schemas.BifrostLLMUsage) int64 {
 		return 0
 	}
 	return int64(usage.PromptTokensDetails.CachedReadTokens)
-}
-
-func stringSliceFromParsedOrJSON(parsed []string, raw *string) []string {
-	if len(parsed) > 0 {
-		return parsed
-	}
-	if raw == nil || *raw == "" {
-		return nil
-	}
-	var values []string
-	if err := sonic.Unmarshal([]byte(*raw), &values); err != nil {
-		return nil
-	}
-	return values
 }
 
 // userAgentFromContext builds the user agent for bifrost workers.

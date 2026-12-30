@@ -1246,17 +1246,6 @@ func formatRoutingEngineLogs(logs []schemas.RoutingEngineLogEntry) string {
 	return sb.String()
 }
 
-func stringSlicePtr(values []string) *string {
-	if len(values) == 0 {
-		return nil
-	}
-	out, err := sonic.MarshalString(values)
-	if err != nil {
-		return nil
-	}
-	return &out
-}
-
 // responsesInputWithoutVideoReadMedia returns input with the sampled frames and audio of every
 // client-run video_read_call_output replaced by size placeholders (see
 // ResponsesMessage.WithoutVideoReadMedia): one call can return hundreds of frames, and the log

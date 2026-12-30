@@ -620,7 +620,7 @@ func (m *mockRealtimeMintingGovernancePlugin) GetGovernanceStore() governance.Go
 	return nil
 }
 
-func (m *mockRealtimeMintingGovernancePlugin) GetBudgetAndRateLimitStatus(_ *schemas.BifrostContext, _ schemas.ModelProvider, _ string, _ map[string]float64, _ map[string]int64, _ map[string]int64) *governance.BudgetAndRateLimitStatus {
+func (m *mockRealtimeMintingGovernancePlugin) GetBudgetAndRateLimitStatus(_ *schemas.BifrostContext, _ schemas.ModelProvider, _ string) *governance.BudgetAndRateLimitStatus {
 	return nil
 }
 

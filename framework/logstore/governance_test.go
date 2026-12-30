@@ -43,8 +43,6 @@ func TestApplyGovernanceContextRecordsEveryDimension(t *testing.T) {
 		schemas.BifrostContextKeyGovernanceCustomerNames:     []string{"Customer One"},
 		schemas.BifrostContextKeyGovernanceBusinessUnitIDs:   []string{"bu1"},
 		schemas.BifrostContextKeyGovernanceBusinessUnitNames: []string{"BU One"},
-		schemas.BifrostContextKeyGovernanceBudgetIDs:         []string{"budget1"},
-		schemas.BifrostContextKeyGovernanceRateLimitIDs:      []string{"rl1"},
 		schemas.BifrostContextKeyGovernanceLimitRefs:         testLimitRefs,
 	}))
 
@@ -76,8 +74,6 @@ func TestApplyGovernanceContextRecordsEveryDimension(t *testing.T) {
 	assertStrings(t, "customer_names", entry.CustomerNamesParsed, []string{"Customer One"})
 	assertStrings(t, "business_unit_ids", entry.BusinessUnitIDsParsed, []string{"bu1"})
 	assertStrings(t, "business_unit_names", entry.BusinessUnitNamesParsed, []string{"BU One"})
-	assertStrings(t, "budget_ids", entry.BudgetIDsParsed, []string{"budget1"})
-	assertStrings(t, "rate_limit_ids", entry.RateLimitIDsParsed, []string{"rl1"})
 	assert.Equal(t, testLimitRefs, entry.LimitRefs)
 }
 
@@ -102,8 +98,6 @@ func TestA2AApplyGovernanceContextRecordsSnapshot(t *testing.T) {
 		schemas.BifrostContextKeyGovernanceBusinessUnitNames: []string{"Business Unit One", "Business Unit Two"},
 		schemas.BifrostContextKeyGovernanceProjectID:         "project1",
 		schemas.BifrostContextKeyGovernanceProjectName:       "Project One",
-		schemas.BifrostContextKeyGovernanceBudgetIDs:         []string{"budget1"},
-		schemas.BifrostContextKeyGovernanceRateLimitIDs:      []string{"rate-limit1"},
 		schemas.BifrostContextKeyGovernanceLimitRefs:         testLimitRefs,
 	}))
 	for _, field := range []struct {
@@ -134,8 +128,6 @@ func TestA2AApplyGovernanceContextRecordsSnapshot(t *testing.T) {
 	assertStrings(t, "customer_names", entry.CustomerNamesParsed, []string{"Customer One", "Customer Two"})
 	assertStrings(t, "business_unit_ids", entry.BusinessUnitIDsParsed, []string{"bu1", "bu2"})
 	assertStrings(t, "business_unit_names", entry.BusinessUnitNamesParsed, []string{"Business Unit One", "Business Unit Two"})
-	assertStrings(t, "budget_ids", entry.BudgetIDsParsed, []string{"budget1"})
-	assertStrings(t, "rate_limit_ids", entry.RateLimitIDsParsed, []string{"rate-limit1"})
 	assert.Equal(t, testLimitRefs, entry.LimitRefs)
 }
 

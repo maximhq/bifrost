@@ -35,13 +35,10 @@ type UsageUpdate struct {
 	// internal callers, whose request IDs are core-minted UUIDs.
 	BillingNonce string `json:"billing_nonce,omitempty"`
 
-	// Budgets, RateLimits and Limits (those with windows) are the limits this attempt answers to,
-	// settled when its provider and model were known and carried here rather than worked out again at
+	// Limits are the limits this attempt answers to, settled when its provider and model were known and carried here rather than worked out again at
 	// charging time. They travel on the update because charging is asynchronous: by the time it runs
 	// the request may be on a later attempt, whose limits are not the ones this usage was incurred under.
-	Budgets    []schemas.Limit `json:"-"`
-	RateLimits []schemas.Limit `json:"-"`
-	Limits     []schemas.Limit `json:"-"`
+	Limits []schemas.Limit `json:"-"`
 
 	// SkipRequestCount charges cost and tokens without counting a request (GPT Live billing windows).
 	SkipRequestCount bool `json:"skip_request_count,omitempty"`
@@ -86,10 +83,9 @@ type UsageTracker struct {
 	// by a TTL sweep on the existing resetWorker tick (no extra goroutine).
 	billedMu sync.Mutex
 	billed   map[string]time.Time
-	// batchBilled tracks each durable batch aggregate's individual governance
-	// target. Reporting may be retried after a database marker failure, so the
-	// target-level key prevents budgets or rate limits that already succeeded
-	// from being incremented again while allowing failed targets to retry.
+	// batchBilled tracks each counter a durable batch aggregate was charged to.
+	// Reporting may be retried after a database marker failure, so the key keeps
+	// a counter that already took the usage from taking it again.
 	//
 	// This is process-local and therefore best-effort: it makes batch reporting
 	// idempotent within one process, not across a restart or another node. A
@@ -192,7 +188,7 @@ func usageSettlementOf(ctx context.Context) usageSettlement {
 	return s
 }
 
-// UpdateUsage applies request usage to its resolved budgets and rate limits.
+// UpdateUsage applies request usage to the limits resolved for it.
 // The usage sync rebuilds these counters from log rows (framework/logstore/usagecursor.go), so a change
 // to what is charged here must change those rules too. TestUsageSyncMatchesGovernanceChargingForToolsAndRelays
 // fails if they diverge.
@@ -236,18 +232,6 @@ func (t *UsageTracker) UpdateUsage(ctx context.Context, update *UsageUpdate) {
 	// The list already names the deployment's provider limits, the model configs that apply in every
 	// scope, and whatever funds the holder. Nothing here asks which of those a limit is.
 	ctx = withUsageSettlement(ctx, update.RequestStartedAt, update.CachedReadTokens)
-	if len(update.RateLimits) > 0 && (shouldUpdateTokens || shouldUpdateRequests) {
-		if err := t.store.ChargeRateLimits(ctx, update.RateLimits, update.TokensUsed, shouldUpdateTokens, shouldUpdateRequests); err != nil {
-			t.logger.Error("failed to count request %s against its rate limits: %v", update.RequestID, err)
-		}
-	}
-
-	if len(update.Budgets) > 0 && shouldUpdateBudget && update.Cost > 0 {
-		if err := t.store.ChargeBudgets(ctx, update.Budgets, update.Cost); err != nil {
-			t.logger.Error("failed to bill request %s to its budgets: %v", update.RequestID, err)
-		}
-	}
-
 	if len(update.Limits) > 0 {
 		var usage CounterUsage
 		if shouldUpdateTokens {
@@ -428,11 +412,10 @@ func (t *UsageTracker) sweepBilled() {
 	}
 }
 
-// settlementClaim names one charge of a settled job: the job's request, what is charged ("budget",
-// "rate-limit" or "limit"), the counter, and the model whose share it is, empty for the whole job.
+// settlementClaim names one charge of a settled job: the job's request, the counter, and the model whose share it is, empty for the whole job.
 type settlementClaim struct {
-	requestID, target, model string
-	ref                      schemas.LimitRef
+	requestID, model string
+	ref              schemas.LimitRef
 }
 
 // tryClaimBatchBilling reports whether the charge claim names is still to be made, and claims it. A
@@ -448,16 +431,6 @@ func (t *UsageTracker) tryClaimBatchBilling(claim settlementClaim) bool {
 	}
 	t.batchBilled[claim] = time.Now()
 	return true
-}
-
-// releaseBatchBilling drops a claim whose charge failed, so a retry makes it.
-func (t *UsageTracker) releaseBatchBilling(claim settlementClaim) {
-	if claim.requestID == "" {
-		return
-	}
-	t.billedMu.Lock()
-	delete(t.batchBilled, claim)
-	t.billedMu.Unlock()
 }
 
 // Public methods for monitoring and admin operations

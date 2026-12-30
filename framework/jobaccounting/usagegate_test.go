@@ -20,14 +20,12 @@ type usageHoldKey struct{}
 // began and when the charge ran.
 type gatedUsageReporter struct {
 	fakeUsageReporter
-	store        *fakeAccountingStore
-	fail         error
-	begun        int
-	ended        int
-	budgetIDs    []string
-	rateLimitIDs []string
-	limits       []schemas.LimitRef
-	logsAtBegin  int
+	store       *fakeAccountingStore
+	fail        error
+	begun       int
+	ended       int
+	limits      []schemas.LimitRef
+	logsAtBegin int
 	// Per report: whether the context carried the hold, whether the hold was still open, and how many rows the
 	// store had.
 	reportCarriedHold []bool
@@ -36,10 +34,8 @@ type gatedUsageReporter struct {
 }
 
 // BeginUsage opens a hold, records the counters it covers, and returns a context that carries it.
-func (r *gatedUsageReporter) BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []string, limits schemas.LimitRefs) (context.Context, func()) {
+func (r *gatedUsageReporter) BeginUsage(ctx context.Context, limits schemas.LimitRefs) (context.Context, func()) {
 	r.begun++
-	r.budgetIDs = budgetIDs
-	r.rateLimitIDs = rateLimitIDs
 	r.limits = limits
 	r.logsAtBegin = len(r.store.logs)
 	return context.WithValue(ctx, usageHoldKey{}, true), func() { r.ended++ }
@@ -79,10 +75,8 @@ func TestAccountJob_HoldsCountersAcrossTheRowAndItsCharge(t *testing.T) {
 				FallbackModel: "gpt-4o-mini",
 				UsageReporter: reporter,
 				BaseLog: &logstore.Log{
-					ID:                 "base",
-					BudgetIDsParsed:    []string{"budget-1"},
-					RateLimitIDsParsed: []string{"rate-1"},
-					LimitRefs:          testLimitRefs,
+					ID:        "base",
+					LimitRefs: testLimitRefs,
 				},
 				Payload: BatchPayload{
 					Results: []schemas.BatchResultItem{openAIResult(200, "gpt-4o-mini", 18, 9)},
@@ -96,8 +90,6 @@ func TestAccountJob_HoldsCountersAcrossTheRowAndItsCharge(t *testing.T) {
 
 			assert.Equal(t, 1, reporter.begun, "one hold per settlement")
 			assert.Equal(t, 1, reporter.ended, "the hold ends however the charge went")
-			assert.Equal(t, []string{"budget-1"}, reporter.budgetIDs)
-			assert.Equal(t, []string{"rate-1"}, reporter.rateLimitIDs)
 			assert.EqualValues(t, testLimitRefs, reporter.limits)
 			assert.Equal(t, 0, reporter.logsAtBegin, "the hold starts before the row is written")
 			assert.Equal(t, []bool{true}, reporter.reportCarriedHold, "the charge gets the hold's context")
@@ -162,18 +154,14 @@ func TestBuildAggregateLog_MarkerMatchesSkipRequestCount(t *testing.T) {
 
 // relayGate is a relay reporter with a UsageGate that records the counters it was asked to hold.
 type relayGate struct {
-	budgetIDs    []string
-	rateLimitIDs []string
-	limits       []schemas.LimitRef
+	limits []schemas.LimitRef
 }
 
 // ReportRelayUsage accepts every report.
 func (g *relayGate) ReportRelayUsage(ctx context.Context, report RelayUsageReport) error { return nil }
 
 // BeginUsage records the counters and returns a no-op release.
-func (g *relayGate) BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []string, limits schemas.LimitRefs) (context.Context, func()) {
-	g.budgetIDs = budgetIDs
-	g.rateLimitIDs = rateLimitIDs
+func (g *relayGate) BeginUsage(ctx context.Context, limits schemas.LimitRefs) (context.Context, func()) {
 	g.limits = limits
 	return ctx, func() {}
 }
@@ -181,14 +169,11 @@ func (g *relayGate) BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []st
 // A relay settlement holds the counters stored on its job, and settles with no hold when the reporter has no
 // UsageGate or there is no reporter.
 func TestRelayLogsRecord_BeginUsage(t *testing.T) {
-	budgets, rateLimits := `["budget-1"]`, `["rate-1"]`
-	job := &cstables.TableProviderJob{BudgetIDs: &budgets, RateLimitIDs: &rateLimits, LimitRefs: testLimitRefs}
+	job := &cstables.TableProviderJob{LimitRefs: testLimitRefs}
 
 	gate := &relayGate{}
 	_, end := (&relayLogsRecord{reporter: gate, job: job}).BeginUsage(context.Background())
 	end()
-	assert.Equal(t, []string{"budget-1"}, gate.budgetIDs)
-	assert.Equal(t, []string{"rate-1"}, gate.rateLimitIDs)
 	assert.EqualValues(t, testLimitRefs, gate.limits)
 
 	for _, reporter := range []RelayUsageReporter{nil, relayReporterWithoutGate{}} {

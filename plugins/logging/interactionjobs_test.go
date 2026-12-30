@@ -336,9 +336,7 @@ func sendResponsesCallWith(t *testing.T, plugin *LoggerPlugin, requestID string,
 			Params:   &schemas.ResponsesParameters{Background: resp.Background},
 		}
 		extra.OriginalModelRequested = testBackgroundModel
-		ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, []string{"budget-" + requestID})
-		ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, []string{"rl-" + requestID})
-		ctx.SetValue(schemas.BifrostContextKeyGovernanceLimitRefs, testLimitRefs)
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceLimitRefs, schemas.LimitRefs{{ID: "limit-" + requestID}})
 	case schemas.ResponsesRetrieveRequest, schemas.ResponsesRetrieveStreamRequest:
 		req.ResponsesRetrieveRequest = &schemas.BifrostResponsesRetrieveRequest{Provider: schemas.OpenAI, ResponseID: *resp.ID}
 	case schemas.ResponsesCancelRequest:
@@ -399,11 +397,7 @@ func TestPostLLMHookChargesABackgroundResponseOnceWhenItFinishes(t *testing.T) {
 	assert.Equal(t, "key-req-bg-create", job.SelectedKeyID)
 	require.NotNil(t, job.VirtualKeyID)
 	assert.Equal(t, "vk-req-bg-create", *job.VirtualKeyID)
-	require.NotNil(t, job.BudgetIDs)
-	assert.JSONEq(t, `["budget-req-bg-create"]`, *job.BudgetIDs)
-	require.NotNil(t, job.RateLimitIDs)
-	assert.JSONEq(t, `["rl-req-bg-create"]`, *job.RateLimitIDs)
-	assert.Equal(t, testLimitRefs, job.LimitRefs)
+	assert.Equal(t, schemas.LimitRefs{{ID: "limit-req-bg-create"}}, job.LimitRefs)
 	require.NotNil(t, job.SourceLogID)
 	assert.Equal(t, "req-bg-create", *job.SourceLogID)
 	require.NotNil(t, job.NextCheckAt, "an unfinished response is left due for the sweeper")
@@ -421,9 +415,7 @@ func TestPostLLMHookChargesABackgroundResponseOnceWhenItFinishes(t *testing.T) {
 	assert.Equal(t, responseSettlementID("resp_bg"), reports[0].RequestID)
 	assert.Equal(t, int64(51000), reports[0].TokensUsed)
 	assert.InDelta(t, backgroundCost(42000, 9000), reports[0].Cost, 1e-9)
-	assert.Equal(t, []string{"budget-req-bg-create"}, reports[0].BudgetIDs, "the create's budgets are charged, not the poller's")
-	assert.Equal(t, []string{"rl-req-bg-create"}, reports[0].RateLimitIDs)
-	assert.Equal(t, testLimitRefs, reports[0].LimitRefs)
+	assert.Equal(t, schemas.LimitRefs{{ID: "limit-req-bg-create"}}, reports[0].LimitRefs, "the create's limits are charged, not the poller's")
 	assert.Equal(t, "vk-req-bg-create", reports[0].VirtualKeyID)
 	assert.True(t, reports[0].SkipRequestCount, "the create already counted as the request")
 
@@ -522,7 +514,7 @@ func TestPostLLMHookRecordsABackgroundResponseAtItsRequestStart(t *testing.T) {
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-bg-start-create")
 	ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, "key-req-bg-start-create")
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-req-bg-start-create")
-	ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, []string{"budget-req-bg-start-create"})
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceLimitRefs, schemas.LimitRefs{{ID: "limit-req-bg-start-create"}})
 	ctx.SetValue(schemas.BifrostContextKeyRequestStartTime, started)
 	_, _, err := plugin.PreLLMHook(ctx, &schemas.BifrostRequest{
 		RequestType: schemas.ResponsesRequest,
@@ -587,7 +579,7 @@ func TestPostLLMHookDoesNotTrackABackgroundCreateWhoseStreamReportsNoResponse(t 
 			ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-create-"+string(requestType))
 			ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, "key-create")
 			ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-create")
-			ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, []string{"budget-create"})
+			ctx.SetValue(schemas.BifrostContextKeyGovernanceLimitRefs, schemas.LimitRefs{{ID: "limit-create"}})
 			_, _, err := plugin.PreLLMHook(ctx, &schemas.BifrostRequest{
 				RequestType: requestType,
 				ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: testBackgroundModel,
@@ -622,8 +614,7 @@ func sendBrokenResponsesStream(t *testing.T, plugin *LoggerPlugin, requestID str
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
 	ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, "key-"+requestID)
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-"+requestID)
-	ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, []string{"budget-" + requestID})
-	ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, []string{"rl-" + requestID})
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceLimitRefs, schemas.LimitRefs{{ID: "limit-" + requestID}})
 	_, _, err := plugin.PreLLMHook(ctx, &schemas.BifrostRequest{
 		RequestType: schemas.ResponsesStreamRequest,
 		ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: provider, Model: testBackgroundModel,
@@ -690,8 +681,7 @@ func TestPostLLMHookChargesABackgroundResponseOnceWhenItsStreamBreaks(t *testing
 		require.Len(t, reports, 1, "the first read that finds the response finished charges it")
 		assert.Equal(t, int64(51000), reports[0].TokensUsed)
 		assert.InDelta(t, backgroundCost(42000, 9000), reports[0].Cost, 1e-9)
-		assert.Equal(t, []string{"budget-req-bgs-create"}, reports[0].BudgetIDs, "the create's budgets are charged, not the reader's")
-		assert.Equal(t, []string{"rl-req-bgs-create"}, reports[0].RateLimitIDs)
+		assert.Equal(t, schemas.LimitRefs{{ID: "limit-req-bgs-create"}}, reports[0].LimitRefs, "the create's limits are charged, not the reader's")
 		assert.True(t, reports[0].SkipRequestCount, "the stream already counted as the request")
 
 		sendResponsesCall(t, plugin, "req-bgs-poll-2", schemas.ResponsesRetrieveRequest, responseObject("resp_bgs", "completed", 42000, 9000))
@@ -831,7 +821,7 @@ func TestPostLLMHookSettlesACancelledOrFailedBackgroundResponseAndStops(t *testi
 			require.Len(t, reports, 1)
 			assert.Equal(t, int64(tc.input+tc.output), reports[0].TokensUsed)
 			assert.InDelta(t, backgroundCost(tc.input, tc.output), reports[0].Cost, 1e-9)
-			assert.Equal(t, []string{"budget-req-end-create"}, reports[0].BudgetIDs)
+			assert.Equal(t, schemas.LimitRefs{{ID: "limit-req-end-create"}}, reports[0].LimitRefs)
 		})
 	}
 }
@@ -853,7 +843,7 @@ func TestPostLLMHookSettlesABackgroundResponseFromAStreamedRetrieve(t *testing.T
 	require.Len(t, reports, 1)
 	assert.Equal(t, int64(2300), reports[0].TokensUsed)
 	assert.InDelta(t, backgroundCost(2000, 300), reports[0].Cost, 1e-9)
-	assert.Equal(t, []string{"budget-req-sr-create"}, reports[0].BudgetIDs)
+	assert.Equal(t, schemas.LimitRefs{{ID: "limit-req-sr-create"}}, reports[0].LimitRefs)
 }
 
 // A background create saves the tool settings pricing will need on its job row. The read that

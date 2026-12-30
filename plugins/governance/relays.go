@@ -2,7 +2,6 @@ package governance
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -83,27 +82,15 @@ func (p *GovernancePlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *sche
 	if resp.Usage != nil {
 		cost = resp.Usage.Cost
 	}
-	var budgets, rateLimits, windowed []schemas.Limit
-	if limits := ctx.Grant().Limits(); limits != nil {
-		budgets, rateLimits, windowed = limits.Budgets(), limits.RateLimits(), limits.Limits()
-	}
+	limits := settledLimits(ctx)
 	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipVirtualKeyUsageTracking) {
-		budgets = grant.LimitsFrom(budgets, untrackedOwnerKinds...)
-		rateLimits = grant.LimitsFrom(rateLimits, untrackedOwnerKinds...)
-		windowed = grant.LimitsFrom(windowed, untrackedOwnerKinds...)
+		limits = grant.LimitsFrom(limits, untrackedOwnerKinds...)
 	}
 	// Recorded for the logging plugin, which writes them on the Relay Logs row and on the job
 	// row a job route starts, so a settlement charges the same limits the start call did.
-	budgetIDs, rateLimitIDs := limitIDsOf(budgets), limitIDsOf(rateLimits)
-	if len(budgetIDs) > 0 {
-		ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, budgetIDs)
-	}
-	if len(rateLimitIDs) > 0 {
-		ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, rateLimitIDs)
-	}
-	limitRefs := recordLimitRefs(ctx, windowed)
+	limitRefs := recordLimitRefs(ctx, limits)
 	requestStartedAt, _ := ctx.Value(schemas.BifrostContextKeyRequestStartTime).(time.Time)
-	ticket := p.tickets.Enter(usageticket.ClaimOf(ctx), budgetIDs, rateLimitIDs, limitRefs)
+	ticket := p.tickets.Enter(usageticket.ClaimOf(ctx), limitRefs)
 	usageticket.Attach(ctx, ticket)
 	usageUpdate := &UsageUpdate{
 		RequestStartedAt: requestStartedAt,
@@ -113,9 +100,7 @@ func (p *GovernancePlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *sche
 		BillingNonce:     bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyBillingNonce),
 		IsFinalChunk:     true,
 		HasUsageData:     cost > 0,
-		Budgets:          budgets,
-		RateLimits:       rateLimits,
-		Limits:           windowed,
+		Limits:           limits,
 	}
 	p.wg.Add(1)
 	go func() {
@@ -126,7 +111,7 @@ func (p *GovernancePlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *sche
 	return resp, bifrostErr, nil
 }
 
-// ReportRelayUsage charges a settled relay job's cost to the budgets its start
+// ReportRelayUsage charges a settled relay job's cost to the limits its start
 // call was charged against. It counts no request: the start call already did. Retries within one
 // process are deduped on the report's request id; across processes the sweeper's
 // governance_reported_at mark is what prevents a second charge, so a crash between the bump and
@@ -135,19 +120,8 @@ func (p *GovernancePlugin) ReportRelayUsage(ctx context.Context, report jobaccou
 	if report.Cost <= 0 {
 		return nil
 	}
-	var errs []error
-	for _, budgetID := range report.BudgetIDs {
-		claim := settlementClaim{requestID: report.RequestID, target: "budget", ref: schemas.LimitRef{ID: budgetID}}
-		if !p.tracker.tryClaimBatchBilling(claim) {
-			continue
-		}
-		if err := p.store.BumpBudgetUsage(ctx, budgetID, report.Cost); err != nil {
-			p.tracker.releaseBatchBilling(claim)
-			errs = append(errs, err)
-		}
-	}
 	p.settleLimits(ctx, report.RequestID, report.LimitRefs, CounterUsage{Cost: report.Cost})
-	return errors.Join(errs...)
+	return nil
 }
 
 // relayJobStartRouteLookup names the route that started a relay job, "" when its row predates

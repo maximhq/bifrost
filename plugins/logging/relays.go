@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -730,16 +729,6 @@ func (p *LoggerPlugin) recordEndpointJob(entry *logstore.RelayLog, relayName str
 		CustomerID:   entry.CustomerID,
 		LimitRefs:    entry.LimitRefs,
 		SourceLogID:  schemas.Ptr(entry.ID),
-	}
-	if len(entry.BudgetIDsParsed) > 0 {
-		if data, err := sonic.MarshalString(entry.BudgetIDsParsed); err == nil {
-			row.BudgetIDs = &data
-		}
-	}
-	if len(entry.RateLimitIDsParsed) > 0 {
-		if data, err := sonic.MarshalString(entry.RateLimitIDsParsed); err == nil {
-			row.RateLimitIDs = &data
-		}
 	}
 	if err := p.batchStore.UpsertProviderJob(p.ctx, row); err != nil {
 		p.logger.Warn("failed to record relay job endpoint=%s job_id=%s: %v", relayName, job.ID, err)

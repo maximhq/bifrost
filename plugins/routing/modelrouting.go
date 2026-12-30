@@ -192,7 +192,7 @@ func (p *RoutingPlugin) walkModelRouters(
 		QueryParams: queryParams,
 		// Read for the provider and model of this pass, so a chained
 		// router's choice is tested against its own budget and limits.
-		BudgetAndRateLimitStatus: p.governance.GetBudgetAndRateLimitStatus(ctx, provider, model, nil, nil, nil),
+		BudgetAndRateLimitStatus: p.governance.GetBudgetAndRateLimitStatus(ctx, provider, model),
 	}
 	// A router that fired is passed over by its own id, which needs no record, so one
 	// whose record is deleted during the walk is passed over too. A router whose

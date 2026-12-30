@@ -375,7 +375,7 @@ func TestCloseDropsLimitTables(t *testing.T) {
 	store := newStandaloneStore(t)
 	reloadBudget(t, store, "budget", &configstoreTables.TableBudget{ID: "budget", MaxLimit: 10, ResetDuration: "1d", CurrentUsage: 1})
 	reloadRateLimit(t, store, "rate", &configstoreTables.TableRateLimit{ID: "rate", TokenCurrentUsage: 1})
-	names := []string{store.modelConfigIndex.Name(), store.modelConfigKeyOf.Name(), store.budgetUsage.Name(), store.rateLimitUsage.Name()}
+	names := []string{store.limitIndex.Name(), store.limitKeyOf.Name(), store.limitCounters.Name(), store.budgetUsage.Name(), store.rateLimitUsage.Name()}
 
 	store.Close()
 	store.Close()

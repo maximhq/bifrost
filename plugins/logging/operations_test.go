@@ -5259,17 +5259,15 @@ func TestRecordBatchJobLifecycle_CreatePersistsRequesterIdentity(t *testing.T) {
 	teamID := "team-1"
 	customerID := "customer-1"
 	entry := &logstore.Log{
-		ID:                 "req-create-batch-identity",
-		Provider:           string(schemas.OpenAI),
-		Model:              "gpt-4o",
-		SelectedKeyID:      "key-1",
-		VirtualKeyID:       &vkID,
-		UserID:             &userID,
-		TeamID:             &teamID,
-		CustomerID:         &customerID,
-		BudgetIDsParsed:    []string{"budget-1"},
-		RateLimitIDsParsed: []string{"rl-1"},
-		LimitRefs:          testLimitRefs,
+		ID:            "req-create-batch-identity",
+		Provider:      string(schemas.OpenAI),
+		Model:         "gpt-4o",
+		SelectedKeyID: "key-1",
+		VirtualKeyID:  &vkID,
+		UserID:        &userID,
+		TeamID:        &teamID,
+		CustomerID:    &customerID,
+		LimitRefs:     testLimitRefs,
 	}
 	plugin.recordBatchJobLifecycle(entry, &schemas.BifrostResponse{
 		BatchCreateResponse: &schemas.BifrostBatchCreateResponse{
@@ -5701,8 +5699,6 @@ func TestObserveA2AEventEnqueuesCorrelatedBoundedEventRow(t *testing.T) {
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceBusinessUnitNames, []string{"Business Unit One"})
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceProjectID, "project-1")
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceProjectName, "Project One")
-	ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, []string{"budget-1"})
-	ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, []string{"rate-limit-1"})
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceLimitRefs, testLimitRefs)
 	ctx.SetValue(schemas.BifrostContextKeyTraceID, "trace-1")
 	ctx.SetValue(schemas.BifrostContextKeyA2ADownstreamTransport, "JSONRPC")
@@ -5744,8 +5740,6 @@ func TestObserveA2AEventEnqueuesCorrelatedBoundedEventRow(t *testing.T) {
 	require.Equal(t, []string{"Business Unit One"}, entry.BusinessUnitNamesParsed)
 	require.Equal(t, "project-1", *entry.ProjectID)
 	require.Equal(t, "Project One", *entry.ProjectName)
-	require.Equal(t, []string{"budget-1"}, entry.BudgetIDsParsed)
-	require.Equal(t, []string{"rate-limit-1"}, entry.RateLimitIDsParsed)
 	require.Equal(t, testLimitRefs, entry.LimitRefs)
 	require.Equal(t, "trace-1", *entry.TraceID)
 	require.Equal(t, "JSONRPC", *entry.DownstreamTransport)
@@ -6670,7 +6664,6 @@ func TestRelayLogRow(t *testing.T) {
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-pte")
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-1")
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, "prod")
-	ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, []string{"budget-1"})
 	ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0.0")
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceLimitRefs, testLimitRefs)
 	ctx.SetValue(schemas.BifrostContextKeyClientIP, "10.0.0.5")
@@ -6698,7 +6691,6 @@ func TestRelayLogRow(t *testing.T) {
 	require.InDelta(t, 4, *entry.BilledUnits, 1e-12)
 	require.Equal(t, "vk-1", *entry.VirtualKeyID)
 	require.Equal(t, "prod", *entry.VirtualKeyName)
-	require.Equal(t, []string{"budget-1"}, entry.BudgetIDsParsed)
 	require.Equal(t, testLimitRefs, entry.LimitRefs)
 	require.Equal(t, testLimitRefs, relayLogUpdateColumns(entry, false)["limit_refs"], "the finishing update writes them")
 	require.Equal(t, 120.0, *entry.Latency)
@@ -7198,7 +7190,7 @@ func TestRelayJobRowDedupesIdempotentStarts(t *testing.T) {
 	plugin.batchStore = store
 	job := &schemas.RelayJobHandle{ID: "j-1", IntervalSeconds: 30, Params: `{"job":{}}`}
 
-	first := &logstore.RelayLog{ID: "req-1", RequestID: "req-1", RelayName: "textract", BudgetIDsParsed: []string{"budget-1"}}
+	first := &logstore.RelayLog{ID: "req-1", RequestID: "req-1", RelayName: "textract", LimitRefs: testLimitRefs}
 	plugin.recordEndpointJob(first, "", job, nil)
 	require.Len(t, store.jobs, 1)
 	var row *cstables.TableProviderJob
@@ -7208,7 +7200,7 @@ func TestRelayJobRowDedupesIdempotentStarts(t *testing.T) {
 	require.Equal(t, "textract", row.Provider)
 	require.Equal(t, cstables.ProviderJobKindRelay, row.Kind)
 	require.Equal(t, "j-1", schemas.RelayUpstreamJobID(row.JobID))
-	require.Equal(t, `["budget-1"]`, *row.BudgetIDs)
+	require.Equal(t, testLimitRefs, row.LimitRefs)
 	require.Equal(t, "req-1", *row.SourceLogID)
 
 	plugin.recordEndpointJob(&logstore.RelayLog{ID: "req-2", RequestID: "req-2", RelayName: "textract"}, "", job, nil)

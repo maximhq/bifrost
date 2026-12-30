@@ -3,7 +3,6 @@ package governance
 import (
 	"context"
 	"errors"
-	"slices"
 	"testing"
 	"time"
 
@@ -121,22 +120,19 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 			VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		}
 	}
-	// ownerLimitsOf asks the store holding the key for what funds it: the budgets and rate limits above it, and the limits
-	// with windows, its own first.
-	ownerLimitsOf := func(t *testing.T, gs *LocalGovernanceStore, vkID string) (budgets, rateLimits, limits []schemas.Limit) {
+	// ownerLimitsOf asks the store holding the key for what funds it: its own limits, then those above it.
+	ownerLimitsOf := func(t *testing.T, gs *LocalGovernanceStore, vkID string) []schemas.Limit {
 		t.Helper()
 		ctx := emptyCtx()
 		rec, ok := gs.GetVirtualKeyByID(ctx, vkID)
 		require.True(t, ok, "the key is stored")
 		permit := gs.permitForVirtualKey(ctx, rec)
-		_, _, own := gs.PermitModelLimits(ctx, permit, schemas.OpenAI, "gpt-4o")
-		budgets, rateLimits, limits = gs.OwnerLimits(ctx, permit)
-		return budgets, rateLimits, append(own, limits...)
+		return append(gs.PermitModelLimits(ctx, permit, schemas.OpenAI, "gpt-4o"), gs.OwnerLimits(ctx, permit)...)
 	}
 
 	// What sits above a key is answered by OwnerLimits, keyed by the permit's identity: none of it can
 	// tell one provider from another, so load balancing has no use for it.
-	storeWith := func(t *testing.T, vk *configstoreTables.TableVirtualKey) (budgets, rateLimits, limits []schemas.Limit) {
+	storeWith := func(t *testing.T, vk *configstoreTables.TableVirtualKey) []schemas.Limit {
 		t.Helper()
 		gs, err := newTestGovernanceStore(t, NewMockLogger(), orgConfig(vk), nil, nil)
 		require.NoError(t, err)
@@ -148,9 +144,8 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		vk.Budgets = []configstoreTables.TableBudget{{ID: "budget-key"}}
 		vk.TeamID = &team.ID
 
-		budgets, rateLimits, limits := storeWith(t, vk)
+		limits := storeWith(t, vk)
 
-		assert.Empty(t, append(budgets, rateLimits...))
 		assert.Equal(t, []string{string(grant.LimitOwnerVirtualKeyModelConfig), string(grant.LimitOwnerTeam), string(grant.LimitOwnerCustomer)}, ownerKindsOf(limits), "one limit each, of the key, its team and the customer containing it")
 		assert.Equal(t, keyLimit("vk-1"), limits[0].ID)
 		assert.Equal(t, []string{"Platform", "Acme"}, []string{limits[1].OwnerName, limits[2].OwnerName}, "a refusal has to be able to name them")
@@ -165,10 +160,9 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		vk := buildVirtualKey("vk-2", "sk-bf-direct", "Direct Key", true)
 		vk.CustomerID = &customer.ID
 
-		budgets, rateLimits, limits := storeWith(t, vk)
+		limits := storeWith(t, vk)
 
 		assert.Equal(t, []string{string(grant.LimitOwnerCustomer)}, ownerKindsOf(limits), "no team in the chain, and no limit of the key's own")
-		assert.Empty(t, append(budgets, rateLimits...))
 	})
 
 	t.Run("a key's own customer wins over its team's", func(t *testing.T) {
@@ -182,7 +176,7 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		require.NoError(t, h.db.Model(&configstoreTables.TableVirtualKey{}).Where("id = ?", vk.ID).UpdateColumn("customer_id", other.ID).Error)
 		h.refresh(livestore.Ref{Kind: livestore.KindVirtualKey, ID: vk.ID})
 		gs := h.mustGovernanceStore(NewMockLogger(), nil)
-		_, _, limits := ownerLimitsOf(t, gs, vk.ID)
+		limits := ownerLimitsOf(t, gs, vk.ID)
 
 		require.Len(t, limits, 2)
 		assert.Equal(t, []string{"team-1", "cust-2"}, []string{limits[0].OwnerID, limits[1].OwnerID},
@@ -193,9 +187,8 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		vk := buildVirtualKey("vk-4", "sk-bf-lonely", "Lonely Key", true)
 		vk.Budgets = []configstoreTables.TableBudget{{ID: "budget-key"}}
 
-		budgets, _, limits := storeWith(t, vk)
+		limits := storeWith(t, vk)
 
-		assert.Empty(t, budgets)
 		assert.Equal(t, []string{keyLimit("vk-4")}, limitIDsOf(limits))
 	})
 
@@ -211,18 +204,14 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 		h := newLiveHarness(t, cfg, nil)
 		h.refresh(livestore.Ref{Kind: livestore.KindTeam, ID: missing, Remove: true})
 		gs := h.mustGovernanceStore(NewMockLogger(), nil)
-		budgets, rateLimits, limits := ownerLimitsOf(t, gs, vk.ID)
+		limits := ownerLimitsOf(t, gs, vk.ID)
 
-		assert.Empty(t, budgets)
-		assert.Empty(t, rateLimits)
 		assert.Empty(t, limits)
 	})
 
 	t.Run("a permit that is not a key's is funded by nothing here", func(t *testing.T) {
 		gs := fixtureStore(t, nil)
-		budgets, rateLimits, _ := gs.OwnerLimits(emptyCtx(), permitWithProviders("other", "o1", "Other", "openai"))
-		assert.Empty(t, budgets)
-		assert.Empty(t, rateLimits)
+		assert.Empty(t, gs.OwnerLimits(emptyCtx(), permitWithProviders("other", "o1", "Other", "openai")))
 	})
 }
 
@@ -329,24 +318,14 @@ func TestPermitForVirtualKey_Limits(t *testing.T) {
 	onOpenAI := place
 	onOpenAI.Provider = "openai"
 
-	budgets, rateLimits, openaiLimits := gs.PermitModelLimits(ctx, permit, schemas.OpenAI, "gpt-4o")
-	assert.Empty(t, budgets)
-	assert.Empty(t, rateLimits)
+	openaiLimits := gs.PermitModelLimits(ctx, permit, schemas.OpenAI, "gpt-4o")
 	assert.Equal(t, []string{onOpenAI.DerivedLimitID(), place.DerivedLimitID()}, limitIDsOf(openaiLimits), "the provider's limit, then the key's own")
 	assert.ElementsMatch(t, []string{"budget-openai", "rl-openai", "budget-key-daily", "budget-key-monthly", "rl-key"}, shownIDs(t, gs, openaiLimits))
 
-	_, _, anthropicLimits := gs.PermitModelLimits(ctx, permit, schemas.Anthropic, "claude-sonnet-4")
+	anthropicLimits := gs.PermitModelLimits(ctx, permit, schemas.Anthropic, "claude-sonnet-4")
 	assert.Equal(t, []string{place.DerivedLimitID()}, limitIDsOf(anthropicLimits), "a provider governed by nothing of its own")
 
-	for _, limits := range []func() (budgets, rateLimits, limits []schemas.Limit){
-		func() (budgets, rateLimits, limits []schemas.Limit) {
-			return gs.PermitProviderLimits(ctx, permit, schemas.OpenAI)
-		},
-		func() (budgets, rateLimits, limits []schemas.Limit) { return gs.OwnerLimits(ctx, permit) },
-	} {
-		budgets, rateLimits, windowed := limits()
-		assert.Empty(t, slices.Concat(budgets, rateLimits, windowed), "a key's limits are gathered once, as its limits on models")
-	}
+	assert.Empty(t, gs.OwnerLimits(ctx, permit), "a key's limits are gathered once, as its limits on models")
 
 	// A permit describes what may be reached and nothing else, so it carries no limit at all.
 	for _, pp := range permit.ProviderPermits() {
@@ -1732,7 +1711,7 @@ func TestPermitFindsItsOwnScopedModelConfigs(t *testing.T) {
 	require.Len(t, bases, 1)
 	require.Equal(t, string(grant.PermitVirtualKey), bases[0].Type(), "the type production stamps, not a scope name")
 
-	_, _, limits := store.PermitModelLimits(ctx, bases[0], schemas.OpenAI, "gpt-4o")
+	limits := store.PermitModelLimits(ctx, bases[0], schemas.OpenAI, "gpt-4o")
 
 	require.Equal(t, []string{"mc-vk"}, limitIDsOf(limits), "a key's own limit on a model must be found through the permit production builds for it")
 	assert.Equal(t, string(grant.LimitOwnerVirtualKeyModelConfig), limits[0].OwnerKind, "attributed to the key's own model config")
@@ -1892,8 +1871,8 @@ type settlingErrorStore struct {
 	err error
 }
 
-func (s *settlingErrorStore) GatherLimits(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model string) (budgets, rateLimits, limits []schemas.Limit, err error) {
-	return nil, nil, nil, s.err
+func (s *settlingErrorStore) GatherLimits(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model string) ([]schemas.Limit, error) {
+	return nil, s.err
 }
 
 // newSettlingErrorTestPlugin builds a plugin whose store fails to settle limits with err.

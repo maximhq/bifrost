@@ -20,7 +20,6 @@ type governanceSnapshotTarget struct {
 	teamIDs, teamNames                 *[]string
 	customerIDs, customerNames         *[]string
 	businessUnitIDs, businessUnitNames *[]string
-	budgetIDs, rateLimitIDs            *[]string
 	limitRefs                          *schemas.LimitRefs
 }
 
@@ -49,7 +48,6 @@ func (l *MCPToolLog) ApplyGovernanceContext(ctx *schemas.BifrostContext) {
 		teamIDs: &l.TeamIDsParsed, teamNames: &l.TeamNamesParsed,
 		customerIDs: &l.CustomerIDsParsed, customerNames: &l.CustomerNamesParsed,
 		businessUnitIDs: &l.BusinessUnitIDsParsed, businessUnitNames: &l.BusinessUnitNamesParsed,
-		budgetIDs: &l.BudgetIDsParsed, rateLimitIDs: &l.RateLimitIDsParsed,
 		limitRefs: &l.LimitRefs,
 	})
 }
@@ -68,7 +66,6 @@ func (l *AgentLog) ApplyGovernanceContext(ctx *schemas.BifrostContext) {
 		teamIDs: &l.TeamIDsParsed, teamNames: &l.TeamNamesParsed,
 		customerIDs: &l.CustomerIDsParsed, customerNames: &l.CustomerNamesParsed,
 		businessUnitIDs: &l.BusinessUnitIDsParsed, businessUnitNames: &l.BusinessUnitNamesParsed,
-		budgetIDs: &l.BudgetIDsParsed, rateLimitIDs: &l.RateLimitIDsParsed,
 		limitRefs: &l.LimitRefs,
 	})
 }
@@ -129,27 +126,14 @@ func applyGovernanceContext(ctx *schemas.BifrostContext, target governanceSnapsh
 		*set.ids = slices.Clone(ids)
 		*set.names = slices.Clone(names)
 	}
-	// Budgets and rate limits are recorded as ids alone, as they are on the logs
-	// table: neither entity carries a display name.
-	for _, set := range []struct {
-		key    schemas.BifrostContextKey
-		target *[]string
-	}{
-		{schemas.BifrostContextKeyGovernanceBudgetIDs, target.budgetIDs},
-		{schemas.BifrostContextKeyGovernanceRateLimitIDs, target.rateLimitIDs},
-	} {
-		if ids, _ := ctx.Value(set.key).([]string); len(ids) > 0 {
-			*set.target = slices.Clone(ids)
-		}
-	}
 	if refs, _ := ctx.Value(schemas.BifrostContextKeyGovernanceLimitRefs).(schemas.LimitRefs); len(refs) > 0 {
 		*target.limitRefs = refs
 	}
 }
 
 // ApplyGovernanceContext records the request's governance attribution on a Relay Logs row: the
-// virtual key, user, team, customer, business unit and project, and the budgets and rate limits the
-// call was charged against. The multi-valued team, customer and business unit sets are not stored on
+// virtual key, user, team, customer, business unit and project, and the limits the call
+// was charged against. The multi-valued team, customer and business unit sets are not stored on
 // this table; the primary of each is.
 func (l *RelayLog) ApplyGovernanceContext(ctx *schemas.BifrostContext) {
 	if l == nil {
@@ -165,7 +149,6 @@ func (l *RelayLog) ApplyGovernanceContext(ctx *schemas.BifrostContext) {
 		teamIDs: &l.TeamIDsParsed, teamNames: &l.TeamNamesParsed,
 		customerIDs: &l.CustomerIDsParsed, customerNames: &l.CustomerNamesParsed,
 		businessUnitIDs: &l.BusinessUnitIDsParsed, businessUnitNames: &l.BusinessUnitNamesParsed,
-		budgetIDs: &l.BudgetIDsParsed, rateLimitIDs: &l.RateLimitIDsParsed,
 		limitRefs: &l.LimitRefs,
 	})
 }

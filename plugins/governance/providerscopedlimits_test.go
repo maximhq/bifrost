@@ -168,7 +168,7 @@ func TestProviderScopedLimitsFundOnlyTheirOwnProvider(t *testing.T) {
 			require.NotNil(t, settled, "the key resolves, so the request has a grant to settle limits on")
 
 			assert.ElementsMatch(t, slices.Concat(tc.budgets, tc.rateLimits),
-				slices.Concat(limitIDsOf(settled.Budgets()), limitIDsOf(settled.RateLimits()), shownIDs(t, store, settled.Limits())),
+				shownIDs(t, store, settled.Limits()),
 				"the owner's own limits plus this provider's, and no other provider's")
 		})
 	}
@@ -176,9 +176,7 @@ func TestProviderScopedLimitsFundOnlyTheirOwnProvider(t *testing.T) {
 
 // Assembling the list and charging it are separate steps, so a provider's limits could be correctly left
 // off a request's list and still be billed for it. This runs the request through both hooks and reads the
-// counters afterwards, which is the only way to see that second step. Budgets and rate limits are charged
-// through separate store calls, so both are read: a provider-scoping regression in one of them says
-// nothing about the other.
+// counters afterwards, which is the only way to see that second step.
 //
 // The charged sets are derived from what actually moved and compared exactly, so they fail both for a
 // provider that was billed without being on the list and for one on the list that was never billed. The
@@ -230,14 +228,12 @@ func TestARequestIsChargedOnlyToTheProviderConfigItUsed(t *testing.T) {
 			plugin.wg.Wait()
 
 			// What the log row names as co-payers, which a node replaying usage it never saw acts on.
-			recordedRateLimits, _ := ctx.Value(schemas.BifrostContextKeyGovernanceRateLimitIDs).([]string)
-			recordedBudgets, _ := ctx.Value(schemas.BifrostContextKeyGovernanceBudgetIDs).([]string)
 			recordedLimits, _ := ctx.Value(schemas.BifrostContextKeyGovernanceLimitRefs).(schemas.LimitRefs)
 			var windowed []schemas.Limit
 			for _, ref := range recordedLimits {
 				windowed = append(windowed, schemas.Limit{ID: ref.ID})
 			}
-			assert.ElementsMatch(t, slices.Concat(tc.budgets, tc.rateLimits), slices.Concat(recordedBudgets, recordedRateLimits, shownIDs(t, store, windowed)),
+			assert.ElementsMatch(t, slices.Concat(tc.budgets, tc.rateLimits), shownIDs(t, store, windowed),
 				"the request is recorded as answering to this provider's limits and no other provider's")
 
 			data := limitsShown(t, store)

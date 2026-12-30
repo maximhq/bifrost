@@ -64,7 +64,7 @@ type EvaluationContext struct {
 // evaluating them against a missing governance store would silently answer those variables
 // with zero values instead of real usage.
 type GovernanceStore interface {
-	GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, budgetBaselines map[string]float64, tokenBaselines map[string]int64, requestBaselines map[string]int64) *governance.BudgetAndRateLimitStatus
+	GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) *governance.BudgetAndRateLimitStatus
 }
 
 // buildScopeChain orders the scopes a request matches rules at, most specific first:

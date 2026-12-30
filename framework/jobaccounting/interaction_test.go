@@ -413,8 +413,6 @@ func TestAccountResponseJob_ChargesABackgroundResponseOnceAcrossPollsAndNodes(t 
 	assert.Equal(t, logID, report.RequestID)
 	assert.Equal(t, int64(51000), report.TokensUsed)
 	assert.InDelta(t, responseCost(42000, 9000), report.Cost, 1e-12)
-	assert.Equal(t, []string{"budget-creator"}, report.BudgetIDs)
-	assert.Equal(t, []string{"rl-creator"}, report.RateLimitIDs)
 	assert.Equal(t, testLimitRefs, report.LimitRefs)
 	assert.Equal(t, testLimitRefs, entry.LimitRefs, "the cost row names them too")
 	assert.Equal(t, "vk-creator", report.VirtualKeyID)
@@ -585,7 +583,7 @@ func TestResponseSweeper_SettlesAResponseNobodyPolledToTheEnd(t *testing.T) {
 	require.NotNil(t, entry.Cost)
 	assert.InDelta(t, responseCost(1000, 50), *entry.Cost, 1e-12)
 	require.Len(t, reporter.reports, 1)
-	assert.Equal(t, []string{"budget-creator"}, reporter.reports[0].BudgetIDs)
+	assert.Equal(t, testLimitRefs, reporter.reports[0].LimitRefs)
 	assert.Equal(t, cstables.ProviderJobAccountingStatusAccounted, store.jobs[job.ID].AccountingStatus)
 
 	sweeper.SweepOnce(context.Background())

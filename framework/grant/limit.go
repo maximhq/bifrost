@@ -150,41 +150,19 @@ func LimitsFrom(limits []schemas.Limit, kinds ...LimitOwnerKind) []schemas.Limit
 // two permits, or a customer named directly as well as through its team, arrives twice and must not
 // be billed twice.
 type Limits struct {
-	budgets    []schemas.Limit
-	rateLimits []schemas.Limit
-	limits     []schemas.Limit
+	limits []schemas.Limit
 }
 
-// NewLimits holds the limits an attempt answers to: its budgets, its rate limits and its limits with
-// windows. Every list is copied as well as deduplicated, so a caller that keeps its slice cannot alter
-// what the attempt is held to.
-func NewLimits(budgets, rateLimits []schemas.Limit, limits ...schemas.Limit) *Limits {
-	return &Limits{
-		budgets:    dedupedLimits(budgets),
-		rateLimits: dedupedLimits(rateLimits),
-		limits:     dedupedLimits(limits),
-	}
+// NewLimits holds the limits an attempt answers to, in the order a refusal looks for a spent one. The
+// list is copied as well as deduplicated, so a caller that keeps its slice cannot alter what the
+// attempt is held to.
+func NewLimits(limits ...schemas.Limit) *Limits {
+	return &Limits{limits: dedupedLimits(limits)}
 }
 
-// Budgets implements schemas.Limits. A copy, not the internal slice: enforcement, billing, and
+// Limits implements schemas.Limits. A copy, not the internal slice: enforcement, billing, and
 // logging all read the same settled Limits for one attempt, and a caller sorting or overwriting
 // what it got back must not change what the next reader sees.
-func (l *Limits) Budgets() []schemas.Limit {
-	if l == nil {
-		return nil
-	}
-	return slices.Clone(l.budgets)
-}
-
-// RateLimits implements schemas.Limits. See Budgets for why this returns a copy.
-func (l *Limits) RateLimits() []schemas.Limit {
-	if l == nil {
-		return nil
-	}
-	return slices.Clone(l.rateLimits)
-}
-
-// Limits implements schemas.Limits. See Budgets for why this returns a copy.
 func (l *Limits) Limits() []schemas.Limit {
 	if l == nil {
 		return nil

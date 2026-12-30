@@ -619,13 +619,7 @@ func (g *limitedGateway) reportJob(charged ...limitPlace) {
 		ModelUsage: []jobaccounting.ModelUsage{{Model: limitPlacesModel, Cost: 2, TokensUsed: 200}, {Model: "gpt-4o-mini", Cost: 1, TokensUsed: 100}},
 	}
 	for _, at := range charged {
-		if g.form.hasWindows(at) {
-			report.LimitRefs = append(report.LimitRefs, schemas.LimitRef{ID: "limit of " + string(at)})
-			continue
-		}
-		budgetIDs, rateLimitID := limitIDsAt(at, openLimit(at))
-		report.BudgetIDs = append(report.BudgetIDs, budgetIDs...)
-		report.RateLimitIDs = append(report.RateLimitIDs, rateLimitID)
+		report.LimitRefs = append(report.LimitRefs, schemas.LimitRef{ID: "limit of " + string(at)})
 	}
 	require.NoError(g.t, g.plugin.ReportUsage(context.Background(), report))
 }
@@ -732,23 +726,15 @@ func TestARequestWithNoGatheredLimitsIsHeldToTheDeployments(t *testing.T) {
 	})
 }
 
-// Every lookup of one owner's limits returns the ones it has in either form.
-func TestEveryLookupReturnsLimitsOfEitherForm(t *testing.T) {
+// Every lookup of one owner's limits returns the ones that cover the pair.
+func TestEveryLookupReturnsTheOwnersLimits(t *testing.T) {
 	inEveryForm(t, func(t *testing.T, form limitForm) {
 		g := placeLimits(t, form, nil, openLimits(placesInOrder...)...)
 		ctx := resolverCtx(g.store, limitPlacesKeyValue)
 		key := ctx.Grant().Access().PermitsForModel("openai", limitPlacesModel)[0]
-		found := func(budgets, rateLimits, limits []schemas.Limit) (places []limitPlace) {
+		found := func(limits []schemas.Limit) (places []limitPlace) {
 			for _, at := range placesInOrder {
-				budgetIDs, rateLimitID := limitIDsAt(at, openLimit(at))
-				holds := func(list []schemas.Limit, id string) bool {
-					return slices.ContainsFunc(list, func(l schemas.Limit) bool { return l.ID == id })
-				}
-				inWindows := holds(limits, "limit of "+string(at))
-				require.Equal(t, holds(budgets, budgetIDs[0]), holds(rateLimits, rateLimitID), at)
-				require.False(t, inWindows && holds(budgets, budgetIDs[0]), at)
-				if inWindows || holds(budgets, budgetIDs[0]) {
-					require.Equal(t, form.hasWindows(at), inWindows, at)
+				if slices.ContainsFunc(limits, func(l schemas.Limit) bool { return l.ID == "limit of "+string(at) }) {
 					places = append(places, at)
 				}
 			}
@@ -773,9 +759,9 @@ func TestAProfilesPermitFindsNoLimitWithWindows(t *testing.T) {
 	for _, kind := range []grant.PermitType{grant.PermitAccessProfile, grant.PermitTeamAccessProfile} {
 		permit := permitWithProviders(kind, "7", "held", "openai")
 		putPlaced(t, g.store, "of profile 7", modelConfigScopeFor(permit.Type()), "7", "openai", "*")
-		_, _, limits := g.store.PermitModelLimits(emptyCtx(), permit, schemas.OpenAI, limitPlacesModel)
+		limits := g.store.PermitModelLimits(emptyCtx(), permit, schemas.OpenAI, limitPlacesModel)
 		assert.Empty(t, limits, kind)
-		_, _, limits = g.store.ProviderScopedModelLimits(emptyCtx(), permit, schemas.OpenAI, limitPlacesModel)
+		limits = g.store.ProviderScopedModelLimits(emptyCtx(), permit, schemas.OpenAI, limitPlacesModel)
 		assert.Empty(t, limits, kind)
 	}
 }

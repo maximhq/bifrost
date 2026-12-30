@@ -99,8 +99,6 @@ func (p *LoggerPlugin) recordResponseJob(entry *logstore.Log, responseID, status
 		UserID:           entry.UserID,
 		TeamID:           entry.TeamID,
 		CustomerID:       entry.CustomerID,
-		BudgetIDs:        stringSlicePtr(entry.BudgetIDsParsed),
-		RateLimitIDs:     stringSlicePtr(entry.RateLimitIDsParsed),
 		LimitRefs:        entry.LimitRefs,
 		NextCheckAt:      &next,
 	}

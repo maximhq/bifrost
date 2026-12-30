@@ -982,8 +982,6 @@ func (p *LoggerPlugin) recordVideoJobLifecycle(entry *logstore.Log, result *sche
 		UserID:           entry.UserID,
 		TeamID:           entry.TeamID,
 		CustomerID:       entry.CustomerID,
-		BudgetIDs:        stringSlicePtr(entry.BudgetIDsParsed),
-		RateLimitIDs:     stringSlicePtr(entry.RateLimitIDsParsed),
 		LimitRefs:        entry.LimitRefs,
 	}
 	job.ID = tables.ProviderJobID(tables.ProviderJobKindVideo, job.Provider, job.JobID)
@@ -1129,8 +1127,6 @@ func batchJobFromEntry(entry *logstore.Log, batchID string, endpoint string, sta
 		UserID:           entry.UserID,
 		TeamID:           entry.TeamID,
 		CustomerID:       entry.CustomerID,
-		BudgetIDs:        stringSlicePtr(entry.BudgetIDsParsed),
-		RateLimitIDs:     stringSlicePtr(entry.RateLimitIDsParsed),
 		LimitRefs:        entry.LimitRefs,
 	}
 	if entry.Alias != nil && *entry.Alias != "" && *entry.Alias != entry.Model {
@@ -2656,13 +2652,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	if nodeID, _ := p.clusterNodeID.Load().(string); nodeID != "" {
 		entry.ClusterNodeID = &nodeID
 	}
-	// budget_ids and rate_limit_ids are the usage sync's only record of who was charged.
-	if budgetIDs, ok := ctx.Value(schemas.BifrostContextKeyGovernanceBudgetIDs).([]string); ok && len(budgetIDs) > 0 {
-		entry.BudgetIDsParsed = budgetIDs
-	}
-	if rateLimitIDs, ok := ctx.Value(schemas.BifrostContextKeyGovernanceRateLimitIDs).([]string); ok && len(rateLimitIDs) > 0 {
-		entry.RateLimitIDsParsed = rateLimitIDs
-	}
+	// limit_refs is the usage sync's only record of who was charged.
 	if refs, _ := ctx.Value(schemas.BifrostContextKeyGovernanceLimitRefs).(schemas.LimitRefs); len(refs) > 0 {
 		entry.LimitRefs = refs
 	}

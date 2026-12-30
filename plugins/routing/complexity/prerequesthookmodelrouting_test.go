@@ -1416,13 +1416,13 @@ type recordDeletingGovernance struct {
 
 // GetBudgetAndRateLimitStatus runs remove once the walk reaches onModel, then
 // answers as the mock does.
-func (g *recordDeletingGovernance) GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, budgetBaselines map[string]float64, tokenBaselines map[string]int64, requestBaselines map[string]int64) *governancePlugin.BudgetAndRateLimitStatus {
+func (g *recordDeletingGovernance) GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) *governancePlugin.BudgetAndRateLimitStatus {
 	if model == g.onModel && g.remove != nil {
 		remove := g.remove
 		g.remove = nil
 		remove()
 	}
-	return g.MockGovernance.GetBudgetAndRateLimitStatus(ctx, provider, model, budgetBaselines, tokenBaselines, requestBaselines)
+	return g.MockGovernance.GetBudgetAndRateLimitStatus(ctx, provider, model)
 }
 
 // TestModelRouterTargetFirstTokenDeadline pins a target's first-token
