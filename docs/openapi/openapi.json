@@ -149505,7 +149505,7 @@
               "disable_bifrost_user_agent": {
                 "type": "boolean",
                 "default": false,
-                "description": "Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. Takes a restart."
+                "description": "Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. A User-Agent the request already has is kept. Takes a restart."
               },
               "dual_credential_conflict_behavior": {
                 "type": "string",
@@ -151076,7 +151076,7 @@
               "disable_bifrost_user_agent": {
                 "type": "boolean",
                 "default": false,
-                "description": "Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. Takes a restart."
+                "description": "Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. A User-Agent the request already has is kept. Takes a restart."
               },
               "dual_credential_conflict_behavior": {
                 "type": "string",

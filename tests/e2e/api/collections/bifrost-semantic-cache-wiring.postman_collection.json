@@ -5944,7 +5944,12 @@
                   "  \"outcome\": \"miss\",",
                   "  \"source\": \"headers\",",
                   "  \"contentType\": \"audio/L16;codec=pcm;rate=24000\",",
-                  "  \"save\": \"d8s\"",
+                  "  \"save\": \"d8s\",",
+                  "  \"fingerprint\": [",
+                  "    {",
+                  "      \"save\": \"d8s\"",
+                  "    }",
+                  "  ]",
                   "});"
                 ]
               }
@@ -5996,7 +6001,12 @@
                   "  \"poll\": true,",
                   "  \"source\": \"headers\",",
                   "  \"contentType\": \"audio/L16;codec=pcm;rate=24000\",",
-                  "  \"same\": \"d8s\"",
+                  "  \"same\": \"d8s\",",
+                  "  \"fingerprint\": [",
+                  "    {",
+                  "      \"equals\": \"d8s\"",
+                  "    }",
+                  "  ]",
                   "});"
                 ]
               }

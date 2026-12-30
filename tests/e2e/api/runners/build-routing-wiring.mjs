@@ -11,8 +11,8 @@
 //                    with 400 "no keys found for provider: <p> and model: <m>".
 //
 // Verification:
-//   * sync — on success assert extra_fields.routing_info {provider, model, key,
-//     resolved_key_alias}; on rejection assert the error message (routing_info is
+//   * sync — on success assert extra_fields.routing_info {provider, base_provider, model,
+//     key, resolved_key_alias} and the matching headers; on rejection assert the error message (routing_info is
 //     empty on errors raised before a route is chosen, and names the route on
 //     errors after one is). Each routing request is sent once and judged once: before a
 //     scenario's first inference request, a polling step waits for the model
@@ -189,7 +189,26 @@ function routeHeaderLines(step, jsNameOf) {
   return lines;
 }
 
-function routeAssertLines(sid, step, jsNameOf) {
+// The base provider of the route that served, or failed: the built-in provider behind a custom one, and
+// absent for a built-in one. The header says it on every route; bodyInfo, when given, is a script
+// expression for a routing_info that must agree with it.
+function baseProviderLines(bases, bodyInfo) {
+  const lines = [
+    "var bases = {};",
+    ...bases.map(({ jsName, base }) => `bases[${jsName}] = ${JSON.stringify(base)};`),
+    "var routed = pm.response.headers.get('x-bifrost-routing-info-provider');",
+    "if (!Object.prototype.hasOwnProperty.call(bases, routed)) { throw new Error('x-bifrost-routing-info-provider=' + routed + ' is no provider of this scenario'); }",
+    "var headerBase = pm.response.headers.get('x-bifrost-routing-info-base-provider') || '';",
+    "if (headerBase !== bases[routed]) { throw new Error('x-bifrost-routing-info-base-provider=' + headerBase + ' expected ' + bases[routed] + ' for ' + routed); }",
+  ];
+  if (bodyInfo) {
+    lines.push(`var info = ${bodyInfo};`);
+    lines.push("if (info.provider !== routed || (info.base_provider || '') !== headerBase) { throw new Error('routing_info ' + JSON.stringify(info) + ' disagrees with the headers: provider ' + routed + ', base provider ' + headerBase); }");
+  }
+  return lines;
+}
+
+function routeAssertLines(sid, step, jsNameOf, bases) {
   if (step.expectServedBy != null) {
     // The request succeeded on this key. Error answers carry routing headers too, so the status
     // is checked first: any other status (a storage refusal, auth, a missing object, 5xx) fails.
@@ -212,7 +231,23 @@ function routeAssertLines(sid, step, jsNameOf) {
       lines.push("var served = pm.response.headers.get('x-bifrost-routing-info-provider');");
       lines.push("if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }");
     }
-    return [...lines, ...routeHeaderLines(step, jsNameOf)];
+    return [...lines, ...routeHeaderLines(step, jsNameOf), ...baseProviderLines(bases)];
+  }
+  if (step.expectStatus === 200 && step.stream) {
+    // Every chunk that reports its route agrees with the headers, and at least one does.
+    return [
+      "if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+      "var data = pm.response.text().split('\\n').map(function (l) { return l.trim(); }).filter(function (l) { return l.indexOf('data: ') === 0; });",
+      "if (!data.length || data[data.length - 1] !== 'data: [DONE]') { throw new Error('the stream did not end with data: [DONE]: ' + pm.response.text().slice(-300)); }",
+      "var infos = [];",
+      "data.slice(0, -1).forEach(function (l) { var c = JSON.parse(l.slice(6)); if (c.error) { throw new Error('the stream carried an error event: ' + l.slice(0, 300)); } var r = (c.extra_fields || {}).routing_info; if (r && r.provider) { infos.push(r); } });",
+      "if (!infos.length) { throw new Error('no chunk carries routing_info: ' + pm.response.text().slice(0, 300)); }",
+      `var providerName = ${jsNameOf((step.expectProviderOneOf || [step.routeRef])[0])};`,
+      "infos.forEach(function (r) { if (r.provider !== providerName) { throw new Error('routing_info.provider=' + r.provider + ' expected ' + providerName); } });",
+      ...routeHeaderLines(step, jsNameOf),
+      ...baseProviderLines(bases),
+      "infos.forEach(function (r) { if ((r.base_provider || '') !== headerBase) { throw new Error('routing_info ' + JSON.stringify(r) + ' of a chunk disagrees with base provider header ' + headerBase); } });",
+    ];
   }
   if (step.expectStatus === 200) {
     const lines = [
@@ -229,6 +264,7 @@ function routeAssertLines(sid, step, jsNameOf) {
       lines.push(`var providerName = ${jsNameOf(step.routeRef)};`);
       lines.push("if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }");
     }
+    lines.push(...baseProviderLines(bases, "ri"));
     if (step.expectKeyId != null) {
       lines.push(`var expectedKey = ${jsKeyName(sid, step.expectKeyId)};`);
       lines.push("if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }");
@@ -263,7 +299,10 @@ function routeAssertLines(sid, step, jsNameOf) {
   if (step.expectErrorType) {
     lines.push(`if (body.type !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('error type=' + body.type + ' expected ${step.expectErrorType}'); }`);
   }
-  return [...lines, ...routeHeaderLines(step, jsNameOf)];
+  lines.push(...routeHeaderLines(step, jsNameOf));
+  // The drop-in routes answer an error in their own shape, without extra_fields.
+  if (step.expectHeaderProviderRef != null) lines.push(...baseProviderLines(bases, step.endpoint ? null : "(body.extra_fields || {}).routing_info || {}"));
+  return lines;
 }
 
 function logAssertLines(sid, step, jsNameOf) {
@@ -447,6 +486,7 @@ function expandScenario(sc) {
   const providerRefs = Object.keys(providerByRef).length ? Object.keys(providerByRef) : ["self"];
   const nameOf = (ref) => (providerByRef[ref || "self"] || {}).name || segFor(ref);
   const jsNameOf = (ref) => (providerByRef[ref || "self"] || {}).jsName || jsSegFor(sid, ref);
+  const bases = Object.values(providerByRef).map(({ jsName, base, std }) => ({ jsName, base: std ? "" : base }));
   const items = [];
   let counter = 0;
   let ordinal = 0;
@@ -543,6 +583,7 @@ function expandScenario(sc) {
           messages: [{ role: "user", content: step.content || "Reply with the single word: ok." }],
           max_tokens: 5,
         };
+        if (step.stream) body.stream = true;
         // Request-level fallbacks. The /v1 OpenAI-compatible endpoint takes the
         // string "provider/model" form (not the {provider,model} object form).
         if (step.fallbacks) {
@@ -559,7 +600,7 @@ function expandScenario(sc) {
           "pm.request.headers.upsert({ key: 'x-request-id', value: rid });",
         ] : null;
         items.push(item(nextId("route"), name, request("POST", url(path), body, headers),
-          events(pre, singleTest(name, routeAssertLines(sid, step, jsNameOf), cleanupTarget))));
+          events(pre, singleTest(name, routeAssertLines(sid, step, jsNameOf, bases), cleanupTarget))));
         break;
       }
       case "storageRoute": {
@@ -575,7 +616,7 @@ function expandScenario(sc) {
         const fileId = encodeURIComponent(step.fileId).replace(/%7B%7B(\w+)%7D%7D/g, "{{$1}}");
         items.push(item(nextId("storage-route"), name,
           request("GET", url(["v1", "files", fileId, "content"], query), null, headers),
-          events(null, singleTest(name, routeAssertLines(sid, step, jsNameOf), cleanupTarget))));
+          events(null, singleTest(name, routeAssertLines(sid, step, jsNameOf, bases), cleanupTarget))));
         break;
       }
       case "updateKey": {
@@ -1133,6 +1174,25 @@ const SCENARIOS = [
       { type: "addProvider", ref: "self", keys: [key({ id: "kbad", models: [MODEL_B], badKey: true })] },
       { type: "addProvider", ref: "b", keys: [key({ id: "kgood", models: [MODEL_B] })] },
       { type: "route", model: MODEL_B, routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: MODEL_B }], expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: true, expectPrimaryProviderRef: "self", expectPrimaryModel: MODEL_B, label: "primary fails; request fallback serves (200, is_fallback)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "base-provider-routing-info",
+    title: "routing_info names the built-in provider behind a custom one, streamed and not",
+    description: "A custom provider on the OpenAI base reports base_provider openai in the body, in every stream chunk that carries routing_info and in the x-bifrost-routing-info-base-provider header. After a failed OpenAI-backed primary, a fallback on the Anthropic base reports anthropic, and the built-in anthropic provider reports none.",
+    steps: [
+      { type: "addProvider", ref: "self", keys: [key({ id: "kgood", models: [MODEL_B] })] },
+      { type: "addProvider", ref: "bad", keys: [key({ id: "kbad", models: [MODEL_B], badKey: true })] },
+      { type: "addProvider", ref: "b", providerType: "anthropic", keys: [key({ id: "ka", models: [PROVIDERS.anthropic.model] })] },
+      { type: "addProvider", ref: "std", providerType: "anthropic", providerKind: "standard", keys: [key({ id: "ks", models: [PROVIDERS.anthropic.model] })] },
+      { type: "route", model: MODEL_B, routeRef: "self", useVk: false, expectStatus: 200, expectHeaderProviderRef: "self", label: "custom provider: body and header name openai" },
+      { type: "route", model: MODEL_B, routeRef: "self", useVk: false, stream: true, expectStatus: 200, expectHeaderProviderRef: "self", label: "custom provider, streamed: chunks and header name openai" },
+      { type: "route", model: MODEL_B, routeRef: "bad", useVk: false, expectStatus: 401, expectErrorSubstr: "Incorrect API key", expectHeaderProviderRef: "bad", label: "custom provider's error: body and header name openai" },
+      { type: "route", model: MODEL_B, routeRef: "bad", useVk: false, fallbacks: [{ providerRef: "b", model: PROVIDERS.anthropic.model }], expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: true, expectHeaderProviderRef: "b", label: "fallback to another base: body and header name anthropic" },
+      { type: "route", model: MODEL_B, routeRef: "bad", useVk: false, stream: true, fallbacks: [{ providerRef: "b", model: PROVIDERS.anthropic.model }], expectStatus: 200, expectProviderOneOf: ["b"], expectHeaderProviderRef: "b", label: "fallback to another base, streamed: chunks and header name anthropic" },
+      { type: "route", model: PROVIDERS.anthropic.model, routeRef: "std", useVk: false, expectStatus: 200, expectHeaderProviderRef: "std", label: "built-in provider: no base provider in body or header" },
+      { type: "route", model: PROVIDERS.anthropic.model, routeRef: "std", useVk: false, stream: true, expectStatus: 200, expectHeaderProviderRef: "std", label: "built-in provider, streamed: no base provider in chunks or header" },
       { type: "cleanup" },
     ],
   },
