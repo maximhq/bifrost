@@ -28,6 +28,7 @@ const (
 	speechSessionConfigTimeout   = 15 * time.Second
 	speechSessionIdleTimeout     = 5 * time.Minute
 	speechSessionMaxMessageBytes = 1 << 20
+	speechSessionMaxSetupFrames  = 128
 )
 
 const speechSessionAuthRefusalMessage = "authentication is required for speech sessions. Provide a virtual key (x-bf-vk or an sk-bf- bearer token)."
@@ -158,16 +159,7 @@ func (h *WSSpeechSessionHandler) serve(clientConn *realtimeClientConn, preReqCtx
 		run     *speechSessionRun
 		failure *schemas.BifrostError
 	)
-	defer func() {
-		chars := 0
-		if run != nil {
-			chars = int(run.chars.Load())
-			if failure == nil {
-				failure = run.failure
-			}
-		}
-		unit.settle(req, key, chars, failure)
-	}()
+	defer func() { unit.settleRun(req, key, run, failure) }()
 	key, err = h.client.SelectKeyForProviderRequestType(unit.ctx, schemas.SpeechStreamRequest, req.Provider, req.Model)
 	if err != nil {
 		failure = newRealtimeWireBifrostError(400, "invalid_request_error", err.Error())
@@ -181,25 +173,45 @@ func (h *WSSpeechSessionHandler) serve(clientConn *realtimeClientConn, preReqCtx
 		sessionReq.Model = aliasConfig.ModelID
 	}
 
+	frames, stopReader := readSpeechSessionFrames(clientConn)
+	defer stopReader()
+	finishSetup := bufferSpeechSessionSetup(frames, cancel)
 	speech, bifrostErr := provider.OpenSpeechSession(ctx, key, &sessionReq, sessionDialer(h.config, h.pool, req.Provider, key))
-	if bifrostErr != nil {
-		failure = bifrostErr
+	pending, inputErr := finishSetup()
+	if speech != nil {
+		defer func() { _ = speech.Close() }()
+	}
+	if inputErr != nil {
+		failure = inputErr
 		clientConn.writeRealtimeError(failure)
 		return
 	}
-	defer speech.Close()
+	routing := schemas.BuildRoutingInfo(ctx, req.Provider, req.Model, key)
+	failure = speechSessionOpenFailure(ctx, bifrostErr)
+	if failure != nil {
+		failure.ExtraFields.RequestType = schemas.SpeechStreamRequest
+		failure.PopulateRoutingInfo(routing)
+	}
+	if ctx.Err() != nil {
+		return // Settle any independent provider error without writing to a closed client.
+	}
+	if failure != nil {
+		clientConn.writeRealtimeError(failure)
+		return
+	}
 
 	format, sampleRate := speech.AudioFormat()
-	run = &speechSessionRun{clientConn: clientConn, speech: speech, idleTimeout: speechSessionIdleTimeout, text: unit.text}
+	run = &speechSessionRun{clientConn: clientConn, speech: speech, idleTimeout: speechSessionIdleTimeout, text: unit.text, routing: routing}
 	created := &schemas.BifrostSpeechSessionEvent{
 		Type:    schemas.SpeechSessionEventCreated,
 		Session: &schemas.SpeechSessionInfo{ID: session.ID(), Model: string(req.Provider) + "/" + req.Model, ResponseFormat: format, SampleRate: sampleRate},
 	}
 	if err := run.write(created); err != nil {
+		failure = speechSessionCreatedFailure(frames, err)
 		return
 	}
 
-	logErr := runRealtimeRelays(clientConn.conn, run.relayClient, run.relayEvents, func() {
+	logErr := runRealtimeRelays(clientConn.conn, func() error { return run.relayClient(pending, frames) }, run.relayEvents, func() {
 		// The client side closes first, it marks the teardown, so the read this close ends is not reported as a provider failure.
 		_ = clientConn.Close()
 		_ = speech.Close()
@@ -249,18 +261,36 @@ func (h *WSSpeechSessionHandler) noIncrementalSpeechMessage(providerKey schemas.
 	return message + "; it is available for " + strings.Join(capable, ", ")
 }
 
-// sessionDialer opens a provider connection through the pool, which counts it and applies the provider's proxy.
-func sessionDialer(config *lib.Config, pool *bfws.Pool, providerKey schemas.ModelProvider, key schemas.Key) schemas.RealtimeDialer {
-	var proxyConfig *schemas.ProxyConfig
-	if stored, ok := config.LiveStore.Collections.Providers.Get(string(providerKey)); ok {
-		proxyConfig = stored.Config.ProxyConfig
+// A client disconnect interrupts the handshake. Ignore only the error caused
+// by that cancellation, even if a provider validation error raced the close.
+func speechSessionOpenFailure(ctx context.Context, failure *schemas.BifrostError) *schemas.BifrostError {
+	if ctx.Err() != nil && failure != nil && failure.Error != nil && errors.Is(failure.Error.Error, ctx.Err()) {
+		return nil
 	}
-	return func(_ *schemas.BifrostContext, url string, headers map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
-		upstream, err := pool.Get(bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: url}, mapToHTTPHeader(headers), proxyConfig)
+	return failure
+}
+
+// sessionDialer opens a provider connection through the pool, which counts it and applies the provider's proxy.
+func sessionDialer(cfg *lib.Config, pool *bfws.Pool, providerKey schemas.ModelProvider, key schemas.Key) schemas.SpeechSessionDialer {
+	config := bfws.DialConfig{Network: &schemas.NetworkConfig{}, Logger: logger}
+	if stored, ok := cfg.LiveStore.Collections.Providers.Get(string(providerKey)); ok {
+		config.Proxy = stored.Config.ProxyConfig
+		if stored.Config.NetworkConfig != nil {
+			config.Network = stored.Config.NetworkConfig
+		}
+	}
+	return func(ctx *schemas.BifrostContext, url string, headers map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+		upstream, err := pool.GetContext(ctx, bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: url}, mapToHTTPHeader(headers), config)
 		if err != nil {
 			// Only the status reaches the client; the URL and body stay in the server log.
-			logger.Warn("websocket session dial failed: %v", err)
-			return nil, newRealtimeWireBifrostError(502, "server_error", "failed to open the session at the provider")
+			if ctx.Err() == nil {
+				logger.Warn("session dial failed: %v", err)
+			}
+			failure := newRealtimeWireBifrostError(502, "server_error", "failed to open the session at the provider")
+			if errors.Is(err, context.Canceled) {
+				failure.Error.Error = context.Canceled
+			}
+			return nil, failure
 		}
 		return &speechSessionUpstream{UpstreamConn: upstream, pool: pool}, nil
 	}
@@ -323,11 +353,12 @@ func parseSpeechSessionConfig(frame []byte) (*schemas.BifrostSpeechRequest, erro
 type speechSessionRun struct {
 	clientConn  *realtimeClientConn
 	speech      schemas.SpeechSession
-	idleTimeout time.Duration         // how long the client may stay silent
-	chars       atomic.Int64          // characters of text the client sent
-	text        *speechSessionText    // the text the client sent, for the session's log row
-	failure     *schemas.BifrostError // set by relayEvents when the provider ended the session abnormally
-	payload     []byte                // the encoded event being sent
+	idleTimeout time.Duration      // how long the client may stay silent
+	chars       atomic.Int64       // characters of text the client sent
+	text        *speechSessionText // the text the client sent, for the session's log row
+	routing     schemas.RoutingInfo
+	failure     atomic.Pointer[schemas.BifrostError] // first terminal failure from either relay
+	payload     []byte                               // the encoded event being sent
 }
 
 // write sends one event to the client. One goroutine writes at a time, so the encode buffer is reused.
@@ -346,14 +377,20 @@ type speechSessionFrame struct {
 	err         error
 }
 
-// readFrames reads the client connection on its own goroutine, so the relay can also wait on its idle
-// timer: closing a hijacked connection does not interrupt a pending read. It stops when the client
-// does or when stop closes.
-func (r *speechSessionRun) readFrames(stop <-chan struct{}) <-chan speechSessionFrame {
+// One reader owns the client connection from provider setup through the last relay event.
+func readSpeechSessionFrames(client *realtimeClientConn) (<-chan speechSessionFrame, func()) {
 	frames := make(chan speechSessionFrame, 1)
+	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
+		defer close(done)
+		defer close(frames)
 		for {
-			messageType, data, err := r.clientConn.ReadMessage()
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			messageType, data, err := client.ReadMessage()
 			select {
 			case frames <- speechSessionFrame{messageType, data, err}:
 			case <-stop:
@@ -364,30 +401,111 @@ func (r *speechSessionRun) readFrames(stop <-chan struct{}) <-chan speechSession
 			}
 		}
 	}()
-	return frames
+	return frames, func() {
+		close(stop)
+		// fasthttp recycles the hijacked socket when serve returns. Interrupt and join its reader first.
+		// An in-flight pong handler may refresh the deadline just after we set it.
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			_ = client.conn.SetReadDeadline(time.Now())
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+			}
+		}
+	}
+}
+
+// The setup reader may have handed off a terminal frame just as the open
+// completed. A failed Created write means the relay will never consume it.
+func speechSessionCreatedFailure(frames <-chan speechSessionFrame, writeErr error) *schemas.BifrostError {
+	select {
+	case frame := <-frames:
+		if frame.err != nil && !isExpectedRealtimeRelayShutdown(frame.err) {
+			return speechSessionReadError(frame.err)
+		}
+	default:
+	}
+	failure := newRealtimeWireBifrostError(500, "server_error", "failed to write speech.session.created")
+	failure.Error.Error = writeErr
+	return failure
+}
+
+func speechSessionReadError(err error) *schemas.BifrostError {
+	failure := newRealtimeWireBifrostError(400, "invalid_request_error", "failed to read speech session input")
+	failure.Error.Error = err
+	return failure
+}
+
+// Buffer pipelined commands while the provider opens. A disconnect cancels the same context
+// used by the dial. The caller takes ownership of the buffered commands when the open returns.
+func bufferSpeechSessionSetup(frames <-chan speechSessionFrame, cancel context.CancelFunc) func() ([]speechSessionFrame, *schemas.BifrostError) {
+	opened, done := make(chan struct{}), make(chan struct{})
+	var pending []speechSessionFrame
+	var failure *schemas.BifrostError
+	go func() {
+		defer close(done)
+		totalBytes := 0
+		for {
+			select {
+			case <-opened:
+				return
+			case frame, ok := <-frames:
+				if !ok || frame.err != nil {
+					if !isExpectedRealtimeRelayShutdown(frame.err) {
+						failure = speechSessionReadError(frame.err)
+					}
+					cancel()
+					return
+				}
+				totalBytes += len(frame.data)
+				if len(pending) >= speechSessionMaxSetupFrames || totalBytes > speechSessionMaxMessageBytes {
+					failure = newRealtimeWireBifrostError(400, "invalid_request_error", "too much input before speech.session.created")
+					cancel()
+					return
+				}
+				pending = append(pending, frame)
+			}
+		}
+	}()
+	return func() ([]speechSessionFrame, *schemas.BifrostError) {
+		close(opened)
+		<-done
+		return pending, failure
+	}
 }
 
 // relayClient applies the client's events to the provider session until the client leaves or stays silent
 // for the idle timeout.
-func (r *speechSessionRun) relayClient() error {
-	stop := make(chan struct{})
-	defer close(stop)
-	frames := r.readFrames(stop)
+func (r *speechSessionRun) relayClient(pending []speechSessionFrame, frames <-chan speechSessionFrame) error {
 	idle := time.NewTimer(r.idleTimeout)
 	defer idle.Stop()
 	for {
 		var frame speechSessionFrame
-		select {
-		case frame = <-frames:
-		case <-idle.C:
-			r.clientConn.writeRealtimeError(newRealtimeWireBifrostError(408, "timeout_error", "the speech session was idle for too long"))
-			return nil
+		if len(pending) > 0 {
+			frame, pending[0] = pending[0], speechSessionFrame{}
+			pending = pending[1:]
+		} else {
+			select {
+			case f, ok := <-frames:
+				if !ok {
+					return nil
+				}
+				frame = f
+			case <-idle.C:
+				r.fail(newRealtimeWireBifrostError(408, "timeout_error", "the speech session was idle for too long"))
+				return nil
+			}
 		}
 		messageType, message, err := frame.messageType, frame.data, frame.err
 		if err != nil {
-			if isNormalWebSocketClosure(err) || r.clientConn.closing() {
+			if isExpectedRealtimeRelayShutdown(err) || r.clientConn.closing() {
 				return nil
 			}
+			// The socket is gone, but settlement still needs the read failure.
+			r.failure.CompareAndSwap(nil, speechSessionReadError(err))
 			return err
 		}
 		idle.Reset(r.idleTimeout)
@@ -402,7 +520,7 @@ func (r *speechSessionRun) relayClient() error {
 		}
 		switch event.Type {
 		case schemas.SpeechSessionEventText:
-			// Only text the session accepted is counted, since only that is billed.
+			// Providers without an upstream meter bill the text the session accepted.
 			if err = r.speech.SendText(event.Text); err == nil {
 				r.chars.Add(int64(utf8.RuneCountInString(event.Text)))
 				r.text.add(event.Text)
@@ -422,12 +540,32 @@ func (r *speechSessionRun) relayClient() error {
 	}
 }
 
+// fail records and sends the first terminal error. A provider can retain its error after Close.
+func (r *speechSessionRun) fail(err *schemas.BifrostError) {
+	failure := *err
+	failure.ExtraFields.RequestType = schemas.SpeechStreamRequest
+	failure.PopulateRoutingInfo(r.routing)
+	if r.failure.CompareAndSwap(nil, &failure) {
+		r.clientConn.writeRealtimeError(&failure)
+	}
+}
+
+func (r *speechSessionRun) billedCharacters() int {
+	if meter, ok := r.speech.(schemas.SpeechSessionInputMeter); ok {
+		return meter.SubmittedCharacters()
+	}
+	return int(r.chars.Load())
+}
+
 // relayEvents forwards the provider session's events to the client until the session is over: its
 // last event, speech.audio.done, carries the characters sent, and its events closing ends it too.
 func (r *speechSessionRun) relayEvents() error {
 	for event := range r.speech.Events() {
 		if event.Type == schemas.SpeechSessionEventAudioDone {
-			event.Usage = &schemas.SpeechUsage{InputChars: int(r.chars.Load())}
+			if event.Usage == nil {
+				event.Usage = &schemas.SpeechUsage{}
+			}
+			event.Usage.InputChars = r.billedCharacters()
 		}
 		if err := r.write(event); err != nil {
 			return err
@@ -436,9 +574,8 @@ func (r *speechSessionRun) relayEvents() error {
 			return nil
 		}
 	}
-	if r.failure = r.speech.Err(); r.failure != nil {
-		r.clientConn.writeRealtimeError(r.failure)
-		return nil
+	if err := r.speech.Err(); err != nil {
+		r.fail(err)
 	}
 	return nil
 }
@@ -536,6 +673,18 @@ func (u *speechSessionUnit) newContext() *schemas.BifrostContext {
 	}
 	ctx.SetValue(schemas.BifrostContextKeyParentRequestID, parentID)
 	return ctx
+}
+
+// settleRun accounts for a provider's submitted text, including when a session fails.
+func (u *speechSessionUnit) settleRun(req *schemas.BifrostSpeechRequest, key schemas.Key, run *speechSessionRun, failure *schemas.BifrostError) {
+	chars := 0
+	if run != nil {
+		chars = run.billedCharacters()
+		if failure == nil {
+			failure = run.failure.Load()
+		}
+	}
+	u.settle(req, key, chars, failure)
 }
 
 // settle runs the post-hooks. Whatever ended the session, the characters the client sent are billed:

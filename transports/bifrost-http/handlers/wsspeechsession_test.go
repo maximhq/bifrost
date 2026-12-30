@@ -12,6 +12,10 @@ import (
 	ws "github.com/fasthttp/websocket"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
+	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -81,17 +85,28 @@ type speechRelayFixture struct {
 
 func startSpeechRelay(t *testing.T, idleTimeout time.Duration) *speechRelayFixture {
 	t.Helper()
+	speech := newFakeSpeechSession()
+	return startSpeechRelayWithSession(t, idleTimeout, speech, speech)
+}
+
+func startSpeechRelayWithSession(t *testing.T, idleTimeout time.Duration, speech *fakeSpeechSession, session schemas.SpeechSession) *speechRelayFixture {
+	t.Helper()
 	bifrostSide, app, cleanup := dialRealtimeTestConn(t)
 	t.Cleanup(cleanup)
-	speech := newFakeSpeechSession()
 	clientConn := newRealtimeClientConn(bifrostSide)
-	run := &speechSessionRun{clientConn: clientConn, speech: speech, idleTimeout: idleTimeout, text: newSpeechSessionText()}
+	run := &speechSessionRun{
+		clientConn: clientConn, speech: session, idleTimeout: idleTimeout, text: newSpeechSessionText(),
+		routing: schemas.RoutingInfo{Provider: schemas.Gnani, Model: "my-timbre", ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "timbre-v3.0"}},
+	}
 	done := make(chan error, 1)
 	go func() {
-		done <- runRealtimeRelays(bifrostSide, run.relayClient, run.relayEvents, func() {
+		frames, stopReader := readSpeechSessionFrames(clientConn)
+		err := runRealtimeRelays(bifrostSide, func() error { return run.relayClient(nil, frames) }, run.relayEvents, func() {
 			_ = clientConn.Close()
 			_ = speech.Close()
 		})
+		stopReader()
+		done <- err
 	}()
 	return &speechRelayFixture{speech: speech, run: run, app: app, done: done}
 }
@@ -187,6 +202,218 @@ func TestReadSpeechSessionConfig(t *testing.T) {
 	}
 }
 
+type meteredSpeechSession struct {
+	*fakeSpeechSession
+	submitted int
+}
+
+func TestSpeechSessionSetupHandoff(t *testing.T) {
+	frames := make(chan speechSessionFrame)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finish := bufferSpeechSessionSetup(frames, cancel)
+	for _, text := range []string{"first", "second"} {
+		frames <- speechSessionFrame{messageType: ws.TextMessage, data: []byte(text)}
+	}
+	pending, failure := finish()
+	require.Nil(t, failure)
+	require.NoError(t, ctx.Err())
+	require.Len(t, pending, 2)
+	require.Equal(t, "first", string(pending[0].data))
+	require.Equal(t, "second", string(pending[1].data))
+}
+
+func TestSpeechSessionSetupCancelsDialOnClientClose(t *testing.T) {
+	server, client, cleanup := dialRealtimeTestConn(t)
+	defer cleanup()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	frames, stop := readSpeechSessionFrames(newRealtimeClientConn(server))
+	defer stop()
+	finish := bufferSpeechSessionSetup(frames, cancel)
+	sendFrame(t, client, `{"type":"speech.flush"}`)
+	require.NoError(t, client.WriteControl(ws.CloseMessage, ws.FormatCloseMessage(ws.CloseNormalClosure, ""), time.Now().Add(time.Second)))
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("the provider dial outlived the disconnected client")
+	}
+	pending, failure := finish()
+	require.Nil(t, failure)
+	require.Len(t, pending, 1)
+}
+
+func TestSpeechSessionSetupRetainsAbnormalRead(t *testing.T) {
+	frames := make(chan speechSessionFrame, 1)
+	readErr := &ws.CloseError{Code: ws.CloseAbnormalClosure, Text: "unexpected EOF"}
+	frames <- speechSessionFrame{err: readErr}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finish := bufferSpeechSessionSetup(frames, cancel)
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("abnormal read did not cancel provider setup")
+	}
+	_, failure := finish()
+	require.NotNil(t, failure)
+	require.ErrorIs(t, failure.Error.Error, readErr)
+
+	// If the dial finishes first, the very same frame is delivered to the relay.
+	side, _, cleanup := dialRealtimeTestConn(t)
+	defer cleanup()
+	run := &speechSessionRun{clientConn: newRealtimeClientConn(side), idleTimeout: time.Minute}
+	frames <- speechSessionFrame{err: readErr}
+	require.ErrorIs(t, run.relayClient(nil, frames), readErr)
+	require.Equal(t, failure, run.failure.Load())
+}
+
+func TestSpeechSessionCreatedWriteFailure(t *testing.T) {
+	writeErr := errors.New("client write failed")
+	frames := make(chan speechSessionFrame, 1)
+	require.ErrorIs(t, speechSessionCreatedFailure(frames, writeErr).Error.Error, writeErr)
+	readErr := &ws.CloseError{Code: ws.CloseAbnormalClosure}
+	frames <- speechSessionFrame{err: readErr}
+	require.ErrorIs(t, speechSessionCreatedFailure(frames, writeErr).Error.Error, readErr)
+	frames <- speechSessionFrame{err: &ws.CloseError{Code: ws.CloseNormalClosure}}
+	require.ErrorIs(t, speechSessionCreatedFailure(frames, writeErr).Error.Error, writeErr)
+}
+
+func TestSpeechSessionReaderStopsAfterPongRefresh(t *testing.T) {
+	server, app, cleanup := dialRealtimeTestConn(t)
+	defer cleanup()
+	client := newRealtimeClientConn(server)
+	entered := make(chan struct{})
+	server.SetPongHandler(func(string) error {
+		close(entered)
+		// Hold the callback until the first shutdown deadline interrupts its read.
+		_, _ = server.UnderlyingConn().Read(make([]byte, 1))
+		return client.refreshReadDeadline()
+	})
+	_, stop := readSpeechSessionFrames(client)
+	require.NoError(t, app.WriteControl(ws.PongMessage, nil, time.Now().Add(time.Second)))
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		stop()
+		t.Fatal("pong handler did not run")
+	}
+	done := make(chan struct{})
+	go func() { stop(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		_ = app.Close()
+		<-done
+		t.Fatal("pong extended the setup reader shutdown")
+	}
+}
+
+func TestSpeechSessionOpenFailureOnDisconnect(t *testing.T) {
+	ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+	cancel()
+	pool := bfws.NewPool(&schemas.WSPoolConfig{})
+	defer pool.Close()
+	handler := &WSSpeechSessionHandler{config: libtest.FileOnly(t, &lib.Config{}, nil, nil), pool: pool}
+	_, interrupted := sessionDialer(handler.config, handler.pool, schemas.Gnani, schemas.Key{})(ctx, "wss://example.invalid", nil)
+	require.NotNil(t, interrupted)
+	require.Nil(t, speechSessionOpenFailure(ctx, interrupted))
+
+	invalid := newRealtimeWireBifrostError(400, "invalid_request_error", "a Timbre voice is required")
+	require.Same(t, invalid, speechSessionOpenFailure(ctx, invalid))
+	require.Nil(t, speechSessionOpenFailure(ctx, nil))
+}
+
+func TestSpeechSessionOpenErrorRouting(t *testing.T) {
+	config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}),
+		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Gnani: {}},
+		map[schemas.ModelProvider][]schemas.Key{schemas.Gnani: {{
+			ID: "key", Name: "gnani", Value: *schemas.NewSecretVar("test"), Weight: 1,
+			Models: []string{"my-timbre"}, Aliases: schemas.KeyAliases{"my-timbre": {ModelID: "timbre-v3.0"}},
+		}}})
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{Account: lib.NewBaseAccount(config), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	handler := &WSSpeechSessionHandler{client: client, config: config, sessions: bfws.NewSessionManager(1)}
+	side, app, cleanup := dialRealtimeTestConn(t)
+	defer cleanup()
+	// Missing voice fails in the provider after alias resolution, before any upstream dial.
+	sendFrame(t, app, `{"type":"speech.config","model":"gnani/my-timbre"}`)
+	preReqCtx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	handler.serve(newRealtimeClientConn(side), preReqCtx, &sessionHeaders{}, nil)
+
+	var event schemas.BifrostRealtimeEvent
+	require.NoError(t, json.Unmarshal([]byte(readFrame(t, app)), &event))
+	require.Equal(t, schemas.RTEventError, event.Type)
+	require.Equal(t, "invalid_request_error", event.Error.Type)
+	require.Equal(t, "a Timbre voice is required", event.Error.Message)
+	require.Equal(t, schemas.Gnani, event.Error.Provider)
+	require.Equal(t, "timbre-v3.0", event.Error.Model)
+	require.Equal(t, schemas.SpeechStreamRequest, event.Error.RequestType)
+}
+
+func (m meteredSpeechSession) SubmittedCharacters() int { return m.submitted }
+
+func TestSpeechSessionSetupBoundsPipelinedFrames(t *testing.T) {
+	frames := make(chan speechSessionFrame, speechSessionMaxSetupFrames+1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finish := bufferSpeechSessionSetup(frames, cancel)
+	for range speechSessionMaxSetupFrames + 1 {
+		frames <- speechSessionFrame{messageType: ws.TextMessage}
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("provider setup continued after reaching its input limit")
+	}
+	pending, failure := finish()
+	require.Len(t, pending, speechSessionMaxSetupFrames)
+	require.NotNil(t, failure)
+	require.Equal(t, 400, *failure.StatusCode)
+}
+
+func TestSpeechSessionMeteredSettlement(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		metered bool
+		want    int
+	}{
+		{"provider meter", true, 3}, {"accepted characters", false, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeSpeechSession()
+			var session schemas.SpeechSession = fake
+			if tc.metered {
+				session = meteredSpeechSession{fake, 3}
+			}
+			f := startSpeechRelayWithSession(t, time.Minute, fake, session)
+			recorder := &speechHookRecorder{}
+			client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{Account: splitKeysAccount{}, LLMPlugins: []schemas.LLMPlugin{recorder}, Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			req := &schemas.BifrostSpeechRequest{Provider: schemas.Gnani, Model: "timbre-v3.0", Input: &schemas.SpeechInput{}, Params: &schemas.SpeechParameters{}}
+			unit, bErr := openSpeechSessionUnit(client, schemas.NewBifrostContext(t.Context(), schemas.NoDeadline), "meter", req)
+			require.Nil(t, bErr)
+			sendFrame(t, f.app, `{"type":"speech.text","text":"héllö!"}`)
+			sendFrame(t, f.app, `{"type":"speech.end"}`)
+			require.Eventually(t, func() bool { return len(fake.recorded()) == 2 }, time.Second, time.Millisecond)
+			fake.events <- &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventAudioDone, Usage: &schemas.SpeechUsage{InputChars: 99, AudioSeconds: 4, OutputTokens: 7}}
+			event := readSpeechEvent(t, f.app)
+			require.Equal(t, "speech.audio.done", event["type"])
+			usage := event["usage"].(map[string]any)
+			require.EqualValues(t, tc.want, usage["input_chars"])
+			require.EqualValues(t, 4, usage["audio_seconds"])
+			require.EqualValues(t, 7, usage["output_tokens"])
+			f.waitDone(t)
+			unit.settleRun(req, schemas.Key{}, f.run, nil)
+			require.Equal(t, 1, recorder.posts)
+			require.NotNil(t, recorder.postUsage)
+			require.Equal(t, tc.want, recorder.postUsage.InputChars)
+		})
+	}
+}
+
 // The client's events reach the provider session in order, its characters are counted by runes, and
 // the event that finishes the session carries them.
 func TestSpeechSessionRelayAppliesEventsAndReportsUsage(t *testing.T) {
@@ -227,7 +454,7 @@ func TestSpeechSessionRelayAppliesEventsAndReportsUsage(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, ws.IsCloseError(err, ws.CloseNormalClosure), "got %v", err)
 	f.waitDone(t)
-	assert.Nil(t, f.run.failure)
+	assert.Nil(t, f.run.failure.Load())
 	assert.EqualValues(t, 11, f.run.chars.Load())
 	assert.Equal(t, "héllo wörld", f.run.text.String(), "the text the session spoke is kept for its log row")
 }
@@ -278,22 +505,43 @@ func TestSpeechSessionRelayReportsProviderFailure(t *testing.T) {
 	f.speech.events <- &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventAudioDelta, Segment: 1, Audio: "QUJD"}
 	_ = f.speech.Close()
 	assert.Equal(t, "speech.audio.delta", readSpeechEvent(t, f.app)["type"])
-	failure := readFrame(t, f.app)
-	assert.Contains(t, failure, `"type":"error"`)
-	assert.Contains(t, failure, "provider hung up")
+	var wire schemas.BifrostRealtimeEvent
+	require.NoError(t, json.Unmarshal([]byte(readFrame(t, f.app)), &wire))
+	require.Equal(t, schemas.RTEventError, wire.Type)
+	require.NotNil(t, wire.Error)
+	assert.Equal(t, "server_error", wire.Error.Type)
+	assert.Equal(t, "provider hung up", wire.Error.Message)
+	assert.Equal(t, schemas.Gnani, wire.Error.Provider)
+	assert.Equal(t, "timbre-v3.0", wire.Error.Model)
+	assert.Equal(t, schemas.SpeechStreamRequest, wire.Error.RequestType)
 	f.waitDone(t)
-	require.NotNil(t, f.run.failure)
-	assert.Equal(t, 502, *f.run.failure.StatusCode)
+	failure := f.run.failure.Load()
+	require.NotNil(t, failure)
+	assert.Equal(t, 502, *failure.StatusCode)
+	assert.Empty(t, f.speech.err.ExtraFields.RoutingInfo.Provider)
 }
 
 // A client that goes silent is told so and the session ends, whatever the heartbeat says.
 func TestSpeechSessionRelayEndsWhenClientIsIdle(t *testing.T) {
 	t.Parallel()
-	f := startSpeechRelay(t, 50*time.Millisecond)
+	recorder := &speechHookRecorder{}
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{Account: splitKeysAccount{}, LLMPlugins: []schemas.LLMPlugin{recorder}, Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	req := &schemas.BifrostSpeechRequest{Provider: schemas.Gnani, Model: "timbre-v3.0", Input: &schemas.SpeechInput{}}
+	unit, bErr := openSpeechSessionUnit(client, schemas.NewBifrostContext(t.Context(), schemas.NoDeadline), "idle", req)
+	require.Nil(t, bErr)
+	speech := newFakeSpeechSession()
+	f := startSpeechRelayWithSession(t, 50*time.Millisecond, speech, meteredSpeechSession{speech, 3})
 	event := readFrame(t, f.app)
 	assert.Contains(t, event, `"type":"error"`)
 	assert.Contains(t, event, "idle")
 	f.waitDone(t)
+	unit.settleRun(req, schemas.Key{}, f.run, nil)
+	require.NotNil(t, recorder.postErr)
+	assert.Equal(t, 408, *recorder.postErr.StatusCode)
+	require.NotNil(t, recorder.postUsage)
+	assert.Equal(t, 3, recorder.postUsage.InputChars)
 }
 
 // speechHookRecorder observes the session's request through the plugin pipeline.

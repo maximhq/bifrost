@@ -205,7 +205,7 @@ func TestGnaniModelRestrictions(t *testing.T) {
 	require.Empty(t, result.Data)
 	key.Models = []string{"*"}
 	key.Aliases = nil
-	key.BlacklistedModels = []string{"evon-v3.5", "prisma-v2.5", "prisma-v3.0"}
+	key.BlacklistedModels = []string{"evon-v3.5", "prisma-v2.5", "prisma-v3.0", "timbre-v2.5", "timbre-v3.0"}
 	result, err = provider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{})
 	require.Nil(t, err)
 	require.Empty(t, result.Data)
