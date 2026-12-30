@@ -138,7 +138,7 @@ rewriting. Known audio-only GPT-Live 1/1.1 reject video; unknown model IDs go th
 negotiation/upstream validation. `transport.dcid` opts into a pre-negotiated channel on both
 WebRTC legs (not a claim of full DTLS 1.3/SPED/SNAP support). The dynamic peer test uses a
 Pion placeholder track with no RTP until sharing starts, then replaces the source without SDP
-renegotiation. The live meter uses normal catalog pricing and known documented OpenAI 1.1/1.2
+renegotiation. The live meter uses normal catalog pricing and known documented OpenAI 1, 1.1 and 1.2
 standby and 1.2 video defaults until separate pricing fields are available. An upstream WS HTTP
 rejection after the downstream upgrade becomes an error event with `http_status`; non-JSON
 bytes are base64 encoded and the WebSocket library's 1024-byte capture limit is marked.

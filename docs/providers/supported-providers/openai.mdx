@@ -18,6 +18,7 @@ OpenAI is the **baseline schema** for Bifrost. When using OpenAI directly, param
 | Text Completions | ✅ | ✅ | `/v1/completions` |
 | Embeddings | ✅ | - | `/v1/embeddings` |
 | Decisions | ✅ | - | `/v1/decisions` |
+| GPT Live | - | ✅ | `/openai/v1/live/sessions` |
 | Speech (TTS) | ✅ | ✅ | `/v1/audio/speech` |
 | Transcriptions (STT) | ✅ | ✅ | `/v1/audio/transcriptions` |
 | Image Generation | ✅ | ✅ | `/v1/images/generations` |
@@ -251,6 +252,16 @@ OpenAI's [Daybreak](https://developers.openai.com/api/docs/guides/daybreak) prog
 | Code interpreter | `response.code_interpreter_call.in_progress`, `response.code_interpreter_call.interpreting`, `response.code_interpreter_call.completed`, `response.code_interpreter_call_code.delta`, `response.code_interpreter_call_code.done` |
 | Shell | `response.shell_call_command.added`, `response.shell_call_command.delta`, `response.shell_call_command.done`, `response.shell_call_output_content.delta`, `response.shell_call_output_content.done` |
 | Keepalive & errors | `response.ping` (sent by few providers, e.g. Anthropic), `error` |
+
+## GPT Live sessions
+
+Use the OpenAI Live API through Bifrost at `/openai/v1/live/sessions` (WebSocket or WebRTC). Configure an OpenAI provider key with access to the requested model and use a Bifrost virtual key if gateway authentication requires one.
+
+- `gpt-live-1` and `gpt-live-1.1` support voice sessions.
+- `gpt-live-1.2` also supports a camera input with a negotiated H.264 video track over WebRTC. Bifrost relays encoded video and bidirectional Opus audio without transcoding. Both WebRTC connections must be reachable and negotiate compatible codecs.
+- The Live workspace page can start a voice session, share a camera for video-capable models and show session events and reported usage. Browser camera and microphone permissions require a secure context (HTTPS or localhost).
+
+The gateway terminates each WebRTC connection separately; SDP and transport metadata are negotiated per connection, while session fields and events are passed through where possible. Duration accounting uses provider-reported active, standby and video usage when available. See the [OpenAI Live API reference](https://developers.openai.com/api/reference/resources/live/methods/create) for the request and event schema.
 
 ## Response Lifecycle
 

@@ -1,1 +1,2 @@
+- [feat]: retain GPT Live provider-reported duration usage in session logs [@ethanalexanderxv](https://github.com/ethanalexanderxv)
 - fix: batch jobs created through a key alias are retrieved under the alias and settled under its target
