@@ -1959,6 +1959,39 @@ func TestToTypesafeNativeDecisionResponseOtherProviderAnswers(t *testing.T) {
 	}
 }
 
+// TestToTypesafeAnswersNoulHasNoConfidence pins that a noul answer carries no
+// confidence, which TypeSafe's schema does not allow and strict clients reject,
+// while every other answer type keeps its own (#11229). The payloads are
+// synthetic, with a confidence on each answer as Gemini and vLLM send it.
+func TestToTypesafeAnswersNoulHasNoConfidence(t *testing.T) {
+	answers := []schemas.DecisionAnswer{
+		{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("damaged"), Probability: schemas.Ptr(0.97), Confidence: schemas.Ptr(0.94)},
+		{Type: schemas.DecisionTypeChoice, Name: schemas.Ptr("next"), Choice: &schemas.DecisionScalar{Str: schemas.Ptr("refund")}, Confidence: schemas.Ptr(0.9)},
+		{Type: schemas.DecisionTypeScore, Name: schemas.Ptr("severity"), Score: schemas.Ptr(1.5), Confidence: schemas.Ptr(0.8)},
+		{Type: schemas.DecisionTypeBox, Name: schemas.Ptr("vase"), Box: &schemas.DecisionBox{Top: 0.25, Bottom: 0.75, Left: 0.5, Right: 1}, Confidence: schemas.Ptr(0.7)},
+	}
+	body, err := sonic.Marshal(ToTypesafeAnswers(answers))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	want := map[string]any{
+		"damaged":  map[string]any{"type": "noul", "noul": 0.97},
+		"next":     map[string]any{"type": "choice", "choice": "refund", "confidence": 0.9},
+		"severity": map[string]any{"type": "score", "score": 1.5, "confidence": 0.8},
+		"vase":     map[string]any{"type": "box", "box": map[string]any{"top": 0.25, "bottom": 0.75, "left": 0.5, "right": 1.0}, "confidence": 0.7},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("answers:\n got %v\nwant %v", got, want)
+	}
+	if answers[0].Confidence == nil || *answers[0].Confidence != 0.94 {
+		t.Errorf("the normalized answer lost its confidence: %+v", answers[0])
+	}
+}
+
 // TestTypesafeQuestionReadsKindAsType pins that a question written with
 // "kind" (the deprecated /v1/decisions map body) decodes as the same native
 // question, and that "type" wins when both are present.

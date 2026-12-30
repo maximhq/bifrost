@@ -405488,6 +405488,86 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "605. Noul answers carry no confidence (#11229)",
+      "description": "TypeSafe's schema gives a noul answer no confidence, and strict System One clients reject one that has it. Gemini sends a confidence on every answer type, so Bifrost leaves it out when it writes a noul answer in TypeSafe's shape: on /typesafe/v1/systemone, and on the deprecated map form of /v1/decisions, which shares the conversion. Each case also checks that a choice answer keeps its confidence.",
+      "item": [
+        {
+          "name": "/typesafe/v1/systemone - noul has no confidence, choice keeps it - gemini/gemini-decision-1 - #11229",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-decision-1\",\n  \"state\": \"The glass vase arrived shattered.\",\n  \"questions\": {\n    \"is_damaged\": {\n      \"type\": \"noul\",\n      \"instructions\": \"Did the item arrive damaged?\"\n    },\n    \"next\": {\n      \"type\": \"choice\",\n      \"instructions\": \"What should support do?\",\n      \"criteria\": {\n        \"refund\": \"Refund it.\",\n        \"replace\": \"Ship a replacement.\"\n      }\n    }\n  }\n}"
+            },
+            "url": "{{baseUrl}}/typesafe/v1/systemone"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a noul answer on the Typesafe route has no confidence', function () {",
+                  "  var detail = 'failed: ' + pm.response.text();",
+                  "  pm.expect(pm.response.code, detail).to.eql(200);",
+                  "  var a = pm.response.json().answers;",
+                  "  pm.expect(a.is_damaged.type, detail).to.eql('noul');",
+                  "  pm.expect(a.is_damaged.noul, detail).to.be.a('number');",
+                  "  pm.expect(a.is_damaged, detail).to.not.have.property('confidence');",
+                  "  pm.expect(a.next.type, detail).to.eql('choice');",
+                  "  pm.expect(a.next.confidence, detail).to.be.a('number');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "/v1/decisions - map form noul has no confidence, choice keeps it - gemini/gemini-decision-1 - #11229",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-decision-1\",\n  \"state\": \"The glass vase arrived shattered.\",\n  \"questions\": {\n    \"is_damaged\": {\n      \"kind\": \"noul\",\n      \"instructions\": \"Did the item arrive damaged?\"\n    },\n    \"next\": {\n      \"kind\": \"choice\",\n      \"instructions\": \"What should support do?\",\n      \"criteria\": {\n        \"refund\": \"Refund it.\",\n        \"replace\": \"Ship a replacement.\"\n      }\n    }\n  }\n}"
+            },
+            "url": "{{baseUrl}}/v1/decisions"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a noul answer in the map form has no confidence', function () {",
+                  "  var detail = 'failed: ' + pm.response.text();",
+                  "  pm.expect(pm.response.code, detail).to.eql(200);",
+                  "  var a = pm.response.json().answers;",
+                  "  pm.expect(a.is_damaged.kind, detail).to.eql('noul');",
+                  "  pm.expect(a.is_damaged.value, detail).to.be.a('number');",
+                  "  pm.expect(a.is_damaged, detail).to.not.have.property('confidence');",
+                  "  pm.expect(a.next.kind, detail).to.eql('choice');",
+                  "  pm.expect(a.next.confidence, detail).to.be.a('number');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

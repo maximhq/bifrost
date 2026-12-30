@@ -1261,13 +1261,14 @@ func TestPrepareDecisionRequestReadsNormalizedBody(t *testing.T) {
 // TestDecisionMapFormResponseWire pins the exact map-form response callers
 // parse: answers keyed by name with kind and value, probabilities keyed by
 // option or level index, and Laya fields under their own names. A refusal
-// keeps its kind with a null value. The payloads are synthetic.
+// keeps its kind with a null value, and a noul answer has no confidence
+// (#11229). The payloads are synthetic.
 func TestDecisionMapFormResponseWire(t *testing.T) {
 	answerConfidence := 0.97
 	resp := &schemas.BifrostDecisionResponse{
 		Model: "jev-1.13.0",
 		Answers: []schemas.DecisionAnswer{
-			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("angry"), Probability: schemas.Ptr(0.25)},
+			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("angry"), Probability: schemas.Ptr(0.25), Confidence: schemas.Ptr(0.75)},
 			{Type: schemas.DecisionTypeChoice, Name: schemas.Ptr("category"), Choice: &schemas.DecisionScalar{Str: schemas.Ptr("billing")}, Confidence: schemas.Ptr(0.8),
 				Probabilities: []schemas.DecisionProbability{
 					{Value: schemas.DecisionScalar{Str: schemas.Ptr("billing")}, Probability: 0.9},
