@@ -119,7 +119,7 @@ export function selfHostedModelGroups(providerName: string): SelfHostedModelGrou
 
 // defaultDecisionModel is the model a newly selected provider starts on: Jev's
 // latest alias (named per provider), Clef Flash on Cloudflare, Rune on Fireworks,
-// Azure's and Databricks' decision models, OpenAI's and Gemini's decision
+// Snap on Subq, Azure's and Databricks' decision models, OpenAI's and Gemini's decision
 // models, the Clef model a custom provider's Cloudflare URL serves, or the first
 // checkpoint of the model a self-hosted provider is named after (Laya starts on
 // english). Any other provider starts on the first decision model the gateway

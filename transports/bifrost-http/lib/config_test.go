@@ -32409,7 +32409,7 @@ func TestSQLite_CalendarAlignmentReadOnlyWhenGovernanceChanges(t *testing.T) {
 }
 
 func TestNativeDecisionModel_Subq(t *testing.T) {
-	assert.True(t, nativeDecisionModel(schemas.Subq, "subq-snap-1.2", "subq-snap-1.2"))
-	assert.True(t, nativeDecisionModel(schemas.Subq, "classifier", "subq-snap-1.2"), "an alias resolves to its Snap target")
+	assert.True(t, nativeDecisionModel(schemas.Subq, "subq-snap-1.3", "subq-snap-1.3"))
+	assert.True(t, nativeDecisionModel(schemas.Subq, "classifier", "subq-snap-1.3"), "an alias resolves to its Snap target")
 	assert.False(t, nativeDecisionModel(schemas.Subq, "subq-savant-1.4", "subq-savant-1.4"))
 }

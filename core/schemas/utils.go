@@ -2579,7 +2579,7 @@ func IsBasetenDecisionModel(model string) bool {
 	return strings.HasPrefix(strings.ToLower(model), "decision-models/")
 }
 
-// IsSubqDecisionModel checks if the model is a Subq Snap model ("subq-snap-1.2"),
+// IsSubqDecisionModel checks if the model is a Subq Snap model ("subq-snap-1.3", "subq-snap-latest"),
 // served on Subq's /v1/systemone route rather than chat or Responses.
 func IsSubqDecisionModel(model string) bool {
 	return strings.HasPrefix(strings.ToLower(model), "subq-snap-")

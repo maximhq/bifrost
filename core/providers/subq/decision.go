@@ -12,13 +12,16 @@ import (
 )
 
 const (
-	subqDecisionPath  = "/v1/systemone"
-	maxDecisionImages = 4
+	subqDecisionPath = "/v1/systemone"
+	// Limits of Snap 1.3, the oldest model Subq still serves. The retired IDs
+	// keep lower limits, which Subq enforces itself.
+	maxDecisionImages        = 16
+	maxDecisionChoiceOptions = 2500
 )
 
 // ToSubqDecisionRequest converts a Bifrost decision request into Subq's
-// System One body. Images must be data: URIs (or raw base64 with an explicit
-// media type); http(s) URLs and asset references are rejected.
+// System One body. Images must be base64 data: URIs; http(s) URLs and asset
+// references are rejected.
 func ToSubqDecisionRequest(request *schemas.BifrostDecisionRequest) (*SubqDecisionRequest, error) {
 	if request.Input.HasAssetParts() {
 		return nil, providerUtils.InvalidRequestErrorf("decision input carries an image sent by reference, which this provider cannot read; route the request to a provider that accepts it")
@@ -43,11 +46,17 @@ func ToSubqDecisionRequest(request *schemas.BifrostDecisionRequest) (*SubqDecisi
 	}
 	textOnly := *request
 	textOnly.Input = input
-	native, err := typesafe.ToTypesafeDecisionRequest(&textOnly)
+	native, err := typesafe.ToTypesafeDecisionRequestWithChoiceLimit(&textOnly, maxDecisionChoiceOptions)
 	if err != nil {
 		return nil, err
 	}
 	return &SubqDecisionRequest{TypesafeDecisionRequest: native, Images: images}, nil
+}
+
+// hasPrefixFold reports whether s starts with prefix, ignoring case, without
+// copying the image payload that follows.
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
 // parseDecisionImage converts a Bifrost decision image URL into Subq's
@@ -57,24 +66,22 @@ func parseDecisionImage(url string, index int) (SubqImage, error) {
 	if trimmed == "" {
 		return SubqImage{}, providerUtils.InvalidRequestErrorf("decision input carries an input_image part without an image_url")
 	}
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+	if hasPrefixFold(trimmed, "http://") || hasPrefixFold(trimmed, "https://") {
 		return SubqImage{}, providerUtils.InvalidRequestErrorf("subq decisions reject image urls (images/%d); send a data uri", index)
 	}
-	if !strings.HasPrefix(lower, "data:") {
+	if !hasPrefixFold(trimmed, "data:") {
 		return SubqImage{}, providerUtils.InvalidRequestErrorf("subq decisions require a data uri for images/%d", index)
 	}
 	// data:[<mediatype>][;base64],<data>
-	comma := strings.Index(trimmed, ",")
-	if comma < 0 {
+	meta, payload, found := strings.Cut(trimmed[len("data:"):], ",")
+	if !found {
 		return SubqImage{}, providerUtils.InvalidRequestErrorf("subq decisions require a data uri for images/%d", index)
 	}
-	meta := trimmed[len("data:"):comma]
-	payload := trimmed[comma+1:]
-	if !strings.Contains(strings.ToLower(meta), ";base64") {
+	meta = strings.ToLower(meta)
+	if !strings.Contains(meta, ";base64") {
 		return SubqImage{}, providerUtils.InvalidRequestErrorf("subq decisions require base64 data uris for images/%d", index)
 	}
-	mediaType := strings.Split(meta, ";")[0]
+	mediaType, _, _ := strings.Cut(meta, ";")
 	mediaType = strings.TrimSpace(mediaType)
 	switch mediaType {
 	case "image/png", "image/jpeg", "image/webp":

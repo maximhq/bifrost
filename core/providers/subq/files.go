@@ -5,8 +5,6 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
-	"path"
-	"strings"
 
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -14,39 +12,15 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// mimeTypeForFilename picks an explicit Content-Type for a multipart file part.
-// Subq rejects application/octet-stream, so the type must come from the filename.
-func mimeTypeForFilename(filename string) string {
-	ext := path.Ext(filename)
-	if ext == "" {
-		return "application/octet-stream"
-	}
-	if byExt := mime.TypeByExtension(ext); byExt != "" {
-		// mime.TypeByExtension can return "text/plain; charset=utf-8"; Subq wants the type alone.
-		if mediaType, _, err := mime.ParseMediaType(byExt); err == nil && mediaType != "" {
-			return mediaType
-		}
-		return byExt
-	}
-	switch strings.ToLower(ext) {
-	case ".md":
-		return "text/markdown"
-	case ".jsonl":
-		return "application/jsonl"
-	case ".tsv":
-		return "text/tab-separated-values"
-	default:
-		return "application/octet-stream"
-	}
-}
-
 // UploadsFileSource marks SubqProvider as streaming BifrostFileUploadRequest.FileSource
 // (schemas.FileSourceUploader), so Bifrost does not read the upload into memory first.
 func (provider *SubqProvider) UploadsFileSource() {}
 
 // FileUpload uploads a file to Subq. Purpose is forced to assistants, the only
-// value Subq accepts today, and the multipart part carries an explicit MIME type:
-// the caller's content_type when set, otherwise one derived from the filename.
+// value Subq accepts today. The multipart part carries the caller's content_type
+// when set. Otherwise it goes as application/octet-stream, which tells Subq to
+// detect the type from the bytes and filename: a guessed type Subq does not list
+// would be rejected.
 func (provider *SubqProvider) FileUpload(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostFileUploadRequest) (*schemas.BifrostFileUploadResponse, *schemas.BifrostError) {
 	if len(request.File) == 0 && request.FileSource == nil {
 		return nil, providerUtils.NewBifrostOperationError("file content is required", nil)
@@ -61,12 +35,6 @@ func (provider *SubqProvider) FileUpload(ctx *schemas.BifrostContext, key schema
 		if mediaType, _, err := mime.ParseMediaType(*request.ContentType); err == nil {
 			contentType = mediaType
 		}
-	}
-	if contentType == "" || contentType == "application/octet-stream" {
-		contentType = mimeTypeForFilename(filename)
-	}
-	if contentType == "application/octet-stream" {
-		return nil, providerUtils.NewBifrostOperationError("subq requires an explicit mime type; set content_type or a filename with a supported extension", nil)
 	}
 
 	fields := []providerUtils.MultipartField{{Name: "purpose", Value: string(schemas.FilePurposeAssistants)}}

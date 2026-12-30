@@ -322,7 +322,7 @@ func TestDecisionToResponsesEmulationOptIn(t *testing.T) {
 		{name: "datasheet decision model on alchemy is native", enabled: true, req: decision(schemas.Alchemy, "org/systemone-v1")},
 		{name: "unmarked model on alchemy marked", enabled: true, req: decision(schemas.Alchemy, "zai-org/GLM-5.3"), wantConverted: true},
 		{name: "typesafe name on alchemy marked", enabled: true, req: decision(schemas.Alchemy, "~typesafe/jev-latest"), wantConverted: true},
-		{name: "snap model on subq is native", enabled: true, req: decision(schemas.Subq, "subq-snap-1.2")},
+		{name: "snap model on subq is native", enabled: true, req: decision(schemas.Subq, "subq-snap-1.3")},
 		{name: "chat model on subq marked", enabled: true, req: decision(schemas.Subq, "subq-savant-1.4"), wantConverted: true},
 		{name: "decision model on gemini is native", enabled: true, req: decision(schemas.Gemini, "gemini-decision-1")},
 		{name: "chat model on gemini marked", enabled: true, req: decision(schemas.Gemini, "gemini-3-flash"), wantConverted: true},
@@ -665,7 +665,7 @@ func BenchmarkMarkDecisionForEmulation(b *testing.B) {
 		provider schemas.ModelProvider
 		model    string
 	}{
-		{name: "subq", provider: schemas.Subq, model: "subq-snap-1.2"},
+		{name: "subq", provider: schemas.Subq, model: "subq-snap-1.3"},
 		{name: "openai", provider: schemas.OpenAI, model: "gpt-6-luna"},
 	} {
 		b.Run(bc.name, func(b *testing.B) {

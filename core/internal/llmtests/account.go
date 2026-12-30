@@ -211,6 +211,7 @@ func (account *ComprehensiveTestAccount) GetConfiguredProviders() ([]schemas.Mod
 		schemas.BytePlus,
 		schemas.Baseten,
 		schemas.Kimchi,
+		schemas.Subq,
 		schemas.CoreWeaveForge,
 		schemas.Alchemy,
 		schemas.Databricks,

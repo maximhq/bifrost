@@ -37,7 +37,8 @@ type VertexAuthType = "service_account" | "service_account_json" | "api_key" | "
 // Select value for "no key-level service tier"; Radix Select reserves the empty string.
 const NO_SERVICE_TIER = "__none__";
 
-const BATCH_SUPPORTED_PROVIDERS = ["openai", "bedrock", "anthropic", "gemini", "azure", "vertex", "wafer"];
+// Providers whose batch or file operations need a key with use_for_batch_api.
+const BATCH_SUPPORTED_PROVIDERS = ["openai", "bedrock", "anthropic", "gemini", "azure", "vertex", "wafer", "subq"];
 
 interface Props {
 	control: Control<any>;
@@ -62,7 +63,7 @@ function BatchAPIFormField({ control }: { control: Control<any>; form: UseFormRe
 						<FormDescription>{t("providers.keys.useForBatchHelp")}</FormDescription>
 					</div>
 					<FormControl>
-						<Switch checked={field.value ?? false} onCheckedChange={field.onChange} />
+						<Switch data-testid="apikey-use-for-batch-switch" checked={field.value ?? false} onCheckedChange={field.onChange} />
 					</FormControl>
 				</FormItem>
 			)}

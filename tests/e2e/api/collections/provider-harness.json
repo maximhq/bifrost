@@ -405521,7 +405521,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 * 23? Answer with just the number.\"\n    }\n  ],\n  \"max_tokens\": 1024\n}"
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 * 23? Answer with just the number.\"\n    }\n  ],\n  \"max_tokens\": 4096,\n  \"reasoning_effort\": \"low\"\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
@@ -405570,7 +405570,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in one short sentence.\"\n    }\n  ],\n  \"max_tokens\": 1024,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in one short sentence.\"\n    }\n  ],\n  \"max_tokens\": 4096,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  },\n  \"reasoning_effort\": \"low\"\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
@@ -405601,7 +405601,7 @@
                   "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
                   "  pm.expect(rr.temperature, JSON.stringify(rr)).to.be.undefined;",
                   "  pm.expect(rr.max_completion_tokens, JSON.stringify(rr)).to.be.undefined;",
-                  "  pm.expect(rr.max_tokens, JSON.stringify(rr)).to.eql(1024);",
+                  "  pm.expect(rr.max_tokens, JSON.stringify(rr)).to.eql(4096);",
                   "  pm.expect(rr.stop, JSON.stringify(rr)).to.have.lengthOf(4);",
                   "});"
                 ]
@@ -405629,7 +405629,55 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the word ok.\"\n    }\n  ],\n  \"temperature\": 0.2,\n  \"max_completion_tokens\": 1024,\n  \"stop\": [\n    \"a1\",\n    \"b2\",\n    \"c3\",\n    \"d4\",\n    \"e5\"\n  ]\n}"
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the word ok.\"\n    }\n  ],\n  \"temperature\": 0.2,\n  \"max_completion_tokens\": 4096,\n  \"stop\": [\n    \"a1\",\n    \"b2\",\n    \"c3\",\n    \"d4\",\n    \"e5\"\n  ],\n  \"reasoning_effort\": \"low\"\n}"
+            }
+          }
+        },
+        {
+          "name": "/v1/chat/completions - effort max, prompt_cache_key and replayed reasoning are kept - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('subq native fields reach subq', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.reasoning_effort, JSON.stringify(rr)).to.eql('max');",
+                  "  pm.expect(rr.prompt_cache_key, JSON.stringify(rr)).to.eql('bifrost-harness');",
+                  "  pm.expect(rr.messages[1].reasoning, JSON.stringify(rr)).to.eql('rt1.harness');",
+                  "  pm.expect(rr.messages[1].reasoning_content, JSON.stringify(rr)).to.be.undefined;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hi.\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": \"Hi!\",\n      \"reasoning\": \"rt1.harness\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 2 + 2? Answer with just the number.\"\n    }\n  ],\n  \"reasoning_effort\": \"max\",\n  \"prompt_cache_key\": \"bifrost-harness\",\n  \"max_tokens\": 4096\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
             }
           }
         },
@@ -405661,7 +405709,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": \"Name one primary color.\",\n  \"max_output_tokens\": 1024\n}"
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": \"Name one primary color.\",\n  \"max_output_tokens\": 4096,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -405676,7 +405724,53 @@
           }
         },
         {
-          "name": "/v1/decisions - Snap System One - subq/subq-snap-1.2",
+          "name": "/v1/responses stream - native SSE events - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('subq responses stream ends cleanly', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  pm.expect(pm.response.headers.get('Content-Type') || '', 'not SSE: ' + pm.response.text()).to.include('text/event-stream');",
+                  "  var body = pm.response.text();",
+                  "  var events = body.split('\\n').filter(function (l) { return l.indexOf('data:') === 0; }).map(function (l) { return l.slice(5).trim(); }).filter(function (e) { return e && e !== '[DONE]'; }).map(function (e) { return JSON.parse(e); });",
+                  "  pm.expect(events.length, 'missing SSE data: ' + body).to.be.above(0);",
+                  "  pm.expect(events[events.length - 1].type, 'stream must end with response.completed: ' + body).to.eql('response.completed');",
+                  "  var text = events.filter(function (e) { return e.type === 'response.output_text.delta'; }).map(function (e) { return e.delta || ''; }).join('');",
+                  "  pm.expect(text.length, 'stream carried no text: ' + body).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": \"Name one primary color.\",\n  \"max_output_tokens\": 4096,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/decisions - Snap System One - subq/subq-snap-1.3",
           "event": [
             {
               "listen": "test",
@@ -405703,7 +405797,66 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"subq/subq-snap-1.2\",\n  \"input\": \"The sky is blue on a clear day.\",\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"is_blue\",\n      \"instructions\": \"Is the sky described as blue?\"\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"subq/subq-snap-1.3\",\n  \"input\": \"The sky is blue on a clear day.\",\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"is_blue\",\n      \"instructions\": \"Is the sky described as blue?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/decisions - five images and 300 choices - subq/subq-snap-1.3",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = JSON.parse(pm.request.body.raw);",
+                  "body.questions[0].choices = [];",
+                  "for (var i = 0; i < 300; i++) { body.questions[0].choices.push({ value: 'swatch-' + i }); }",
+                  "pm.request.body.raw = JSON.stringify(body);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('snap 1.3 limits are honored', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.images, JSON.stringify(rr)).to.have.lengthOf(5);",
+                  "  pm.expect(rr.images[0].mediaType).to.eql('image/png');",
+                  "  pm.expect(Object.keys(rr.questions.pick.criteria)).to.have.lengthOf(300);",
+                  "  pm.expect(j.answers, 'missing answers').to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-snap-1.3\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Five sample swatches.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"choice\",\n      \"name\": \"pick\",\n      \"instructions\": \"Which swatch number fits best?\",\n      \"choices\": [\n        {\n          \"value\": \"swatch-0\"\n        },\n        {\n          \"value\": \"swatch-1\"\n        }\n      ]\n    }\n  ]\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/decisions",
@@ -405758,7 +405911,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris?\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get the weather\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          }\n        }\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_tokens\": 1024\n}"
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris?\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get the weather\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          }\n        }\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_tokens\": 4096,\n  \"reasoning_effort\": \"low\"\n}"
             }
           }
         },
@@ -405804,7 +405957,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris?\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get the weather\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          }\n        }\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"delete_city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {}\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"allowed_tools\",\n    \"allowed_tools\": {\n      \"mode\": \"auto\",\n      \"tools\": [\n        {\n          \"type\": \"function\",\n          \"function\": {\n            \"name\": \"get_weather\"\n          }\n        }\n      ]\n    }\n  },\n  \"max_tokens\": 1024\n}"
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris?\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get the weather\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          }\n        }\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"delete_city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {}\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"allowed_tools\",\n    \"allowed_tools\": {\n      \"mode\": \"auto\",\n      \"tools\": [\n        {\n          \"type\": \"function\",\n          \"function\": {\n            \"name\": \"get_weather\"\n          }\n        }\n      ]\n    }\n  },\n  \"max_tokens\": 4096,\n  \"reasoning_effort\": \"low\"\n}"
             }
           }
         },
@@ -405848,7 +406001,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris?\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        }\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_output_tokens\": 1024\n}"
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris?\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        }\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_output_tokens\": 4096,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}"
             }
           }
         },
@@ -405866,7 +406019,7 @@
                   "  var rr = (j.extra_fields || {}).raw_request;",
                   "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
                   "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
-                  "  pm.expect((rr.reasoning || {}).effort, JSON.stringify(rr)).to.be.undefined;",
+                  "  pm.expect(rr.reasoning, JSON.stringify(rr)).to.be.undefined;",
                   "});"
                 ]
               }
@@ -405892,26 +406045,119 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": \"Name one primary color.\",\n  \"reasoning\": {\n    \"effort\": \"none\"\n  },\n  \"max_output_tokens\": 1024\n}"
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": \"Name one primary color.\",\n  \"reasoning\": {\n    \"effort\": \"none\"\n  },\n  \"max_output_tokens\": 4096\n}"
             }
           }
         },
         {
-          "name": "/v1/responses - input_image falls back to chat completions - subq/subq-savant-1.4",
+          "name": "/v1/responses - input_image stays on native Responses - subq/subq-savant-1.4",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('image goes to subq as a chat request', function () {",
+                  "pm.test('image goes to subq as a responses request', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
                   "  var j = pm.response.json();",
                   "  var rr = (j.extra_fields || {}).raw_request;",
                   "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
                   "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
-                  "  pm.expect(rr.messages, JSON.stringify(rr)).to.be.an('array').that.is.not.empty;",
-                  "  pm.expect(JSON.stringify(rr)).to.include('data:image/png;base64,');",
+                  "  pm.expect(rr.input, JSON.stringify(rr)).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(rr.messages, JSON.stringify(rr)).to.be.undefined;",
+                  "  pm.expect(JSON.stringify(rr.input)).to.include('input_image');",
+                  "  pm.expect(j.output).to.be.an('array').that.is.not.empty;",
+                  "  pm.collectionVariables.set('subqResponseId', j.id);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"What color is this image?\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"max_output_tokens\": 4096,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/responses - allowed_tools keeps only the allowed tool - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('restriction survives on responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.tool_choice, JSON.stringify(rr)).to.eql('auto');",
+                  "  pm.expect(rr.tools.map(function (t) { return t.name; })).to.eql(['get_weather']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"What color is this image?\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        }\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"name\": \"delete_city\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"allowed_tools\",\n    \"mode\": \"auto\",\n    \"tools\": [\n      {\n        \"type\": \"function\",\n        \"name\": \"get_weather\"\n      }\n    ]\n  },\n  \"max_output_tokens\": 4096,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/responses - input_image with previous_response_id continues natively - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('image and history reach subq together', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.previous_response_id, JSON.stringify(rr)).to.eql(pm.collectionVariables.get('subqResponseId'));",
+                  "  pm.expect(JSON.stringify(rr.input)).to.include('input_image');",
                   "  pm.expect(j.output).to.be.an('array').that.is.not.empty;",
                   "});"
                 ]
@@ -405926,6 +406172,10 @@
                 "value": "application/json"
               }
             ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"What color is this image?\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"previous_response_id\": \"{{subqResponseId}}\",\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}"
+            },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
               "host": [
@@ -405935,29 +406185,24 @@
                 "v1",
                 "responses"
               ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"What color is this image?\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==\"\n        }\n      ]\n    }\n  ],\n  \"max_output_tokens\": 1024\n}"
             }
           }
         },
         {
-          "name": "/v1/responses - image fallback keeps allowed_tools - subq/subq-savant-1.4",
+          "name": "/v1/responses - reasoning effort max passes through - subq/subq-savant-1.4",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('restriction survives the fallback', function () {",
+                  "pm.test('max effort reaches subq on responses', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
                   "  var j = pm.response.json();",
                   "  var rr = (j.extra_fields || {}).raw_request;",
                   "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
                   "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
-                  "  pm.expect(rr.messages, JSON.stringify(rr)).to.be.an('array').that.is.not.empty;",
-                  "  pm.expect(rr.tools.map(function (t) { return t.function.name; })).to.eql(['get_weather']);",
+                  "  pm.expect((rr.reasoning || {}).effort, JSON.stringify(rr)).to.eql('max');",
                   "});"
                 ]
               }
@@ -405971,6 +406216,10 @@
                 "value": "application/json"
               }
             ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": \"What is 2 + 2? Answer with just the number.\",\n  \"reasoning\": {\n    \"effort\": \"max\"\n  },\n  \"max_output_tokens\": 4096\n}"
+            },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
               "host": [
@@ -405980,55 +406229,11 @@
                 "v1",
                 "responses"
               ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"What color is this image?\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        }\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"name\": \"delete_city\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"allowed_tools\",\n    \"mode\": \"auto\",\n    \"tools\": [\n      {\n        \"type\": \"function\",\n        \"name\": \"get_weather\"\n      }\n    ]\n  },\n  \"max_output_tokens\": 1024\n}"
             }
           }
         },
         {
-          "name": "/v1/responses - input_image with previous_response_id is refused - subq/subq-savant-1.4 [EXPECT-400]",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test('history cannot be replayed on the chat fallback', function () {",
-                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(400);",
-                  "  pm.expect(pm.response.text()).to.include('previous_response_id');",
-                  "});"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "url": {
-              "raw": "{{baseUrl}}/v1/responses",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "v1",
-                "responses"
-              ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"What color is this image?\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==\"\n        }\n      ]\n    }\n  ],\n  \"previous_response_id\": \"resp_abc\"\n}"
-            }
-          }
-        },
-        {
-          "name": "/v1/files upload - purpose is forced to assistants - subq",
+          "name": "/v1/files upload - purpose is forced to assistants and subq detects the type - subq",
           "event": [
             {
               "listen": "test",
@@ -406066,7 +406271,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "--subqHarnessBoundary\r\nContent-Disposition: form-data; name=\"provider\"\r\n\r\nsubq\r\n--subqHarnessBoundary\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n--subqHarnessBoundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"subq-harness.txt\"\r\nContent-Type: text/plain\r\n\r\nsubq harness file\r\n--subqHarnessBoundary--\r\n"
+              "raw": "--subqHarnessBoundary\r\nContent-Disposition: form-data; name=\"provider\"\r\n\r\nsubq\r\n--subqHarnessBoundary\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n--subqHarnessBoundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"subq-harness\"\r\nContent-Type: application/octet-stream\r\n\r\n%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n4 0 obj\n<< /Length 47 >>\nstream\nBT /F1 12 Tf 10 50 Td (subq harness file) Tj ET\nendstream\nendobj\n5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\nxref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000241 00000 n \n0000000338 00000 n \ntrailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n408\n%%EOF\n\r\n--subqHarnessBoundary--\r\n"
             }
           }
         },

@@ -4365,3 +4365,31 @@ func BenchmarkToOpenAIChatRequestSubq(b *testing.B) {
 		})
 	}
 }
+
+// Subq takes every effort from minimal to max, documents prompt_cache_key, and
+// reads replayed reasoning from the "reasoning" key only.
+func TestToOpenAIChatRequest_SubqKeepsNativeFields(t *testing.T) {
+	ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+	defer cancel()
+	for _, effort := range []string{schemas.ReasoningEffortMinimal, schemas.ReasoningEffortLow, schemas.ReasoningEffortMedium, schemas.ReasoningEffortHigh, schemas.ReasoningEffortXHigh, schemas.ReasoningEffortMax} {
+		result := ToOpenAIChatRequest(ctx, &schemas.BifrostChatRequest{
+			Provider: schemas.Subq,
+			Model:    "subq-savant-1.4",
+			Input: []schemas.ChatMessage{
+				{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}},
+				{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hello")}, ChatAssistantMessage: &schemas.ChatAssistantMessage{Reasoning: schemas.Ptr("rt1.abc")}},
+				{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("again")}},
+			},
+			Params: &schemas.ChatParameters{
+				Reasoning:      &schemas.ChatReasoning{Effort: schemas.Ptr(effort)},
+				PromptCacheKey: schemas.Ptr("session-1"),
+			},
+		})
+		wire, err := sonic.Marshal(result)
+		require.NoError(t, err)
+		require.Equal(t, effort, gjson.GetBytes(wire, "reasoning_effort").String())
+		require.Equal(t, "session-1", gjson.GetBytes(wire, "prompt_cache_key").String())
+		require.Equal(t, "rt1.abc", gjson.GetBytes(wire, "messages.1.reasoning").String())
+		require.False(t, gjson.GetBytes(wire, "messages.1.reasoning_content").Exists())
+	}
+}

@@ -1368,10 +1368,15 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			}
 
 			// Subq always reasons and rejects effort "none" with 400 unsupported_value.
-			// Drop the effort so the request uses Subq's default (high) rather than failing.
+			// Drop the effort so the request uses Subq's default (high) rather than failing,
+			// and the whole object when nothing is left in it.
 			if bifrostReq.Provider == schemas.Subq {
-				if e := req.ResponsesParameters.Reasoning.Effort; e != nil && *e == schemas.ReasoningEffortNone {
-					req.ResponsesParameters.Reasoning.Effort = nil
+				reasoning := req.ResponsesParameters.Reasoning
+				if e := reasoning.Effort; e != nil && *e == schemas.ReasoningEffortNone {
+					reasoning.Effort = nil
+					if *reasoning == (schemas.ResponsesParametersReasoning{}) {
+						req.ResponsesParameters.Reasoning = nil
+					}
 				}
 			}
 
@@ -1539,7 +1544,7 @@ func applySubqResponsesToolChoice(req *OpenAIResponsesRequest) {
 			s.Mode != nil && *s.Mode == string(schemas.ResponsesToolChoiceTypeNone):
 			choice = schemas.ResponsesToolChoiceTypeNone
 		case s.Type == schemas.ResponsesToolChoiceTypeAllowedTools:
-			req.Tools = FilterAllowedResponsesTools(req.Tools, s.Tools)
+			req.Tools = filterAllowedResponsesTools(req.Tools, s.Tools)
 			if len(req.Tools) == 0 {
 				req.Tools = nil
 				choice = schemas.ResponsesToolChoiceTypeNone
@@ -1549,10 +1554,10 @@ func applySubqResponsesToolChoice(req *OpenAIResponsesRequest) {
 	}
 }
 
-// FilterAllowedResponsesTools returns the tools an allowed_tools choice permits:
+// filterAllowedResponsesTools returns the tools an allowed_tools choice permits:
 // function and custom tools by name, MCP tools by server label, and other tool
 // types by type alone. It allocates only when allowed_tools is in use.
-func FilterAllowedResponsesTools(tools []schemas.ResponsesTool, allowed []schemas.ResponsesToolChoiceAllowedToolDef) []schemas.ResponsesTool {
+func filterAllowedResponsesTools(tools []schemas.ResponsesTool, allowed []schemas.ResponsesToolChoiceAllowedToolDef) []schemas.ResponsesTool {
 	kept := make([]schemas.ResponsesTool, 0, len(tools))
 	for _, tool := range tools {
 		for _, def := range allowed {

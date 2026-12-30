@@ -36,7 +36,7 @@ func (req *OpenAIChatRequest) ToBifrostChatRequest(ctx *schemas.BifrostContext) 
 // chatToolImagesSupported reports whether a tool's images may move into user
 // content for this destination. The datasheet's supports_vision decides when the
 // model has a record. Without one, only OpenAI and Azure OpenAI (and custom
-// providers built on them) default to yes: every other OpenAI-compatible host
+// providers built on them) and Subq default to yes: every other OpenAI-compatible host
 // serves text-only models that reject an image_url part with a 400, so they keep
 // the placeholder.
 func chatToolImagesSupported(ctx *schemas.BifrostContext, caps schemas.ModelCaps, provider schemas.ModelProvider) bool {
@@ -262,7 +262,11 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 		openaiReq.applyAlchemyCompatibility()
 		return openaiReq
 	case schemas.Subq:
+		promptCacheKey := openaiReq.ChatParameters.PromptCacheKey
 		openaiReq.filterOpenAISpecificParameters(caps)
+		if !caps.FieldUnsupported(schemas.FieldPromptCacheKey, false) {
+			openaiReq.ChatParameters.PromptCacheKey = promptCacheKey
+		}
 		openaiReq.applySubqCompatibility()
 		return openaiReq
 	case schemas.OpencodeGo, schemas.OpencodeZen:
@@ -603,8 +607,10 @@ func (req *OpenAIChatRequest) applyAlchemyCompatibility() {
 // applySubqCompatibility rewrites a chat request for Subq's Chat Completions
 // contract: temperature must be 1 or omitted, max_completion_tokens becomes
 // max_tokens, reasoning cannot be turned off, tool_choice is only auto/none, and
-// stop is capped at 4 sequences. Forced tool choices downgrade to auto.
+// stop is capped at 4 sequences. Forced tool choices downgrade to auto. Replayed
+// reasoning goes back under "reasoning", the key Subq reads.
 func (req *OpenAIChatRequest) applySubqCompatibility() {
+	req.renameAssistantReasoningToAlias()
 	if req.MaxCompletionTokens != nil {
 		req.MaxTokens = req.MaxCompletionTokens
 		req.MaxCompletionTokens = nil

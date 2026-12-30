@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -31,8 +32,9 @@ func TestSubq(t *testing.T) {
 	testConfig := llmtests.ComprehensiveTestConfig{
 		Provider:      schemas.Subq,
 		ChatModel:     "subq-savant-1.4",
+		VisionModel:   "subq-savant-1.4",
 		TextModel:     "",
-		DecisionModel: "subq-snap-1.2",
+		DecisionModel: "subq-snap-1.3",
 		Scenarios: llmtests.TestScenarios{
 			TextCompletion:        false,
 			SimpleChat:            true,
@@ -67,7 +69,7 @@ func TestToSubqDecisionRequest_ConvertsDataURI(t *testing.T) {
 	imageURL := "data:image/png;base64,abc123"
 	req := &schemas.BifrostDecisionRequest{
 		Provider: schemas.Subq,
-		Model:    "subq-snap-1.2",
+		Model:    "subq-snap-1.3",
 		Input: schemas.DecisionInput{
 			Messages: []schemas.DecisionInputMessage{
 				{
@@ -102,7 +104,7 @@ func TestToSubqDecisionRequest_RejectsHTTPURL(t *testing.T) {
 	url := "https://example.com/keyboard.png"
 	req := &schemas.BifrostDecisionRequest{
 		Provider: schemas.Subq,
-		Model:    "subq-snap-1.2",
+		Model:    "subq-snap-1.3",
 		Input: schemas.DecisionInput{
 			Messages: []schemas.DecisionInputMessage{
 				{
@@ -172,8 +174,8 @@ func TestSubqFileUploadForcesAssistantsPurpose(t *testing.T) {
 	if gotPurpose != "assistants" {
 		t.Fatalf("expected purpose assistants, got %q", gotPurpose)
 	}
-	if gotContentType != "text/plain" {
-		t.Fatalf("expected content-type text/plain, got %q", gotContentType)
+	if gotContentType != "application/octet-stream" {
+		t.Fatalf("expected content-type application/octet-stream, got %q", gotContentType)
 	}
 }
 
@@ -185,7 +187,7 @@ func TestSubqDecisionPostsSystemOneBody(t *testing.T) {
 		}
 		gotBody, _ = io.ReadAll(r.Body)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"model": "subq-snap-1.2",
+			"model": "subq-snap-1.3",
 			"answers": map[string]any{
 				"is_frustrated": map[string]any{"type": "noul", "noul": 0.9},
 			},
@@ -205,7 +207,7 @@ func TestSubqDecisionPostsSystemOneBody(t *testing.T) {
 	defer cancel()
 	resp, bifrostErr := provider.Decision(ctx, schemas.Key{Value: *schemas.NewSecretVar("test-key")}, &schemas.BifrostDecisionRequest{
 		Provider: schemas.Subq,
-		Model:    "subq-snap-1.2",
+		Model:    "subq-snap-1.3",
 		Input:    schemas.DecisionInput{Text: &state},
 		Questions: []schemas.DecisionQuestion{
 			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("is_frustrated"), Instructions: schemas.NewDecisionText("Is the customer frustrated?")},
@@ -221,7 +223,7 @@ func TestSubqDecisionPostsSystemOneBody(t *testing.T) {
 	if err := json.Unmarshal(gotBody, &body); err != nil {
 		t.Fatalf("unmarshal body: %v", err)
 	}
-	if body["model"] != "subq-snap-1.2" {
+	if body["model"] != "subq-snap-1.3" {
 		t.Fatalf("unexpected model %v", body["model"])
 	}
 }
@@ -303,69 +305,78 @@ func TestSubqFileListPaginatesAcrossKeys(t *testing.T) {
 	}
 }
 
-func toolOutputImageInput() []schemas.ResponsesMessage {
+// imageInput is a user message carrying one input_image part.
+func imageInput(part schemas.ResponsesMessageContentBlock) []schemas.ResponsesMessage {
+	part.Type = schemas.ResponsesInputMessageContentBlockTypeImage
 	return []schemas.ResponsesMessage{{
-		Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
-		ResponsesToolMessage: &schemas.ResponsesToolMessage{
-			CallID: schemas.Ptr("call_1"),
-			Output: &schemas.ResponsesToolMessageOutputStruct{
-				ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{{
-					Type:                                   schemas.ResponsesInputMessageContentBlockTypeImage,
-					ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: schemas.Ptr("data:image/png;base64,iVBORw0KGgo=")},
-				}},
-			},
-		},
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{part}},
 	}}
 }
 
-func TestSubqResponsesToolOutputImageFallsBackToChat(t *testing.T) {
+func inlineImage() schemas.ResponsesMessageContentBlock {
+	return schemas.ResponsesMessageContentBlock{ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: schemas.Ptr("data:image/png;base64,iVBORw0KGgo=")}}
+}
+
+// Subq's Responses API reads inline and uploaded images itself, so they stay on
+// /v1/responses together with the stored conversation they continue.
+func TestSubqResponsesSendsImagesNatively(t *testing.T) {
 	var gotPath string
 	var gotBody []byte
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotBody, _ = io.ReadAll(r.Body)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id": "chatcmpl_1", "object": "chat.completion", "model": "subq-savant-1.4",
-			"choices": []map[string]any{{"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": "ok"}}},
-		})
+		const response = `{"id":"resp_1","object":"response","status":"completed","model":"subq-savant-1.4","output":[]}`
+		if strings.Contains(string(gotBody), `"stream":true`) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":0,\"response\":"+response+"}\n\n")
+			return
+		}
+		_, _ = io.WriteString(w, response)
 	}))
 	defer server.Close()
-	ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
-	defer cancel()
-	_, bifrostErr := newTestSubqProvider(t, server.URL).Responses(ctx, schemas.Key{Value: *schemas.NewSecretVar("test-key")}, &schemas.BifrostResponsesRequest{
-		Provider: schemas.Subq, Model: "subq-savant-1.4", Input: toolOutputImageInput(),
-	})
-	if bifrostErr != nil {
-		t.Fatalf("responses failed: %v", bifrostErr.Error.Message)
-	}
-	if gotPath != "/v1/chat/completions" {
-		t.Fatalf("expected chat fallback, got path %q", gotPath)
-	}
-	if !strings.Contains(string(gotBody), "data:image/png;base64,iVBORw0KGgo=") {
-		t.Fatalf("expected tool-output image in chat body, got %s", gotBody)
-	}
-}
-
-func TestSubqResponsesRejectsImageWithPreviousResponseID(t *testing.T) {
-	called := false
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called = true }))
-	defer server.Close()
 	provider := newTestSubqProvider(t, server.URL)
-	request := &schemas.BifrostResponsesRequest{
-		Provider: schemas.Subq, Model: "subq-savant-1.4", Input: toolOutputImageInput(),
-		Params: &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_prev")},
-	}
 	key := schemas.Key{Value: *schemas.NewSecretVar("test-key")}
-	ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
-	defer cancel()
-	if _, bifrostErr := provider.Responses(ctx, key, request); bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != 400 {
-		t.Fatalf("expected 400 on Responses, got %#v", bifrostErr)
+	postHookRunner := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return result, err
 	}
-	if _, bifrostErr := provider.ResponsesStream(ctx, nil, nil, key, request); bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != 400 {
-		t.Fatalf("expected 400 on ResponsesStream, got %#v", bifrostErr)
-	}
-	if called {
-		t.Fatal("request reached Subq")
+
+	for _, tc := range []struct {
+		name     string
+		part     schemas.ResponsesMessageContentBlock
+		previous *string
+		want     string
+	}{
+		{name: "inline", part: inlineImage(), want: "data:image/png;base64,iVBORw0KGgo="},
+		{name: "uploaded", part: schemas.ResponsesMessageContentBlock{FileID: schemas.Ptr("file_img456")}, want: "file_img456"},
+		{name: "continued", part: inlineImage(), previous: schemas.Ptr("resp_prev"), want: "resp_prev"},
+	} {
+		for _, stream := range []bool{false, true} {
+			gotPath, gotBody = "", nil
+			request := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Subq, Model: "subq-savant-1.4", Input: imageInput(tc.part),
+				Params: &schemas.ResponsesParameters{PreviousResponseID: tc.previous},
+			}
+			ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+			if stream {
+				chunks, bifrostErr := provider.ResponsesStream(ctx, postHookRunner, nil, key, request)
+				if bifrostErr != nil {
+					t.Errorf("%s stream: %v", tc.name, bifrostErr.Error.Message)
+				} else {
+					for range chunks {
+					}
+				}
+			} else if _, bifrostErr := provider.Responses(ctx, key, request); bifrostErr != nil {
+				t.Errorf("%s: %v", tc.name, bifrostErr.Error.Message)
+			}
+			cancel()
+			if gotPath != "/v1/responses" {
+				t.Errorf("%s (stream=%v): expected /v1/responses, got %q", tc.name, stream, gotPath)
+			}
+			if !strings.Contains(string(gotBody), tc.want) || !strings.Contains(string(gotBody), `"input_image"`) {
+				t.Errorf("%s (stream=%v): expected an input_image request with %q, got %s", tc.name, stream, tc.want, gotBody)
+			}
+		}
 	}
 }
 
@@ -405,67 +416,106 @@ func TestSubqFileUploadStreamsSourceWithExplicitContentType(t *testing.T) {
 	}
 }
 
-func TestSubqResponsesRejectsLargePayload(t *testing.T) {
-	called := false
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called = true }))
-	defer server.Close()
-	provider := newTestSubqProvider(t, server.URL)
-	request := &schemas.BifrostResponsesRequest{Provider: schemas.Subq, Model: "subq-savant-1.4"}
-	key := schemas.Key{Value: *schemas.NewSecretVar("test-key")}
-	ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
-	defer cancel()
-	ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
-	ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, io.Reader(strings.NewReader(`{"input":[]}`)))
-	if _, bifrostErr := provider.Responses(ctx, key, request); bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != 400 {
-		t.Fatalf("expected 400 on Responses, got %#v", bifrostErr)
-	}
-	if _, bifrostErr := provider.ResponsesStream(ctx, nil, nil, key, request); bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != 400 {
-		t.Fatalf("expected 400 on ResponsesStream, got %#v", bifrostErr)
-	}
-	if called {
-		t.Fatal("large payload reached Subq's Responses endpoint")
-	}
-}
-
-func TestSubqResponsesImageFallbackKeepsAllowedTools(t *testing.T) {
-	var gotBody []byte
+// Subq detects the type of a part sent as application/octet-stream from its
+// bytes and filename, and rejects declared types it does not support.
+func TestSubqFileUploadLeavesUnknownTypeToSubq(t *testing.T) {
+	var gotContentType string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotBody, _ = io.ReadAll(r.Body)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id": "chatcmpl_1", "object": "chat.completion", "model": "subq-savant-1.4",
-			"choices": []map[string]any{{"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": "ok"}}},
-		})
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		_, header, err := r.FormFile("file")
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		gotContentType = header.Header.Get("Content-Type")
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "file_test", "object": "file", "purpose": "assistants", "status": "processed"})
 	}))
 	defer server.Close()
-	tool := func(name string) schemas.ResponsesTool {
-		return schemas.ResponsesTool{
-			Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr(name),
-			ResponsesToolFunction: &schemas.ResponsesToolFunction{},
+	provider := newTestSubqProvider(t, server.URL)
+	for _, tc := range []struct {
+		filename    string
+		contentType *string
+	}{
+		{filename: "rows.jsonl"},
+		{filename: "report"},
+		{filename: "note.txt", contentType: schemas.Ptr("application/octet-stream")},
+	} {
+		gotContentType = ""
+		ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+		_, bifrostErr := provider.FileUpload(ctx, schemas.Key{Value: *schemas.NewSecretVar("test-key")}, &schemas.BifrostFileUploadRequest{
+			File: []byte(`{"a":1}`), Filename: tc.filename, ContentType: tc.contentType,
+		})
+		cancel()
+		if bifrostErr != nil {
+			t.Errorf("%s: upload failed: %v", tc.filename, bifrostErr.Error.Message)
+			continue
 		}
-	}
-	ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
-	defer cancel()
-	_, bifrostErr := newTestSubqProvider(t, server.URL).Responses(ctx, schemas.Key{Value: *schemas.NewSecretVar("test-key")}, &schemas.BifrostResponsesRequest{
-		Provider: schemas.Subq, Model: "subq-savant-1.4", Input: toolOutputImageInput(),
-		Params: &schemas.ResponsesParameters{
-			Tools: []schemas.ResponsesTool{tool("read_file"), tool("delete_file")},
-			ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
-				Type:  schemas.ResponsesToolChoiceTypeAllowedTools,
-				Mode:  schemas.Ptr("auto"),
-				Tools: []schemas.ResponsesToolChoiceAllowedToolDef{{Type: "function", Name: schemas.Ptr("read_file")}},
-			}},
-		},
-	})
-	if bifrostErr != nil {
-		t.Fatalf("responses failed: %v", bifrostErr.Error.Message)
-	}
-	if !strings.Contains(string(gotBody), `"read_file"`) || strings.Contains(string(gotBody), `"delete_file"`) {
-		t.Fatalf("expected only read_file in the chat fallback, got %s", gotBody)
+		if gotContentType != "application/octet-stream" {
+			t.Errorf("%s: expected application/octet-stream, got %q", tc.filename, gotContentType)
+		}
 	}
 }
 
-// BenchmarkSubqResponses covers the Subq Responses request path, including the
-// image scan and the Chat Completions fallback, against a local server.
+func decisionWithImages(imageURL string, count int) *schemas.BifrostDecisionRequest {
+	parts := []schemas.DecisionInputPart{{Type: schemas.DecisionInputPartTypeText, Text: schemas.NewDecisionText("Is this a keyboard?")}}
+	for range count {
+		parts = append(parts, schemas.DecisionInputPart{Type: schemas.DecisionInputPartTypeImage, ImageURL: &imageURL})
+	}
+	return &schemas.BifrostDecisionRequest{
+		Provider: schemas.Subq,
+		Model:    "subq-snap-1.3",
+		Input:    schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{{Role: "user", Content: schemas.DecisionInputContent{Parts: parts}}}},
+		Questions: []schemas.DecisionQuestion{
+			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("is_keyboard"), Instructions: schemas.NewDecisionText("Is a keyboard visible?")},
+		},
+	}
+}
+
+// Snap 1.3 takes up to 16 images and 2,500 options per choice question.
+func TestToSubqDecisionRequest_SnapLimits(t *testing.T) {
+	native, err := subq.ToSubqDecisionRequest(decisionWithImages("DATA:Image/PNG;BASE64,abc123", 16))
+	if err != nil {
+		t.Fatalf("16 images: unexpected error: %v", err)
+	}
+	if len(native.Images) != 16 || native.Images[15].MediaType != "image/png" || native.Images[15].Base64 != "abc123" {
+		t.Fatalf("unexpected images %#v", native.Images)
+	}
+	if _, err := subq.ToSubqDecisionRequest(decisionWithImages("data:image/png;base64,abc123", 17)); err == nil {
+		t.Fatal("expected an error for 17 images")
+	}
+
+	withChoices := func(count int) *schemas.BifrostDecisionRequest {
+		req := decisionWithImages("", 0)
+		choices := make([]schemas.DecisionChoice, count)
+		for i := range choices {
+			choices[i].Value = schemas.DecisionScalar{Str: schemas.Ptr("option-" + strconv.Itoa(i))}
+		}
+		req.Questions = []schemas.DecisionQuestion{{Type: schemas.DecisionTypeChoice, Name: schemas.Ptr("pick"), Choices: choices}}
+		return req
+	}
+	if _, err := subq.ToSubqDecisionRequest(withChoices(2500)); err != nil {
+		t.Fatalf("2500 choices: unexpected error: %v", err)
+	}
+	if _, err := subq.ToSubqDecisionRequest(withChoices(2501)); err == nil {
+		t.Fatal("expected an error for 2501 choices")
+	}
+}
+
+func BenchmarkToSubqDecisionRequest(b *testing.B) {
+	req := decisionWithImages("data:image/png;base64,"+strings.Repeat("iVBORw0KGgo", 10000), 1)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := subq.ToSubqDecisionRequest(req); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkSubqResponses covers the Subq Responses request path, with and
+// without an image, against a local server.
 func BenchmarkSubqResponses(b *testing.B) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
@@ -485,7 +535,7 @@ func BenchmarkSubqResponses(b *testing.B) {
 	for _, bc := range []struct {
 		name  string
 		input []schemas.ResponsesMessage
-	}{{name: "native", input: text}, {name: "image_fallback", input: toolOutputImageInput()}} {
+	}{{name: "native", input: text}, {name: "image", input: imageInput(inlineImage())}} {
 		b.Run(bc.name, func(b *testing.B) {
 			ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
 			defer cancel()

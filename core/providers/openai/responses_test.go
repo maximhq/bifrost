@@ -6150,8 +6150,28 @@ func TestToOpenAIResponsesRequest_SubqDropsEffortNone(t *testing.T) {
 		},
 	})
 	require.NotNil(t, req)
-	require.NotNil(t, req.Reasoning)
-	require.Nil(t, req.Reasoning.Effort, "Subq rejects effort none; Bifrost must drop it")
+	require.Nil(t, req.Reasoning, "Subq rejects effort none; an emptied reasoning object must not go out as nulls")
+
+	convert := func(reasoning *schemas.ResponsesParametersReasoning) *OpenAIResponsesRequest {
+		return ToOpenAIResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+			Provider: schemas.Subq,
+			Model:    "subq-savant-1.4",
+			Input: []schemas.ResponsesMessage{{
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+			}},
+			Params: &schemas.ResponsesParameters{Reasoning: reasoning},
+		})
+	}
+	withSummary := convert(&schemas.ResponsesParametersReasoning{Effort: schemas.Ptr(schemas.ReasoningEffortNone), Summary: schemas.Ptr("auto")})
+	require.NotNil(t, withSummary.Reasoning)
+	require.Nil(t, withSummary.Reasoning.Effort)
+	require.Equal(t, "auto", *withSummary.Reasoning.Summary)
+	for _, effort := range []string{schemas.ReasoningEffortMinimal, schemas.ReasoningEffortMax} {
+		native := convert(&schemas.ResponsesParametersReasoning{Effort: schemas.Ptr(effort)})
+		require.NotNil(t, native.Reasoning)
+		require.Equal(t, effort, *native.Reasoning.Effort)
+	}
 
 	kept := ToOpenAIResponsesRequest(nil, &schemas.BifrostResponsesRequest{
 		Provider: schemas.Subq,
@@ -6169,6 +6189,26 @@ func TestToOpenAIResponsesRequest_SubqDropsEffortNone(t *testing.T) {
 	require.NotNil(t, kept.Reasoning)
 	require.NotNil(t, kept.Reasoning.Effort)
 	require.Equal(t, schemas.ReasoningEffortHigh, *kept.Reasoning.Effort)
+}
+
+func BenchmarkToOpenAIResponsesRequestSubq(b *testing.B) {
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Subq} {
+		req := &schemas.BifrostResponsesRequest{
+			Provider: provider,
+			Model:    "subq-savant-1.4",
+			Input: []schemas.ResponsesMessage{{
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+			}},
+			Params: &schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr(schemas.ReasoningEffortNone)}},
+		}
+		b.Run(string(provider), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ToOpenAIResponsesRequest(nil, req)
+			}
+		})
+	}
 }
 
 func TestToOpenAIResponsesRequest_SubqDowngradesForcedToolChoice(t *testing.T) {

@@ -66,76 +66,6 @@ func (provider *SubqProvider) GetProviderKey() schemas.ModelProvider {
 	return schemas.Subq
 }
 
-// responsesInputHasImage reports whether any Responses input message carries an
-// input_image content block, including blocks inside function_call_output items.
-// Subq's Responses endpoint silently ignores images, so those requests fall back
-// to Chat Completions.
-func responsesInputHasImage(input []schemas.ResponsesMessage) bool {
-	for _, message := range input {
-		if message.Content != nil && hasImageBlock(message.Content.ContentBlocks) {
-			return true
-		}
-		if message.ResponsesToolMessage != nil && message.ResponsesToolMessage.Output != nil &&
-			hasImageBlock(message.ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks) {
-			return true
-		}
-	}
-	return false
-}
-
-// hasImageBlock reports whether any of the content blocks is an input_image.
-func hasImageBlock(blocks []schemas.ResponsesMessageContentBlock) bool {
-	for _, block := range blocks {
-		if block.Type == schemas.ResponsesInputMessageContentBlockTypeImage {
-			return true
-		}
-	}
-	return false
-}
-
-// checkImageFallback rejects image input combined with previous_response_id:
-// the Chat Completions fallback cannot replay the stored conversation, so the
-// request would silently lose its history.
-func checkImageFallback(request *schemas.BifrostResponsesRequest, requestType schemas.RequestType) *schemas.BifrostError {
-	if request.Params != nil && request.Params.PreviousResponseID != nil && *request.Params.PreviousResponseID != "" {
-		bifrostErr := providerUtils.NewBifrostOperationError("subq does not support image input together with previous_response_id; send the full conversation instead", nil)
-		bifrostErr.StatusCode = schemas.Ptr(400)
-		bifrostErr.ExtraFields.Provider = schemas.Subq
-		bifrostErr.ExtraFields.RequestType = requestType
-		return bifrostErr
-	}
-	return nil
-}
-
-// toSubqChatFallbackRequest converts a Responses request for the image fallback.
-// The shared conversion drops an allowed_tools choice, which would hand Subq every
-// tool, so the tools are narrowed to the allowed set first and the choice becomes
-// the auto/none string Subq accepts. The caller's request is not modified.
-func toSubqChatFallbackRequest(request *schemas.BifrostResponsesRequest) *schemas.BifrostChatRequest {
-	if request.Params == nil || request.Params.ToolChoice == nil || request.Params.ToolChoice.ResponsesToolChoiceStruct == nil ||
-		request.Params.ToolChoice.ResponsesToolChoiceStruct.Type != schemas.ResponsesToolChoiceTypeAllowedTools {
-		return request.ToChatRequest()
-	}
-	narrowed := *request
-	params := *request.Params
-	params.Tools = openai.FilterAllowedResponsesTools(params.Tools, params.ToolChoice.ResponsesToolChoiceStruct.Tools)
-	choice := schemas.ResponsesToolChoiceTypeAuto
-	if len(params.Tools) == 0 {
-		params.Tools = nil
-		choice = schemas.ResponsesToolChoiceTypeNone
-	}
-	params.ToolChoice = &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(choice))}
-	narrowed.Params = &params
-	return narrowed.ToChatRequest()
-}
-
-// errSubqResponsesLargePayload refuses a large-payload Responses request: its body
-// streams past Bifrost unparsed, so inline images cannot be detected and would be
-// silently ignored by Subq's Responses endpoint.
-func errSubqResponsesLargePayload() *schemas.BifrostError {
-	return providerUtils.NewBifrostBadRequestError("large payload requests are not supported on subq's responses API, which ignores images; send a smaller body or use /v1/chat/completions")
-}
-
 // ListModels performs a list models request to Subq's API.
 func (provider *SubqProvider) ListModels(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
 	return openai.HandleOpenAIListModelsRequest(
@@ -205,23 +135,9 @@ func (provider *SubqProvider) ChatCompletionStream(ctx *schemas.BifrostContext, 
 	)
 }
 
-// Responses performs a responses request to the Subq API. When the input
-// carries images, Subq's Responses endpoint ignores them, so the request falls
-// back to Chat Completions.
+// Responses performs a responses request to the Subq API, which reads inline
+// and uploaded images itself.
 func (provider *SubqProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
-	if providerUtils.IsLargePayloadPassthroughEnabled(ctx) {
-		return nil, errSubqResponsesLargePayload()
-	}
-	if responsesInputHasImage(request.Input) {
-		if bifrostErr := checkImageFallback(request, schemas.ResponsesRequest); bifrostErr != nil {
-			return nil, bifrostErr
-		}
-		chatResponse, err := provider.ChatCompletion(ctx, key, toSubqChatFallbackRequest(request))
-		if err != nil {
-			return nil, err
-		}
-		return chatResponse.ToBifrostResponsesResponse(), nil
-	}
 	return openai.HandleOpenAIResponsesRequest(
 		ctx,
 		provider.client,
@@ -241,16 +157,6 @@ func (provider *SubqProvider) Responses(ctx *schemas.BifrostContext, key schemas
 
 // ResponsesStream performs a streaming responses request to the Subq API.
 func (provider *SubqProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	if providerUtils.IsLargePayloadPassthroughEnabled(ctx) {
-		return nil, errSubqResponsesLargePayload()
-	}
-	if responsesInputHasImage(request.Input) {
-		if bifrostErr := checkImageFallback(request, schemas.ResponsesStreamRequest); bifrostErr != nil {
-			return nil, bifrostErr
-		}
-		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-		return provider.ChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, toSubqChatFallbackRequest(request))
-	}
 	return openai.HandleOpenAIResponsesStreaming(
 		ctx,
 		provider.streamingClient,
