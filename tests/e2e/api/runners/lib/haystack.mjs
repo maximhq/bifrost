@@ -113,7 +113,8 @@ export function requestModel(request, parseAll = true) {
 // Inference requests select their provider from the model. A provider query
 // overrides the route only for resources whose handlers actually read it.
 function usesProviderQuery(method, path) {
-  if (/\/(?:models|files|batches|containers)(?:\/|$)/.test(path)) return true;
+  if (/\/models(?:\/|$)/.test(path)) return method === "GET";
+  if (/\/(?:files|batches|containers)(?:\/|$)/.test(path)) return true;
   if (/\/live\/sessions\/[^/]+\/(?:content|attach)\/?$/.test(path)) return method === "GET";
   if (/\/(?:responses|interactions)\/[^/]+(?:\/(?:input_items|cancel))?\/?$/.test(path)) {
     return method !== "POST" || /\/cancel\/?$/.test(path);

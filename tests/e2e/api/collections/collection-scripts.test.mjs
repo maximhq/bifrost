@@ -1379,15 +1379,34 @@ test("routing-wiring: a seed with quotes, backslashes and regex metacharacters p
 test("catalog-wiring: an alias must resolve through the expected Gnani key", () => {
   const folder = catalogWiring.item.find((f) => f.name === "Alias resolves to underlying model at inference (gnani)");
   const row = folder.item.find((item) => item.name.includes("alias resolves to underlying model"));
-  const route = { provider: "gnani", key: "catwiring-mc-gnani-alias-resolution-k1-run7", resolved_key_alias: { model_id: "evon-v3.5" } };
-  for (const routing_info of [route, undefined, { ...route, key: "other" }, { ...route, provider: "openai" }, { ...route, resolved_key_alias: undefined }]) {
-    const body = { choices: [{}], model: "evon-v3.5", extra_fields: { routing_info } };
+  const route = { provider: "gnani", model: "catwiring-alias-gnani-run7", key: "catwiring-mc-gnani-alias-resolution-k1-run7", resolved_key_alias: { model_id: "evon-v3.5" } };
+  for (const [routing_info, choices, valid] of [
+    [route, [{}], true], [route, {}, false], [undefined, [{}], false],
+    [{ ...route, key: "other" }, [{}], false], [{ ...route, provider: "openai" }, [{}], false],
+    [{ ...route, resolved_key_alias: undefined }, [{}], false], [{ ...route, model: "evon-v3.5" }, [{}], false],
+  ]) {
+    const body = { choices, model: "evon-v3.5", extra_fields: { routing_info } };
     const { pm, state } = sandbox({ responseBody: JSON.stringify(body) });
     pm.variables.replaceIn = (s) => s.replace("{{run_id}}", "run7");
     pm.execution.setNextRequest = (name) => { state.next = name; };
     new Function("pm", listenScript(row, "test"))(pm);
-    assert.deepStrictEqual(state.tests.map((t) => t.passed), [routing_info === route]);
-    assert.strictEqual(state.next, routing_info === route ? undefined : folder.item.at(-1).item[0].name);
+    assert.deepStrictEqual(state.tests.map((t) => t.passed), [valid]);
+    assert.strictEqual(state.next, valid ? undefined : folder.item.at(-1).item[0].name);
+  }
+});
+
+test("routing-wiring: deleting the direct Gnani key jumps to cleanup only on failure", () => {
+  const folder = routingWiring.item.find((f) => f.name.startsWith("Wildcard blacklist and key deletion"));
+  const row = folder.item.find((r) => r.name.includes("delete the direct Evon key"));
+  assert.strictEqual(row.request.method, "DELETE");
+  assert.strictEqual(row.request.url.raw.replace("{{run_id}}", "run7"), "{{base_url}}/api/providers/gnani/keys/k1-run7");
+  for (const responseCode of [200, 204, 404]) {
+    const { pm, state } = sandbox({ responseCode });
+    pm.expect = (allowed) => ({ to: { include: (code) => assert.ok(allowed.includes(code)) } });
+    pm.execution.setNextRequest = (name) => { state.next = name; };
+    new Function("pm", listenScript(row, "test"))(pm);
+    assert.deepStrictEqual(state.tests.map((t) => t.passed), [responseCode !== 404]);
+    assert.strictEqual(state.next, responseCode === 404 ? folder.item.at(-1).item[0].name : undefined);
   }
 });
 
