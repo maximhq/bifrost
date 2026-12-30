@@ -285,7 +285,7 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 	var connecting <-chan timbreDialResult
 	var stopDial context.CancelFunc
 	var writing <-chan error
-	var afterEvent *schemas.BifrostSpeechSessionEvent
+	var pendingCancels []*schemas.BifrostSpeechSessionEvent
 	attach := func(c schemas.RealtimeUpstream) {
 		if socket, ok := c.(interface{ SetReadLimit(int64) }); ok {
 			socket.SetReadLimit(timbreMaxMessageBytes)
@@ -416,7 +416,10 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 			if p.event.Type == schemas.SpeechSessionEventAudioDone {
 				return
 			}
-			p.event, afterEvent = afterEvent, nil
+			p.event = nil
+			if len(pendingCancels) > 0 {
+				p.event, pendingCancels = pendingCancels[0], pendingCancels[1:]
+			}
 		case msg := <-reads:
 			if msg.generation != p.generation {
 				continue
@@ -435,6 +438,9 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 		case cmd := <-s.commands:
 			var err error
 			switch {
+			case cmd.kind == schemas.SpeechSessionEventCancel && len(pendingCancels) >= timbreMaxSegments-1:
+				// Count the event already waiting for the reader. Reject before changing segment state.
+				err = errors.New("too many pending speech cancellations")
 			case cmd.kind == schemas.SpeechSessionEventCancel:
 				stopIdle()
 				detach()
@@ -447,9 +453,7 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 				p.queue, p.text = nil, nil
 				cancelled := &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventCancelled, Segment: last}
 				if p.event != nil && (p.event.Type == schemas.SpeechSessionEventSegmentDone || p.event.Type == schemas.SpeechSessionEventCancelled) {
-					// One pending notification covers all segments dropped through
-					// the latest cancel, even if the reader is still draining a completion.
-					afterEvent = cancelled
+					pendingCancels = append(pendingCancels, cancelled)
 				} else {
 					p.event = cancelled
 				}

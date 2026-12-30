@@ -1170,6 +1170,9 @@ func ConfigureWebSocketDialer(dialer *ws.Dialer, proxyConfig *schemas.ProxyConfi
 	}
 	direct := (&net.Dialer{}).DialContext
 	if config != nil {
+		if logger == nil {
+			logger = getLogger()
+		}
 		dialer.TLSClientConfig, err = networkTLSConfig(dialer.TLSClientConfig, *config, logger)
 		if err != nil {
 			return nil, err

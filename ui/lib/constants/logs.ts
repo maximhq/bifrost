@@ -189,7 +189,7 @@ export const ProviderLabels: Record<ProviderName, string> = {
 	ollama: "Ollama",
 	"opencode-go": "OpenCode Go",
 	"opencode-zen": "OpenCode Zen",
-	gnani: "Gnani AI",
+	gnani: "Gnani AI", // i18n-ignore: provider name
 	groq: "Groq",
 	parasail: "Parasail",
 	elevenlabs: "Elevenlabs",

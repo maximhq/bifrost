@@ -282,6 +282,20 @@ func TestTimbreCompletionPrecedesNextWrite(t *testing.T) {
 	})
 }
 
+func TestTimbreCancelBoundsUnreadAcknowledgements(t *testing.T) {
+	const maxPending = 32
+	s := timbreSessionFor(t, newTimbreSocket())
+	for range maxPending {
+		require.NoError(t, s.Cancel())
+	}
+	require.Error(t, s.Cancel())
+	for i := 1; i <= maxPending; i++ {
+		require.Equal(t, i, timbreNext(t, s, schemas.SpeechSessionEventCancelled).Segment)
+	}
+	require.NoError(t, s.Cancel())
+	require.Equal(t, maxPending+1, timbreNext(t, s, schemas.SpeechSessionEventCancelled).Segment)
+}
+
 func TestTimbreCancelPreservesCompletedSegment(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sock := newTimbreSocket()
@@ -309,6 +323,7 @@ func TestTimbreCancelPreservesCompletedSegment(t *testing.T) {
 			t.Fatal("cancel blocked behind the unread segment completion")
 		}
 		require.Equal(t, 1, timbreNext(t, s, schemas.SpeechSessionEventSegmentDone).Segment)
+		require.Equal(t, 2, timbreNext(t, s, schemas.SpeechSessionEventCancelled).Segment)
 		require.Equal(t, 3, timbreNext(t, s, schemas.SpeechSessionEventCancelled).Segment)
 		require.NoError(t, s.End())
 		timbreNext(t, s, schemas.SpeechSessionEventAudioDone)
