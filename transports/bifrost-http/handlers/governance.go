@@ -4284,7 +4284,6 @@ func (h *GovernanceHandler) prefetchModelConfigScopeNames(ctx context.Context, c
 	}
 }
 
-// createModelConfig handles POST /api/governance/model-configs - Create a new model config
 // rejectModelConfigSpellingCollision refuses a create or rename whose model name canonicalises
 // (governance.CanonicalModelConfigName: trim, lower-case, own-provider prefix stripped) to the
 // same key as another config in the same scope, scope_id and provider. The governance store
@@ -4327,6 +4326,19 @@ func (h *GovernanceHandler) rejectModelConfigSpellingCollision(ctx *fasthttp.Req
 	return false
 }
 
+// refuseOwnersOwnLimit refuses a model config on every model, of one provider or of all, for an owner that has limits of its
+// own there (configstore.LimitIsModelConfig). A place holds one limit, so the model config would replace the one that is set
+// with the owner, and the owner's page would show it as its own. It is the only place that decides this for the API. On a
+// refusal the 400 has been sent and true is returned; the caller must return immediately.
+func refuseOwnersOwnLimit(ctx *fasthttp.RequestCtx, scope, modelName string) bool {
+	if !configstore.ModelConfigsAreLimits(scope) || configstore.LimitIsModelConfig(scope, modelName) {
+		return false
+	}
+	SendError(ctx, 400, fmt.Sprintf("A limit on all models of a %s is set on the %s itself, not as a model config", scope, scope))
+	return true
+}
+
+// createModelConfig handles POST /api/governance/model-configs - Create a model config
 func (h *GovernanceHandler) createModelConfig(ctx *fasthttp.RequestCtx) {
 	var req CreateModelConfigRequest
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
@@ -4371,6 +4383,9 @@ func (h *GovernanceHandler) createModelConfig(ctx *fasthttp.RequestCtx) {
 			// Inherit calendar alignment from the owning VK so budgets reset consistently.
 			scopeCalendarAligned = vk.CalendarAligned
 		}
+	}
+	if refuseOwnersOwnLimit(ctx, req.Scope, req.ModelName) {
+		return
 	}
 	// Check if a model config with the same identity (scope, scope_id, model_name, provider) already exists
 	existing, err := h.configStore.GetModelConfig(ctx, req.Scope, req.ScopeID, req.ModelName, req.Provider)
@@ -4561,7 +4576,7 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 		if req.Provider != nil {
 			nextProvider = req.Provider
 		}
-		if h.rejectModelConfigSpellingCollision(ctx, mc.Scope, mc.ScopeID, nextProvider, nextName, mc.ID) {
+		if refuseOwnersOwnLimit(ctx, mc.Scope, nextName) || h.rejectModelConfigSpellingCollision(ctx, mc.Scope, mc.ScopeID, nextProvider, nextName, mc.ID) {
 			return
 		}
 	}

@@ -221,7 +221,7 @@ func (s *RDBConfigStore) saveLimitWindows(ctx context.Context, tx *gorm.DB, limi
 		return err
 	}
 	// Read before the loops below give the stored windows their new periods and caps.
-	starts, err := newWindowUsage(db, limit, l, stored, matched, switched, now)
+	starts, cleared, err := newWindowUsage(db, limit, l, stored, matched, switched, now)
 	if err != nil {
 		return err
 	}
@@ -273,6 +273,10 @@ func (s *RDBConfigStore) saveLimitWindows(ctx context.Context, tx *gorm.DB, limi
 					row.UsageResetAt = &now
 				}
 			}
+			if l.resets(&want[i]) {
+				row.UsageResetAt = &now
+			}
+			row.UsageResetAt = cmp.Or(row.UsageResetAt, cleared[i])
 		} else if l.resets(&want[i]) {
 			row.UsageResetAt = &now
 		}
@@ -295,7 +299,7 @@ func (s *RDBConfigStore) saveLimitWindows(ctx context.Context, tx *gorm.DB, limi
 				return err
 			}
 			// What it counted in the period now is in: nothing when the save made its period shorter and it is over.
-			use := savedWindowUse(*row, limit.CalendarAligned, &held, nil, now)
+			use := WindowUse(*row, limit.CalendarAligned, &held, nil, now)
 			if c.Tokens <= use.Tokens && c.Requests <= use.Requests {
 				continue
 			}
@@ -334,13 +338,17 @@ func ownPeriodStart(limit *tables.TableLimit, period string, resetConfig *tables
 // last save of the counters wrote: what was used since is not in it. Each counter says since when its usage counts, and
 // which v2 rows the older requests name, so a rebuild from the request logs finds the same usage.
 //
+// cleared is when a Reset Usage last cleared what a new window takes over, nil for never: the new window keeps it, so a
+// node that has not heard of that Reset Usage does not bring the usage back.
+//
 // Only the owner's counter is read. A limit counted per consumer can have one for each of any number of
-// them, and a save does no work per consumer, so theirs start at zero.
-func newWindowUsage(db *gorm.DB, limit *tables.TableLimit, l *PlacedLimit, stored []tables.TableLimitWindow, matched []*tables.TableLimitWindow, switched bool, now time.Time) ([]tables.TableLimitCounter, error) {
+// them, and a save does no work per consumer, so theirs have no row on a new window. A build that has what its
+// consumers used go along does it in memory.
+func newWindowUsage(db *gorm.DB, limit *tables.TableLimit, l *PlacedLimit, stored []tables.TableLimitWindow, matched []*tables.TableLimitWindow, switched bool, now time.Time) (starts []tables.TableLimitCounter, cleared []*time.Time, err error) {
 	want := l.Config.Windows
-	starts := make([]tables.TableLimitCounter, len(want))
+	starts, cleared = make([]tables.TableLimitCounter, len(want)), make([]*time.Time, len(want))
 	if l.ResetUsage {
-		return starts, nil
+		return starts, cleared, nil
 	}
 	// open reports whether the period used was counted in goes on in w.
 	open := func(used *tables.TableLimitCounter, w *tables.LimitWindowConfig) bool {
@@ -364,11 +372,11 @@ func newWindowUsage(db *gorm.DB, limit *tables.TableLimit, l *PlacedLimit, store
 		if i := slices.IndexFunc(stored, func(w tables.TableLimitWindow) bool { return w.ID == used.WindowID }); i >= 0 {
 			from = stored[i]
 		}
-		var cleared time.Time
+		var reset time.Time
 		if used.UsageResetAt != nil {
-			cleared = *used.UsageResetAt
+			reset = *used.UsageResetAt
 		}
-		if since := from.CountsSince(*used.WindowStart, cleared); c.UsageResetAt == nil || since.Before(*c.UsageResetAt) {
+		if since := from.CountsSince(*used.WindowStart, reset); c.UsageResetAt == nil || since.Before(*c.UsageResetAt) {
 			c.UsageResetAt = &since
 		}
 	}
@@ -388,7 +396,7 @@ func newWindowUsage(db *gorm.DB, limit *tables.TableLimit, l *PlacedLimit, store
 				take(&starts[i], from.Requests, 0, 0, from.Requests.Requests)
 			}
 		}
-		return starts, nil
+		return starts, cleared, nil
 	}
 	for i := range want {
 		if !l.NewWindowTakesShorterCost || l.resets(&want[i]) || matched[i] != nil || want[i].Cost == nil {
@@ -396,15 +404,19 @@ func newWindowUsage(db *gorm.DB, limit *tables.TableLimit, l *PlacedLimit, store
 		}
 		used, err := ownerUsage(db, closestShorterCostWindow(stored, want[i].Reset))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		take(&starts[i], &used, used.Cost, 0, 0)
 	}
+	takes := make(map[int]bool, 2) // the new windows a cap goes to
 	// moved returns the usage a cap takes along and the new window it goes to, -1 when it does not move to one.
 	moved := func(had func(w *tables.TableLimitWindow) bool, has func(w *tables.LimitWindowConfig) bool) (used tables.TableLimitCounter, to int, err error) {
 		from := onlyIndex(stored, had)
 		if to = onlyIndex(want, has); from < 0 || to < 0 || matched[to] != nil && matched[to].ID == stored[from].ID || l.resets(&want[to]) {
 			return used, -1, nil
+		}
+		if reset := stored[from].UsageResetAt; matched[to] == nil && (!takes[to] || reset == nil || cleared[to] != nil && reset.Before(*cleared[to])) {
+			cleared[to], takes[to] = reset, true // the earliest when it takes over both caps, or it would drop the other's usage
 		}
 		if used, err = ownerUsage(db, &stored[from]); err != nil || !open(&used, &want[to]) {
 			return used, -1, err
@@ -413,19 +425,19 @@ func newWindowUsage(db *gorm.DB, limit *tables.TableLimit, l *PlacedLimit, store
 	}
 	used, to, err := moved(func(w *tables.TableLimitWindow) bool { return w.MaxTokens != nil }, func(w *tables.LimitWindowConfig) bool { return w.Tokens != nil })
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if to >= 0 {
 		take(&starts[to], &used, 0, used.Tokens, 0)
 	}
 	used, to, err = moved(func(w *tables.TableLimitWindow) bool { return w.MaxRequests != nil }, func(w *tables.LimitWindowConfig) bool { return w.Requests != nil })
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if to >= 0 {
 		take(&starts[to], &used, 0, 0, used.Requests)
 	}
-	return starts, nil
+	return starts, cleared, nil
 }
 
 // onlyIndex is the index of the one element of list that match accepts, -1 when none or several are.
@@ -685,7 +697,7 @@ func (s *RDBConfigStore) UpdateOwnerOverride(ctx context.Context, windowID strin
 	if err := db.First(&limit, "id = ?", window.LimitID).Error; err != nil {
 		return nil, s.parseGormError(err)
 	}
-	uses, err := savedLimitUse(db, []tables.TableLimit{limit}, []string{limit.ID})
+	uses, err := savedLimitUse(db, []tables.TableLimit{limit})
 	if err != nil {
 		return nil, err
 	}
@@ -751,11 +763,17 @@ func ModelConfigsAreLimits(scope string) bool {
 	return slices.Contains(LimitModelConfigScopes(), scope)
 }
 
-// limitModelConfigScopes are the scopes ModelConfigsAreLimits names, an unset one being the global scope.
+// limitModelConfigScopes are the scopes ModelConfigsAreLimits names, an unset one being the global scope, and
+// modelConfigOwnerTables the owners of those RegisterModelConfigOwner added.
 var (
 	limitModelConfigScopesMu sync.RWMutex
 	limitModelConfigScopes   = []string{tables.ModelConfigScopeGlobal, "", tables.ModelConfigScopeVirtualKey}
+	modelConfigOwnerTables   []modelConfigOwner
 )
+
+// modelConfigOwner is a kind of owner RegisterModelConfigOwner added: the scope of its model configs, and the table that
+// has a row per owner.
+type modelConfigOwner struct{ scope, table string }
 
 // LimitModelConfigScopes lists the scopes ModelConfigsAreLimits names. The caller does not change it.
 func LimitModelConfigScopes() []string {
@@ -775,13 +793,61 @@ func RegisterLimitModelConfigScope(scope string) {
 	}
 }
 
+// RegisterModelConfigOwner is RegisterLimitModelConfigScope for a scope whose owners have limits of their own as well, on
+// every provider or on one. Those are the scope's limits on every model: they are set with the owner, and no model config
+// shows them (LimitIsModelConfig). ownerTable has the owners by ID: a model config of one that is gone limited nobody, so
+// it takes no rate limit from another owner.
+func RegisterModelConfigOwner(scope, ownerTable string) {
+	RegisterLimitModelConfigScope(scope)
+	limitModelConfigScopesMu.Lock()
+	defer limitModelConfigScopesMu.Unlock()
+	if !slices.ContainsFunc(modelConfigOwnerTables, func(o modelConfigOwner) bool { return o.scope == scope }) {
+		modelConfigOwnerTables = append(slices.Clone(modelConfigOwnerTables), modelConfigOwner{scope: scope, table: ownerTable})
+	}
+}
+
+// modelConfigOwners lists the owners RegisterModelConfigOwner added. The caller does not change it.
+func modelConfigOwners() []modelConfigOwner {
+	limitModelConfigScopesMu.RLock()
+	defer limitModelConfigScopesMu.RUnlock()
+	return modelConfigOwnerTables
+}
+
+// modelConfigOwnerTable returns the table RegisterModelConfigOwner was given for scope, "" for a scope it did not add.
+func modelConfigOwnerTable(scope string) string {
+	owners := modelConfigOwners()
+	if i := slices.IndexFunc(owners, func(o modelConfigOwner) bool { return o.scope == scope }); i >= 0 {
+		return owners[i].table
+	}
+	return ""
+}
+
+// LimitIsModelConfig reports whether the limit of scope on model is a model config to callers. The one a registered
+// owner has on every model is not (RegisterModelConfigOwner): it is the owner's own, which is set with the owner. A place
+// holds one limit, so a model config there would replace it without a word. The API refuses such a model config, and
+// config.json leaves it out and says so.
+func LimitIsModelConfig(scope, model string) bool {
+	return ModelConfigsAreLimits(scope) && !(model == tables.ModelConfigAllModels && modelConfigOwnerTable(scope) != "")
+}
+
+// limitsOfModelConfigs narrows a query of limits to those LimitIsModelConfig names.
+func limitsOfModelConfigs(q *gorm.DB) *gorm.DB {
+	q = q.Where("scope IN ?", LimitModelConfigScopes())
+	for _, owner := range modelConfigOwners() {
+		q = q.Where("(scope <> ? OR model <> ?)", owner.scope, tables.ModelConfigAllModels)
+	}
+	return q
+}
+
 // KeptLimits names the rows a build's own limits with windows were made from, where they are not a model config's or a
 // provider's: the budgets and rate limits that the budget_id and the rate_limit_id of a row in these tables name, and the
-// model configs of these scopes, with theirs. Migration is the step that made the limits. Once it has run in a database
-// the rows stay there and hold nobody; until then they still do.
+// model configs of these scopes, with theirs. The rows of BudgetLinks and RateLimitLinks do nothing but tie one to an owner,
+// so releasing it (ReleaseKeptLimits) deletes them, where a row of the other two only stops naming it. Migration is the step
+// that made the limits. Once it has run in a database the rows stay there and hold nobody; until then they still do.
 type KeptLimits struct {
-	Migration                              string
-	Budgets, RateLimits, ModelConfigScopes []string
+	Migration                                     string
+	Budgets, BudgetLinks                          []string
+	RateLimits, RateLimitLinks, ModelConfigScopes []string
 }
 
 // registeredKeptLimits are what RegisterKeptLimits was given.
@@ -832,7 +898,9 @@ func FollowKeptLimits(ctx context.Context, db *gorm.DB) error {
 	for _, r := range registered {
 		if slices.Contains(ran, r.Migration) {
 			kept.Budgets = append(kept.Budgets, r.Budgets...)
+			kept.BudgetLinks = append(kept.BudgetLinks, r.BudgetLinks...)
 			kept.RateLimits = append(kept.RateLimits, r.RateLimits...)
+			kept.RateLimitLinks = append(kept.RateLimitLinks, r.RateLimitLinks...)
 			kept.ModelConfigScopes = append(kept.ModelConfigScopes, r.ModelConfigScopes...)
 		}
 	}
@@ -874,16 +942,16 @@ func ModelConfigFromLimit(limit *tables.TableLimit, windows []tables.LimitWindow
 	return mc
 }
 
-// ModelConfigsFromLimits reads the limits of the scopes ModelConfigsAreLimits names as model configs, in ID order, with
-// the usage last saved. Each of narrow adds what else a limit must match, a nil one nothing.
+// ModelConfigsFromLimits reads the limits LimitIsModelConfig names as model configs, in ID order, with the usage last
+// saved. Each of narrow adds what else a limit must match, a nil one nothing.
 func ModelConfigsFromLimits(ctx context.Context, db *gorm.DB, narrow ...func(*gorm.DB) *gorm.DB) ([]tables.TableModelConfig, error) {
 	db = db.WithContext(ctx)
 	return shownLimits(db, modelConfigLimits(db, narrow))
 }
 
-// modelConfigLimits selects the limits of the scopes ModelConfigsAreLimits names that match each of narrow.
+// modelConfigLimits selects the limits LimitIsModelConfig names that match each of narrow.
 func modelConfigLimits(db *gorm.DB, narrow []func(*gorm.DB) *gorm.DB) *gorm.DB {
-	q := db.Where("scope IN ?", LimitModelConfigScopes())
+	q := limitsOfModelConfigs(db)
 	for _, by := range narrow {
 		if by != nil {
 			q = by(q)
@@ -892,22 +960,49 @@ func modelConfigLimits(db *gorm.DB, narrow []func(*gorm.DB) *gorm.DB) *gorm.DB {
 	return q
 }
 
-// shownLimits reads the limits q selects as model configs, in ID order, with the usage last saved.
-func shownLimits(db, q *gorm.DB) ([]tables.TableModelConfig, error) {
+// LimitUse is a limit with its windows, in the order they were made, each with what the limit's owner used of it when
+// that was last saved, and the owner's raised cap.
+type LimitUse struct {
+	tables.TableLimit
+	Windows []tables.LimitWindowUse
+}
+
+// OwnerLimitUses reads every limit of these owners of scope, in ID order. It is for a caller that shows a limit to more
+// than its owner; WindowUse gives what somebody else used of a window.
+func OwnerLimitUses(ctx context.Context, db *gorm.DB, scope string, ids []string) ([]LimitUse, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	db = db.WithContext(ctx)
+	return limitUses(db, db.Where("scope = ?", scope).Where(queryscope.InStrings(db, "COALESCE(scope_id, '')", ids)))
+}
+
+// limitUses reads the limits q selects, in ID order.
+func limitUses(db, q *gorm.DB) ([]LimitUse, error) {
 	var limits []tables.TableLimit
-	if err := q.Order("id").Find(&limits).Error; err != nil {
+	if err := q.Order("id").Find(&limits).Error; err != nil || len(limits) == 0 {
 		return nil, err
 	}
-	if len(limits) == 0 {
-		return nil, nil
+	windows, err := savedLimitUse(db, limits)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]LimitUse, len(limits))
+	for i := range limits {
+		out[i] = LimitUse{TableLimit: limits[i], Windows: windows[limits[i].ID]}
+	}
+	return out, nil
+}
+
+// shownLimits reads the limits q selects as model configs, in ID order, with the usage last saved.
+func shownLimits(db, q *gorm.DB) ([]tables.TableModelConfig, error) {
+	limits, err := limitUses(db, q)
+	if err != nil || len(limits) == 0 {
+		return nil, err
 	}
 	ids := make([]string, len(limits))
 	for i := range limits {
 		ids[i] = limits[i].ID
-	}
-	uses, err := savedLimitUse(db, limits, ids)
-	if err != nil {
-		return nil, err
 	}
 	// The hashes config.json's entries had are kept with the IDs of the rows they were on.
 	var rows []tables.TableLimitV2Row
@@ -920,7 +1015,7 @@ func shownLimits(db, q *gorm.DB) ([]tables.TableModelConfig, error) {
 	}
 	out := make([]tables.TableModelConfig, len(limits))
 	for i := range limits {
-		out[i] = ModelConfigFromLimit(&limits[i], uses[limits[i].ID])
+		out[i] = ModelConfigFromLimit(&limits[i].TableLimit, limits[i].Windows)
 		for _, row := range hashes[limits[i].ID] {
 			switch row.Kind {
 			case tables.V2KindModelConfig:
@@ -1023,6 +1118,7 @@ func LimitScopeIDsOf(ctx context.Context, tx *gorm.DB, scope string, ids []strin
 // counted belongs to the limit it became, so it starts at zero. An ID no kept row names is left as it is.
 func ReleaseKeptLimits(ctx context.Context, tx *gorm.DB, budgetIDs, rateLimitIDs []string) error {
 	db, now := tx.WithContext(ctx), time.Now().UTC()
+	kept := keptLimitsOf(db)
 	if len(budgetIDs) > 0 {
 		released := map[string]any{"model_config_id": nil, "virtual_key_id": nil, "provider_config_id": nil, "current_usage": 0, "last_reset": now, "usage_reset_epoch": 0,
 			"override_amount": 0, "override_mode": "", "override_cycles_remaining": 0, "override_cycles_total": 0, "override_anchor_reset": nil}
@@ -1041,7 +1137,12 @@ func ReleaseKeptLimits(ctx context.Context, tx *gorm.DB, budgetIDs, rateLimitIDs
 		if err := db.Model(&tables.TableProvider{}).Where(queryscope.InStrings(db, "budget_id", budgetIDs)).UpdateColumn("budget_id", nil).Error; err != nil {
 			return err
 		}
-		for _, table := range keptLimitsOf(db).Budgets {
+		for _, table := range kept.Budgets {
+			if err := db.Table(table).Where(queryscope.InStrings(db, "budget_id", budgetIDs)).UpdateColumn("budget_id", nil).Error; err != nil {
+				return err
+			}
+		}
+		for _, table := range kept.BudgetLinks {
 			if err := db.Table(table).Where(queryscope.InStrings(db, "budget_id", budgetIDs)).Delete(map[string]any{}).Error; err != nil {
 				return err
 			}
@@ -1054,8 +1155,7 @@ func ReleaseKeptLimits(ctx context.Context, tx *gorm.DB, budgetIDs, rateLimitIDs
 	for _, holder := range keptRateLimitHolders(db) {
 		held = held.Or("EXISTS (?)", holder().Select("1").Where("rate_limit_id = governance_rate_limits.id"))
 	}
-	kept := keptLimitsOf(db).RateLimits
-	if row := keptRowNaming(db, kept, "rate_limit_id", "governance_rate_limits.id"); row != nil {
+	if row := keptRowNaming(db, slices.Concat(kept.RateLimits, kept.RateLimitLinks), "rate_limit_id", "governance_rate_limits.id"); row != nil {
 		held = held.Or("EXISTS (?)", row)
 	}
 	if err := db.Model(&tables.TableRateLimit{}).Where(queryscope.InStrings(db, "id", rateLimitIDs)).Where(held).
@@ -1068,8 +1168,13 @@ func ReleaseKeptLimits(ctx context.Context, tx *gorm.DB, budgetIDs, rateLimitIDs
 			return err
 		}
 	}
-	for _, table := range kept {
+	for _, table := range kept.RateLimits {
 		if err := db.Table(table).Where(queryscope.InStrings(db, "rate_limit_id", rateLimitIDs)).UpdateColumn("rate_limit_id", nil).Error; err != nil {
+			return err
+		}
+	}
+	for _, table := range kept.RateLimitLinks {
+		if err := db.Table(table).Where(queryscope.InStrings(db, "rate_limit_id", rateLimitIDs)).Delete(map[string]any{}).Error; err != nil {
 			return err
 		}
 	}
@@ -1105,7 +1210,7 @@ func (w *listedWindow) use(now time.Time) tables.LimitWindowUse {
 	if raise.WindowID == "" {
 		raise = nil
 	}
-	return savedWindowUse(w.TableLimitWindow, w.Of.CalendarAligned, &w.Counter, raise, now)
+	return WindowUse(w.TableLimitWindow, w.Of.CalendarAligned, &w.Counter, raise, now)
 }
 
 // withoutWorkers runs read on db, on Postgres in a transaction whose statements take no parallel workers. Postgres keeps the
@@ -1195,9 +1300,13 @@ func listedRateLimits(db, limits *gorm.DB) ([]tables.TableRateLimit, error) {
 	return rateLimits, nil
 }
 
-// savedLimitUse returns the windows of limits, whose IDs are ids, by limit ID and in the order they were made, each with
-// the usage saved for the limit's owner and the owner's raised cap.
-func savedLimitUse(db *gorm.DB, limits []tables.TableLimit, ids []string) (map[string][]tables.LimitWindowUse, error) {
+// savedLimitUse returns the windows of limits, by limit ID and in the order they were made, each with the usage saved for
+// the limit's owner and the owner's raised cap.
+func savedLimitUse(db *gorm.DB, limits []tables.TableLimit) (map[string][]tables.LimitWindowUse, error) {
+	ids := make([]string, len(limits))
+	for i := range limits {
+		ids[i] = limits[i].ID
+	}
 	var windows []tables.TableLimitWindow
 	if err := db.Where(queryscope.InStrings(db, "limit_id", ids)).Order("created_at, id").Find(&windows).Error; err != nil {
 		return nil, err
@@ -1229,14 +1338,15 @@ func savedLimitUse(db *gorm.DB, limits []tables.TableLimit, ids []string) (map[s
 	now := time.Now().UTC()
 	out := make(map[string][]tables.LimitWindowUse, len(limits))
 	for _, w := range windows {
-		out[w.LimitID] = append(out[w.LimitID], savedWindowUse(w, aligned[w.LimitID], counterOf[w.ID], overrideOf[w.ID], now))
+		out[w.LimitID] = append(out[w.LimitID], WindowUse(w, aligned[w.LimitID], counterOf[w.ID], overrideOf[w.ID], now))
 	}
 	return out, nil
 }
 
-// savedWindowUse is w with what counter, the row saved for the limit's owner or nil, says was used in the period now is
-// in: nothing without a row, once that period has ended, or when the row was last cleared before the window's Reset Usage.
-func savedWindowUse(w tables.TableLimitWindow, aligned bool, counter *tables.TableLimitCounter, override *tables.TableLimitOverride, now time.Time) tables.LimitWindowUse {
+// WindowUse is w with what counter, the row saved for the limit's owner or for one of its consumers, or nil, says was used
+// of it in the period now is in: nothing without a row, once that period has ended, or when the row was last cleared before
+// the window's Reset Usage. aligned is whether w's limit is calendar aligned.
+func WindowUse(w tables.TableLimitWindow, aligned bool, counter *tables.TableLimitCounter, override *tables.TableLimitOverride, now time.Time) tables.LimitWindowUse {
 	use := tables.LimitWindowUse{TableLimitWindow: w, Override: override}
 	calendar := aligned && tables.IsCalendarAlignableDuration(w.ResetPeriod)
 	anchor, length := w.CreatedAt, tables.ResetLength(w.ResetPeriod)
@@ -1422,7 +1532,8 @@ const noOwnerColumnSet = "governance_budgets.model_config_id IS NULL AND governa
 // keptRowOfBudget selects the rows of the tables a build registered that name the budget of the query around it, nil when
 // the database keeps none. A budget that names an owner itself is that owner's, whatever kept row names it too.
 func keptRowOfBudget(q *gorm.DB) *gorm.DB {
-	row := keptRowNaming(q, keptLimitsOf(q).Budgets, "budget_id", "governance_budgets.id")
+	kept := keptLimitsOf(q)
+	row := keptRowNaming(q, slices.Concat(kept.Budgets, kept.BudgetLinks), "budget_id", "governance_budgets.id")
 	if row != nil {
 		row = row.Where(noOwnerColumnSet)
 	}
@@ -1431,14 +1542,15 @@ func keptRowOfBudget(q *gorm.DB) *gorm.DB {
 
 // keptRowNaming selects the rows of these tables that name id, a column of the query around it, in column, nil when there
 // is no table. The tables go in as one relation: Postgres plans a query with a join for each of them for longer than it
-// runs one that looks up a single row.
+// runs one that looks up a single row. Rows that name nothing are left out of each, so that a list of all limits takes the
+// few that do from the column's index and does not read a table as large as that of the users.
 func keptRowNaming(q *gorm.DB, names []string, column, id string) *gorm.DB {
 	if len(names) == 0 {
 		return nil
 	}
 	db, each := q.Session(&gorm.Session{NewDB: true}), make([]any, 0, len(names))
 	for _, table := range names {
-		each = append(each, db.Table(table).Select(column))
+		each = append(each, db.Table(table).Select(column).Where(column+" IS NOT NULL"))
 	}
 	return db.Table("(?"+strings.Repeat(" UNION ALL ?", len(names)-1)+") AS kept", each...).Select("1").Where("kept." + column + " = " + id)
 }
@@ -1449,7 +1561,8 @@ func WithoutKeptRateLimits(q *gorm.DB) *gorm.DB {
 	for _, holder := range keptRateLimitHolders(q) {
 		q = q.Where("NOT EXISTS (?)", holder().Select("1").Where("rate_limit_id = governance_rate_limits.id"))
 	}
-	if row := keptRowNaming(q, keptLimitsOf(q).RateLimits, "rate_limit_id", "governance_rate_limits.id"); row != nil {
+	kept := keptLimitsOf(q)
+	if row := keptRowNaming(q, slices.Concat(kept.RateLimits, kept.RateLimitLinks), "rate_limit_id", "governance_rate_limits.id"); row != nil {
 		q = q.Where("NOT EXISTS (?)", row)
 	}
 	return q
@@ -1607,9 +1720,13 @@ func RateLimitsOfOwners(ctx context.Context, db *gorm.DB, scope string, visible 
 	return listedRateLimits(db, ownerLimits(db, scope, visible))
 }
 
-// ownerLimits selects the limits of the owners of scope that visible selects by ID, or of every one when it is nil.
+// ownerLimits selects the limits the owners of scope have of their own, without those a model config shows
+// (LimitIsModelConfig): of the owners visible selects by ID, or of every one when it is nil.
 func ownerLimits(db *gorm.DB, scope string, visible *gorm.DB) *gorm.DB {
 	q := db.Where("scope = ?", scope)
+	if modelConfigOwnerTable(scope) != "" {
+		q = q.Where("model = ?", tables.ModelConfigAllModels)
+	}
 	if visible != nil {
 		q = q.Where("COALESCE(scope_id, '') IN (?)", visible)
 	}

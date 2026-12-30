@@ -71,6 +71,10 @@ type LocalGovernanceStore struct {
 	limitKeyOf *livestore.Table[string, limitIndexKey]
 	// removedWindows queues the IDs of removed windows whose counters CleanUpLimitCounters has yet to drop.
 	removedWindows *livestore.Table[string, struct{}]
+	// usageMoves are the caps MoveLimitUsage took usage along for whose limit is yet to be published, under
+	// usageMovesMu.
+	usageMovesMu sync.Mutex
+	usageMoves   []usageMove
 	// budgetIncarnations numbers the budget states this store seeds; see LimitState.ResetGen.
 	budgetIncarnations atomic.Uint64
 
@@ -246,10 +250,11 @@ type GovernanceStore interface {
 	// empty, on the given windows and keeps what memory holds none for. A caller runs it before it brings in windows
 	// that can begin with usage, or a request would be counted from zero first.
 	LoadLimitCounters(ctx context.Context, consumerType, consumerID string, windowIDs []string) error
-	// MoveLimitUsage makes the counters of a limit's owner follow a save that moved a token or request cap to another
-	// window, before the refresh brings next, the limit as it is stored now, in. A store that keeps the counters of other
-	// nodes makes them follow too, whatever follow is.
-	MoveLimitUsage(next *registry.Limit, follow func(from, to CounterKey, move UsageMove))
+	// MoveLimitUsage makes the counters of a limit's owner, and of consumers, who count on it too, follow a save that
+	// moved a token or request cap to another window, before the refresh brings next, the limit as it is stored now, in. A
+	// store that knows the consumers of a limit adds them, and one that keeps the counters of other nodes makes them
+	// follow too, whatever is passed.
+	MoveLimitUsage(next *registry.Limit, consumers iter.Seq[schemas.LimitRef], follow func(from, to CounterKey, move UsageMove))
 	// CheckProviderCandidateExclusion reports whether a load-balancing candidate can serve this
 	// request right now, answering with a Decision like the checks above. What to tell the caller
 	// about a refusal is the caller's to word: it is the one writing a routing log. Only spending
@@ -491,6 +496,9 @@ func (gs *LocalGovernanceStore) follow() {
 		gs.live.Collections.Limits.Subscribe(func(_ context.Context, changes []livestore.Change[registry.Limit]) {
 			for _, c := range changes {
 				gs.indexLimit(c.ID, c.New)
+				if c.New != nil {
+					gs.settleUsageMoves(c.New)
+				}
 				gs.queueRemovedWindows(c.Old, c.New)
 			}
 		}),
@@ -4359,7 +4367,7 @@ func (gs *LocalGovernanceStore) modelLimitsInScope(scope limitScope, provider sc
 				rateLimits = append(rateLimits, found)
 			}
 		}
-		if scope.profile {
+		if scope.consumers {
 			return
 		}
 		l := gs.limitAt(scope.name, scope.id, modelKey, prov)
@@ -4441,10 +4449,9 @@ type limitScope struct {
 	name string
 	id   string
 	kind grant.LimitOwnerKind
-	// profile marks the scope of an access profile's permit. Its limits with windows belong to the profile and
-	// count under each holder, neither of which the permit's ID names, so the store that knows the holders
-	// gathers them.
-	profile bool
+	// consumers marks the scope of a permit whose limits with windows also count under consumers the permit's ID does
+	// not name, as an access profile's do under each holder. The store that knows the consumers gathers them.
+	consumers bool
 }
 
 // modelConfigScopeOf is the model-config scope one permit selects: the deployment's global
@@ -4459,7 +4466,7 @@ func modelConfigScopeOf(permit schemas.Permit) limitScope {
 		return limitScope{name: configstoreTables.ModelConfigScopeGlobal, kind: grant.LimitOwnerModelConfig}
 	}
 	scope := limitScope{name: modelConfigScopeFor(permit.Type()), id: permit.ID(), kind: scopedModelConfigKind(permit.Type())}
-	scope.profile = scope.name == configstoreTables.ModelConfigScopeAccessProfile || scope.name == configstoreTables.ModelConfigScopeEntityAccessProfile
+	scope.consumers = scope.name == configstoreTables.ModelConfigScopeAccessProfile || scope.name == configstoreTables.ModelConfigScopeEntityAccessProfile || scope.name == configstoreTables.ModelConfigScopeProject
 	return scope
 }
 

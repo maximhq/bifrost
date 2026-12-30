@@ -784,6 +784,42 @@ func TestModelConfig_RejectsCanonicalNameCollision(t *testing.T) {
 	require.Zero(t, store.getModelConfigsCalls, "a model limit is compared with those of its owner, not with every one")
 }
 
+// TestModelConfig_RefusesAnOwnersOwnLimit checks a scope whose owners have limits of their own on every model: a model
+// config there is neither created nor renamed onto every model, on any provider, while one on a model is.
+func TestModelConfig_RefusesAnOwnersOwnLimit(t *testing.T) {
+	SetLogger(&mockLogger{})
+	configstoreTables.RegisterModelConfigScope("club")
+	configstore.RegisterModelConfigOwner("club", "clubs")
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: &modelConfigTestGovernanceManager{}}
+	create := func(model, provider string) *fasthttp.RequestCtx {
+		ctx := newTestRequestCtx(`{"model_name":` + strconv.Quote(model) + provider + `,"scope":"club","scope_id":"chess","budgets":[{"max_limit":1,"reset_duration":"1h"}]}`)
+		handler.createModelConfig(ctx)
+		return ctx
+	}
+	requireRefused := func(ctx *fasthttp.RequestCtx) {
+		t.Helper()
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "resp=%s", ctx.Response.Body())
+		require.Contains(t, string(ctx.Response.Body()), "A limit on all models of a club is set on the club itself, not as a model config")
+	}
+	requireRefused(create("*", ""))
+	requireRefused(create("*", `,"provider":"openai"`))
+	made := create("gpt-4o", `,"provider":"openai"`)
+	require.Equal(t, fasthttp.StatusOK, made.Response.StatusCode(), "resp=%s", made.Response.Body())
+	configs, err := store.GetModelConfigs(t.Context())
+	require.NoError(t, err)
+	require.Len(t, configs, 1)
+
+	rename := newTestRequestCtx(`{"model_name":"*"}`)
+	rename.SetUserValue("mc_id", configs[0].ID)
+	handler.updateModelConfig(rename)
+	requireRefused(rename)
+	configs, err = store.GetModelConfigs(t.Context())
+	require.NoError(t, err)
+	require.Len(t, configs, 1)
+	require.Equal(t, "gpt-4o", configs[0].ModelName)
+}
+
 // TestModelConfig_RejectsProviderlessBaseAliasCollision: a provider-less config is indexed
 // under its catalog base name, so a provider-less dated alias and its base model share one key.
 // The collision check must use that same key, which only the governance store (with the

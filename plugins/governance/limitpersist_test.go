@@ -757,7 +757,7 @@ func TestANewWindowCountsOnFromTheCostItStartsWith(t *testing.T) {
 
 // A token or request cap that a save moves to another window of its limit counts on there with all that memory counted
 // for it: what the saved row does not have yet, once whatever both windows counted, and in the period that is open then.
-// The counters begin as those of a limit made from a budget and a rate limit: each window counted what it caps alone.
+// So does what a consumer of the limit used, unless the consumer has no cap on what moved. The counters begin as those of a limit made from a budget and a rate limit: each window counted what it caps alone.
 func TestAMovedCapCountsOnInMemory(t *testing.T) {
 	limitTo := schemas.Ptr(int64(1000))
 	window := func(id, reset string, cost, tokens, requests bool) configstoreTables.LimitWindowConfig {
@@ -800,12 +800,20 @@ func TestAMovedCapCountsOnInMemory(t *testing.T) {
 			used: "1d", want: CounterUsage{Cost: 1, Tokens: 930, Requests: 6}, own: charged},
 		{name: "to a period the old one began before", before: windows{window("month", "1M", c, k, no), window("day", "1d", c, no, no)}, saves: []windows{{window("month", "1M", c, no, no), window("day", "1d", c, k, no)}},
 			used: "1d", want: CounterUsage{Cost: 3, Tokens: 30, Requests: 1}, own: charged},
+		{name: "a save that clears the usage and adds a window", before: before, saves: []windows{{window("day", "1d", c, no, r), window("month", "1M", c, no, no), window("", "1w", no, k, no)}}, reset: true, used: "1w"},
 		{name: "a save that clears the usage", before: before, saves: []windows{{window("day", "1d", c, k, r), window("month", "1M", c, no, no)}}, reset: true, used: "1d"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
 			store := h.mustGovernanceStore(NewMockLogger(), nil)
 			store.configStore = h.configStore
+			store.SetConsumerTerms(func(_ *registry.Limit, _ *registry.LimitWindow, _, consumerID string) (since time.Time, caps ConsumerCaps, ok bool) {
+				if consumerID == "uncapped" {
+					caps = ConsumerCaps{Cost: 100, Own: HasOwnCaps | NoTokenCap | NoRequestCap}
+				}
+				return since, caps, true
+			})
+			consumers := []schemas.LimitRef{{ID: "l", ConsumerType: "consumer", ConsumerID: "one"}, {ID: "l", ConsumerType: "consumer", ConsumerID: "uncapped"}}
 			now := time.Now().UTC().Truncate(time.Microsecond)
 			require.NoError(t, h.db.Create(&configstoreTables.TableLimit{ID: "l", Scope: "global", Model: configstoreTables.ModelConfigAllModels, CreatedAt: now, UpdatedAt: now}).Error)
 			for _, w := range tc.before {
@@ -822,11 +830,17 @@ func TestAMovedCapCountsOnInMemory(t *testing.T) {
 				}
 				require.NoError(t, h.db.Create(&configstoreTables.TableLimitWindow{ID: w.ID, LimitID: "l", ResetPeriod: w.Reset, MaxCost: w.Cost, MaxTokens: w.Tokens, MaxRequests: w.Requests, CreatedAt: start}).Error)
 				require.NoError(t, h.db.Create(&used).Error)
+				for _, ref := range consumers {
+					used.ConsumerType, used.ConsumerID = ref.ConsumerType, ref.ConsumerID
+					require.NoError(t, h.db.Create(&used).Error)
+				}
 			}
 			refresh := func() { h.refresh(livestore.Ref{Kind: livestore.KindLimit, ID: "l"}) }
 			refresh()
 			restart(t, store)
-			store.ChargeLimits(t.Context(), []schemas.Limit{{ID: "l"}}, charged)
+			for _, ref := range append([]schemas.LimitRef{{ID: "l"}}, consumers...) {
+				store.ChargeLimits(t.Context(), []schemas.Limit{{ID: ref.ID, ConsumerType: ref.ConsumerType, ConsumerID: ref.ConsumerID}}, charged)
+			}
 
 			var stored []*registry.Limit
 			for _, caps := range tc.saves {
@@ -839,21 +853,150 @@ func TestAMovedCapCountsOnInMemory(t *testing.T) {
 				require.NoError(t, err)
 				for range 2 { // a reload whose refresh failed runs again
 					require.NoError(t, store.LoadLimitCounters(t.Context(), "", "", registry.LimitWindowIDs(stored[0])))
-					store.MoveLimitUsage(stored[0], nil)
+					store.MoveLimitUsage(stored[0], slices.Values(consumers), nil)
 				}
 				refresh()
 			}
 			at := slices.IndexFunc(stored[0].Windows, func(w registry.LimitWindow) bool { return w.ResetPeriod == tc.used })
-			st, _ := store.LimitCounter(CounterKey{WindowID: stored[0].Windows[at].ID})
-			require.Equal(t, tc.want, st.TotalUsage)
-			require.Equal(t, tc.own, st.OwnUsage(), "what every node loaded is no node's own")
-			require.Empty(t, store.ResetExpiredCounters(), "it is in the period that is open")
+			counter := func(ref schemas.LimitRef) (CounterState, bool) {
+				return store.LimitCounter(CounterKey{WindowID: stored[0].Windows[at].ID, ConsumerType: ref.ConsumerType, ConsumerID: ref.ConsumerID})
+			}
+			owner, _ := counter(schemas.LimitRef{})
+			require.Equal(t, tc.want, owner.TotalUsage)
+			require.Equal(t, tc.own, owner.OwnUsage(), "what every node loaded is no node's own")
+			one, _ := counter(consumers[0])
+			require.Equal(t, []CounterUsage{tc.want, tc.own}, []CounterUsage{one.TotalUsage, one.OwnUsage()}, "the consumer's")
+			if owner.TotalUsage != (CounterUsage{}) {
+				require.Equal(t, []int64{owner.Start, owner.ResetAt}, []int64{one.Start, one.ResetAt}, "it counts since when the owner's does")
+			}
+			uncapped, counts := counter(consumers[1])
+			require.False(t, counts && uncapped.TotalUsage.Tokens >= 900, "without a cap on tokens the consumer has nothing that moves")
+			swept := slices.DeleteFunc(store.ResetExpiredCounters(), func(key CounterKey) bool { return key.ConsumerID == "uncapped" })
+			require.Empty(t, swept, "it is in the period that is open")
 
 			// It survives the next save of the counters and a restart.
 			saveCounters(t, store, nil)
 			restart(t, store)
-			st, _ = store.LimitCounter(CounterKey{WindowID: stored[0].Windows[at].ID})
-			require.Equal(t, tc.want, st.TotalUsage)
+			for _, ref := range []schemas.LimitRef{{}, consumers[0]} {
+				st, _ := counter(ref)
+				require.Equal(t, tc.want, st.TotalUsage)
+			}
+		})
+	}
+}
+
+// What memory counted for a cap goes along to a window the save adds whatever the saved rows have of it: nothing before
+// the first save of the counters, or too little when a node that does not know of the window wrote its own count. Only
+// a Reset Usage says that it does not, also to a node that has not heard of it when the cap moves.
+func TestAMovedCapTakesUsageItsSavedRowLacks(t *testing.T) {
+	tokens := schemas.Ptr(int64(1000))
+	capped := func(period string) configstore.PlacedLimit {
+		return configstore.PlacedLimit{Config: configstoreTables.LimitConfig{Windows: []configstoreTables.LimitWindowConfig{
+			{Reset: "1M", Cost: schemas.Ptr(100.0)}, {Reset: period, Tokens: tokens},
+		}}}
+	}
+	reset := capped("1h")
+	reset.ResetUsage = true
+	resetWith := capped("1w")
+	resetWith.ResetUsage = true
+	for _, tc := range []struct {
+		name   string
+		saves  []configstore.PlacedLimit
+		lacks  bool // the row of the window the first save adds is written over before the next
+		tokens int64
+	}{
+		{name: "before the first save of the counters", saves: []configstore.PlacedLimit{capped("1w")}, tokens: 30},
+		{name: "twice, the row in between written over", saves: []configstore.PlacedLimit{capped("1d"), capped("1w")}, lacks: true, tokens: 30},
+		{name: "after a Reset Usage", saves: []configstore.PlacedLimit{reset, capped("1w")}},
+		{name: "with a Reset Usage", saves: []configstore.PlacedLimit{resetWith}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
+			store := h.mustGovernanceStore(NewMockLogger(), nil)
+			store.configStore = h.configStore
+			save := func(l configstore.PlacedLimit) *registry.Limit {
+				require.NoError(t, h.configStore.ExecuteTransaction(t.Context(), func(tx *gorm.DB) error {
+					_, err := h.configStore.SaveLimit(t.Context(), tx, "global", "", "l", l)
+					return err
+				}))
+				stored, err := registry.LimitsByID(t.Context(), h.db, []string{"l"})
+				require.NoError(t, err)
+				return stored[0]
+			}
+			now := time.Now().UTC()
+			require.NoError(t, h.db.Create(&configstoreTables.TableLimit{ID: "l", Scope: "global", Model: configstoreTables.ModelConfigAllModels, CreatedAt: now, UpdatedAt: now}).Error)
+			save(capped("1h"))
+			refresh := func() { h.refresh(livestore.Ref{Kind: livestore.KindLimit, ID: "l"}) }
+			refresh()
+			store.ChargeLimits(t.Context(), []schemas.Limit{{ID: "l"}}, CounterUsage{Cost: 1, Tokens: 30, Requests: 1})
+
+			var stored *registry.Limit
+			for _, l := range tc.saves {
+				stored = save(l)
+				if tc.lacks {
+					require.NoError(t, h.db.Where("1 = 1").Delete(&configstoreTables.TableLimitCounter{}).Error)
+				}
+			}
+			require.NoError(t, store.LoadLimitCounters(t.Context(), "", "", registry.LimitWindowIDs(stored)))
+			store.MoveLimitUsage(stored, nil, nil)
+			refresh()
+			at := slices.IndexFunc(stored.Windows, func(w registry.LimitWindow) bool { return w.MaxTokens != nil })
+			st, _ := store.LimitCounter(CounterKey{WindowID: stored.Windows[at].ID})
+			require.Equal(t, CounterUsage{Tokens: tc.tokens}, st.TotalUsage)
+		})
+	}
+}
+
+// TestAMovedCapTakesWhatIsUsedInThePeriodThatBeginsMeanwhile checks requests that count on the window a cap left while its
+// limit is yet to be published: they go along, also when the window began a new period in between.
+func TestAMovedCapTakesWhatIsUsedInThePeriodThatBeginsMeanwhile(t *testing.T) {
+	for name, rolls := range map[string]bool{"the same period": false, "a new period": true} {
+		t.Run(name, func(t *testing.T) {
+			h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
+			store := h.mustGovernanceStore(NewMockLogger(), nil)
+			store.configStore = h.configStore
+			now := time.Now().UTC()
+			require.NoError(t, h.db.Create(&configstoreTables.TableLimit{ID: "l", Scope: "global", Model: configstoreTables.ModelConfigAllModels, CreatedAt: now, UpdatedAt: now}).Error)
+			save := func(period string) *registry.Limit {
+				require.NoError(t, h.configStore.ExecuteTransaction(t.Context(), func(tx *gorm.DB) error {
+					_, err := h.configStore.SaveLimit(t.Context(), tx, "global", "", "l", configstore.PlacedLimit{Config: configstoreTables.LimitConfig{Windows: []configstoreTables.LimitWindowConfig{
+						{Reset: "1M", Cost: schemas.Ptr(100.0)}, {Reset: period, Tokens: schemas.Ptr(int64(1000))},
+					}}})
+					return err
+				}))
+				stored, err := registry.LimitsByID(t.Context(), h.db, []string{"l"})
+				require.NoError(t, err)
+				return stored[0]
+			}
+			tokens := func(l *registry.Limit) CounterKey {
+				at := slices.IndexFunc(l.Windows, func(w registry.LimitWindow) bool { return w.MaxTokens != nil })
+				return CounterKey{WindowID: l.Windows[at].ID}
+			}
+			refresh := func() { h.refresh(livestore.Ref{Kind: livestore.KindLimit, ID: "l"}) }
+			charge := func(n int64) {
+				store.ChargeLimits(t.Context(), []schemas.Limit{{ID: "l"}}, CounterUsage{Tokens: n})
+			}
+			before := save("1h")
+			refresh()
+			charge(10)
+			began := func(ago time.Duration) {
+				store.changeCounter(tokens(before), func(st *CounterState) (CounterState, bool) {
+					next := *st
+					next.Start = now.Add(-ago).UnixNano()
+					return next, true
+				})
+			}
+			began(30 * time.Minute)
+			after := save("1w")
+			require.NoError(t, store.LoadLimitCounters(t.Context(), "", "", registry.LimitWindowIDs(after)))
+			store.MoveLimitUsage(after, nil, nil)
+			if rolls {
+				began(2 * time.Hour)
+			}
+			charge(1)
+			refresh()
+			st, _ := store.LimitCounter(tokens(after))
+			require.EqualValues(t, 11, st.TotalUsage.Tokens)
 		})
 	}
 }

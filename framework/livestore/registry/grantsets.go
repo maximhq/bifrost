@@ -59,15 +59,6 @@ type MCPGrant struct {
 	Tools    schemas.WhiteList
 }
 
-// ProviderLimit is what funds one of an owner's provider configs: its row ID and the budgets and
-// rate limit it holds. These differ per owner, so they stay on the owner's record.
-type ProviderLimit struct {
-	ConfigID    uint
-	Provider    string
-	BudgetIDs   []string
-	RateLimitID string
-}
-
 // GrantedProviders lists the providers g's provider configs name, by name; none for a nil set.
 func GrantedProviders(g *GrantSet) []string {
 	if g == nil || len(g.Providers) == 0 {

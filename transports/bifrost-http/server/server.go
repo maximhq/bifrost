@@ -1062,7 +1062,7 @@ func (s *BifrostHTTPServer) loadLimitUsage(ctx context.Context, store governance
 			return nil, err
 		}
 		for _, l := range limits {
-			store.MoveLimitUsage(l, nil)
+			store.MoveLimitUsage(l, nil, nil)
 		}
 		return &struct{}{}, nil
 	}, opts...)

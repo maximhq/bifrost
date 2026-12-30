@@ -900,6 +900,46 @@ func TestConvertV2LimitsOfDescribedOwners(t *testing.T) {
 	})
 }
 
+// TestAGoneOwnersModelConfigTakesNoRateLimit checks a rate limit that a shop names as well as a model config of a club, two
+// owners a build adds: the club comes first and keeps it when it exists, and one that is gone leaves it to the shop.
+func TestAGoneOwnersModelConfigTakesNoRateLimit(t *testing.T) {
+	scopes, owners := LimitModelConfigScopes(), modelConfigOwners()
+	t.Cleanup(func() { limitModelConfigScopes, modelConfigOwnerTables = scopes, owners })
+	RegisterModelConfigOwner("club", "clubs")
+	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
+		s := v2Seed{t: t, db: db, now: time.Now().UTC().Truncate(time.Second)}
+		type club struct {
+			ID string `gorm:"primaryKey;type:varchar(255)"`
+		}
+		type shop struct {
+			ID              string `gorm:"primaryKey;type:varchar(255)"`
+			RateLimitID     string
+			CalendarAligned bool
+		}
+		require.NoError(t, db.AutoMigrate(&club{}, &shop{}))
+		t.Cleanup(func() { _ = db.Migrator().DropTable("clubs", "shops") })
+		require.NoError(t, db.Create(&club{ID: "chess"}).Error)
+		for _, id := range []string{"gone", "chess"} {
+			s.rate("r-"+id, "1d", 0, "", 0, time.Hour)
+			s.config("mc-"+id, "club", id, "", "gpt-4o", withRate("r-"+id))
+			require.NoError(t, db.Create(&shop{ID: "beside-" + id, RateLimitID: "r-" + id}).Error)
+		}
+		require.NoError(t, ConvertV2LimitsOf(t.Context(), raw, testMigrationLogger, "test_convert_shops", V2LimitOwners{
+			Scope: "shop", Table: "shops", Holders: V2OwnerRowHolders("shop", "shops", "business_unit_id"),
+			RateLimitHolders: func(tx *gorm.DB, ids []string) (holders []V2LimitHolder, err error) {
+				var shops []shop
+				err = tx.Where("rate_limit_id IN ?", ids).Find(&shops).Error
+				for _, s := range shops {
+					holders = append(holders, V2LimitHolder{Place: tables.LimitPlace{Scope: "shop", ScopeID: s.ID, Model: "*"}, RateLimitID: s.RateLimitID})
+				}
+				return holders, err
+			},
+		}))
+		require.NotNil(t, limitAtPlace(t, db, "shop", "beside-gone", "", "*"), "the club is gone")
+		require.Nil(t, limitAtPlace(t, db, "shop", "beside-chess", "", "*"), "the club keeps it")
+	})
+}
+
 // TestConvertV2LimitsRefusesProfileScopes checks that the scopes of access profiles, which are converted from other
 // tables, and a scope without its owners' table, are refused before anything is written.
 func TestConvertV2LimitsRefusesProfileScopes(t *testing.T) {

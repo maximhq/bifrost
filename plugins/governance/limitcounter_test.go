@@ -569,6 +569,37 @@ func TestAConsumersUseIsShownAgainstItsOwnCaps(t *testing.T) {
 	}
 }
 
+// A limit is shown to callers that know budgets and rate limits under its window's and its own ID, with the caps and the
+// usage of whoever counts on it, other nodes' included. One that is gone, or that callers know by its windows, is not.
+func TestALimitIsShownAsBudgetsToWhoeverCountsOnIt(t *testing.T) {
+	store := newStandaloneStore(t)
+	for _, scope := range []string{configstoreTables.ModelConfigScopeGlobal, "access_profile"} {
+		putLimit(t, store, configstoreTables.TableLimit{ID: scope, Scope: scope, Model: "gpt-4o"}, configstoreTables.TableLimitWindow{
+			ID: "w-" + scope, ResetPeriod: "1d", MaxCost: schemas.Ptr(100.0), MaxTokens: schemas.Ptr(int64(1000)), CreatedAt: time.Now(),
+		})
+	}
+	store.SetConsumerTerms(func(*registry.Limit, *registry.LimitWindow, string, string) (time.Time, ConsumerCaps, bool) {
+		return time.Time{}, ConsumerCaps{Cost: 10, Tokens: 100, Own: HasOwnCaps}, true
+	})
+	owner, ana := schemas.LimitRef{ID: configstoreTables.ModelConfigScopeGlobal}, assignmentRef("ana")
+	ana.ID = owner.ID
+	store.ChargeLimits(t.Context(), limitsFor(owner), CounterUsage{Cost: 7, Tokens: 70})
+	store.ChargeLimits(t.Context(), limitsFor(ana), CounterUsage{Cost: 3, Tokens: 30})
+	elsewhere := func(CounterKey, int64) CounterUsage { return CounterUsage{Cost: 1, Tokens: 10} }
+	for _, tc := range []struct {
+		ref  schemas.LimitRef
+		want []any
+	}{{owner, []any{100.0, 8.0, int64(1000), int64(80)}}, {ana, []any{10.0, 4.0, int64(100), int64(40)}}} {
+		shown := store.ShownLimit(tc.ref, elsewhere)
+		require.Len(t, shown.Budgets, 1)
+		require.Equal(t, []string{"w-global", "global"}, []string{shown.Budgets[0].ID, shown.RateLimit.ID})
+		require.Equal(t, tc.want, []any{shown.Budgets[0].MaxLimit, shown.Budgets[0].CurrentUsage, *shown.RateLimit.TokenMaxLimit, shown.RateLimit.TokenCurrentUsage})
+	}
+	for _, id := range []string{"access_profile", "gone"} {
+		require.Zero(t, store.ShownLimit(schemas.LimitRef{ID: id}, nil), id)
+	}
+}
+
 // A check allocates nothing, whoever's use it reads and whoever's caps it is held to.
 func TestCheckingLimitsAllocatesNothing(t *testing.T) {
 	store := newStandaloneStore(t)
