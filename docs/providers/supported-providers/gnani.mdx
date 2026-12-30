@@ -169,7 +169,7 @@ Decode `audio` from each `speech.audio.delta`. Each `speech.segment.done` ends a
 
 ## Batch transcription
 
-For long recordings, use [Prisma batch jobs](https://docs.gnani.ai/api/STTBatch/Introduction) through `/gnani_passthrough`. This preserves Gnani’s upload and start steps. A virtual key needs an explicit provider `passthrough.allowed_routes` policy. Job IDs belong to the upstream account. Dedicate a provider key to each trust boundary and use that key throughout a job. Grant list, read and cancel only to callers trusted with that account.
+For long recordings, use [Prisma batch jobs](https://docs.gnani.ai/api/STTBatch/Introduction) through `/gnani_passthrough`. This preserves Gnani’s upload and start steps. A virtual key needs an explicit provider `passthrough.allowed_routes` policy. Job management requests have no model, so the key must also allow all Gnani models (`allowed_models: ["*"]`). A key restricted to `prisma-v3.0` can create a job but cannot start it or retrieve its results. Job IDs belong to the upstream account. Dedicate a provider key to each trust boundary and use that key throughout a job. Grant list, read and cancel only to callers trusted with that account.
 
 ```json
 {

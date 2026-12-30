@@ -1,6 +1,3 @@
-[feat]: register the Gnani passthrough route for batch transcription [@ANAMASGARD](https://github.com/ANAMASGARD)
-- [feat]: pass initial transcription settings to providers that configure their WebSocket handshake from the client session [@ANAMASGARD](https://github.com/ANAMASGARD)
-- [feat]: make Gnani AI available in gateway configuration and the dashboard [@ANAMASGARD](https://github.com/ANAMASGARD)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 [fix]: WebSocket Responses, Realtime, Live and speech sessions resolve the session id from their setup headers (`x-bf-session-id`, then a harness session header) and honour `x-bf-session-affinity` and `x-bf-session-ttl` as HTTP requests do, so they get session-based key stickiness, the same opt-out and TTL override, and the session id in logs. Existing WebSocket clients that already send `x-bf-session-id` or a harness session header (Codex sends `session-id`) are now pinned to one key per session unless they send `x-bf-session-affinity: off` [@Xytronix](https://github.com/Xytronix)
 
@@ -29,6 +26,8 @@
 
 ## ✨ Features
 
+- **Gnani AI** - Configure Gnani in the gateway and dashboard and manage Prisma batch jobs through passthrough. [@ANAMASGARD](https://github.com/ANAMASGARD)
+- **Realtime WebSocket sessions** - Pass initial transcription settings to providers during the handshake. [@ANAMASGARD](https://github.com/ANAMASGARD)
 - **CoreWeave Forge provider** - Added `coreweave_forge` provider config, key schema (`coreweave_forge_key_config.project`), and per-key API/config.json persistence
 - **Alchemy Provider** - New `alchemy` provider for chat, Responses, text completions, audio transcriptions, Decisions and list models
 

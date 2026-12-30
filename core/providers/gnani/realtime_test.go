@@ -346,6 +346,38 @@ func TestPrismaBlockedAppendCancels(t *testing.T) {
 	})
 }
 
+func TestPrismaReplaysFormatAroundAudio(t *testing.T) {
+	ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+	defer cancel()
+	p := providerFor(t, "https://example.org")
+	frames := [][]byte{
+		[]byte(`{"type":"session.update","session":{"input_audio_transcription":{"format":"verbatim","topic":"travel"}}}`),
+		[]byte(`{"type":"input_audio_buffer.append","audio":"AQI="}`),
+		[]byte(`{"type":"session.update","session":{"input_audio_transcription":{"model":"prisma-v3.0","format":"transcribe"}}}`),
+	}
+	conn, bErr := p.ConnectRealtimeWithBootstrap(ctx, schemas.Key{}, "prisma-v3.0", "transcription", frames, func(_ *schemas.BifrostContext, _ string, h map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+		require.Equal(t, "transcribe", h["format"])
+		return &prismaSocket{}, nil
+	})
+	require.Nil(t, bErr)
+	defer conn.Close()
+	tr, bErr := p.NewRealtimeTranslator(ctx, schemas.Key{}, "prisma-v3.0")
+	require.Nil(t, bErr)
+	tr.Open()
+	for i, raw := range frames {
+		event, err := schemas.ParseRealtimeEvent(raw)
+		require.NoError(t, err)
+		out, err := tr.ToProvider(event)
+		require.NoError(t, err)
+		if i == 1 {
+			require.True(t, out.IsProviderBinary(0))
+			continue
+		}
+		require.Len(t, out.Provider, 2)
+		require.JSONEq(t, `{"type":"update_settings","format":"`+[]string{"verbatim", "", "transcribe"}[i]+`"}`, string(out.Provider[1]))
+	}
+}
+
 func TestPrismaSessionOptions(t *testing.T) {
 	p := providerFor(t, "https://example.org")
 	ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
@@ -373,6 +405,7 @@ func TestPrismaSessionOptions(t *testing.T) {
 	require.Len(t, updated.Provider, 2)
 	require.JSONEq(t, `{"type":"update_settings","bias":{"list":[]},"format":"transcribe","substitution":{"enabled":false}}`, string(updated.Provider[1]))
 	for _, raw := range []string{
+		`{"input_audio_transcription":{"keyterms":["A"],"bias_list":["B"]}}`,
 		`{"turn_detection":{"threshold":1.5}}`, `{"input_audio_transcription":{"topic":"new"}}`, `{"input_audio_transcription":{"bias_score":1.5}}`,
 	} {
 		_, err = send([]byte(`{"type":"session.update","session":` + raw + `}`))
