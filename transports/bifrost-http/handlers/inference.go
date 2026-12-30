@@ -1847,10 +1847,6 @@ func (h *CompletionHandler) speech(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
-	// Filename tracks the requested audio format (prepareSpeechRequest guarantees
-	// req.SpeechParameters is non-nil, so ResponseFormat is safe to read here).
-	attachmentFilename := lib.SpeechAttachmentFilename(req.ResponseFormat)
-
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, h.config)
 	if bifrostCtx == nil {
 		SendError(ctx, fasthttp.StatusBadRequest, "Failed to convert context")
@@ -1871,6 +1867,11 @@ func (h *CompletionHandler) speech(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	responseFormat := req.ResponseFormat
+	if resp != nil && resp.ResponseFormat != "" {
+		responseFormat = resp.ResponseFormat
+	}
+	attachmentFilename := lib.SpeechAttachmentFilename(responseFormat)
 	// Preserve the attachment header through the large-response shortcut; the
 	// normal binary path sets this explicitly after the stream check.
 	if !(bifrostSpeechReq.Provider == schemas.Elevenlabs && req.WithTimestamps != nil && *req.WithTimestamps) {
@@ -1900,7 +1901,7 @@ func (h *CompletionHandler) speech(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	ctx.Response.Header.Set("Content-Type", lib.SpeechContentType(req.ResponseFormat, resp.Audio))
+	ctx.Response.Header.Set("Content-Type", lib.SpeechContentType(responseFormat, resp.Audio))
 	ctx.Response.Header.Set("Content-Disposition", "attachment; filename="+attachmentFilename)
 	ctx.Response.Header.Set("Content-Length", strconv.Itoa(len(resp.Audio)))
 	ctx.Response.SetBody(resp.Audio)
