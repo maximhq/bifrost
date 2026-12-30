@@ -135,6 +135,58 @@ test.describe("LLM Logs", () => {
       expect(inside).toBe(true);
     });
 
+    test("should keep the table usable and the pagination reachable at 1160x740", async ({
+      logsPage,
+      page,
+    }) => {
+      const timestamp = new Date().toISOString();
+      const logs = Array.from({ length: 25 }, (_, i) => ({
+        id: `synthetic-small-screen-${i}`,
+        object: "chat.completion",
+        timestamp,
+        created_at: timestamp,
+        provider: "openai",
+        model: "synthetic-model",
+        number_of_retries: 0,
+        fallback_index: 0,
+        status: "success",
+        stream: false,
+        latency: 120,
+        cost: 0,
+        input_history: [],
+        responses_input_history: [],
+      }));
+      await page.route((url) => url.pathname === "/api/logs", async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        await route.fulfill({ json: {
+          logs,
+          pagination: { limit: 25, offset: 0, sort_by: "timestamp", order: "desc", total_count: 60 },
+          stats: { total_requests: 60 },
+          has_logs: true,
+        } });
+      });
+      await page.setViewportSize({ width: 1160, height: 740 });
+      await logsPage.goto();
+      await expect(logsPage.tableRows).toHaveCount(logs.length);
+
+      // A real wheel, because scrollIntoView also moves a panel the user cannot scroll.
+      await page.getByTestId("logs-metric-strip").hover();
+      await page.mouse.wheel(0, 2000);
+      await expect(logsPage.paginationControls).toBeInViewport({ ratio: 1 });
+
+      const visibleRows = () =>
+        logsPage.logsTable.evaluate((table) => {
+          const box = table.closest('[data-slot="table-container"]')!.getBoundingClientRect();
+          const top = table.querySelector("thead")!.getBoundingClientRect().bottom;
+          const bottom = Math.min(box.bottom, window.innerHeight);
+          return Array.from(table.querySelectorAll("tbody tr")).filter((row) => {
+            const rect = row.getBoundingClientRect();
+            return rect.top >= top - 1 && rect.bottom <= bottom + 1;
+          }).length;
+        });
+      await expect.poll(visibleRows).toBeGreaterThanOrEqual(8);
+    });
+
     test("should display filters section", async ({ logsPage }) => {
       // Check if the search input or filters button is visible
       // These are always visible when the page loads (not inside empty state)

@@ -956,10 +956,10 @@ export default function LogsPage() {
 	);
 
 	return (
-		// Below lg the strip, the volume chart and the table cannot all share one
-		// viewport-height column - the table collapses to a couple of rows. There the
-		// page itself scrolls and each section keeps its natural height; from lg up
-		// the fixed-height, inner-scrolling layout is untouched.
+		// On a small screen the strip, the volume chart and the table cannot all share
+		// one viewport-height column - the table collapses to a couple of rows. Below lg
+		// the page itself scrolls and each section keeps its natural height; from lg up
+		// the filters stay in place and the main panel scrolls when it runs out of height.
 		<div className="dark:bg-card no-padding-parent no-border-parent h-[calc(var(--app-content-viewport)_-_var(--app-bottom-padding))] overflow-y-auto lg:overflow-y-visible">
 			{showEmptyState ? (
 				<EmptyState error={error ?? (logsError ? getErrorMessage(logsError as Parameters<typeof getErrorMessage>[0]) : null)} />
@@ -969,7 +969,7 @@ export default function LogsPage() {
 					<LogsFilterSidebar filters={filters} onFiltersChange={setFilters} />
 
 					{/* Main Content */}
-					<div className="bg-card flex min-w-0 flex-1 flex-col gap-2 rounded-md border p-4 pb-2 lg:overflow-hidden">
+					<div className="bg-card flex min-w-0 flex-1 flex-col gap-2 rounded-md border p-4 pb-2 lg:overflow-x-hidden lg:overflow-y-auto">
 						<div className="@container/logs-header shrink-0">
 							<LogsHeaderView
 								filters={filters}
@@ -1040,8 +1040,9 @@ export default function LogsPage() {
 
 						{/* The min-height is what makes the table usable on a scrolling page:
 						    without it the flex child shrinks to its content and the strip plus
-						    the chart leave it a few rows tall. */}
-						<div className="min-h-[28rem] flex-1 lg:min-h-0">
+						    the chart leave it a few rows tall. A taller screen still gives it all
+						    the space that is left. */}
+						<div className="min-h-[28rem] flex-1 lg:min-h-[32rem]">
 							<LogsDataTable
 								columns={columns}
 								data={displayLogs}
