@@ -2839,6 +2839,26 @@ func TestReconnectMCPClient_UnknownIDIsNotFound(t *testing.T) {
 	assert.Empty(t, mgr.reconnected)
 }
 
+// TestReconnectMCPClient_FailedDialIsServerError pins the answer of a reconnect whose dial fails, as it
+// does when the client is removed meanwhile: a 500 that carries the dial's error.
+func TestReconnectMCPClient_FailedDialIsServerError(t *testing.T) {
+	SetLogger(&mockLogger{})
+	mgr := &reconnectRecordingMCPManager{}
+	h := &MCPHandler{
+		store:             libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: newRealOAuth2Store(t), MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}}),
+		manager:           mgr,
+		governanceManager: pricingOverrideTestGovernanceManager{},
+	}
+	storeMCPClient(t, h, &schemas.MCPClientConfig{
+		ID: "client-notes", Name: "notes", ConnectionType: schemas.MCPConnectionTypeSTDIO, AuthType: schemas.MCPAuthTypeNone,
+		StdioConfig: &schemas.MCPStdioConfig{Command: "no-such-binary"},
+	})
+	status, respBody := doMCPRequest(t, h.reconnectMCPClient, fasthttp.MethodPost, "", "client-notes", false)
+	require.Equal(t, fasthttp.StatusInternalServerError, status, respBody)
+	assert.Contains(t, respBody, "Failed to reconnect MCP client: MCP client 'client-notes' not found")
+	assert.Equal(t, []string{"client-notes"}, mgr.reconnected)
+}
+
 // newLoopbackOAuthMCPHandler returns an MCP handler whose OAuth creates discover
 // against a loopback authorization server the private allowlist permits.
 func newLoopbackOAuthMCPHandler(t *testing.T) (*MCPHandler, *oauth2.OAuth2Provider, *httptest.Server) {

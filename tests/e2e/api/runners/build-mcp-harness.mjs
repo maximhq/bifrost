@@ -15371,7 +15371,8 @@ const streamsSettle = (p, want) => [
   "poll();",
 ];
 // dialRace runs, in the item's pre-request script: send `first` (the create or reconnect), wait until gate `gate` on
-// fleet server p holds the dial's tools/list, DELETE client clientId, then wait (up to 40s) for `first` to answer.
+// fleet server p holds the dial's tools/list, DELETE client clientId, then wait (up to 40s) for `first` to answer
+// and (up to 5s) for the gate to count the dropped request, which it does only once it sees the connection close.
 // With skipVerify, the first request the gate holds is the create's verification, which the gate lets go by being set
 // again (a gate set again releases what the old one held), so the request held next is the dial's own. Results
 // ({code, body}) are kept as JSON in <v>: {held, first, del}. The item itself reads p's state.
@@ -15387,7 +15388,9 @@ const dialRace = (id, title, p, gate, clientId, first, skipVerify, v, asserts) =
     `function resetGate(then) { send({ method: 'POST', url: CTL + '/gates/set', header: { 'Content-Type': 'application/json' }, body: { gate: { name: ${lit(gate)}, method: 'tools/list', timeout: '20s' } } }, function () { waitHeld(then); }); }`,
     `function del() { send({ method: 'DELETE', url: '{{base_url}}/api/mcp/client/${clientId}', header: { Authorization: '{{admin_auth_header}}' } }, function (r) { out.del = r; waitFirst(); }); }`,
     "var wl = 400;",
-    `function waitFirst() { if (firstDone || --wl <= 0) { pm.collectionVariables.set(${lit(v)}, JSON.stringify(out)); return; } setTimeout(waitFirst, 100); }`,
+    `function waitFirst() { if (firstDone || --wl <= 0) { pm.collectionVariables.set(${lit(v)}, JSON.stringify(out)); if (out.held) { waitAbandoned(); } return; } setTimeout(waitFirst, 100); }`,
+    "var al = 50;",
+    `function waitAbandoned() { pm.sendRequest({ url: CTL, method: 'GET' }, function (err, res) { var g = (!err && res.code === 200 ? (res.json().gates || []) : []).filter(function (x) { return x.name === ${lit(gate)}; })[0]; if ((g && g.abandoned >= 1) || --al <= 0) { return; } setTimeout(waitAbandoned, 100); }); }`,
     `waitHeld(function (held) { if (!held) { out.held = false; waitFirst(); return; } ${skipVerify ? "resetGate(function (h) { out.held = h; del(); });" : "out.held = true; del();"} });`,
   ],
 });
@@ -15421,9 +15424,9 @@ const FAIL29 = folder("FAIL-29 A client deleted during its initial connection se
     gatesSet("FAIL-29", p, { name: g, method: "tools/list" }),
     dialRace("FAIL-29", `${label}: the create's dial waits at the gate while the client is deleted`, p, g, cid,
       { method: "POST", url: "{{base_url}}/api/mcp/client", header: { ...ADMIN_H, ...JSON_H }, body: cfg(cid, p, p) }, verifies, v,
-      dialChecks(v, g, `the create answered 500 ${displayLit(CREATE_NOT_APPLIED)} (the dial failed; nothing connected)`, [
-        "pm.expect(first.code, 'dial: ' + JSON.stringify(dial)).to.equal(500);",
-        `pm.expect(JSON.parse(first.body).error.message, 'dial: ' + JSON.stringify(dial)).to.equal(${lit(CREATE_NOT_APPLIED)});`,
+      dialChecks(v, g, `the create answered saved_not_applied ${displayLit(CREATE_NOT_APPLIED)} (the dial failed; nothing connected)`, [
+        "var error = JSON.parse(first.body).error;",
+        `pm.expect([error.code, error.message], 'dial: ' + JSON.stringify(dial)).to.eql(["saved_not_applied", ${lit(CREATE_NOT_APPLIED)}]);`,
       ])),
     clientAbsent("FAIL-29", cid),
     noStreamsLeft("FAIL-29", p),
@@ -15440,9 +15443,10 @@ const FAIL30 = folder("FAIL-30 A client deleted while it reconnects stays delete
     gatesSet("FAIL-30", p, { name: g, method: "tools/list" }),
     dialRace("FAIL-30", `${label}: the reconnect waits at the gate while the client is deleted`, p, g, cid,
       { method: "POST", url: `{{base_url}}/api/mcp/client/${cid}/reconnect`, header: ADMIN_H }, false, v,
-      dialChecks(v, g, "the reconnect answered 500 \"Failed to reconnect MCP client: ...\"", [
-        "pm.expect(first.code, 'dial: ' + JSON.stringify(dial)).to.equal(500);",
-        "pm.expect(JSON.parse(first.body).error.message.indexOf('Failed to reconnect MCP client: '), 'dial: ' + JSON.stringify(dial)).to.equal(0);",
+      dialChecks(v, g, "the reconnect answered that its tools/list was canceled", [
+        "var message = JSON.parse(first.body).error.message;",
+        `var start = 'Failed to reconnect MCP client: failed to retrieve tools from MCP client ${p}: ';`,
+        "pm.expect([message.slice(0, start.length), message.split(': ').pop()], 'dial: ' + JSON.stringify(dial)).to.eql([start, 'context canceled']);",
       ])),
     clientAbsent("FAIL-30", cid),
     noStreamsLeft("FAIL-30", p),
