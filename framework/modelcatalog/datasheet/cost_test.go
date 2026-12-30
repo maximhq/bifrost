@@ -9019,23 +9019,125 @@ func TestResolvePricing_RegionalRowWinsOverEarlierBareRow(t *testing.T) {
 // TestResolvePricing_RegionalModelVendorPrefixInferred verifies that a regional
 // wire model whose model portion lacks the vendor namespace (e.g.
 // "us-gov-west-1/claude-sonnet-5") is priced by the vendor-prefixed regional row
-// ("us-gov-west-1/anthropic.claude-sonnet-5"), with the region preserved.
+// ("us-gov-west-1/anthropic.claude-sonnet-5"), with the region preserved — for
+// every vendor namespace Bedrock infers (anthropic, openai, google, xai) — and
+// that the bare row remains the fallback when no regional row exists.
 func TestResolvePricing_RegionalModelVendorPrefixInferred(t *testing.T) {
-	regional := configstoreTables.TableModelPricing{
-		Model:              "us-gov-west-1/anthropic.claude-sonnet-5",
+	const region = "us-gov-west-1"
+	for _, tc := range []struct {
+		name      string
+		bareModel string
+	}{
+		{name: "anthropic", bareModel: "claude-sonnet-5"},
+		{name: "openai", bareModel: "gpt-oss-120b"},
+		{name: "google", bareModel: "gemma-3-27b"},
+		{name: "xai", bareModel: "grok-3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vendor := inferBedrockVendorForTest(t, tc.bareModel)
+			regional := configstoreTables.TableModelPricing{
+				Model:              region + "/" + vendor + tc.bareModel,
+				Provider:           "bedrock",
+				Mode:               "chat",
+				InputCostPerToken:  bifrost.Ptr(0.00001),
+				OutputCostPerToken: bifrost.Ptr(0.00005),
+			}
+			bare := configstoreTables.TableModelPricing{
+				Model:              vendor + tc.bareModel,
+				Provider:           "bedrock",
+				Mode:               "chat",
+				InputCostPerToken:  bifrost.Ptr(0.00002),
+				OutputCostPerToken: bifrost.Ptr(0.00006),
+			}
+			s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+				makeKeyNormalized(regional.Model, regional.Provider, regional.Mode): regional,
+				makeKeyNormalized(bare.Model, bare.Provider, bare.Mode):             bare,
+			})
+			info := schemas.RoutingInfo{Provider: "bedrock", Model: region + "/" + tc.bareModel}
+			p := s.resolvePricing(info, schemas.ChatCompletionRequest, LookupScopes{Provider: "bedrock", Region: region})
+			require.NotNil(t, p)
+			assert.Equal(t, 0.00001, derefF(p.InputCostPerToken), "vendor-prefixed regional row must win")
+			assert.Equal(t, 0.00005, derefF(p.OutputCostPerToken))
+		})
+	}
+
+	t.Run("bare row fallback when no regional row exists", func(t *testing.T) {
+		bare := configstoreTables.TableModelPricing{
+			Model:              "anthropic.claude-sonnet-5",
+			Provider:           "bedrock",
+			Mode:               "chat",
+			InputCostPerToken:  bifrost.Ptr(0.00002),
+			OutputCostPerToken: bifrost.Ptr(0.00006),
+		}
+		s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+			makeKeyNormalized(bare.Model, bare.Provider, bare.Mode): bare,
+		})
+		// A bare model on a regional run with no regional row: the bare lookup
+		// decides the price, exactly as before this change.
+		info := schemas.RoutingInfo{Provider: "bedrock", Model: "claude-sonnet-5"}
+		p := s.resolvePricing(info, schemas.ChatCompletionRequest, LookupScopes{Provider: "bedrock", Region: region})
+		require.NotNil(t, p)
+		assert.Equal(t, 0.00002, derefF(p.InputCostPerToken), "bare row must remain the fallback")
+		assert.Equal(t, 0.00006, derefF(p.OutputCostPerToken))
+	})
+}
+
+// inferBedrockVendorForTest returns the vendor namespace getBasePricing infers
+// for a bare Bedrock model, failing the test when no family matches (the
+// regional-vendor tests only make sense for names a namespace is inferred
+// from).
+func inferBedrockVendorForTest(t testing.TB, bareModel string) string {
+	t.Helper()
+	switch {
+	case schemas.IsAnthropicModel(bareModel):
+		return "anthropic."
+	case schemas.IsOpenAIModel(bareModel):
+		return "openai."
+	case schemas.IsGemmaModel(bareModel) || schemas.IsGeminiModel(bareModel):
+		return "google."
+	case schemas.IsGrokModel(bareModel):
+		return "xai."
+	}
+	t.Fatalf("no vendor namespace inferred for %q", bareModel)
+	return ""
+}
+
+// TestResolvePricing_RegionalPassSkipsCandidatesPinnedToAnotherRegion verifies
+// that a candidate whose region prefix differs from the request's region does
+// not satisfy the regional pass: with no row for the request's own region, the
+// bare loop decides the price — an earlier bare candidate beats a later
+// candidate pinned to some other region, as it did before the regional pass.
+func TestResolvePricing_RegionalPassSkipsCandidatesPinnedToAnotherRegion(t *testing.T) {
+	usRow := configstoreTables.TableModelPricing{
+		Model:              "grok-3",
 		Provider:           "bedrock",
 		Mode:               "chat",
-		InputCostPerToken:  bifrost.Ptr(0.00001),
-		OutputCostPerToken: bifrost.Ptr(0.00005),
+		InputCostPerToken:  bifrost.Ptr(0.00002),
+		OutputCostPerToken: bifrost.Ptr(0.00006),
+	}
+	otherRegionRow := configstoreTables.TableModelPricing{
+		Model:              "us-west-2/canonical",
+		Provider:           "bedrock",
+		Mode:               "chat",
+		InputCostPerToken:  bifrost.Ptr(0.00003),
+		OutputCostPerToken: bifrost.Ptr(0.00007),
 	}
 	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
-		makeKeyNormalized(regional.Model, regional.Provider, regional.Mode): regional,
+		makeKeyNormalized(usRow.Model, usRow.Provider, usRow.Mode):                 usRow,
+		makeKeyNormalized(otherRegionRow.Model, otherRegionRow.Provider, otherRegionRow.Mode): otherRegionRow,
 	})
-	info := schemas.RoutingInfo{Provider: "bedrock", Model: "us-gov-west-1/claude-sonnet-5"}
+	info := schemas.RoutingInfo{
+		Provider:                "bedrock",
+		Model:                   "grok-3",
+		ServerSideFallbackModel: bifrost.Ptr("grok-3"),
+		ResolvedKeyAlias: &schemas.ResolvedKeyAlias{
+			ModelName: bifrost.Ptr("us-west-2/canonical"),
+		},
+	}
 	p := s.resolvePricing(info, schemas.ChatCompletionRequest, LookupScopes{Provider: "bedrock", Region: "us-gov-west-1"})
 	require.NotNil(t, p)
-	assert.Equal(t, 0.00001, derefF(p.InputCostPerToken))
-	assert.Equal(t, 0.00005, derefF(p.OutputCostPerToken))
+	assert.Equal(t, 0.00002, derefF(p.InputCostPerToken), "the other region's row must not satisfy the regional pass")
+	assert.Equal(t, 0.00006, derefF(p.OutputCostPerToken))
 }
 
 // TestResolvePricing_RegionalRowAlreadyPrefixedModelName verifies that an
