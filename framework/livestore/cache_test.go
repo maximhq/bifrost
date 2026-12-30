@@ -14,38 +14,108 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newTestCache returns a cache in a store of its own, closed when the test ends.
-func newTestCache[V any](t *testing.T, opts ...CacheOption[V]) *Cache[V] {
+// testLoad is a test cache's request: the key it reads and what the cache's loader does for it.
+type testLoad[V any] struct {
+	key  string
+	load func() (V, string, error)
+}
+
+// newTestCache returns a cache in a store of its own, closed when the test ends, whose loader runs
+// each request's load.
+func newTestCache[V any](t *testing.T, opts ...CacheOption[V]) *Cache[testLoad[V], V] {
 	t.Helper()
 	s, err := New()
 	require.NoError(t, err)
 	t.Cleanup(s.Close)
-	c, err := s.NewCache[V](context.Background(), "test_cache", opts...)
+	c, err := s.NewCache[testLoad[V], V](context.Background(), "test_cache",
+		func(r testLoad[V]) string { return r.key },
+		func(_ context.Context, r testLoad[V]) (V, string, error) { return r.load() },
+		opts...)
 	require.NoError(t, err)
 	return c
 }
 
-// fillWith returns a loader serving a fixed value and index key.
-func fillWith(value string, indexKey string) CacheLoader[string] {
-	return func() (string, string, error) {
-		return value, indexKey, nil
-	}
+// serve returns a request for key whose load returns value and indexKey.
+func serve(key, value, indexKey string) testLoad[string] {
+	return testLoad[string]{key: key, load: func() (string, string, error) { return value, indexKey, nil }}
 }
 
-// TestLiveCache_HitAndMiss checks a miss, a fill, and a hit on what was filled.
+// TestLiveCache_HitAndMiss checks a miss, a load, and a hit on what was loaded.
 func TestLiveCache_HitAndMiss(t *testing.T) {
 	c := newTestCache[string](t)
-	_, ok := c.Get("k1")
+	_, ok := c.Peek("k1")
 	assert.False(t, ok)
 
-	v, err := c.Fill(context.Background(), "k1", fillWith("v1", "id1"))
+	v, err := c.Get(context.Background(), serve("k1", "v1", "id1"))
 	require.NoError(t, err)
 	assert.Equal(t, "v1", v)
 
-	got, ok := c.Get("k1")
+	got, ok := c.Peek("k1")
 	assert.True(t, ok)
 	assert.Equal(t, "v1", got)
 	assert.Equal(t, 1, c.Len())
+}
+
+// TestLiveCache_GetRunsTheCachesOwnLoaderOnAMissOnly checks the read-through contract: a miss runs
+// the loader the cache was created with on the caller's request and installs its answer and index
+// key, a hit returns the entry without calling the loader, concurrent misses on a WithSharedFills
+// cache share one load, and a cache without a key function or a loader is refused.
+func TestLiveCache_GetRunsTheCachesOwnLoaderOnAMissOnly(t *testing.T) {
+	// request names an account by user; token is an input the key leaves out.
+	type request struct{ user, token string }
+	s, err := New()
+	require.NoError(t, err)
+	t.Cleanup(s.Close)
+	ctx := context.Background()
+	key := func(r request) string { return r.user }
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	load := func(_ context.Context, r request) (string, string, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		return r.user + ":" + r.token, "row-" + r.user, nil
+	}
+	c, err := s.NewCache[request, string](ctx, "accounts", key, load, WithSharedFills[string]())
+	require.NoError(t, err)
+
+	const callers = 4
+	results := make(chan string, callers)
+	get := func(token string) {
+		v, err := c.Get(ctx, request{user: "alice", token: token})
+		assert.NoError(t, err)
+		results <- v
+	}
+	go get("t1")
+	<-started
+	for i := range callers - 1 {
+		go get(fmt.Sprintf("t%d", i+2))
+	}
+	require.Eventually(t, func() bool { return c.fills.requests("alice") == callers }, time.Second, time.Millisecond)
+	close(release)
+	for range callers {
+		assert.Equal(t, "alice:t1", <-results, "every caller shares the load run with the first caller's request")
+	}
+	assert.Equal(t, int32(1), calls.Load(), "concurrent misses share one load")
+
+	v, err := c.Get(ctx, request{user: "alice", token: "t9"})
+	require.NoError(t, err)
+	assert.Equal(t, "alice:t1", v, "a hit returns the held entry")
+	assert.Equal(t, int32(1), calls.Load(), "a hit does not call the loader")
+
+	v, err = c.Get(ctx, request{user: "bob", token: "t5"})
+	require.NoError(t, err)
+	assert.Equal(t, "bob:t5", v, "a miss runs the loader on the caller's request")
+	assert.Equal(t, int32(2), calls.Load())
+	c.EvictByIndex("row-bob")
+	_, held := c.Peek("bob")
+	assert.False(t, held, "the load registers the index key its loader returned")
+
+	_, err = s.NewCache[request, string](ctx, "no_key", nil, load)
+	assert.Error(t, err, "a cache without a key function is refused")
+	_, err = s.NewCache[request, string](ctx, "no_loader", key, nil)
+	assert.Error(t, err, "a cache without a loader is refused")
 }
 
 // TestLiveCache_ValidatorRejectionIsMissAndRemoval checks an entry the validator rejects reads as a miss and is removed.
@@ -57,25 +127,23 @@ func TestLiveCache_ValidatorRejectionIsMissAndRemoval(t *testing.T) {
 	c := newTestCache(t, WithValidator(func(v timedValue) bool {
 		return time.Now().Before(v.expiresAt)
 	}))
-	_, err := c.Fill(context.Background(), "k1", func() (timedValue, string, error) {
+	_, err := c.Get(context.Background(), testLoad[timedValue]{key: "k1", load: func() (timedValue, string, error) {
 		return timedValue{value: "v1", expiresAt: time.Now().Add(-time.Minute)}, "id1", nil
-	})
+	}})
 	require.NoError(t, err)
 	assert.Equal(t, 1, c.Len())
 
-	_, ok := c.Get("k1")
+	_, ok := c.Peek("k1")
 	assert.False(t, ok, "rejected entry must be reported as a miss")
 	assert.Equal(t, 0, c.Len(), "rejected entry must be removed")
 }
 
-// TestLiveCache_GetValidatorRejectionDoesNotEvictConcurrentlyUpdatedEntry covers
-// the race the entry.version field exists for: setIfGeneration's
-// existing-entry branch updates a value in place on the same *list.Element,
-// so element identity alone can't tell a Get (mid-validator, evaluating a
-// value it already read) that the entry has since been refreshed. Without
-// the version check, rejecting the stale value would evict the fresh one
+// TestLiveCache_ValidatorRejectionDoesNotEvictConcurrentlyUpdatedEntry covers the race the
+// entry.version field exists for: setIfGeneration replaces an existing entry in place, so the key
+// alone cannot tell a Peek (mid-validator, judging a value it already read) that the entry has since
+// been replaced. Without the version check, rejecting the stale value would evict the fresh one
 // installed concurrently.
-func TestLiveCache_GetValidatorRejectionDoesNotEvictConcurrentlyUpdatedEntry(t *testing.T) {
+func TestLiveCache_ValidatorRejectionDoesNotEvictConcurrentlyUpdatedEntry(t *testing.T) {
 	validatorEntered := make(chan struct{})
 	releaseValidator := make(chan struct{})
 	var pausedOnce atomic.Bool
@@ -89,7 +157,7 @@ func TestLiveCache_GetValidatorRejectionDoesNotEvictConcurrentlyUpdatedEntry(t *
 		return v != "v1" // only the stale first value is rejected
 	}))
 
-	_, err := c.Fill(context.Background(), "k1", fillWith("v1", ""))
+	_, err := c.Get(context.Background(), serve("k1", "v1", ""))
 	require.NoError(t, err)
 
 	getDone := make(chan struct{})
@@ -97,22 +165,22 @@ func TestLiveCache_GetValidatorRejectionDoesNotEvictConcurrentlyUpdatedEntry(t *
 	var ok bool
 	go func() {
 		defer close(getDone)
-		got, ok = c.Get("k1")
+		got, ok = c.Peek("k1")
 	}()
-	<-validatorEntered // Get has read "v1" and is now blocked inside validator.
+	<-validatorEntered // Peek has read "v1" and is now blocked inside validator.
 
 	// While that validator call is still evaluating the stale "v1" it read,
-	// a concurrent Fill updates the same key in place to "v2".
-	_, err = c.Fill(context.Background(), "k1", fillWith("v2", ""))
+	// a concurrent load replaces the same key in place with "v2".
+	_, err = c.fill(context.Background(), "k1", serve("k1", "v2", ""))
 	require.NoError(t, err)
 
 	close(releaseValidator)
 	<-getDone
 
-	assert.False(t, ok, "the original Get call evaluated the stale value and must report a miss")
-	assert.Empty(t, got, "a rejected Get returns the zero value")
+	assert.False(t, ok, "the original Peek evaluated the stale value and must report a miss")
+	assert.Empty(t, got, "a rejected Peek returns the zero value")
 
-	got2, ok2 := c.Get("k1")
+	got2, ok2 := c.Peek("k1")
 	assert.True(t, ok2, "the concurrently-installed fresh value must not have been collaterally evicted")
 	assert.Equal(t, "v2", got2)
 }
@@ -120,11 +188,11 @@ func TestLiveCache_GetValidatorRejectionDoesNotEvictConcurrentlyUpdatedEntry(t *
 // TestLiveCache_EvictExactKey checks Evict removes one key and leaves the rest.
 func TestLiveCache_EvictExactKey(t *testing.T) {
 	c := newTestCache[string](t)
-	_, err := c.Fill(context.Background(), "k1", fillWith("v1", "id1"))
+	_, err := c.Get(context.Background(), serve("k1", "v1", "id1"))
 	require.NoError(t, err)
 
 	c.Evict("k1")
-	_, ok := c.Get("k1")
+	_, ok := c.Peek("k1")
 	assert.False(t, ok)
 	assert.Equal(t, 0, c.Len())
 
@@ -135,15 +203,15 @@ func TestLiveCache_EvictExactKey(t *testing.T) {
 // TestLiveCache_EvictByIndex checks EvictByIndex removes the entry bound to an index key.
 func TestLiveCache_EvictByIndex(t *testing.T) {
 	c := newTestCache[string](t)
-	_, err := c.Fill(context.Background(), "k1", fillWith("v1", "id1"))
+	_, err := c.Get(context.Background(), serve("k1", "v1", "id1"))
 	require.NoError(t, err)
-	_, err = c.Fill(context.Background(), "k2", fillWith("v2", "id2"))
+	_, err = c.Get(context.Background(), serve("k2", "v2", "id2"))
 	require.NoError(t, err)
 
 	c.EvictByIndex("id1")
-	_, ok := c.Get("k1")
+	_, ok := c.Peek("k1")
 	assert.False(t, ok, "entry holding the evicted index key must be gone")
-	_, ok = c.Get("k2")
+	_, ok = c.Peek("k2")
 	assert.True(t, ok, "unrelated entry must survive")
 
 	// Unknown and empty index keys are no-ops.
@@ -156,16 +224,16 @@ func TestLiveCache_EvictByIndex(t *testing.T) {
 func TestLiveCache_EvictWhere(t *testing.T) {
 	c := newTestCache[string](t)
 	for _, k := range []string{"a:1", "a:2", "b:1"} {
-		_, err := c.Fill(context.Background(), k, fillWith("v", ""))
+		_, err := c.Get(context.Background(), serve(k, "v", ""))
 		require.NoError(t, err)
 	}
 
 	c.EvictWhere(func(key string) bool { return key[0] == 'a' })
-	_, ok := c.Get("a:1")
+	_, ok := c.Peek("a:1")
 	assert.False(t, ok)
-	_, ok = c.Get("a:2")
+	_, ok = c.Peek("a:2")
 	assert.False(t, ok)
-	_, ok = c.Get("b:1")
+	_, ok = c.Peek("b:1")
 	assert.True(t, ok)
 
 	// A nil predicate is a no-op, not a panic.
@@ -174,7 +242,7 @@ func TestLiveCache_EvictWhere(t *testing.T) {
 }
 
 // TestLiveCache_EvictWhereGenerationBumpPrecedesPred exercises the ordering
-// EvictWhere's generation++ move exists for: a concurrent Fill for a key
+// EvictWhere's generation++ move exists for: a concurrent load for a key
 // that isn't cached yet (so it can never appear in EvictWhere's keys
 // snapshot or its toRemove list) must still be discarded if its generation
 // was captured before this EvictWhere call, even though EvictWhere's own
@@ -183,7 +251,7 @@ func TestLiveCache_EvictWhereGenerationBumpPrecedesPred(t *testing.T) {
 	c := newTestCache[string](t)
 	// EvictWhere only invokes pred per cached key, so it needs at least one
 	// existing entry to actually run pred (and thus block on it) at all.
-	_, err := c.Fill(context.Background(), "existing-key", fillWith("v", ""))
+	_, err := c.Get(context.Background(), serve("existing-key", "v", ""))
 	require.NoError(t, err)
 
 	fillStarted := make(chan struct{})
@@ -192,11 +260,11 @@ func TestLiveCache_EvictWhereGenerationBumpPrecedesPred(t *testing.T) {
 	fillWg.Add(1)
 	go func() {
 		defer fillWg.Done()
-		_, _ = c.Fill(context.Background(), "new-key", func() (string, string, error) {
+		_, _ = c.Get(context.Background(), testLoad[string]{key: "new-key", load: func() (string, string, error) {
 			close(fillStarted)
 			<-releaseFill
 			return "fresh-value", "", nil
-		})
+		}})
 	}()
 	<-fillStarted // The fill has captured its generation and is now blocked
 	// inside the loader, before EvictWhere has even started.
@@ -223,7 +291,7 @@ func TestLiveCache_EvictWhereGenerationBumpPrecedesPred(t *testing.T) {
 	close(releasePred)
 	evictWg.Wait()
 
-	_, ok := c.Get("new-key")
+	_, ok := c.Peek("new-key")
 	assert.False(t, ok, "a fill whose generation was captured before EvictWhere's bump must not install after it, even though the key wasn't cached yet when EvictWhere snapshotted its keys")
 }
 
@@ -231,14 +299,14 @@ func TestLiveCache_EvictWhereGenerationBumpPrecedesPred(t *testing.T) {
 func TestLiveCache_Flush(t *testing.T) {
 	c := newTestCache[string](t)
 	for i := 1; i <= 3; i++ {
-		_, err := c.Fill(context.Background(), fmt.Sprintf("k%d", i), fillWith("v", fmt.Sprintf("id%d", i)))
+		_, err := c.Get(context.Background(), serve(fmt.Sprintf("k%d", i), "v", fmt.Sprintf("id%d", i)))
 		require.NoError(t, err)
 	}
 
 	c.Flush()
 	assert.Equal(t, 0, c.Len())
 	for i := 1; i <= 3; i++ {
-		_, ok := c.Get(fmt.Sprintf("k%d", i))
+		_, ok := c.Peek(fmt.Sprintf("k%d", i))
 		assert.False(t, ok)
 	}
 }
@@ -254,9 +322,9 @@ func (g *readGroup) requests(key string) uint64 {
 	return 0
 }
 
-// TestLiveCache_FillCallersQueuedBeforeALoadShareIt checks that callers registered before a load
+// TestLiveCache_MissesQueuedBeforeALoadShareIt checks that callers registered before a load
 // starts are all served by that one load.
-func TestLiveCache_FillCallersQueuedBeforeALoadShareIt(t *testing.T) {
+func TestLiveCache_MissesQueuedBeforeALoadShareIt(t *testing.T) {
 	c := newTestCache[string](t)
 	held, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -276,7 +344,7 @@ func TestLiveCache_FillCallersQueuedBeforeALoadShareIt(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		v, err := c.Fill(context.Background(), "k1", loader)
+		v, err := c.Get(context.Background(), testLoad[string]{key: "k1", load: loader})
 		assert.NoError(t, err)
 		results[0] = v
 	}()
@@ -284,7 +352,7 @@ func TestLiveCache_FillCallersQueuedBeforeALoadShareIt(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		v, err := c.Fill(context.Background(), "k1", loader)
+		v, err := c.Get(context.Background(), testLoad[string]{key: "k1", load: loader})
 		assert.NoError(t, err)
 		results[1] = v
 	}()
@@ -304,16 +372,16 @@ func TestLiveCache_EvictByLabelDropsTheEntriesFiledUnderOneLabel(t *testing.T) {
 	c := newTestCache[string](t, WithCacheLabels(byValue))
 	ctx := context.Background()
 	for _, fill := range []struct{ key, value, index string }{{"k1", "red", "id1"}, {"k2", "red,blue", "id2"}, {"k3", "blue", "id3"}} {
-		_, err := c.Fill(ctx, fill.key, fillWith(fill.value, fill.index))
+		_, err := c.Get(ctx, serve(fill.key, fill.value, fill.index))
 		require.NoError(t, err)
 	}
 
 	assert.Equal(t, 2, c.EvictByLabel("red"))
 	for _, key := range []string{"k1", "k2"} {
-		_, ok := c.Get(key)
+		_, ok := c.Peek(key)
 		assert.False(t, ok, "%s is filed under the label and must go", key)
 	}
-	_, ok := c.Get("k3")
+	_, ok := c.Peek("k3")
 	assert.True(t, ok, "an entry under another label must stay")
 	_, bound := c.byIndex.Get("id1")
 	assert.False(t, bound, "an evicted entry's index binding must go with it")
@@ -323,18 +391,18 @@ func TestLiveCache_EvictByLabelDropsTheEntriesFiledUnderOneLabel(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, err := c.Fill(ctx, "k4", func() (string, string, error) {
+		_, err := c.Get(ctx, testLoad[string]{key: "k4", load: func() (string, string, error) {
 			close(started)
 			<-release
 			return "red", "", nil
-		})
+		}})
 		assert.NoError(t, err)
 	}()
 	<-started
 	c.EvictByLabel("red")
 	close(release)
 	<-done
-	_, ok = c.Get("k4")
+	_, ok = c.Peek("k4")
 	assert.False(t, ok, "a fill that started before the eviction must not install its result")
 }
 
@@ -345,7 +413,7 @@ func TestLiveCache_EvictByLabelRemovesAnExpiredEntryTheSweepHasNotReached(t *tes
 	clock := setClock(t, time.Unix(1_000, 0))
 	byValue := func(_ string, v string) []string { return []string{v} }
 	c := newTestCache[string](t, WithCacheLabels(byValue), WithCacheTTL(func(string) time.Duration { return time.Minute }))
-	_, err := c.Fill(context.Background(), "k1", fillWith("red", "id1"))
+	_, err := c.Get(context.Background(), serve("k1", "red", "id1"))
 	require.NoError(t, err)
 	*clock = clock.Add(2 * time.Minute)
 
@@ -355,10 +423,10 @@ func TestLiveCache_EvictByLabelRemovesAnExpiredEntryTheSweepHasNotReached(t *tes
 	assert.False(t, held, "the entry is gone, not left for the sweep")
 }
 
-// TestLiveCache_FillAfterAnEvictionDuringALoadGetsANewLoad checks the case a shared load would get
+// TestLiveCache_MissAfterAnEvictionDuringALoadGetsANewLoad checks the case a shared load would get
 // wrong: a write evicts a key while a load that read the old value runs, and a caller arriving
 // after the eviction gets a load that started after it, not the running one.
-func TestLiveCache_FillAfterAnEvictionDuringALoadGetsANewLoad(t *testing.T) {
+func TestLiveCache_MissAfterAnEvictionDuringALoadGetsANewLoad(t *testing.T) {
 	c := newTestCache[string](t)
 	started, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
@@ -374,7 +442,7 @@ func TestLiveCache_FillAfterAnEvictionDuringALoadGetsANewLoad(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		v, err := c.Fill(context.Background(), "k1", loader)
+		v, err := c.Get(context.Background(), testLoad[string]{key: "k1", load: loader})
 		assert.NoError(t, err)
 		assert.Equal(t, "old", v, "the first caller gets the load it started")
 	}()
@@ -383,7 +451,7 @@ func TestLiveCache_FillAfterAnEvictionDuringALoadGetsANewLoad(t *testing.T) {
 
 	late := make(chan string, 1)
 	go func() {
-		v, err := c.Fill(context.Background(), "k1", loader)
+		v, err := c.Get(context.Background(), testLoad[string]{key: "k1", load: loader})
 		assert.NoError(t, err)
 		late <- v
 	}()
@@ -392,15 +460,15 @@ func TestLiveCache_FillAfterAnEvictionDuringALoadGetsANewLoad(t *testing.T) {
 	wg.Wait()
 
 	assert.Equal(t, "new", <-late, "a caller arriving after the eviction never gets the older load")
-	got, ok := c.Get("k1")
+	got, ok := c.Peek("k1")
 	require.True(t, ok)
 	assert.Equal(t, "new", got, "the follow-up load is installed, the one that raced the eviction is not")
 	assert.Equal(t, int32(2), calls.Load())
 }
 
-// TestLiveCache_FillBurstDuringALoadCostsOneMoreLoad checks that any number of callers arriving
+// TestLiveCache_MissBurstDuringALoadCostsOneMoreLoad checks that any number of callers arriving
 // while a load runs share one follow-up load.
-func TestLiveCache_FillBurstDuringALoadCostsOneMoreLoad(t *testing.T) {
+func TestLiveCache_MissBurstDuringALoadCostsOneMoreLoad(t *testing.T) {
 	c := newTestCache[string](t)
 	started, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
@@ -415,7 +483,7 @@ func TestLiveCache_FillBurstDuringALoadCostsOneMoreLoad(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_, err := c.Fill(context.Background(), "k1", loader)
+		_, err := c.Get(context.Background(), testLoad[string]{key: "k1", load: loader})
 		assert.NoError(t, err)
 	}()
 	<-started
@@ -425,7 +493,7 @@ func TestLiveCache_FillBurstDuringALoadCostsOneMoreLoad(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			v, err := c.Fill(context.Background(), "k1", loader)
+			v, err := c.Get(context.Background(), testLoad[string]{key: "k1", load: loader})
 			assert.NoError(t, err)
 			results[i] = v
 		}()
@@ -440,8 +508,9 @@ func TestLiveCache_FillBurstDuringALoadCostsOneMoreLoad(t *testing.T) {
 	}
 }
 
-// TestLiveCache_FillFollowerReturnsOnOwnContextCancellation checks a waiting caller returns when its own context ends.
-func TestLiveCache_FillFollowerReturnsOnOwnContextCancellation(t *testing.T) {
+// TestLiveCache_WaitingCallerReturnsOnOwnContextCancellation checks a waiting caller returns when
+// its own context ends.
+func TestLiveCache_WaitingCallerReturnsOnOwnContextCancellation(t *testing.T) {
 	c := newTestCache[string](t)
 	leaderStarted := make(chan struct{})
 	release := make(chan struct{})
@@ -455,7 +524,7 @@ func TestLiveCache_FillFollowerReturnsOnOwnContextCancellation(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_, _ = c.Fill(context.Background(), "k1", loader)
+		_, _ = c.Get(context.Background(), testLoad[string]{key: "k1", load: loader})
 	}()
 	<-leaderStarted
 
@@ -467,7 +536,7 @@ func TestLiveCache_FillFollowerReturnsOnOwnContextCancellation(t *testing.T) {
 	followerDone := make(chan struct{})
 	go func() {
 		defer close(followerDone)
-		_, err := c.Fill(followerCtx, "k1", loader)
+		_, err := c.Get(followerCtx, testLoad[string]{key: "k1", load: loader})
 		assert.ErrorIs(t, err, context.Canceled)
 	}()
 
@@ -481,7 +550,7 @@ func TestLiveCache_FillFollowerReturnsOnOwnContextCancellation(t *testing.T) {
 	// completes normally.
 	close(release)
 	wg.Wait()
-	got, ok := c.Get("k1")
+	got, ok := c.Peek("k1")
 	assert.True(t, ok)
 	assert.Equal(t, "v1", got)
 }
@@ -496,12 +565,12 @@ func TestLiveCache_ErrorSharedNotCached(t *testing.T) {
 		return "", "", sentinel
 	}
 
-	_, err := c.Fill(context.Background(), "k1", failing)
+	_, err := c.Get(context.Background(), testLoad[string]{key: "k1", load: failing})
 	assert.ErrorIs(t, err, sentinel)
 	assert.Equal(t, 0, c.Len(), "errors must not be cached")
 
 	// A second call retries the loader instead of serving the error.
-	_, err = c.Fill(context.Background(), "k1", failing)
+	_, err = c.Get(context.Background(), testLoad[string]{key: "k1", load: failing})
 	assert.ErrorIs(t, err, sentinel)
 	assert.Equal(t, int32(2), calls.Load())
 }
@@ -523,7 +592,7 @@ func TestLiveCache_SharedFillsShareALoadsOwnTimeout(t *testing.T) {
 	const callers = 4
 	errs := make(chan error, callers)
 	fill := func() {
-		_, err := c.Fill(context.Background(), "k1", loader)
+		_, err := c.Get(context.Background(), testLoad[string]{key: "k1", load: loader})
 		errs <- err
 	}
 	go fill()
@@ -539,8 +608,9 @@ func TestLiveCache_SharedFillsShareALoadsOwnTimeout(t *testing.T) {
 	assert.Equal(t, int32(1), calls.Load(), "callers that arrived during the load share its timeout")
 }
 
-// TestLiveCache_GenerationGuardDiscardsStaleFill checks a fill racing an eviction does not re-install its value.
-func TestLiveCache_GenerationGuardDiscardsStaleFill(t *testing.T) {
+// TestLiveCache_GenerationGuardDiscardsStaleLoad checks a load racing an eviction does not
+// re-install its value.
+func TestLiveCache_GenerationGuardDiscardsStaleLoad(t *testing.T) {
 	c := newTestCache[string](t)
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -549,11 +619,11 @@ func TestLiveCache_GenerationGuardDiscardsStaleFill(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		v, err := c.Fill(context.Background(), "k1", func() (string, string, error) {
+		v, err := c.Get(context.Background(), testLoad[string]{key: "k1", load: func() (string, string, error) {
 			close(started)
 			<-release
 			return "stale", "id1", nil
-		})
+		}})
 		// The caller still receives the loaded value; only the install is
 		// discarded. assert, not require: require.NoError calls
 		// t.FailNow(), which per the testing package's own contract must
@@ -567,73 +637,69 @@ func TestLiveCache_GenerationGuardDiscardsStaleFill(t *testing.T) {
 	close(release)
 	wg.Wait()
 
-	_, ok := c.Get("k1")
+	_, ok := c.Peek("k1")
 	assert.False(t, ok, "a fill racing an eviction must not install its result")
 }
 
 // TestLiveCache_UpsertRebindsIndex checks refilling a key under a new index key moves the binding.
 func TestLiveCache_UpsertRebindsIndex(t *testing.T) {
 	c := newTestCache[string](t)
-	_, err := c.Fill(context.Background(), "k1", fillWith("v1", "id-old"))
+	_, err := c.Get(context.Background(), serve("k1", "v1", "id-old"))
 	require.NoError(t, err)
 
 	// Re-fill the same key with a new index key after evicting: the old
 	// index mapping must not linger.
 	c.Evict("k1")
-	_, err = c.Fill(context.Background(), "k1", fillWith("v2", "id-new"))
+	_, err = c.Get(context.Background(), serve("k1", "v2", "id-new"))
 	require.NoError(t, err)
 
 	c.EvictByIndex("id-old")
-	got, ok := c.Get("k1")
+	got, ok := c.Peek("k1")
 	assert.True(t, ok, "stale index key must not evict the rebound entry")
 	assert.Equal(t, "v2", got)
 
 	c.EvictByIndex("id-new")
-	_, ok = c.Get("k1")
+	_, ok = c.Peek("k1")
 	assert.False(t, ok)
 }
 
 // TestLiveCache_IndexKeyCollisionEvictsPreviousOwner checks binding an index key to a new key evicts its previous owner.
 func TestLiveCache_IndexKeyCollisionEvictsPreviousOwner(t *testing.T) {
 	c := newTestCache[string](t)
-	_, err := c.Fill(context.Background(), "k1", fillWith("v1", "shared-id"))
+	_, err := c.Get(context.Background(), serve("k1", "v1", "shared-id"))
 	require.NoError(t, err)
 
 	// A second cache key rebinds the same index key without evicting k1
 	// first. k1 must be evicted as a side effect, or it would be cached but
 	// unreachable through the index forever.
-	_, err = c.Fill(context.Background(), "k2", fillWith("v2", "shared-id"))
+	_, err = c.Get(context.Background(), serve("k2", "v2", "shared-id"))
 	require.NoError(t, err)
 
-	_, ok := c.Get("k1")
+	_, ok := c.Peek("k1")
 	assert.False(t, ok, "previous owner of a rebound index key must be evicted")
 	assert.Equal(t, 1, c.Len())
 
 	c.EvictByIndex("shared-id")
-	_, ok = c.Get("k2")
+	_, ok = c.Peek("k2")
 	assert.False(t, ok, "the new owner must still be reachable through the index before this evict")
 	assert.Equal(t, 0, c.Len())
 }
 
-// TestLiveCache_IndexOwnerEvictionBumpsGeneration pins the gap CodeRabbit flagged
-// in evictIndexOwnerLocked: unlike every other removal path in this file
-// (Evict, EvictByIndex, EvictWhere, Flush, and the LRU-capacity eviction),
-// removing a rebound index key's previous owner did not bump c.generation.
-// That's an implicit invalidation of the owner's key exactly like an
-// explicit Evict, so a stale in-flight Fill for that owner (one that
-// captured its generation before the rebind) must be discarded by
-// setIfGeneration's generation check, not allowed to re-install and steal
-// the index binding back out from under the legitimate new owner.
+// TestLiveCache_IndexOwnerEvictionBumpsGeneration checks that removing a rebound index key's
+// previous owner in evictIndexOwnerLocked moves c.generation, as every other removal does (Evict,
+// EvictByIndex, EvictWhere, EvictByLabel, Flush). It invalidates the owner's key exactly as an
+// explicit Evict does, so a load for that owner that read the generation before the rebind must be
+// discarded by setIfGeneration's generation check, not re-installed to take the index binding back
+// from the new owner.
 //
-// Sequence: k1 is cached under indexKey "id". A refill of k1 starts,
-// captures the current generation, and blocks in its loader. While it's
-// blocked, k2 completes a Fill under the same indexKey "id", which evicts
-// k1 as the previous owner. k1's stale loader then finishes: its generation
-// check must see the eviction and discard the stale result, leaving k2 as
-// the sole, reachable owner of "id".
+// Sequence: k1 is cached under indexKey "id". A refill of k1 starts (as a caller's follow-up load
+// does when an earlier load installed k1 while it waited), reads the current generation, and blocks
+// in its loader. While it's blocked, k2 is loaded under the same indexKey "id", which evicts k1 as
+// the previous owner. k1's stale load then finishes: its generation check must see the eviction and
+// discard the stale result, leaving k2 as the sole, reachable owner of "id".
 func TestLiveCache_IndexOwnerEvictionBumpsGeneration(t *testing.T) {
 	c := newTestCache[string](t)
-	_, err := c.Fill(context.Background(), "k1", fillWith("v1", "id"))
+	_, err := c.Get(context.Background(), serve("k1", "v1", "id"))
 	require.NoError(t, err)
 
 	started := make(chan struct{})
@@ -643,11 +709,11 @@ func TestLiveCache_IndexOwnerEvictionBumpsGeneration(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		v, err := c.Fill(context.Background(), "k1", func() (string, string, error) {
+		v, err := c.fill(context.Background(), "k1", testLoad[string]{key: "k1", load: func() (string, string, error) {
 			close(started)
 			<-release
 			return "v1-stale-refill", "id", nil
-		})
+		}})
 		assert.NoError(t, err)
 		assert.Equal(t, "v1-stale-refill", v)
 	}()
@@ -656,40 +722,40 @@ func TestLiveCache_IndexOwnerEvictionBumpsGeneration(t *testing.T) {
 	// k2 rebinds "id" while k1's refill is still blocked in its loader:
 	// this must evict k1 (the current owner) as a side effect AND bump
 	// c.generation, exactly like any other eviction in this file.
-	_, err = c.Fill(context.Background(), "k2", fillWith("v2", "id"))
+	_, err = c.Get(context.Background(), serve("k2", "v2", "id"))
 	require.NoError(t, err)
 
 	close(release)
 	wg.Wait()
 
-	got, ok := c.Get("k2")
+	got, ok := c.Peek("k2")
 	assert.True(t, ok, "k2 must still be cached and reachable through the index: a stale racing refill of the evicted previous owner must not steal the index binding back")
 	assert.Equal(t, "v2", got)
 
-	_, ok = c.Get("k1")
+	_, ok = c.Peek("k1")
 	assert.False(t, ok, "k1's stale refill must be discarded by the generation guard, not reinstalled")
 }
 
 // TestLiveCache_CallbacksReenteringCacheDoNotDeadlock checks a validator or predicate may call back
 // into the cache through a method that takes c.mu, so neither may run while c.mu is held.
 func TestLiveCache_CallbacksReenteringCacheDoNotDeadlock(t *testing.T) {
-	var c *Cache[string]
+	var c *Cache[testLoad[string], string]
 	c = newTestCache(t, WithValidator(func(string) bool {
 		// A validator that calls back into the cache must not deadlock on
-		// c.mu, which Get would still be holding if it weren't released
+		// c.mu, which Peek would still be holding if it weren't released
 		// before this callback runs. Evict takes c.mu; Len would not.
 		c.Evict("unrelated")
 		return true
 	}))
-	_, err := c.Fill(context.Background(), "k1", fillWith("v1", "id1"))
+	_, err := c.Get(context.Background(), serve("k1", "v1", "id1"))
 	require.NoError(t, err)
-	_, err = c.Fill(context.Background(), "k2", fillWith("v2", "id2"))
+	_, err = c.Get(context.Background(), serve("k2", "v2", "id2"))
 	require.NoError(t, err)
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		c.Get("k1")
+		c.Peek("k1")
 
 		c.EvictWhere(func(key string) bool {
 			// Same for an EvictWhere predicate.
@@ -704,7 +770,7 @@ func TestLiveCache_CallbacksReenteringCacheDoNotDeadlock(t *testing.T) {
 		t.Fatal("callback re-entering the cache deadlocked")
 	}
 
-	_, ok := c.Get("k2")
+	_, ok := c.Peek("k2")
 	assert.False(t, ok, "EvictWhere must still remove the matched entry")
 }
 
@@ -719,7 +785,7 @@ func TestLiveCache_LoaderPanicReleasesWaitersWithError(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-started
-		_, waiterErr = c.Fill(context.Background(), "k1", fillWith("never-used", ""))
+		_, waiterErr = c.Get(context.Background(), serve("k1", "never-used", ""))
 	}()
 
 	func() {
@@ -727,22 +793,22 @@ func TestLiveCache_LoaderPanicReleasesWaitersWithError(t *testing.T) {
 			r := recover()
 			require.NotNil(t, r, "the leader must re-panic")
 		}()
-		_, _ = c.Fill(context.Background(), "k1", func() (string, string, error) {
+		_, _ = c.Get(context.Background(), testLoad[string]{key: "k1", load: func() (string, string, error) {
 			close(started)
 			// Give the waiter a moment to join the inflight call; if it
 			// races past cleanup instead, it just runs its own fresh fill,
 			// which this test also accepts below.
 			time.Sleep(20 * time.Millisecond)
 			panic("boom")
-		})
+		}})
 	}()
 	wg.Wait()
 
 	if waiterErr != nil {
 		assert.Contains(t, waiterErr.Error(), "panicked")
 	}
-	// Either way the key must not be wedged: a fresh fill succeeds.
-	v, err := c.Fill(context.Background(), "k1", fillWith("v-after", ""))
+	// Either way the key must not be wedged: a fresh load succeeds.
+	v, err := c.fill(context.Background(), "k1", serve("k1", "v-after", ""))
 	require.NoError(t, err)
 	assert.Equal(t, "v-after", v)
 }
@@ -828,14 +894,14 @@ func TestLiveCache_TTLDropsEntriesAndTheirIndex(t *testing.T) {
 	clock := setClock(t, time.Unix(1_000_000, 0))
 	c := newTestCache(t, WithCacheTTL(func(v timed) time.Duration { return v.ttl }))
 	ctx := context.Background()
-	_, err := c.Fill(ctx, "soon", func() (timed, string, error) { return timed{"a", 80 * time.Millisecond}, "row-a", nil })
+	_, err := c.Get(ctx, testLoad[timed]{key: "soon", load: func() (timed, string, error) { return timed{"a", 80 * time.Millisecond}, "row-a", nil }})
 	require.NoError(t, err)
-	_, err = c.Fill(ctx, "past", func() (timed, string, error) { return timed{"b", -1}, "", nil })
+	_, err = c.Get(ctx, testLoad[timed]{key: "past", load: func() (timed, string, error) { return timed{"b", -1}, "", nil }})
 	require.NoError(t, err)
-	_, err = c.Fill(ctx, "never", func() (timed, string, error) { return timed{"c", 0}, "", nil })
+	_, err = c.Get(ctx, testLoad[timed]{key: "never", load: func() (timed, string, error) { return timed{"c", 0}, "", nil }})
 	require.NoError(t, err)
 
-	_, ok := c.Get("soon")
+	_, ok := c.Peek("soon")
 	require.True(t, ok)
 	owner, ok := c.byIndex.Get("row-a")
 	require.True(t, ok, "the index binding is present while its entry is live")
@@ -845,17 +911,17 @@ func TestLiveCache_TTLDropsEntriesAndTheirIndex(t *testing.T) {
 	indexExpiry, ok := c.byIndex.Expiry("row-a")
 	require.True(t, ok, "the index binding has a TTL")
 	require.Equal(t, entryExpiry, indexExpiry, "the index binding expires with its entry")
-	_, ok = c.Get("past")
+	_, ok = c.Peek("past")
 	require.False(t, ok, "a value whose TTL has run out is not installed")
 	_, ok = c.Expiry("never")
 	require.False(t, ok, "a zero TTL gives the entry no expiry")
 
 	*clock = clock.Add(81 * time.Millisecond)
-	_, ok = c.Get("soon")
+	_, ok = c.Peek("soon")
 	require.False(t, ok, "the entry is not read once its TTL passes")
 	_, ok = c.byIndex.Get("row-a")
 	require.False(t, ok, "the index binding expires with its entry")
-	_, ok = c.Get("never")
+	_, ok = c.Peek("never")
 	require.True(t, ok, "a zero TTL keeps the entry")
 }
 
@@ -869,16 +935,16 @@ func TestLiveCache_RejectedRefillKeepsTheEntryIndexed(t *testing.T) {
 	}
 	c := newTestCache(t, WithCacheTTL(func(v timed) time.Duration { return v.ttl }))
 	ctx := context.Background()
-	_, err := c.Fill(ctx, "k", func() (timed, string, error) { return timed{"a", 0}, "old-id", nil })
+	_, err := c.Get(ctx, testLoad[timed]{key: "k", load: func() (timed, string, error) { return timed{"a", 0}, "old-id", nil }})
 	require.NoError(t, err)
-	_, err = c.Fill(ctx, "k", func() (timed, string, error) { return timed{"b", -1}, "new-id", nil })
+	_, err = c.fill(ctx, "k", testLoad[timed]{key: "k", load: func() (timed, string, error) { return timed{"b", -1}, "new-id", nil }})
 	require.NoError(t, err)
-	got, ok := c.Get("k")
+	got, ok := c.Peek("k")
 	require.True(t, ok, "a refill that is not installed leaves the entry in place")
 	require.Equal(t, "a", got.v)
 
 	c.EvictByIndex("old-id")
-	_, ok = c.Get("k")
+	_, ok = c.Peek("k")
 	require.False(t, ok, "the entry still in place must be evictable by its index key")
 }
 
@@ -888,17 +954,17 @@ func TestLiveCache_NegativeTTLDropsNegativesOnly(t *testing.T) {
 	clock := setClock(t, time.Unix(1_000_000, 0))
 	c := newTestCache(t, WithCacheNegativeTTL(func(v string) bool { return v == "" }, 50*time.Millisecond))
 	ctx := context.Background()
-	_, err := c.Fill(ctx, "unknown", fillWith("", ""))
+	_, err := c.Get(ctx, serve("unknown", "", ""))
 	require.NoError(t, err)
-	_, err = c.Fill(ctx, "known", fillWith("v", ""))
+	_, err = c.Get(ctx, serve("known", "v", ""))
 	require.NoError(t, err)
-	_, ok := c.Get("unknown")
+	_, ok := c.Peek("unknown")
 	require.True(t, ok, "a negative result is kept for its TTL")
 
 	*clock = clock.Add(51 * time.Millisecond)
-	_, ok = c.Get("unknown")
+	_, ok = c.Peek("unknown")
 	require.False(t, ok, "a negative result is dropped once its TTL passes")
-	_, ok = c.Get("known")
+	_, ok = c.Peek("known")
 	require.True(t, ok, "other results stay")
 }
 
@@ -907,12 +973,12 @@ func TestLiveCache_NegativeTTLDropsNegativesOnly(t *testing.T) {
 func TestLiveCache_NegativeNegativeTTLKeepsNoNegatives(t *testing.T) {
 	c := newTestCache(t, WithCacheNegativeTTL(func(v string) bool { return v == "" }, -time.Second))
 	ctx := context.Background()
-	got, err := c.Fill(ctx, "unknown", fillWith("", ""))
+	got, err := c.Get(ctx, serve("unknown", "", ""))
 	require.NoError(t, err)
 	require.Empty(t, got, "the caller still gets the negative result")
-	_, err = c.Fill(ctx, "known", fillWith("v", ""))
+	_, err = c.Get(ctx, serve("known", "v", ""))
 	require.NoError(t, err)
-	_, ok := c.Get("unknown")
+	_, ok := c.Peek("unknown")
 	require.False(t, ok, "a negative result with a negative TTL must not be kept")
 	require.Equal(t, 1, c.Len(), "only the other result is kept")
 }
@@ -922,18 +988,18 @@ func TestLiveCache_NegativeNegativeTTLKeepsNoNegatives(t *testing.T) {
 // without the cache's lock. Here it reads an entry the validator rejects, which takes that lock to
 // remove the entry.
 func TestLiveCache_TTLFunctionReenteringCacheDoesNotDeadlock(t *testing.T) {
-	var c *Cache[string]
+	var c *Cache[testLoad[string], string]
 	c = newTestCache(t,
 		WithValidator(func(v string) bool { return v != "stale" }),
 		WithCacheTTL(func(string) time.Duration {
-			c.Get("other")
+			c.Peek("other")
 			return time.Minute
 		}))
-	_, err := c.Fill(context.Background(), "other", fillWith("stale", ""))
+	_, err := c.Get(context.Background(), serve("other", "stale", ""))
 	require.NoError(t, err)
 	done := make(chan error, 1)
 	go func() {
-		_, err := c.Fill(context.Background(), "k", fillWith("v", "id"))
+		_, err := c.Get(context.Background(), serve("k", "v", "id"))
 		done <- err
 	}()
 	select {
@@ -942,7 +1008,7 @@ func TestLiveCache_TTLFunctionReenteringCacheDoesNotDeadlock(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("a TTL function re-entering the cache deadlocked")
 	}
-	got, ok := c.Get("k")
+	got, ok := c.Peek("k")
 	require.True(t, ok, "the fill installs its value")
 	require.Equal(t, "v", got)
 	require.Equal(t, 1, c.Len(), "the rejected entry the TTL function read is removed")
@@ -954,10 +1020,12 @@ func TestCacheTablesAreTheStoresOwn(t *testing.T) {
 	s := newStore()
 	t.Cleanup(s.Close)
 	ctx := context.Background()
-	if _, err := s.NewCache[string](ctx, "tokens"); err != nil {
+	key := func(k string) string { return k }
+	load := func(_ context.Context, k string) (string, string, error) { return k, "", nil }
+	if _, err := s.NewCache[string, string](ctx, "tokens", key, load); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.NewCache[string](ctx, "tokens"); err == nil {
+	if _, err := s.NewCache[string, string](ctx, "tokens", key, load); err == nil {
 		t.Fatal("a second cache under one name must fail")
 	}
 	if err := s.DropTable(ctx, "internal:tokens"); err == nil {

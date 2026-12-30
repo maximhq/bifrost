@@ -2,6 +2,7 @@
 package schemas
 
 import (
+	"context"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
@@ -97,6 +98,7 @@ const (
 	Kimchi         ModelProvider = "kimchi"
 	Soniox         ModelProvider = "soniox"
 	CoreWeaveForge ModelProvider = "coreweave_forge"
+	Alchemy        ModelProvider = "alchemy"
 )
 
 // SupportedBaseProviders is the list of base providers allowed for custom providers.
@@ -155,6 +157,7 @@ var StandardProviders = []ModelProvider{
 	Kimchi,
 	Soniox,
 	CoreWeaveForge,
+	Alchemy,
 }
 
 // RequestType represents the type of request being made to a provider.
@@ -367,6 +370,7 @@ const (
 	BifrostContextKeySkipProviderCheck                   BifrostContextKey = "bifrost-skip-provider-check"                      // bool (set by the transport for requests that are evaluated but never routed, such as /inspect, where the provider is the intercepted upstream rather than an operator choice; skips the virtual key and access profile provider allowlists)
 	BifrostContextKeySkipModelCheck                      BifrostContextKey = "bifrost-skip-model-check"                         // bool (set by the transport for requests that are evaluated but never routed, such as /inspect, where the model is the intercepted upstream model rather than an operator grant; skips the virtual key and access profile model allowlists)
 	BifrostContextKeySkipVirtualKeyUsageTracking         BifrostContextKey = "bifrost-skip-virtual-key-usage-tracking"          // bool (set by governance callers to skip VK usage while preserving VK auth/attribution)
+	BifrostContextKeyUsageNotCharged                     BifrostContextKey = "bifrost-usage-not-charged"                        // bool (set by the transport for a request paid outside the gateway, such as a ChatGPT sign-in passthrough call: governance charges it to no budget or rate limit and logging marks the row usage_not_charged; pair with BifrostContextKeySkipBudgetAndRateLimits - DO NOT SET THIS MANUALLY)
 	BifrostContextKeyAdmitUngrantedUser                  BifrostContextKey = "bifrost-admit-ungranted-user"                     // bool (set by Warp: a signed-in user nothing grants access to is served ungoverned, as a key-less request is, instead of refused; a presented virtual key is still held to what it resolves to)
 	BifrostContextKeyTraceID                             BifrostContextKey = "bifrost-trace-id"                                 // string (per-request trace store handle - set by tracing middleware or stream pre-hooks; use BifrostContextKeyExportTraceID for the W3C trace ID)
 	BifrostContextKeyExportTraceID                       BifrostContextKey = "bifrost-export-trace-id"                          // string (W3C trace ID advertised to the caller via the x-bifrost-trace-id response header; equals the store handle when no traceparent was inherited - set by tracing middleware)
@@ -405,6 +409,9 @@ const (
 	BifrostContextKeyBaseProviderType                    BifrostContextKey = "bifrost-base-provider-type"                       // ModelProvider (set by bifrost - DO NOT SET THIS MANUALLY) — built-in provider backing this attempt (custom providers resolve to their BaseProviderType)
 	BifrostContextKeyDoesNotSendDoneMarker               BifrostContextKey = "bifrost-does-not-send-done-marker"                // bool (set by bifrost from custom_provider_config.does_not_send_done_marker - DO NOT SET THIS MANUALLY) — ends the SSE read loop on finish_reason instead of waiting for [DONE]
 	BifrostContextKeyWaitForUsage                        BifrostContextKey = "bifrost-wait-for-usage"                           // bool (set by bifrost from custom_provider_config.wait_for_usage - DO NOT SET THIS MANUALLY) — keeps the SSE read loop open past finish_reason until the trailing usage-only chunk arrives
+	BifrostContextKeyCompleteOnClientDisconnect          BifrostContextKey = "bifrost-complete-on-client-disconnect"            // bool (set by bifrost per attempt from on_client_disconnect - DO NOT SET THIS MANUALLY) — the transport lets the upstream call finish when the client leaves
+	BifrostContextKeyClientDisconnectOverride            BifrostContextKey = "bifrost-client-disconnect-override"               // ClientDisconnectMode "cancel" or "complete" (settable by plugins) — overrides the provider's on_client_disconnect for this request
+	BifrostContextKeyClientDisconnected                  BifrostContextKey = "bifrost-client-disconnected"                      // bool (set by the transport) — the client left and the upstream call was kept running; core skips retries and fallbacks
 	BifrostContextKeyHTTPRequestType                     BifrostContextKey = "bifrost-http-request-type"                        // RequestType (set by bifrost - DO NOT SET THIS MANUALLY)
 	BifrostContextKeyHTTPRoute                           BifrostContextKey = "bifrost-http-route"                               // string (set by bifrost - DO NOT SET THIS MANUALLY — matched route template, set by HTTP transport; used as the low-cardinality metrics `path` label)
 	BifrostContextKeyPassthroughExtraParams              BifrostContextKey = "bifrost-passthrough-extra-params"                 // bool
@@ -426,6 +433,7 @@ const (
 	BifrostContextKeyRealtimeEventType                   BifrostContextKey = "bifrost-realtime-event-type"                      // string
 	BifrostContextKeyRealtimeConnectionID                BifrostContextKey = "bifrost-realtime-connection-id"                   // string; transport-owned connection ID
 	BifrostContextKeyRealtimeTransport                   BifrostContextKey = "bifrost-realtime-transport"                       // string ("websocket" or "webrtc")
+	BifrostContextKeyProcessingRegion                    BifrostContextKey = "bifrost-processing-region"                        // ProcessingRegion of the upstream connection serving a WebSocket or realtime turn, recorded by the transport that dialed it
 	BifrostContextKeyA2ADownstreamTransport              BifrostContextKey = "bifrost-a2a-downstream-transport"                 // string (A2A binding accepted by the gateway)
 	BifrostContextKeyA2ARequestOrigin                    BifrostContextKey = "bifrost-a2a-request-origin"                       // string (absolute HTTP origin used to reach the Agent Gateway)
 	BifrostContextKeyA2AUpstreamTransport                BifrostContextKey = "bifrost-a2a-upstream-transport"                   // string (A2A binding selected for the upstream agent)
@@ -460,6 +468,7 @@ const (
 	BifrostContextKeyValidateKeys                        BifrostContextKey = "bifrost-validate-keys"                      // bool (triggers additional key validation during provider add/update)
 	BifrostContextKeyProviderResponseHeaders             BifrostContextKey = "bifrost-provider-response-headers"          // map[string]string (set by provider handlers for response header forwarding)
 	BifrostContextKeyDroppedUnsupportedTools             BifrostContextKey = "bifrost-dropped-unsupported-tools"          // []string (set by provider request builders — tool type strings silently dropped because the target provider/model doesn't support them)
+	BifrostContextKeySafeguardsSent                      BifrostContextKey = "bifrost-safeguards-sent"                    // bool (set by the Anthropic request builder when the body sent upstream carries safeguards; cleared per fallback attempt)
 	BifrostContextKeyMCPAddedTools                       BifrostContextKey = "bifrost-mcp-added-tools"                    // []string (set by bifrost - DO NOT SET THIS MANUALLY)) - list of tools added to the request by MCP, all the tool are in the format "clientName-toolName"
 	BifrostContextKeyMCPInstructionsInjected             BifrostContextKey = "bifrost-mcp-instructions-injected"          // bool (set by bifrost - DO NOT SET THIS MANUALLY) - guards the agent loop from stacking the instructions block on every turn
 	BifrostContextKeyMCPInstructionsText                 BifrostContextKey = "bifrost-mcp-instructions-text"              // *string (set by bifrost - DO NOT SET THIS MANUALLY) - the injected instructions block, so prompt-cache placement can skip it
@@ -491,6 +500,7 @@ const (
 	BifrostContextKeySessionTTL                          BifrostContextKey = "bifrost-session-ttl"                        // time.Duration session TTL for the request (session stickiness)
 	BifrostContextKeyOpencodeSession                     BifrostContextKey = "bifrost-opencode-session"                   // string (resolved x-opencode-session value, namespaced per virtual key ID; set once per request by the egress transport for the OpenCode provider family - DO NOT SET MANUALLY)
 	BifrostContextKeySessionAffinity                     BifrostContextKey = "bifrost-session-affinity"                   // bool: whether the request lets its session decide where it goes (default true)
+	BifrostContextKeyFileStore                           BifrostContextKey = "bifrost-file-store"                         // FileStore (x-bf-file-store): which of a provider's file stores a file operation addresses
 	BifrostContextKeyMCPExtraHeaders                     BifrostContextKey = "bifrost-mcp-extra-headers"                  // map[string][]string (these headers are forwarded only to the MCP while tool execution if they are in the allowlist of the MCP client)
 	BifrostContextKeyMCPLogID                            BifrostContextKey = "bifrost-mcp-log-id"                         // string (unique UUID for each MCP tool log entry - set per goroutine by agent executor - DO NOT SET THIS MANUALLY)
 	BifrostContextKeyMCPUnattendedExecution              BifrostContextKey = "bifrost-mcp-unattended-execution"           // bool (set by the agent executor - DO NOT SET THIS MANUALLY) - true when a tool call runs without human approval, so Code Mode enforces tools_to_auto_execute on every nested call
@@ -1759,6 +1769,42 @@ func (e *BifrostError) PopulateRoutingInfo(info RoutingInfo) {
 	}
 	e.ExtraFields.RoutingInfo = info
 	syncDeprecatedFromRoutingInfo(info, &e.ExtraFields.Provider, &e.ExtraFields.OriginalModelRequested, &e.ExtraFields.ResolvedModelUsed)
+	e.applyBilledUsageProcessingRegion(info.ProcessingRegion)
+}
+
+// ApplyProcessingRegion records region, the processing region the provider's
+// configuration sends requests to, on the response's routing info unless one is
+// already set. For paths that settle a response without core's per-attempt routing
+// info (WebSocket streams, realtime turns).
+func (r *BifrostResponse) ApplyProcessingRegion(region ProcessingRegion) {
+	if r == nil || region == ProcessingRegionNone {
+		return
+	}
+	if ef := r.GetExtraFields(); ef != nil && ef.RoutingInfo.ProcessingRegion == ProcessingRegionNone {
+		ef.RoutingInfo.ProcessingRegion = region
+	}
+}
+
+// ApplyProcessingRegion records region on the error's routing info and billed usage
+// unless they already carry one. See BifrostResponse.ApplyProcessingRegion.
+func (e *BifrostError) ApplyProcessingRegion(region ProcessingRegion) {
+	if e == nil || region == ProcessingRegionNone {
+		return
+	}
+	if e.ExtraFields.RoutingInfo.ProcessingRegion == ProcessingRegionNone {
+		e.ExtraFields.RoutingInfo.ProcessingRegion = region
+	}
+	e.applyBilledUsageProcessingRegion(region)
+}
+
+// applyBilledUsageProcessingRegion stamps region on the error's billed usage unless
+// the provider reported a region there. Usage billed on a failed or cancelled
+// request is priced from the usage alone, so it has to carry the region itself.
+func (e *BifrostError) applyBilledUsageProcessingRegion(region ProcessingRegion) {
+	if billed := e.ExtraFields.BilledUsage; billed != nil && billed.InferenceGeo == nil && region != ProcessingRegionNone {
+		geo := region.InferenceGeo()
+		billed.InferenceGeo = &geo
+	}
 }
 
 // ToExtraFields builds a response-shaped ExtraFields snapshot from a finalized
@@ -2158,6 +2204,9 @@ type BifrostResponseExtraFields struct {
 	// changes the chunk's normalized text can apply the same change with SyncRawResponseText.
 	// Not serialized; empty means the producer did not declare a shape.
 	RawResponseFormat RawResponseFormat `json:"-"`
+	// CustomToolsRestored marks stream frames whose raw function wrappers no
+	// longer match the emitted deltas. Unary responses retain raw passthrough.
+	CustomToolsRestored bool `json:"-"`
 	// Debug spelling is retained for the cache and guardrail Go/JSON contracts.
 	CacheDebug                *BifrostCacheMetadata     `json:"cache_debug,omitempty"`
 	RoutingMetadata           *BifrostRoutingMetadata   `json:"routing_metadata,omitempty"`
@@ -2184,6 +2233,10 @@ type RoutingInfo struct {
 	ResolvedKeyAlias *ResolvedKeyAlias `json:"resolved_key_alias,omitempty"`
 
 	IsFallback bool `json:"is_fallback,omitempty"`
+	// ProcessingRegion is the region the attempt's provider configuration sends
+	// requests to; pricing applies the model's regional uplift for it. Internal:
+	// never serialized.
+	ProcessingRegion ProcessingRegion `json:"-"`
 
 	// What the caller asked for, before any fallback resolution (populated only when fallback resolution occurred)
 	PrimaryProvider *ModelProvider `json:"primary_provider,omitempty"`
@@ -2206,6 +2259,63 @@ type RoutingInfo struct {
 	// response. PopulateRoutingInfo preserves it across core's overwrite. Nil on
 	// every ordinary response, so pricing behaviour is unchanged when it is absent.
 	ServerSideFallbackModel *string `json:"server_side_fallback_model,omitempty"`
+}
+
+// Processing region names, as usage.inference_geo and the inference_geo log column
+// spell them.
+const (
+	InferenceGeoUS = "us"
+	InferenceGeoEU = "eu"
+)
+
+// ProcessingRegion is the provider processing region a request was sent to, which
+// selects the model's regional processing uplift. One byte, so RoutingInfo keeps
+// the size core copies into every attempt's closures by value.
+type ProcessingRegion uint8
+
+const (
+	ProcessingRegionNone ProcessingRegion = iota
+	ProcessingRegionUS
+	ProcessingRegionEU
+)
+
+// InferenceGeo returns the region's name as pricing and the logs spell it, or ""
+// for ProcessingRegionNone.
+func (r ProcessingRegion) InferenceGeo() string {
+	switch r {
+	case ProcessingRegionUS:
+		return InferenceGeoUS
+	case ProcessingRegionEU:
+		return InferenceGeoEU
+	}
+	return ""
+}
+
+// ProcessingRegionFromContext returns the processing region the transport recorded on ctx for
+// the upstream connection serving the request, and whether it recorded one.
+// ProcessingRegionNone with true means the connection is known to serve from no region.
+func ProcessingRegionFromContext(ctx context.Context) (ProcessingRegion, bool) {
+	if ctx == nil {
+		return ProcessingRegionNone, false
+	}
+	region, ok := ctx.Value(BifrostContextKeyProcessingRegion).(ProcessingRegion)
+	return region, ok
+}
+
+// ProcessingRegionReporter is implemented by a provider whose configuration fixes
+// the processing region every request it sends is served from, such as an OpenAI
+// provider pointed at a regional data residency endpoint.
+type ProcessingRegionReporter interface {
+	ProcessingRegion() ProcessingRegion
+}
+
+// ProviderProcessingRegion returns the processing region provider's configuration
+// sends requests to, or ProcessingRegionNone when the provider reports none.
+func ProviderProcessingRegion(provider any) ProcessingRegion {
+	if reporter, ok := provider.(ProcessingRegionReporter); ok {
+		return reporter.ProcessingRegion()
+	}
+	return ProcessingRegionNone
 }
 
 type ResolvedKeyAlias struct {
@@ -2574,6 +2684,7 @@ type BifrostErrorExtraFields struct {
 	DroppedCompatPluginParams []string              `json:"dropped_compat_plugin_params,omitempty"`
 	Latency                   int64                 `json:"latency,omitempty"`        // in milliseconds
 	RetryAfter                int64                 `json:"retry_after_ms,omitempty"` // provider's retry hint in milliseconds, clamped to 1s..5m; zero when it gave none
+	ProviderRequestIDs        map[string]string     `json:"-"`                        // provider's own IDs for the request, by lowercase response header name; for logs
 	KeyStatuses               []KeyStatus           `json:"key_statuses,omitempty"`
 	FallbackAttempts          []FallbackAttempt     `json:"fallback_attempts,omitempty"` // fallbacks that failed or were skipped, set when the primary's error is returned after the chain ran out
 	MCPAuthRequired           *MCPAuthRequiredError `json:"mcp_auth_required,omitempty"` // Set when a per-user MCP tool requires the caller to complete an inline auth flow (OAuth or headers)

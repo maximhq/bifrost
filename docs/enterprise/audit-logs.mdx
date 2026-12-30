@@ -163,6 +163,7 @@ Every event Bifrost records by name, grouped by area. Events marked "System even
 | `auth.login`                 | A user signs in with a password or completes an SSO callback. Failed sign-ins are recorded too, with outcome `failure`. |
 | `auth.logout`                | A user signs out of the dashboard or ends an SSO session.                                          |
 | `auth.session_refreshed`     | The dashboard refreshes an SSO session token.                                                      |
+| `auth.session_ended`         | System event. Bifrost ended an SSO session because its token refresh failed, so the user signs in again. The message says why. |
 | `auth.setup_session_started` | The setup token is exchanged for a setup session while a new install is locked for setup.          |
 | `auth.agent_token_issued`    | An edge agent exchanges its enrollment credentials for an access token.                            |
 | `auth.agent_token_refreshed` | An edge agent refreshes its access token.                                                          |
@@ -216,8 +217,15 @@ Every event Bifrost records by name, grouped by area. Events marked "System even
 | `model_router.reset`                  | A router's reference phrases go back to the built-in defaults.                      |
 | `model_router.targets_updated`        | A router's targets change: the models it sends requests, or each tier, to.          |
 | `model_router.routing_updated`        | A router is turned on or off, or its scope, priority, condition, or chaining changes. |
-| `model_router.phrases_added`          | Reference phrases are added to a router.                                            |
+| `model_router.phrases_added`          | Reference phrases are added to a semantic router, or examples to a decision-model router's tiers. |
 | `model_router.warmup_retried`         | A failed semantic warmup of a router is started again.                              |
+| `model_routing_suggestion_run.started`   | A suggestion run is started for a router, on demand.                             |
+| `model_routing_suggestion_run.cancelled` | A queued or running suggestion run is stopped.                                   |
+| `model_routing_suggestion.accepted`      | A suggestion is accepted, directly or by adding its phrases or examples to the router. |
+| `model_routing_suggestion.dismissed`     | A suggestion is dismissed, so later runs do not propose it again.                |
+| `model_routing_suggestion.open`          | An accepted or dismissed suggestion is reopened.                                 |
+| `model_routing_impact_check.started`     | An impact check of a decision-model router's draft is queued, to price what it would change. |
+| `model_routing_impact_check.cancelled`   | A queued or running impact check is stopped.                                     |
 | `complexity_generation.deleted`       | A stored phrase-vector generation that is no longer serving is deleted.             |
 | `adaptive_routing_config.updated`     | Adaptive load balancing settings change.                                            |
 | `adaptive_routing.conditions_cleared` | The conditions adaptive routing learned are cleared, so it starts fresh.            |
@@ -261,7 +269,7 @@ v3.0.0 replaced routing rules and the Complexity Router with routers, so the `ro
 | Event                                | What it means and when it occurs                                                                  |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------- |
 | `user.created`                       | A user is created by an admin, or provisioned on their first sign-in.                             |
-| `user.deleted`                       | A user is deleted.                                                                                |
+| `user.deleted`                       | A user is deleted by an admin. Also a high-severity system event, with initiator `system:identity_deprovision`, when Bifrost removes a user your identity provider removed or deactivated: found by directory sync, background sync or a failed session refresh. The message says which. |
 | `user.role_assigned`                 | A user is given a different role. Severity `high`.                                                |
 | `user.teams_updated`                 | The set of teams a user belongs to changes.                                                       |
 | `user.access_profile_detached`       | An access profile is detached from a user.                                                        |

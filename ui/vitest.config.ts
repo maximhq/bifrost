@@ -15,5 +15,6 @@ export default defineConfig({
 	},
 	test: {
 		globals: true,
+		setupFiles: ["./lib/i18n/vitestSetup.ts"],
 	},
 });

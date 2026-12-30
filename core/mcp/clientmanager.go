@@ -25,6 +25,7 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/network"
+	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -73,7 +74,7 @@ func (m *MCPManager) acquireClientConn(ctx *schemas.BifrostContext, state *schem
 		return conn, release, instructions, nil
 	}
 	// An aws_sigv4 signer reports a 401/403 as its own error, which mcp-go never sees.
-	_, sigv4Rejected := errors.AsType[*utils.AWSSigV4RejectedError](err)
+	_, sigv4Rejected := errors.AsType[*awsauth.AWSSigV4RejectedError](err)
 	if !(isAuthRequiredError(err) || sigv4Rejected) || !refreshesOnConnectRejection(m.credStore, state.ExecutionConfig) {
 		return conn, release, instructions, err
 	}
@@ -225,7 +226,7 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 			}
 			httpTransport, err := transport.NewStreamableHTTP(targetURL, append(perUserOpts, signerSafeHTTPLogger(config)...)...)
 			if err != nil {
-				return fmt.Errorf("failed to create HTTP transport: %w", err)
+				return fmt.Errorf("failed to create HTTP transport: %w", network.WithoutURL(err))
 			}
 			request := initRequest
 			perCallTransport := signerSafeTransport(config, httpTransport)
@@ -235,7 +236,7 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 			} else {
 				tempClient = client.NewClient(perCallTransport, manualInputRoundTrips)
 			}
-			if err := tempClient.Start(ctx); err != nil {
+			if err := network.WithoutURL(tempClient.Start(ctx)); err != nil {
 				return err
 			}
 
@@ -351,8 +352,8 @@ type perCallConn struct {
 	insecureSkipVerify  bool
 	caCertPEM           string
 	requirePublicTarget bool
-	awsSigV4            *schemas.MCPAWSSigV4Config // the signer's settings; nil when requests are not signed
-	awsSigV4Server      string                     // the server URL the signer is pinned to; "" when not signed
+	awsSigV4            *schemas.AWSSigV4Config // the signer's settings; nil when requests are not signed
+	awsSigV4Server      string                  // the server URL the signer is pinned to; "" when not signed
 
 	httpClient *http.Client
 	negotiated atomic.Pointer[negotiatedVersion]
@@ -374,7 +375,7 @@ func newPerCallConn(config *schemas.MCPClientConfig, httpClient *http.Client) *p
 }
 
 // perCallAWSSigV4 is a copy of the aws_sigv4 block config's requests are signed with, or nil.
-func perCallAWSSigV4(config *schemas.MCPClientConfig) *schemas.MCPAWSSigV4Config {
+func perCallAWSSigV4(config *schemas.MCPClientConfig) *schemas.AWSSigV4Config {
 	block := signingBlock(config)
 	if block == nil {
 		return nil
@@ -1103,6 +1104,10 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 	}
 
 	m.mu.Lock()
+	if m.ctx.Err() != nil {
+		m.mu.Unlock()
+		return false, m.ctx.Err()
+	}
 
 	if _, ok := m.clientMap[config.ID]; ok {
 		m.mu.Unlock()
@@ -1234,6 +1239,9 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 				m.SetClientDiscovery(config.ID, discovery)
 			}
 		}
+		if m.ctx.Err() != nil {
+			return false, m.ctx.Err()
+		}
 		// Start the connection checker so this client's tools stay current
 		// going forward. Released BEFORE this, mirroring connectToMCPClient's
 		// own success path (StartMonitoring -> Start() takes m.mu.RLock
@@ -1299,7 +1307,7 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 		}
 		sseTransport, err := transport.NewSSE(url, append(opts, signerSafeSSELogger(config)...)...)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create SSE transport for verification: %w", err)
+			return nil, fmt.Errorf("failed to create SSE transport for verification: %w", network.WithoutURL(err))
 		}
 		return signerSafeTransport(config, sseTransport), nil
 	}
@@ -1309,7 +1317,7 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 	}
 	httpTransport, err := transport.NewStreamableHTTP(url, append(opts, signerSafeHTTPLogger(config)...)...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create HTTP transport for verification: %w", err)
+		return nil, fmt.Errorf("failed to create HTTP transport for verification: %w", network.WithoutURL(err))
 	}
 	return signerSafeTransport(config, httpTransport), nil
 }
@@ -1446,7 +1454,7 @@ func (m *MCPManager) verifyPerUserOAuthConnection(ctx context.Context, config *s
 			return nil, tErr
 		}
 		tempClient = client.NewClient(verifyTransport)
-		if startErr := tempClient.Start(verifyCtx); startErr != nil {
+		if startErr := network.WithoutURL(tempClient.Start(verifyCtx)); startErr != nil {
 			return nil, fmt.Errorf("failed to start MCP connection for verification: %w", startErr)
 		}
 
@@ -1635,7 +1643,7 @@ func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schema
 			return nil, tErr
 		}
 		tempClient = client.NewClient(verifyTransport)
-		if startErr := tempClient.Start(verifyCtx); startErr != nil {
+		if startErr := network.WithoutURL(tempClient.Start(verifyCtx)); startErr != nil {
 			return nil, fmt.Errorf("failed to start MCP connection for verification: %w", startErr)
 		}
 
@@ -1726,11 +1734,34 @@ func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schema
 //     real tool call would (see each resolver's AdminConnectionHeaders —
 //     there is no separate "admin" concept for these types).
 func (m *MCPManager) performAdminToolDiscovery(ctx context.Context, config *schemas.MCPClientConfig, eachList time.Duration) (*schemas.MCPDiscovery, error) {
-	headers, err := m.credStore.AdminConnectionHeaders(ctx, config)
-	if err != nil {
+	// Discovery also serves caller-owned requests; either owner must be able
+	// to cancel the temporary connection without canceling the other context.
+	if err := m.ctx.Err(); err != nil {
+		return nil, err
+	}
+	discoveryCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(m.ctx, cancel)
+	defer func() {
+		stop()
+		cancel()
+	}()
+	ctx = discoveryCtx
+	// last_user_credential: a stand-in sign-in the MCP server rejects is followed by the one before it.
+	var discovery *schemas.MCPDiscovery
+	tried := false
+	err := m.credStore.TryAdminConnectionHeaders(ctx, config, func(headers http.Header) (bool, error) {
+		tried = true
+		var discErr error
+		discovery, discErr = m.discoverWithHeaders(ctx, config, headers, eachList)
+		return discErr != nil && isAuthFailureErrorText(discErr.Error()), discErr
+	})
+	if err != nil && !tried {
 		return nil, fmt.Errorf("failed to resolve admin credential: %w", err)
 	}
-	return m.discoverWithHeaders(ctx, config, headers, eachList)
+	if err != nil {
+		return nil, err
+	}
+	return discovery, nil
 }
 
 // discoverWithHeaders runs the one-shot connect-discover-close cycle with a
@@ -3060,6 +3091,26 @@ func (m *MCPManager) RegisterTool(name, description string, toolFunction MCPTool
 // CONNECTION HELPER METHODS
 // ============================================================================
 
+// startWithin runs start with a context that lives as long as parent, as the event stream or the
+// subprocess it opens needs, and cancels that context when start has not returned within limit, so a
+// server that takes the connection and never answers fails the dial rather than holding it open.
+// A start that failed by itself after the limit keeps its error, which decides whether it is retried.
+func startWithin(parent context.Context, limit time.Duration, start func(ctx context.Context) error) error {
+	ctx, cancel := context.WithCancel(parent)
+	timer := time.AfterFunc(limit, cancel)
+	err := start(ctx)
+	if !timer.Stop() {
+		if err == nil || errors.Is(err, context.Canceled) {
+			err = context.DeadlineExceeded
+		}
+		return fmt.Errorf("no answer within %s: %w", limit, err)
+	}
+	if err != nil {
+		cancel()
+	}
+	return err
+}
+
 // connectToMCPClient establishes a connection to an external MCP server and
 // registers its available tools with the manager. Uses exponential backoff
 // retry logic (5 retries, 1-30 seconds) for connection establishment.
@@ -3116,6 +3167,10 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 	var entry *clientConn
 
 	m.mu.Lock()
+	if m.ctx.Err() != nil {
+		m.mu.Unlock()
+		return m.ctx.Err()
+	}
 	if existingClient, exists := m.clientMap[config.ID]; exists {
 		// A disabled client is dialed only by an enable, which moves the entry off
 		// Disabled first while it holds the client's exclusive operation. Every
@@ -3203,10 +3258,9 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 	var longLivedCancel context.CancelFunc
 
 	if config.ConnectionType == schemas.MCPConnectionTypeSSE || config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
-		// Create long-lived context for the connection (subprocess lifetime)
-		// Use context.Background() to avoid inheriting deadline from m.ctx
-		// This prevents STDIO/SSE from being limited by HTTP request timeouts
-		longLivedCtx, longLivedCancel = context.WithCancel(context.Background())
+		// Preserve the deadline-free transport lifetime, but let Cleanup cancel
+		// startup even before this candidate has a registered CancelFunc.
+		longLivedCtx, longLivedCancel = context.WithCancel(m.connectionCtx)
 		// dialCtx may stop the dial, never the connection it produced.
 		stopDialCancel := context.AfterFunc(dialCtx, longLivedCancel)
 		defer stopDialCancel()
@@ -3323,22 +3377,15 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 					return fmt.Errorf("unknown connection type: %s", config.ConnectionType)
 				}
 				if createErr != nil {
-					return createErr
+					return network.WithoutURL(createErr)
 				}
-				// Create per-attempt timeout context for Start operation
-				// Each attempt has a deadline to prevent indefinite hangs
-				var perAttemptCtx context.Context
 				if config.ConnectionType == schemas.MCPConnectionTypeSSE || config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
-					// For STDIO/SSE: use longLivedCtx directly without additional timeout
-					// The subprocess needs the context to stay valid for the entire connection lifetime
-					// Do NOT defer cancel - the context manages the subprocess lifetime.
-					perAttemptCtx = longLivedCtx
-					m.logger.Debug("%s [%s] Starting transport...", MCPLogPrefix, config.Name)
-				} else {
-					// HTTP already has timeout
-					perAttemptCtx = ctx
+					// The event stream and the subprocess live on the context Start is given, so
+					// only the start itself is bounded.
+					return network.WithoutURL(startWithin(longLivedCtx, MCPClientConnectionEstablishTimeout, externalClient.Start))
 				}
-				return externalClient.Start(perAttemptCtx)
+				// HTTP already has timeout
+				return network.WithoutURL(externalClient.Start(ctx))
 			},
 			transportRetryConfig,
 			m.logger,
@@ -3842,7 +3889,7 @@ func (m *MCPManager) failConnectAttempt(entry *clientConn, config *schemas.MCPCl
 // the name later resolves somewhere else.
 //
 // An aws_sigv4 client's requests are SigV4-signed on top of all of the above
-// (utils.NewAWSSigV4MCPClient, which also refuses any request outside the
+// (awsauth.NewAWSSigV4MCPClient, which also refuses any request outside the
 // connection string's scheme, host and port, a URL a connect hook rewrites
 // included); buildUnsignedTLSHTTPClient is the same client without signing,
 // for fetches that must not carry Bifrost's AWS identity.
@@ -3857,11 +3904,11 @@ func (m *MCPManager) buildTLSHTTPClient(config *schemas.MCPClientConfig) (*http.
 	if config.ConnectionType == schemas.MCPConnectionTypeOpenAPI {
 		// An OpenAPI upstream's 401 or 403 is the API's own answer, and its calls go to
 		// the operations' URLs rather than one MCP endpoint.
-		return utils.NewAWSSigV4Client(httpClient, config.AWSSigV4, false), nil
+		return awsauth.NewAWSSigV4Client(httpClient, config.AWSSigV4, false), nil
 	}
 	// Every request is pinned to the configured server's origin, so an SSE server
 	// cannot direct a signed message post to another scheme, host or port.
-	signed, err := utils.NewAWSSigV4MCPClient(httpClient, config.AWSSigV4, config.ConnectionString.GetValue())
+	signed, err := awsauth.NewAWSSigV4MCPClient(httpClient, config.AWSSigV4, config.ConnectionString.GetValue())
 	if err != nil {
 		return nil, misconfiguredError{fmt.Errorf("%w in client '%s'", err, config.Name)}
 	}
@@ -3888,7 +3935,7 @@ func signerSafeSSELogger(config *schemas.MCPClientConfig) []transport.ClientOpti
 }
 
 // signerSafeLogger logs through slog.Default's handler, with every error attribute passed
-// through utils.StripSignerRequestURL, so a signer error mcp-go logs never names the URL
+// through awsauth.StripSignerRequestURL, so a signer error mcp-go logs never names the URL
 // net/http wrapped it with.
 func signerSafeLogger() *slog.Logger {
 	return slog.New(signerSafeLogHandler{slog.Default().Handler()})
@@ -3923,7 +3970,7 @@ func (h signerSafeLogHandler) WithGroup(name string) slog.Handler {
 }
 
 // stripSignerAttr returns a without a signer request URL: an error value is passed through
-// utils.StripSignerRequestURL, and an error or string whose text still quotes one (an error
+// awsauth.StripSignerRequestURL, and an error or string whose text still quotes one (an error
 // already formatted, a string attribute) has it removed from the text
 // (stripSignerURLText). A group's attributes are stripped the same way.
 func stripSignerAttr(a slog.Attr) slog.Attr {
@@ -3941,7 +3988,7 @@ func stripSignerAttr(a slog.Attr) slog.Attr {
 		a.Value = slog.GroupValue(clean...)
 	case slog.KindAny:
 		if err, ok := v.Any().(error); ok {
-			err = utils.StripSignerRequestURL(err)
+			err = awsauth.StripSignerRequestURL(err)
 			if text := stripSignerURLText(err.Error()); text != err.Error() {
 				a.Value = slog.StringValue(text)
 			} else {
@@ -3985,11 +4032,11 @@ func connectGateFailure(gateErr *schemas.BifrostError) error {
 // because of where the configured server led it (a message endpoint on another origin, a
 // redirect) when err carries one, and nil otherwise.
 func awsSigV4ConfigRefusal(err error) error {
-	if errors.Is(err, utils.ErrAWSSigV4OriginMismatch) {
-		return utils.ErrAWSSigV4OriginMismatch
+	if errors.Is(err, awsauth.ErrAWSSigV4OriginMismatch) {
+		return awsauth.ErrAWSSigV4OriginMismatch
 	}
-	if errors.Is(err, utils.ErrAWSSigV4Redirect) {
-		return utils.ErrAWSSigV4Redirect
+	if errors.Is(err, awsauth.ErrAWSSigV4Redirect) {
+		return awsauth.ErrAWSSigV4Redirect
 	}
 	return nil
 }
@@ -4008,7 +4055,7 @@ func (e *signerRefusalError) Unwrap() error { return e.refusal }
 
 // signerSafeTransport returns t, wrapped for an aws_sigv4 client so that an error the
 // signer raises reaches mcp-go without the URL net/http names it with
-// (utils.StripSignerRequestURL): an SSE server chooses the URL its messages are posted
+// (awsauth.StripSignerRequestURL): an SSE server chooses the URL its messages are posted
 // to. Other clients get t as it is. The wrapper embeds the transport, so every
 // optional interface mcp-go looks for is kept.
 func signerSafeTransport(config *schemas.MCPClientConfig, t transport.Interface) transport.Interface {
@@ -4017,7 +4064,9 @@ func signerSafeTransport(config *schemas.MCPClientConfig, t transport.Interface)
 	}
 	switch v := t.(type) {
 	case *transport.SSE:
-		return &signedSSETransport{SSE: v}
+		signed := &signedSSETransport{SSE: v}
+		v.SetConnectionLostHandler(signed.connectionLost)
+		return signed
 	case *transport.StreamableHTTP:
 		return &signedStreamableHTTPTransport{StreamableHTTP: v}
 	}
@@ -4025,27 +4074,63 @@ func signerSafeTransport(config *schemas.MCPClientConfig, t transport.Interface)
 }
 
 // signedSSETransport is an aws_sigv4 client's SSE transport; see signerSafeTransport.
-type signedSSETransport struct{ *transport.SSE }
+// The signer ends the stream with awsauth.ErrAWSSigV4OriginMismatch when the server
+// advertises its message endpoint on another origin; a start waiting for that endpoint
+// then fails at once with the refusal instead of waiting until mcp-go's endpoint timeout.
+type signedSSETransport struct {
+	*transport.SSE
+	lost     atomic.Pointer[func(error)]             // the handler SetConnectionLostHandler set
+	starting atomic.Pointer[context.CancelCauseFunc] // cancels the start in flight
+}
 
-// Start starts the stream, reporting a signer error without its URL.
+// Start starts the stream, reporting a signer error without its URL, and the signer's
+// refusal of the advertised endpoint as awsauth.ErrAWSSigV4OriginMismatch.
 func (t *signedSSETransport) Start(ctx context.Context) error {
-	return utils.StripSignerRequestURL(t.SSE.Start(ctx))
+	// The stream runs under the start's context, so it is cancelled only by a refusal.
+	startCtx, cancel := context.WithCancelCause(ctx)
+	t.starting.Store(&cancel)
+	err := t.SSE.Start(startCtx)
+	t.starting.Store(nil)
+	if err != nil {
+		if cause := context.Cause(startCtx); errors.Is(cause, awsauth.ErrAWSSigV4OriginMismatch) {
+			return awsauth.ErrAWSSigV4OriginMismatch
+		}
+	}
+	return awsauth.StripSignerRequestURL(err)
+}
+
+// connectionLost passes the stream's error on without a signer URL, failing a start in
+// flight when the signer refused the advertised endpoint.
+func (t *signedSSETransport) connectionLost(err error) {
+	err = awsauth.StripSignerRequestURL(err)
+	if errors.Is(err, awsauth.ErrAWSSigV4OriginMismatch) {
+		if cancel := t.starting.Load(); cancel != nil {
+			(*cancel)(awsauth.ErrAWSSigV4OriginMismatch)
+		}
+	}
+	if handler := t.lost.Load(); handler != nil {
+		(*handler)(err)
+	}
 }
 
 // SendRequest posts request, reporting a signer error without its URL.
 func (t *signedSSETransport) SendRequest(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
 	resp, err := t.SSE.SendRequest(ctx, request)
-	return resp, utils.StripSignerRequestURL(err)
+	return resp, awsauth.StripSignerRequestURL(err)
 }
 
 // SendNotification posts notification, reporting a signer error without its URL.
 func (t *signedSSETransport) SendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error {
-	return utils.StripSignerRequestURL(t.SSE.SendNotification(ctx, notification))
+	return awsauth.StripSignerRequestURL(t.SSE.SendNotification(ctx, notification))
 }
 
 // SetConnectionLostHandler hands handler the stream's errors without a signer URL.
 func (t *signedSSETransport) SetConnectionLostHandler(handler func(error)) {
-	t.SSE.SetConnectionLostHandler(func(err error) { handler(utils.StripSignerRequestURL(err)) })
+	if handler == nil {
+		t.lost.Store(nil)
+		return
+	}
+	t.lost.Store(&handler)
 }
 
 // signedStreamableHTTPTransport is an aws_sigv4 client's streamable HTTP transport; see
@@ -4054,18 +4139,18 @@ type signedStreamableHTTPTransport struct{ *transport.StreamableHTTP }
 
 // Start starts the transport, reporting a signer error without its URL.
 func (t *signedStreamableHTTPTransport) Start(ctx context.Context) error {
-	return utils.StripSignerRequestURL(t.StreamableHTTP.Start(ctx))
+	return awsauth.StripSignerRequestURL(t.StreamableHTTP.Start(ctx))
 }
 
 // SendRequest posts request, reporting a signer error without its URL.
 func (t *signedStreamableHTTPTransport) SendRequest(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
 	resp, err := t.StreamableHTTP.SendRequest(ctx, request)
-	return resp, utils.StripSignerRequestURL(err)
+	return resp, awsauth.StripSignerRequestURL(err)
 }
 
 // SendNotification posts notification, reporting a signer error without its URL.
 func (t *signedStreamableHTTPTransport) SendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error {
-	return utils.StripSignerRequestURL(t.StreamableHTTP.SendNotification(ctx, notification))
+	return awsauth.StripSignerRequestURL(t.StreamableHTTP.SendNotification(ctx, notification))
 }
 
 // buildUnsignedTLSHTTPClient is buildTLSHTTPClient without SigV4 signing.
@@ -4361,23 +4446,27 @@ func (m *MCPManager) createSTDIOConnection(_ context.Context, config *schemas.MC
 
 	cmdString := fmt.Sprintf("%s %s", cmd, strings.Join(args, " "))
 
-	// Check referenced environment variables are set. Inline KEY=value
-	// assignments are passed directly to the stdio transport.
+	// Resolve references without changing the stored config. Bare names are
+	// invalid in a Windows subprocess environment.
+	envs := make([]string, 0, len(config.StdioConfig.Envs))
 	for _, env := range config.StdioConfig.Envs {
 		envName, _, hasInlineValue := strings.Cut(env, "=")
 		if envName == "" {
 			return nil, nil, misconfiguredError{fmt.Errorf("environment variable name is empty for MCP client %s", config.Name)}
 		}
 		if hasInlineValue {
+			envs = append(envs, env)
 			continue
 		}
-		if os.Getenv(envName) == "" {
+		value := os.Getenv(envName)
+		if value == "" {
 			return nil, nil, misconfiguredError{fmt.Errorf("environment variable %s is not set for MCP client %s", envName, config.Name)}
 		}
+		envs = append(envs, envName+"="+value)
 	}
 
 	// Create STDIO transport
-	stdioTransport := transport.NewStdio(cmd, config.StdioConfig.Envs, args...)
+	stdioTransport := transport.NewStdio(cmd, envs, args...)
 
 	// Prepare connection info
 	connectionInfo := &schemas.MCPClientConnectionInfo{

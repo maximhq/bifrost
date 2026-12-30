@@ -70,6 +70,10 @@ func (s *connectCredStore) AdminConnectionHeaders(context.Context, *schemas.MCPC
 	return http.Header{}, nil
 }
 
+func (s *connectCredStore) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (bool, error)) error {
+	return tryAdminOnce(ctx, config, s.AdminConnectionHeaders, try)
+}
+
 func (s *connectCredStore) callCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

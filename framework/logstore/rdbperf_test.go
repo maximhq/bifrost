@@ -313,9 +313,11 @@ func TestGetNodeUsageSinceTracksMaxTimestampAndExclusiveCursor(t *testing.T) {
 		},
 	}
 	for _, entry := range entries {
+		picked := entry.IncNumber
 		if err := store.Create(ctx, entry); err != nil {
 			t.Fatalf("Create(%s) error = %v", entry.ID, err)
 		}
+		setTestIncNumber(t, store, entry.ID, picked)
 	}
 
 	usage, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: base}, NodeUsageWindows{})
@@ -362,6 +364,7 @@ func TestGetNodeUsageSinceTracksMaxTimestampAndExclusiveCursor(t *testing.T) {
 	if err := store.Create(ctx, lateEntry); err != nil {
 		t.Fatalf("Create(%s) error = %v", lateEntry.ID, err)
 	}
+	setTestIncNumber(t, store, lateEntry.ID, &inc3)
 
 	usage, err = store.GetNodeUsageAfter(ctx, nodeID, usage.NextCursor, NodeUsageWindows{})
 	if err != nil {
@@ -818,7 +821,8 @@ func TestNodeUsageWindowsFilterBeforeAggregation(t *testing.T) {
 	for i, stamp := range []time.Time{boundary.Add(-time.Minute), boundary.Add(time.Minute)} {
 		cost := []float64{4, 7}[i]
 		inc := int64(i + 1)
-		require.NoError(t, store.Create(ctx, &Log{ID: []string{"before", "after"}[i], IncNumber: &inc, Timestamp: stamp, Object: "chat.completion", Provider: "openai", Model: "test", Status: "success", ClusterNodeID: &node, Cost: &cost, TotalTokens: (i + 1) * 10, BudgetIDsParsed: []string{"b", "b"}, RateLimitIDsParsed: []string{"r", "r"}}))
+		require.NoError(t, store.Create(ctx, &Log{ID: []string{"before", "after"}[i], Timestamp: stamp, Object: "chat.completion", Provider: "openai", Model: "test", Status: "success", ClusterNodeID: &node, Cost: &cost, TotalTokens: (i + 1) * 10, BudgetIDsParsed: []string{"b", "b"}, RateLimitIDsParsed: []string{"r", "r"}}))
+		setTestIncNumber(t, store, []string{"before", "after"}[i], &inc)
 	}
 	cursor := NodeUsageCursor{Timestamp: boundary.Add(-2 * time.Minute)}
 	windows := NodeUsageWindows{Budgets: map[string]int64{"b": boundary.UnixNano()}, Tokens: map[string]int64{"r": boundary.UnixNano()}, Requests: map[string]int64{"r": boundary.Add(2 * time.Minute).UnixNano()}}
@@ -832,7 +836,8 @@ func TestNodeUsageWindowsFilterBeforeAggregation(t *testing.T) {
 	// A late-inserted old request is scanned, excluded, and acknowledged by the cursor.
 	cost := 9.0
 	inc := int64(3)
-	require.NoError(t, store.Create(ctx, &Log{ID: "late-old", IncNumber: &inc, Timestamp: boundary.Add(-time.Second), Object: "chat.completion", Provider: "openai", Model: "test", Status: "success", ClusterNodeID: &node, Cost: &cost, TotalTokens: 99, BudgetIDsParsed: []string{"b"}, RateLimitIDsParsed: []string{"r"}}))
+	require.NoError(t, store.Create(ctx, &Log{ID: "late-old", Timestamp: boundary.Add(-time.Second), Object: "chat.completion", Provider: "openai", Model: "test", Status: "success", ClusterNodeID: &node, Cost: &cost, TotalTokens: 99, BudgetIDsParsed: []string{"b"}, RateLimitIDsParsed: []string{"r"}}))
+	setTestIncNumber(t, store, "late-old", &inc)
 	late, err := store.GetNodeUsageAfter(ctx, node, usage.NextCursor, windows)
 	require.NoError(t, err)
 	require.Empty(t, late.BudgetCosts)
@@ -870,10 +875,11 @@ func seedCachedReadNodeUsage(t *testing.T, store *RDBLogStore, node string) (Nod
 	for i, row := range rows {
 		inc := int64(i + 1)
 		require.NoError(t, store.Create(ctx, &Log{
-			ID: row.id, IncNumber: &inc, Timestamp: row.at, Object: "chat.completion", Provider: "anthropic",
+			ID: row.id, Timestamp: row.at, Object: "chat.completion", Provider: "anthropic",
 			Model: "test", Status: "success", ClusterNodeID: &node, TotalTokens: row.total, CachedReadTokens: row.read,
 			RateLimitIDsParsed: []string{"net", "gross"},
 		}))
+		setTestIncNumber(t, store, row.id, &inc)
 	}
 	return NodeUsageCursor{Timestamp: boundary.Add(-2 * time.Minute)},
 		NodeUsageWindows{Tokens: map[string]int64{"net": boundary.UnixNano()}, Requests: map[string]int64{"net": boundary.UnixNano()}}
@@ -942,10 +948,11 @@ func BenchmarkGetNodeUsageAfterCachedReads(b *testing.B) {
 	for i := range 500 {
 		inc := int64(i + 1)
 		require.NoError(b, store.Create(ctx, &Log{
-			ID: fmt.Sprintf("row-%03d", i), IncNumber: &inc, Timestamp: start.Add(time.Duration(i) * time.Second),
+			ID: fmt.Sprintf("row-%03d", i), Timestamp: start.Add(time.Duration(i) * time.Second),
 			Object: "chat.completion", Provider: "anthropic", Model: "test", Status: "success", ClusterNodeID: &node,
 			TotalTokens: 1000, CachedReadTokens: 800, RateLimitIDsParsed: []string{"net", "gross"},
 		}))
+		require.NoError(b, store.db.Exec("UPDATE logs SET inc_number = ? WHERE id = ?", inc, fmt.Sprintf("row-%03d", i)).Error)
 	}
 	cursor := NodeUsageCursor{Timestamp: start.Add(-time.Minute)}
 	for _, bc := range []struct {
@@ -1044,5 +1051,18 @@ func TestNodeUsageRecoveryWithNoOptedInLimitsCountsCachedReads(t *testing.T) {
 				require.Equal(t, variant.readsRead, queries.readCachedReads(t), "whether the scan selects the cached read column")
 			})
 		}
+	}
+}
+
+// setTestIncNumber writes the insert-order number a test picked for row id, when it picked one. The store never
+// writes inc_number, which the database assigns, so a test that picks the numbers sets them with SQL after the
+// insert.
+func setTestIncNumber(t *testing.T, store *RDBLogStore, id string, incNumber *int64) {
+	t.Helper()
+	if incNumber == nil {
+		return
+	}
+	if err := store.db.Exec("UPDATE logs SET inc_number = ? WHERE id = ?", *incNumber, id).Error; err != nil {
+		t.Fatalf("setting inc_number of %s: %v", id, err)
 	}
 }

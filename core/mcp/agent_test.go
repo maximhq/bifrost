@@ -791,6 +791,167 @@ func TestExecuteAgentForResponsesRequest_WithNonAutoExecutableTools(t *testing.T
 	}
 }
 
+// collidingCodeModeClientManager serves one code mode client, crm, whose raw
+// tool names get-user and get_user normalize to one identifier.
+type collidingCodeModeClientManager struct {
+	MockClientManager
+	autoExecute schemas.WhiteList
+}
+
+func (m *collidingCodeModeClientManager) GetClientByName(clientName string) *schemas.MCPClientState {
+	if clientName != "crm" {
+		return nil
+	}
+	return &schemas.MCPClientState{Name: "crm", ExecutionConfig: &schemas.MCPClientConfig{
+		Name:               "crm",
+		IsCodeModeClient:   true,
+		ToolsToExecute:     []string{"*"},
+		ToolsToAutoExecute: m.autoExecute,
+	}}
+}
+
+func (m *collidingCodeModeClientManager) GetToolPerClient(ctx context.Context) map[string][]schemas.ChatTool {
+	return map[string][]schemas.ChatTool{"crm": {
+		{Function: &schemas.ChatToolFunction{Name: "crm-get_user"}},
+		{Function: &schemas.ChatToolFunction{Name: "crm-get-user"}},
+	}}
+}
+
+// The auto-execute check accepts exactly the identifiers executeToolCode binds
+// to an allowed tool. get-user and get_user share the identifier get_user:
+// get_user keeps it and get-user is bound as get_user_2, so allowing get-user
+// must allow get_user_2 and not get_user.
+func TestAutoExecuteAllowListResolvesCollidingCallableNames(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	for _, tc := range []struct {
+		allowed      schemas.WhiteList
+		allow, block []string
+	}{
+		{allowed: []string{"get-user"}, allow: []string{"get_user_2"}, block: []string{"get_user"}},
+		{allowed: []string{"get_user"}, allow: []string{"get_user"}, block: []string{"get_user_2"}},
+		{allowed: []string{"get-user", "get_user"}, allow: []string{"get_user", "get_user_2"}},
+	} {
+		clientNames, allowed := buildAllowedAutoExecutionTools(ctx, &collidingCodeModeClientManager{autoExecute: tc.allowed}, map[string]bool{"crm": true})
+		for _, name := range tc.allow {
+			if !isToolCallAllowedForCodeMode("crm", name, clientNames, allowed) {
+				t.Errorf("tools_to_auto_execute %v: crm.%s was not auto-executable (allowed: %v)", tc.allowed, name, allowed)
+			}
+		}
+		for _, name := range tc.block {
+			if isToolCallAllowedForCodeMode("crm", name, clientNames, allowed) {
+				t.Errorf("tools_to_auto_execute %v: crm.%s was auto-executable (allowed: %v)", tc.allowed, name, allowed)
+			}
+		}
+	}
+
+	// Through the agent loop: an executeToolCode call to the allowed tool runs
+	// without approval, and one to the other tool is returned for approval. A
+	// script whose only dotted calls are on built-ins (x.append) runs without
+	// approval.
+	for _, tc := range []struct {
+		code string
+		runs bool
+	}{
+		{code: "result = crm.get_user_2()", runs: true},
+		{code: "result = crm.get_user()", runs: false},
+		{code: "x = []\nx.append(1)\nresult = x", runs: true},
+	} {
+		executed := false
+		executeTool := func(_ *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
+			executed = true
+			return &schemas.BifrostMCPResponse{ChatMessage: &schemas.ChatMessage{
+				Role:            schemas.ChatMessageRoleTool,
+				ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: req.ChatAssistantMessageToolCall.ID},
+				Content:         &schemas.ChatMessageContent{ContentStr: schemas.Ptr("ok")},
+			}}, nil
+		}
+		finish := func(*schemas.BifrostContext, *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+			return &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+				FinishReason:                schemas.Ptr("stop"),
+				ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("done")}}},
+			}}}, nil
+		}
+		arguments, _ := json.Marshal(map[string]string{"code": tc.code})
+		response := &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+			FinishReason: schemas.Ptr("tool_calls"),
+			ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{
+				Role: schemas.ChatMessageRoleAssistant,
+				ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{
+					ID:       schemas.Ptr("call_code"),
+					Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(ToolTypeExecuteToolCode), Arguments: string(arguments)},
+				}}},
+			}},
+		}}}
+		request := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("look up a user")}}}}
+		executor := &AgentModeExecutor{logger: &MockLogger{}}
+		if _, err := executor.ExecuteAgentForChatRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), 10, request, response, finish, nil, executeTool,
+			&collidingCodeModeClientManager{autoExecute: []string{"get-user"}}); err != nil {
+			t.Fatalf("%s: agent loop failed: %v", tc.code, err)
+		}
+		if executed != tc.runs {
+			t.Errorf("%s with tools_to_auto_execute [get-user]: executed = %v, want %v", tc.code, executed, tc.runs)
+		}
+	}
+}
+
+// manyCodeModeClients serves 8 code mode servers of 100 tools each, every one with a
+// restricted tools_to_auto_execute list.
+type manyCodeModeClients struct {
+	MockClientManager
+	tools map[string][]schemas.ChatTool
+}
+
+func newManyCodeModeClients() *manyCodeModeClients {
+	m := &manyCodeModeClients{tools: map[string][]schemas.ChatTool{}}
+	for s := range 8 {
+		server := fmt.Sprintf("server%d", s)
+		for i := range 100 {
+			m.tools[server] = append(m.tools[server], schemas.ChatTool{Function: &schemas.ChatToolFunction{Name: fmt.Sprintf("%s-tool-%d", server, i)}})
+		}
+	}
+	return m
+}
+
+func (m *manyCodeModeClients) GetToolPerClient(context.Context) map[string][]schemas.ChatTool {
+	return m.tools
+}
+
+func (m *manyCodeModeClients) GetClientByName(name string) *schemas.MCPClientState {
+	if _, ok := m.tools[name]; !ok {
+		return nil
+	}
+	return &schemas.MCPClientState{Name: name, ExecutionConfig: &schemas.MCPClientConfig{
+		Name: name, IsCodeModeClient: true, ToolsToExecute: []string{"*"}, ToolsToAutoExecute: []string{"tool-0"},
+	}}
+}
+
+// BenchmarkExecuteAgentForChatRequest_ExecuteToolCodeCheck measures the auto-execute check of an
+// executeToolCode call that touches one of 8 servers with 800 tools between them. The call is not
+// auto-executable, so the turn is handed back for approval and nothing runs.
+func BenchmarkExecuteAgentForChatRequest_ExecuteToolCodeCheck(b *testing.B) {
+	arguments, _ := json.Marshal(map[string]string{"code": "result = server3.tool_1()"})
+	response := &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{
+		FinishReason: schemas.Ptr("tool_calls"),
+		ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &schemas.ChatMessage{
+			Role: schemas.ChatMessageRoleAssistant,
+			ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{
+				ID:       schemas.Ptr("call_code"),
+				Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(ToolTypeExecuteToolCode), Arguments: string(arguments)},
+			}}},
+		}},
+	}}}
+	req := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4"}
+	executor := &AgentModeExecutor{logger: &MockLogger{}}
+	clients := newManyCodeModeClients()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := executor.ExecuteAgentForChatRequest(ctx, 10, req, response, nil, nil, nil, clients); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // MockAutoClientManager returns a client state that marks all tools as auto-executable.
 type MockAutoClientManager struct{}
 
@@ -1236,6 +1397,167 @@ func TestExecutedToolSummaryNamesMedia(t *testing.T) {
 		}
 		if !strings.Contains(string(data), "[image/png") {
 			t.Errorf("%s: expected the image placeholder in the summary; got %s", name, data)
+		}
+	}
+}
+
+// TestCreateResponseWithExecutedToolsPreservesSameNameResults verifies repeated tool-call results remain individually addressable.
+func TestCreateResponseWithExecutedToolsPreservesSameNameResults(t *testing.T) {
+	toolName := "charge"
+	firstCallID := "call-alpha"
+	secondCallID := "call-beta"
+	executedToolCalls := []schemas.ChatAssistantMessageToolCall{
+		{
+			ID: &firstCallID,
+			Function: schemas.ChatAssistantMessageToolCallFunction{
+				Name: &toolName,
+			},
+		},
+		{
+			ID: &secondCallID,
+			Function: schemas.ChatAssistantMessageToolCallFunction{
+				Name: &toolName,
+			},
+		},
+	}
+	executedToolResults := []*schemas.ChatMessage{
+		{
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("receipt alpha")},
+			ChatToolMessage: &schemas.ChatToolMessage{
+				ToolCallID: &firstCallID,
+			},
+		},
+		{
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("receipt beta")},
+			ChatToolMessage: &schemas.ChatToolMessage{
+				ToolCallID: &secondCallID,
+			},
+		},
+	}
+
+	tests := []struct {
+		name    string
+		content func([]schemas.ChatAssistantMessageToolCall) string
+	}{
+		{
+			name: "chat completions",
+			content: func(toolCalls []schemas.ChatAssistantMessageToolCall) string {
+				response := createChatResponseWithExecutedToolsAndNonAutoExecutableCalls(
+					&schemas.BifrostChatResponse{},
+					executedToolResults,
+					toolCalls,
+					nil,
+				)
+				return *response.Choices[0].ChatNonStreamResponseChoice.Message.Content.ContentStr
+			},
+		},
+		{
+			name: "responses",
+			content: func(toolCalls []schemas.ChatAssistantMessageToolCall) string {
+				response := createResponsesResponseWithExecutedToolsAndNonAutoExecutableCalls(
+					&schemas.BifrostResponsesResponse{},
+					executedToolResults,
+					toolCalls,
+					nil,
+				)
+				return *response.Output[0].Content.ContentBlocks[0].Text
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			summaryJSON := func(content string) string {
+				t.Helper()
+				const prefix = "The Output from allowed tools calls is - "
+				jsonSummary, found := strings.CutPrefix(content, prefix)
+				if !found {
+					t.Fatalf("missing executed tool results prefix: %s", content)
+				}
+				jsonSummary, _, found = strings.Cut(jsonSummary, "\n\n")
+				if !found {
+					t.Fatalf("missing executed tool results delimiter: %s", content)
+				}
+				return jsonSummary
+			}
+
+			jsonSummary := summaryJSON(test.content(executedToolCalls))
+			var got map[string]interface{}
+			if err := json.Unmarshal([]byte(jsonSummary), &got); err != nil {
+				t.Fatalf("invalid executed tool result summary: %v; summary: %s", err, jsonSummary)
+			}
+			resultsByCallID, ok := got[toolName].(map[string]interface{})
+			if !ok {
+				t.Fatalf("repeated tool results are not grouped by call ID: %s", jsonSummary)
+			}
+			if len(resultsByCallID) != 2 || resultsByCallID[firstCallID] != "receipt alpha" || resultsByCallID[secondCallID] != "receipt beta" {
+				t.Errorf("repeated tool results = %#v, want both call IDs and outputs", resultsByCallID)
+			}
+
+			uniqueToolCalls := append([]schemas.ChatAssistantMessageToolCall(nil), executedToolCalls...)
+			uniqueToolCalls[1].Function.Name = schemas.Ptr("credit")
+			uniqueSummary := summaryJSON(test.content(uniqueToolCalls))
+			if uniqueSummary != `{"charge":"receipt alpha","credit":"receipt beta"}` {
+				t.Errorf("unique-name summary changed: %s", uniqueSummary)
+			}
+		})
+	}
+}
+
+// TestAddExecutedToolResultKeysMissingCallIDsByIndex verifies results without call IDs do not overwrite each other.
+func TestAddExecutedToolResultKeysMissingCallIDsByIndex(t *testing.T) {
+	toolResults := make(map[string]interface{})
+	toolCallIDsByName := make(map[string]string)
+	addExecutedToolResult(toolResults, toolCallIDsByName, "unknown_tool", "", 0, "first")
+	addExecutedToolResult(toolResults, toolCallIDsByName, "unknown_tool", "", 1, "second")
+
+	resultsByIndex, ok := toolResults["unknown_tool"].(map[string]interface{})
+	if !ok || len(resultsByIndex) != 2 || resultsByIndex["0"] != "first" || resultsByIndex["1"] != "second" {
+		t.Errorf("results without call IDs = %#v, want both keyed by index", toolResults["unknown_tool"])
+	}
+}
+
+// BenchmarkExecutedToolSummary measures building the response that carries the summary of executed
+// tool results beside one pending tool call, for chat and responses, with n results of 1 KB each
+// under unique tool names or one repeated name.
+func BenchmarkExecutedToolSummary(b *testing.B) {
+	payload := strings.Repeat("x", 1024)
+	pending := []schemas.ChatAssistantMessageToolCall{{ID: schemas.Ptr("pending"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("deploy")}}}
+	chatOriginal := &schemas.BifrostChatResponse{}
+	responsesOriginal := &schemas.BifrostResponsesResponse{}
+
+	for _, n := range []int{1, 10, 100} {
+		for _, naming := range []string{"unique", "repeated"} {
+			results := make([]*schemas.ChatMessage, 0, n)
+			executed := make([]schemas.ChatAssistantMessageToolCall, 0, n)
+			for i := 0; i < n; i++ {
+				callID := fmt.Sprintf("call%d", i)
+				name := "charge"
+				if naming == "unique" {
+					name = fmt.Sprintf("tool%d", i)
+				}
+				results = append(results, &schemas.ChatMessage{
+					Role:            schemas.ChatMessageRoleTool,
+					ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: schemas.Ptr(callID)},
+					Content:         &schemas.ChatMessageContent{ContentStr: schemas.Ptr(payload)},
+				})
+				executed = append(executed, schemas.ChatAssistantMessageToolCall{ID: schemas.Ptr(callID), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(name)}})
+			}
+
+			b.Run(fmt.Sprintf("chat/n=%d/%s", n, naming), func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					createChatResponseWithExecutedToolsAndNonAutoExecutableCalls(chatOriginal, results, executed, pending)
+				}
+			})
+			b.Run(fmt.Sprintf("responses/n=%d/%s", n, naming), func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					createResponsesResponseWithExecutedToolsAndNonAutoExecutableCalls(responsesOriginal, results, executed, pending)
+				}
+			})
 		}
 	}
 }

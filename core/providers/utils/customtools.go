@@ -1,10 +1,13 @@
 package utils
 
 import (
+	"encoding/json"
+	"encoding/json/jsontext"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
@@ -37,9 +40,11 @@ func customToolParameters(syntax, definition string) *schemas.ToolFunctionParame
 	}
 }
 
-// customToolsUnsupported reports whether the model needs custom tools sent as function tools.
-func customToolsUnsupported(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) bool {
-	return !schemas.ResolveModelCaps(schemas.ResolveBaseProvider(ctx, provider), schemas.ResolveCanonicalModel(ctx, model)).SupportsCustomTools(false)
+// Check the selected endpoint only when the model supports custom tools.
+// A nil callback uses model support alone.
+func supportsNativeCustomTools(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, allowsNative func() bool) bool {
+	caps := schemas.ResolveModelCaps(schemas.ResolveBaseProvider(ctx, provider), schemas.ResolveCanonicalModel(ctx, model))
+	return caps.SupportsCustomTools(false) && (allowsNative == nil || allowsNative())
 }
 
 // wrapCustomToolInput encodes a custom tool input as function call arguments.
@@ -53,16 +58,89 @@ func wrapCustomToolInput(input string) string {
 
 // unwrapCustomToolInput extracts the custom tool input, returning other arguments as-is.
 func unwrapCustomToolInput(arguments string) string {
-	field := GetJSONField([]byte(arguments), customToolInputParam)
-	if !field.Exists() {
-		return arguments
+	input, _ := decodeCustomToolInput(arguments)
+	return input
+}
+
+// A token limit can cut the wrapper anywhere, even before the value starts.
+// Use the same classification for unary calls, stream events and final snapshots.
+func decodeCustomToolInput(arguments string) (input string, truncated bool) {
+	truncated = !strings.HasSuffix(strings.TrimRight(arguments, " \t\r\n"), "}")
+	// Decode the expected wrapper exactly as we decode streamed fragments.
+	// Otherwise a tolerant field lookup can return a shorter value on done.
+	var d customInputDecoder
+	text := d.push(arguments)
+	if d.pos == len(customInputPrefix) {
+		return text, truncated || !d.closed
 	}
-	return field.String()
+	if !d.stopped && d.pos > 0 {
+		return "", true
+	}
+	// Unexpected wrappers (e.g. a different first key) are only available
+	// as whole arguments. Keep the field lookup for those.
+	if field := GetJSONField([]byte(arguments), customToolInputParam); field.Exists() {
+		if field.Type == gjson.String && len(field.Raw) >= 2 {
+			value := customInputDecoder{pos: len(customInputPrefix)}
+			text := value.push(field.Raw[1:])
+			return text, truncated || !value.closed
+		}
+		return field.String(), truncated
+	}
+	// Converse can discard unfinished arguments. A literal "{}" input
+	// would have been wrapped in the required input field above.
+	raw := strings.TrimSpace(arguments)
+	if raw == "" || (raw[0] == '{' && strings.TrimSpace(raw[1:]) == "}") {
+		return "", true
+	}
+	return arguments, false
+}
+
+// An unfinished escape may still be valid in the next chunk. Only a
+// non-hex byte (including the closing quote) proves it is malformed.
+func malformedUnicodeEscape(s string) bool {
+	if !strings.HasPrefix(s, `\u`) {
+		return false
+	}
+	for i := 2; i < min(len(s), 6); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c|0x20 >= 'a' && c|0x20 <= 'f') {
+			return true
+		}
+	}
+	return false
+}
+
+// Preserve literal controls and malformed Unicode escapes as text. Let
+// encoding/json replace lone surrogates without consuming the next escape.
+func recoverCustomInputString(quoted string) (string, bool) {
+	const hex = "0123456789abcdef"
+	var raw []byte
+	start := 0
+	for i := 0; i < len(quoted); i++ {
+		switch c := quoted[i]; {
+		case c == '\\' && i+1 < len(quoted):
+			if quoted[i+1] < ' ' || malformedUnicodeEscape(quoted[i:]) {
+				raw = append(raw, quoted[start:i]...)
+				raw = append(raw, '\\', '\\')
+				start = i + 1
+			} else {
+				i++ // Skip the escaped byte, including an escaped backslash.
+			}
+		case c < ' ':
+			raw = append(raw, quoted[start:i]...)
+			raw = append(raw, '\\', 'u', '0', '0', hex[c>>4], hex[c&15])
+			start = i + 1
+		}
+	}
+	raw = append(raw, quoted[start:]...)
+	var text string
+	err := json.Unmarshal(raw, &text)
+	return text, err == nil
 }
 
 // RewriteChatCustomTools returns a copy of r with custom tools and replayed custom calls as
 // functions, or r unchanged. The copy records the rewritten names for RestoreChatCustomToolCalls.
-func RewriteChatCustomTools(ctx *schemas.BifrostContext, provider schemas.ModelProvider, r *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
+func RewriteChatCustomTools(ctx *schemas.BifrostContext, provider schemas.ModelProvider, r *schemas.BifrostChatRequest, allowsNative func() bool) *schemas.BifrostChatRequest {
 	if r == nil {
 		return r
 	}
@@ -71,7 +149,7 @@ func RewriteChatCustomTools(ctx *schemas.BifrostContext, provider schemas.ModelP
 	if !hasTools && !hasCalls {
 		return r
 	}
-	if !customToolsUnsupported(ctx, provider, r.Model) {
+	if supportsNativeCustomTools(ctx, provider, r.Model, allowsNative) {
 		return r
 	}
 	cp := *r
@@ -202,19 +280,17 @@ func chatCustomAllowedToolsAsFunctions(choice *schemas.ChatToolChoice) *schemas.
 }
 
 // ResponsesAdditionalToolsNeedHoist reports whether additional_tools may hold a custom tool to rewrite.
-func ResponsesAdditionalToolsNeedHoist(ctx *schemas.BifrostContext, provider schemas.ModelProvider, r *schemas.BifrostResponsesRequest) bool {
+func ResponsesAdditionalToolsNeedHoist(ctx *schemas.BifrostContext, provider schemas.ModelProvider, r *schemas.BifrostResponsesRequest, allowsNative func() bool) bool {
 	if r == nil {
 		return false
 	}
-	found := false
 	for _, message := range r.Input {
 		if message.Type != nil && *message.Type == schemas.ResponsesMessageTypeAdditionalTools &&
 			rawToolsHaveCustom(gjson.ParseBytes(message.AdditionalTools)) {
-			found = true
-			break
+			return !supportsNativeCustomTools(ctx, provider, r.Model, allowsNative)
 		}
 	}
-	return found && customToolsUnsupported(ctx, provider, r.Model)
+	return false
 }
 
 // rawToolsHaveCustom reports whether a raw tools array declares a custom tool, namespace members included.
@@ -233,7 +309,7 @@ func rawToolsHaveCustom(tools gjson.Result) bool {
 }
 
 // RewriteResponsesCustomTools returns a copy of r with custom tools and calls as functions, or r unchanged.
-func RewriteResponsesCustomTools(ctx *schemas.BifrostContext, provider schemas.ModelProvider, r *schemas.BifrostResponsesRequest) *schemas.BifrostResponsesRequest {
+func RewriteResponsesCustomTools(ctx *schemas.BifrostContext, provider schemas.ModelProvider, r *schemas.BifrostResponsesRequest, allowsNative func() bool) *schemas.BifrostResponsesRequest {
 	if r == nil {
 		return r
 	}
@@ -242,7 +318,7 @@ func RewriteResponsesCustomTools(ctx *schemas.BifrostContext, provider schemas.M
 	if !hasTools && !hasItems {
 		return r
 	}
-	if !customToolsUnsupported(ctx, provider, r.Model) {
+	if supportsNativeCustomTools(ctx, provider, r.Model, allowsNative) {
 		return r
 	}
 	cp := *r
@@ -384,7 +460,7 @@ func responsesCustomCallItemsAsFunctions(messages []schemas.ResponsesMessage) []
 	return messages
 }
 
-func restoreCustomToolCall(item *schemas.ResponsesMessage, names map[string]struct{}) bool {
+func restoreCustomToolCall(item *schemas.ResponsesMessage, names map[string]struct{}, final bool) bool {
 	if item == nil || item.Type == nil || *item.Type != schemas.ResponsesMessageTypeFunctionCall ||
 		item.ResponsesToolMessage == nil || item.ResponsesToolMessage.Name == nil {
 		return false
@@ -396,15 +472,19 @@ func restoreCustomToolCall(item *schemas.ResponsesMessage, names map[string]stru
 	if _, ok := names[customToolKey(namespace, *item.ResponsesToolMessage.Name)]; !ok {
 		return false
 	}
-	functionCallAsCustomCall(item)
+	functionCallAsCustomCall(item, final)
 	return true
 }
 
-func functionCallAsCustomCall(item *schemas.ResponsesMessage) {
+func functionCallAsCustomCall(item *schemas.ResponsesMessage, final bool) {
 	toolMessage := *item.ResponsesToolMessage
-	input := ""
+	input, truncated := "", true
 	if toolMessage.Arguments != nil {
-		input = unwrapCustomToolInput(*toolMessage.Arguments)
+		input, truncated = decodeCustomToolInput(*toolMessage.Arguments)
+	}
+	// output_item.added normally has empty arguments while a call is starting.
+	if final && truncated && (item.Status == nil || *item.Status == schemas.ResponsesResponseStatusCompleted) {
+		item.Status = schemas.Ptr(schemas.ResponsesResponseStatusIncomplete)
 	}
 	toolMessage.Arguments = nil
 	toolMessage.ResponsesCustomToolCall = &schemas.ResponsesCustomToolCall{Input: input}
@@ -433,13 +513,17 @@ func WrapResponsesToolRestorePostHookRunner(runner schemas.PostHookRunner, prepa
 }
 
 // restoreResponsesCustomToolCalls turns function calls of rewritten custom tools back into custom_tool_call items.
-func restoreResponsesCustomToolCalls(names map[string]struct{}, resp *schemas.BifrostResponsesResponse) {
+func restoreResponsesCustomToolCalls(names map[string]struct{}, resp *schemas.BifrostResponsesResponse) bool {
 	if resp == nil || len(names) == 0 {
-		return
+		return false
 	}
+	restored := false
 	for i := range resp.Output {
-		restoreCustomToolCall(&resp.Output[i], names)
+		if restoreCustomToolCall(&resp.Output[i], names, true) {
+			restored = true
+		}
 	}
+	return restored
 }
 
 // RestoreRetrievedCustomToolCalls restores custom tool calls on a stored response, learning the names from its tools.
@@ -495,7 +579,7 @@ func RewriteCompactionCustomCalls(ctx *schemas.BifrostContext, provider schemas.
 	if r == nil || !slices.ContainsFunc(r.Input, isCustomCallItem) {
 		return r, noCompactionRestore
 	}
-	if !customToolsUnsupported(ctx, provider, r.Model) {
+	if supportsNativeCustomTools(ctx, provider, r.Model, nil) {
 		return r, noCompactionRestore
 	}
 	callIDs := make(map[string]struct{})
@@ -526,11 +610,141 @@ func restoreCompactionCustomToolCalls(callIDs map[string]struct{}, resp *schemas
 		}
 		switch *item.Type {
 		case schemas.ResponsesMessageTypeFunctionCall:
-			functionCallAsCustomCall(item)
+			functionCallAsCustomCall(item, true)
 		case schemas.ResponsesMessageTypeFunctionCallOutput:
 			item.Type = schemas.Ptr(schemas.ResponsesMessageTypeCustomToolCallOutput)
 		}
 	}
+}
+
+// customInputDecoder recognizes the single string field emitted by customToolParameters.
+// Unexpected wrappers stay on the existing whole-arguments path. Once text has
+// been sent, it cannot be retracted or safely replayed on a malformed suffix.
+type customInputDecoder struct {
+	pos     int
+	pending [12]byte // at most one escaped UTF-16 surrogate pair
+	n       int
+	stopped bool
+	closed  bool // the input string ended with a closing quote
+}
+
+const customInputPrefix = `{"input":"`
+
+func (d *customInputDecoder) push(s string) string {
+	if d.stopped || s == "" {
+		return ""
+	}
+	for d.pos < len(customInputPrefix) && len(s) > 0 {
+		switch s[0] {
+		case ' ', '\t', '\r', '\n':
+			// Whitespace is legal between tokens, never inside the field name.
+			if d.pos > 1 && d.pos < len(`{"input"`) {
+				d.stopped = true
+				return ""
+			}
+		default:
+			if s[0] != customInputPrefix[d.pos] {
+				d.stopped = true
+				return ""
+			}
+			d.pos++
+		}
+		s = s[1:]
+	}
+	if d.n != 0 {
+		s = string(d.pending[:d.n]) + s
+		d.n = 0
+	}
+
+	// Find a complete span inside the string. Only the standard library
+	// interprets escapes. Never unquote half a surrogate pair independently.
+	escaped := false
+	i := 0
+scan:
+	for i < len(s) {
+		switch c := s[i]; {
+		case c == '"':
+			d.stopped = true
+			d.closed = true
+			break scan
+		case c == '\\':
+			if i+1 == len(s) {
+				break scan
+			}
+			width := 2
+			switch s[i+1] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			case 'u':
+				if malformedUnicodeEscape(s[i:]) {
+					break // recoverCustomInputString preserves a malformed \u literally
+				}
+				width = 6
+				if i+6 <= len(s) && (s[i+2]|0x20) == 'd' && isHighSurrogateDigit(s[i+3]) &&
+					mayStartLowSurrogate(s[i+6:]) && !malformedUnicodeEscape(s[i+6:]) {
+					width = 12
+				}
+			default:
+				// Raw controls are repairable. Stop before any other unknown
+				// escape so unquoting cannot discard the prefix in this frame.
+				if s[i+1] >= ' ' {
+					d.stopped = true
+					break scan
+				}
+			}
+			if len(s)-i < width {
+				break scan
+			}
+			escaped = true
+			i += width
+		case c >= utf8.RuneSelf:
+			if !utf8.FullRuneInString(s[i:]) {
+				break scan
+			}
+			_, width := utf8.DecodeRuneInString(s[i:])
+			if width == 1 {
+				escaped = true // let the JSON decoder replace invalid UTF-8
+			}
+			i += width
+		default:
+			i++
+		}
+	}
+	if !d.stopped {
+		d.n = copy(d.pending[:], s[i:])
+	}
+	if !escaped {
+		return s[:i]
+	}
+
+	var quoted, decoded [128]byte
+	raw := append(quoted[:0], '"')
+	raw = append(raw, s[:i]...)
+	raw = append(raw, '"')
+	out, err := jsontext.AppendUnquote(decoded[:0], raw)
+	if err != nil {
+		if text, ok := recoverCustomInputString(string(raw)); ok {
+			return text
+		}
+		// Keep any prefix returned by AppendUnquote.
+		d.stopped = true
+		d.closed = false
+	}
+	return string(out)
+}
+
+// Hold a high surrogate across fragments only while a low surrogate is
+// possible. Otherwise decode it separately, leaving the next escape intact.
+func mayStartLowSurrogate(s string) bool {
+	return (len(s) < 1 || s[0] == '\\') && (len(s) < 2 || s[1] == 'u') &&
+		(len(s) < 3 || s[2]|0x20 == 'd') && (len(s) < 4 || (s[3]|0x20 >= 'c' && s[3]|0x20 <= 'f'))
+}
+
+func isHighSurrogateDigit(c byte) bool {
+	switch c {
+	case '8', '9', 'a', 'A', 'b', 'B':
+		return true
+	}
+	return false
 }
 
 // wrapCustomToolRestorePostHookRunner restores custom tool call events on each Responses stream chunk.
@@ -538,7 +752,7 @@ func wrapCustomToolRestorePostHookRunner(runner schemas.PostHookRunner, names ma
 	if len(names) == 0 || runner == nil {
 		return runner
 	}
-	return wrapCustomToolRestorer(runner, &customToolStreamRestorer{names: names, calls: map[string]struct{}{}})
+	return wrapCustomToolRestorer(runner, &customToolStreamRestorer{names: names, calls: map[string]*customInputDecoder{}})
 }
 
 // WrapRetrievedCustomToolRestorePostHookRunner restores custom tool calls on a replayed stored
@@ -547,7 +761,7 @@ func WrapRetrievedCustomToolRestorePostHookRunner(runner schemas.PostHookRunner)
 	if runner == nil {
 		return runner
 	}
-	return wrapCustomToolRestorer(runner, &customToolStreamRestorer{learn: true, calls: map[string]struct{}{}})
+	return wrapCustomToolRestorer(runner, &customToolStreamRestorer{learn: true, calls: map[string]*customInputDecoder{}})
 }
 
 func wrapCustomToolRestorer(runner schemas.PostHookRunner, restorer *customToolStreamRestorer) schemas.PostHookRunner {
@@ -562,11 +776,11 @@ func wrapCustomToolRestorer(runner schemas.PostHookRunner, restorer *customToolS
 type customToolStreamRestorer struct {
 	mu    sync.Mutex
 	names map[string]struct{}
-	calls map[string]struct{} // restored item ids
-	learn bool                // names come from the first event carrying the response
+	calls map[string]*customInputDecoder // one decoder per restored item
+	learn bool                           // names come from the first event carrying the response
 }
 
-// restore rewrites an event in place and reports whether to send it; argument deltas are dropped.
+// restore rewrites an event in place and reports whether to send it.
 func (r *customToolStreamRestorer) restore(event *schemas.BifrostResponsesStreamResponse) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -579,25 +793,52 @@ func (r *customToolStreamRestorer) restore(event *schemas.BifrostResponsesStream
 	}
 	switch event.Type {
 	case schemas.ResponsesStreamResponseTypeOutputItemAdded, schemas.ResponsesStreamResponseTypeOutputItemDone:
-		if restoreCustomToolCall(event.Item, r.names) && event.Item.ID != nil {
-			r.calls[*event.Item.ID] = struct{}{}
+		done := event.Type == schemas.ResponsesStreamResponseTypeOutputItemDone
+		if !restoreCustomToolCall(event.Item, r.names, done) {
+			return true
+		}
+		event.ExtraFields.CustomToolsRestored = true
+		if event.Item.ID != nil {
+			id := *event.Item.ID
+			if r.calls[id] == nil {
+				r.calls[id] = &customInputDecoder{}
+			}
+			if done {
+				r.calls[id].stopped = true
+			}
 		}
 	case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta:
-		return !r.tracked(event.ItemID)
+		if !r.tracked(event.ItemID) {
+			return true
+		}
+		if event.Delta == nil {
+			return false
+		}
+		text := r.calls[*event.ItemID].push(*event.Delta)
+		if text == "" {
+			return false
+		}
+		event.Type = schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta
+		event.ExtraFields.CustomToolsRestored = true
+		if text != *event.Delta {
+			event.Delta = schemas.Ptr(text)
+		}
 	case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone:
 		if !r.tracked(event.ItemID) {
 			return true
 		}
+		r.calls[*event.ItemID].stopped = true
 		input := ""
 		if event.Arguments != nil {
 			input = unwrapCustomToolInput(*event.Arguments)
 		}
 		event.Type = schemas.ResponsesStreamResponseTypeCustomToolCallInputDone
+		event.ExtraFields.CustomToolsRestored = true
 		event.Arguments = nil
 		event.Input = &input
 	case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete:
-		if event.Response != nil {
-			restoreResponsesCustomToolCalls(r.names, event.Response)
+		if restoreResponsesCustomToolCalls(r.names, event.Response) {
+			event.ExtraFields.CustomToolsRestored = true
 		}
 	}
 	return true
@@ -646,8 +887,8 @@ func functionCallAsChatCustomCall(tc schemas.ChatAssistantMessageToolCall, input
 }
 
 // WrapChatCustomToolRestorePostHookRunner restores custom tool calls on each chat stream chunk.
-// A restored call's argument fragments are held back, since only the whole arguments object
-// unwraps to the input, which is sent with the chunk that carries the finish reason.
+// Stream decoded text as it arrives. Keep raw arguments only until the first
+// emission so unexpected wrappers can still use the original finish-time fallback.
 func WrapChatCustomToolRestorePostHookRunner(runner schemas.PostHookRunner, prepared *schemas.BifrostChatRequest) schemas.PostHookRunner {
 	if prepared == nil || len(prepared.CustomToolNames) == 0 || runner == nil {
 		return runner
@@ -664,8 +905,27 @@ func WrapChatCustomToolRestorePostHookRunner(runner schemas.PostHookRunner, prep
 type chatCustomToolStreamRestorer struct {
 	mu    sync.Mutex
 	names map[string]struct{}
-	calls map[chatStreamCallKey]*strings.Builder // arguments of restored calls, by choice and tool index
+	calls map[chatStreamCallKey]*chatCustomInput
 	order []chatStreamCallKey
+}
+
+type chatCustomInput struct {
+	decoder customInputDecoder
+	raw     strings.Builder
+	emitted bool
+}
+
+func (c *chatCustomInput) push(fragment string) string {
+	text := c.decoder.push(fragment)
+	if !c.emitted {
+		if text == "" {
+			c.raw.WriteString(fragment)
+		} else {
+			c.emitted = true
+			c.raw.Reset()
+		}
+	}
+	return text
 }
 
 type chatStreamCallKey struct {
@@ -684,7 +944,7 @@ func (r *chatCustomToolStreamRestorer) restore(chunk *schemas.BifrostChatRespons
 			continue
 		}
 		if choice.Delta != nil && len(choice.Delta.ToolCalls) > 0 {
-			kept := r.restoreDeltas(choice.Index, choice.Delta.ToolCalls)
+			kept := r.restoreDeltas(choice.Index, choice.Delta.ToolCalls, &chunk.ExtraFields)
 			if len(kept) < len(choice.Delta.ToolCalls) {
 				dropped = true
 			}
@@ -695,6 +955,7 @@ func (r *chatCustomToolStreamRestorer) restore(chunk *schemas.BifrostChatRespons
 		}
 		if choice.FinishReason != nil {
 			if inputs := r.flush(choice.Index); len(inputs) > 0 {
+				chunk.ExtraFields.CustomToolsRestored = true
 				if choice.Delta == nil {
 					choice.Delta = &schemas.ChatStreamResponseChoiceDelta{}
 				}
@@ -721,31 +982,34 @@ func isEmptyChatChunk(chunk *schemas.BifrostChatResponse) bool {
 	return true
 }
 
-// restoreDeltas turns a rewritten call's header into a custom delta and holds back its arguments.
-func (r *chatCustomToolStreamRestorer) restoreDeltas(choice int, deltas []schemas.ChatAssistantMessageToolCall) []schemas.ChatAssistantMessageToolCall {
+// restoreDeltas turns a rewritten call's header into a custom delta and streams its input.
+func (r *chatCustomToolStreamRestorer) restoreDeltas(choice int, deltas []schemas.ChatAssistantMessageToolCall, extra *schemas.BifrostResponseExtraFields) []schemas.ChatAssistantMessageToolCall {
 	kept := make([]schemas.ChatAssistantMessageToolCall, 0, len(deltas))
 	for _, tc := range deltas {
 		key := chatStreamCallKey{choice: choice, index: tc.Index}
 		if args, tracked := r.calls[key]; tracked {
-			args.WriteString(tc.Function.Arguments)
+			extra.CustomToolsRestored = true
+			if text := args.push(tc.Function.Arguments); text != "" {
+				kept = append(kept, schemas.ChatAssistantMessageToolCall{Index: tc.Index, Custom: &schemas.ChatAssistantMessageToolCallCustom{Input: text}})
+			}
 			continue
 		}
 		if isRewrittenChatCall(tc, r.names) {
+			extra.CustomToolsRestored = true
 			if r.calls == nil {
-				r.calls = make(map[chatStreamCallKey]*strings.Builder)
+				r.calls = make(map[chatStreamCallKey]*chatCustomInput)
 			}
-			args := &strings.Builder{}
-			args.WriteString(tc.Function.Arguments)
+			args := &chatCustomInput{}
 			r.calls[key] = args
 			r.order = append(r.order, key)
-			tc = functionCallAsChatCustomCall(tc, "")
+			tc = functionCallAsChatCustomCall(tc, args.push(tc.Function.Arguments))
 		}
 		kept = append(kept, tc)
 	}
 	return kept
 }
 
-// flush returns one custom input delta per restored call of the choice.
+// flush emits only calls that never streamed input.
 func (r *chatCustomToolStreamRestorer) flush(choice int) []schemas.ChatAssistantMessageToolCall {
 	var deltas []schemas.ChatAssistantMessageToolCall
 	for _, key := range r.order {
@@ -753,11 +1017,14 @@ func (r *chatCustomToolStreamRestorer) flush(choice int) []schemas.ChatAssistant
 		if key.choice != choice || !ok {
 			continue
 		}
+		delete(r.calls, key)
+		if args.emitted {
+			continue
+		}
 		deltas = append(deltas, schemas.ChatAssistantMessageToolCall{
 			Index:  key.index,
-			Custom: &schemas.ChatAssistantMessageToolCallCustom{Input: unwrapCustomToolInput(args.String())},
+			Custom: &schemas.ChatAssistantMessageToolCallCustom{Input: unwrapCustomToolInput(args.raw.String())},
 		})
-		delete(r.calls, key)
 	}
 	return deltas
 }

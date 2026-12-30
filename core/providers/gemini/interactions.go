@@ -555,7 +555,7 @@ func toGeminiInteractionsRequest(request *schemas.BifrostResponsesRequest, agent
 	}
 
 	conversational := make([]schemas.ResponsesMessage, 0, len(request.Input))
-	for _, msg := range request.Input {
+	for _, msg := range providerUtils.WithoutClaudeReasoningItems(nil, request.Model, request.Input) {
 		if msg.Role != nil && (*msg.Role == schemas.ResponsesInputMessageRoleSystem || *msg.Role == schemas.ResponsesInputMessageRoleDeveloper) &&
 			(msg.Type == nil || *msg.Type == schemas.ResponsesMessageTypeMessage) {
 			if text := responsesMessageText(msg.Content); text != "" {
@@ -592,7 +592,7 @@ func toGeminiInteractionsRequest(request *schemas.BifrostResponsesRequest, agent
 	out.Background = params.Background
 	if params.ServiceTier != nil {
 		switch *params.ServiceTier {
-		case schemas.BifrostServiceTierFlex, schemas.BifrostServiceTierPriority:
+		case schemas.BifrostServiceTierFlex, schemas.BifrostServiceTierPriority, schemas.BifrostServiceTierDeferred:
 			tier := string(*params.ServiceTier)
 			out.ServiceTier = &tier
 		case schemas.BifrostServiceTierDefault:
@@ -1025,6 +1025,11 @@ func toGeminiInteractionsStep(msg schemas.ResponsesMessage, clientSearchName str
 		step := GeminiInteractionsItem{Type: GeminiInteractionsStepThought}
 		if msg.ResponsesReasoning != nil {
 			step.Signature = msg.ResponsesReasoning.EncryptedContent
+			if enc := step.Signature; enc != nil {
+				if payload := schemas.ReasoningTokenPayload(*enc); payload != *enc {
+					step.Signature = &payload // a Bifrost label: Gemini gets the token it carries
+				}
+			}
 			for _, s := range msg.ResponsesReasoning.Summary {
 				text := s.Text
 				step.Summary = append(step.Summary, GeminiInteractionsItem{Type: GeminiContentTypeText, Text: &text})
@@ -1187,12 +1192,12 @@ func toGeminiInteractionsContentBlocks(content *schemas.ResponsesMessageContent)
 			}
 			blocks = append(blocks, item)
 		case schemas.ResponsesInputMessageContentBlockTypeAudio:
-			if block.Audio == nil || block.Audio.Data == "" {
-				return nil, providerUtils.InvalidRequestErrorf("input_audio block has no data")
+			data, format, ok := block.InlineAudio()
+			if !ok || data == "" {
+				return nil, providerUtils.InvalidRequestErrorf("input_audio block has no inline data the interactions API can take; send the nested input_audio object or a base64 audio_url data URL in a format other than raw PCM")
 			}
-			data := block.Audio.Data
-			mime := "audio/" + strings.TrimPrefix(block.Audio.Format, "audio/")
-			if block.Audio.Format == "" {
+			mime := "audio/" + strings.TrimPrefix(format, "audio/")
+			if format == "" {
 				mime = "audio/wav"
 			}
 			blocks = append(blocks, GeminiInteractionsItem{Type: GeminiContentTypeAudio, Data: &data, MimeType: &mime})
@@ -1359,6 +1364,8 @@ func (r *GeminiInteractionsRequest) ToBifrostResponsesRequest() (*schemas.Bifros
 			tier = schemas.BifrostServiceTierFlex
 		case "priority":
 			tier = schemas.BifrostServiceTierPriority
+		case "deferred":
+			tier = schemas.BifrostServiceTierDeferred
 		default:
 			tier = schemas.BifrostServiceTierDefault
 		}

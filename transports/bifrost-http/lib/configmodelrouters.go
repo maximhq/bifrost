@@ -56,7 +56,7 @@ func fileModelRouters(configData *ConfigData) []declaredModelRouter {
 			continue
 		}
 		seen[router.ID] = true
-		declared = append(declared, declaredModelRouter{router: router, asWritten: asWritten})
+		declared = append(declared, declaredModelRouter{router: router, asWritten: asWritten, migration: entry.Migration})
 	}
 	return declared
 }
@@ -66,6 +66,22 @@ func fileModelRouters(configData *ConfigData) []declaredModelRouter {
 type declaredModelRouter struct {
 	router    configstore.ModelRouter
 	asWritten *configstore.ComplexityAnalyzerConfig
+	migration *configstore.ModelRouterFileMigration
+}
+
+// priorityMoveOnly recognizes a CLI move already applied by the database.
+// Check the entire old declaration after resolving key names, so a real
+// file change still wins over dashboard edits in split mode.
+func (d *declaredModelRouter) priorityMoveOnly(current *configstore.ModelRouter) bool {
+	if d.migration == nil || d.migration.PreviousPriority == nil || current.ConfigHash == "" ||
+		d.router.Routing == nil || current.Routing == nil || d.router.Routing.Priority != current.Routing.Priority {
+		return false
+	}
+	original := d.router
+	routing := *original.Routing
+	routing.Priority = *d.migration.PreviousPriority
+	original.Routing = &routing
+	return configstore.GenerateModelRouterHash(original) == current.ConfigHash
 }
 
 // complexityAnalyzerConfigFromFile validates a file-backed analyzer config (label
@@ -543,7 +559,7 @@ func syncModelRoutersFromFile(ctx context.Context, config *Config, configData *C
 			if keep[router.ID] {
 				continue
 			}
-			if router.Meta != nil && router.ConfigHash == "" {
+			if router.MigratedFromRoutingRules && router.ConfigHash == "" {
 				// The upgrade made this router from a routing rule, after the file was written,
 				// and the file has never declared it: it has no config hash. Deleting it would drop
 				// routing the gateway had, so it stays until the file declares it or it is deleted
@@ -581,6 +597,13 @@ func syncModelRoutersFromFile(ctx context.Context, config *Config, configData *C
 		// re-applies the entry.
 		c.router.ConfigHash = configstore.GenerateModelRouterHash(c.router)
 		c.entryChanged = !exists || current.ConfigHash != c.router.ConfigHash
+		if c.entryChanged && !sourceOfTruth && c.priorityMoveOnly(&current) {
+			c.entryChanged = false
+		}
+		if !exists && c.migration != nil && c.migration.ChainGroup != "" && c.router.Routing != nil && c.router.Routing.Chain {
+			// File imports may share a chain key, never a historical log ID.
+			c.router.Meta = &configstoreTables.ModelRouterMeta{ChainGroup: "file:" + c.migration.ChainGroup}
+		}
 		if routing := c.router.Routing; modelRouterRoutingToApply(routing, current.Routing, c.entryChanged, sourceOfTruth) {
 			if !modelRouterScopeResolves(ctx, config.ConfigStore, routing) {
 				scopeID := ""
@@ -624,14 +647,17 @@ func syncModelRoutersFromFile(ctx context.Context, config *Config, configData *C
 				}
 				next.ComplexityAnalyzerConfig = *merged
 			}
-			if identityChanged {
-				next.Name, next.Description, next.ConfigHash = c.router.Name, c.router.Description, c.router.ConfigHash
+			// Record the new hash even for an automatic move. Replaying
+			// the old declaration would undo the dashboard's changes.
+			next.ConfigHash = c.router.ConfigHash
+			if c.entryChanged {
+				next.Name, next.Description = c.router.Name, c.router.Description
 			}
 		}
 		// Targets and routing are applied on their own below, so a router is
 		// created with the default routing and its routing set after.
 		next.Targets, next.Routing = current.Targets, current.Routing
-		applied, waits := next, (c.writeRouting || c.router.Targets != nil) && next.ConfigHash != current.ConfigHash
+		applied, waits := next, c.entryChanged && (c.writeRouting || c.router.Targets != nil) && next.ConfigHash != current.ConfigHash
 		if waits {
 			next.ConfigHash = current.ConfigHash
 		}

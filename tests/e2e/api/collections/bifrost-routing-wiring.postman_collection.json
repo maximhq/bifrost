@@ -348,7 +348,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-allows-model-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-allows-model-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -364,6 +364,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -849,7 +853,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-key-restriction-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-key-restriction-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -865,6 +869,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -1350,7 +1358,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-disabled-key-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-disabled-key-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -1366,6 +1374,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -1712,7 +1724,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-multi-key-distribution-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-multi-key-distribution-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -1728,6 +1740,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -3294,7 +3310,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-weightless-vk-allowlist-via-logs-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-weightless-vk-allowlist-via-logs-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -3310,6 +3326,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -3374,7 +3394,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-weightless-vk-allowlist-via-logs-b-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-weightless-vk-allowlist-via-logs-b-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -3390,6 +3410,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -4000,7 +4024,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-governance-lb-distributes-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-governance-lb-distributes-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -4016,6 +4040,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -4080,7 +4108,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-governance-lb-distributes-b-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-governance-lb-distributes-b-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -4096,6 +4124,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -4567,7 +4599,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-reverse-alias-gate-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-reverse-alias-gate-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -4583,6 +4615,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -4944,7 +4980,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=openai&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=openai&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -4960,6 +4996,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -5496,7 +5536,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-alias-case-insensitive-fallback-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-alias-case-insensitive-fallback-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -5512,6 +5552,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -5780,7 +5824,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-alias-routing-no-vk-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-alias-routing-no-vk-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -5796,6 +5840,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -6062,7 +6110,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-blacklist-gate-no-vk-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-blacklist-gate-no-vk-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -6078,6 +6126,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -6542,7 +6594,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=azure&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=azure&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -6558,6 +6610,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -6825,7 +6881,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=bedrock&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=bedrock&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -6841,6 +6897,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -7205,7 +7265,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=bedrock&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=bedrock&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -7221,6 +7281,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -7938,7 +8002,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-cross-provider-same-model-openai-azure-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-cross-provider-same-model-openai-azure-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -7954,6 +8018,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -8018,7 +8086,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=azure&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=azure&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -8034,6 +8102,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -8505,7 +8577,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=anthropic&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=anthropic&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -8521,6 +8593,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -8788,7 +8864,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=gemini&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=gemini&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -8804,6 +8880,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -9122,7 +9202,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-explicit-allowed-key-cant-serve-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-explicit-allowed-key-cant-serve-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -9138,6 +9218,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -9484,7 +9568,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-key-gate-beats-key-weight-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-key-gate-beats-key-weight-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -9500,6 +9584,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -10289,7 +10377,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-key-blacklist-intersection-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-key-blacklist-intersection-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -10305,6 +10393,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -11276,7 +11368,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-partial-exclusion-3-providers-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-partial-exclusion-3-providers-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -11292,6 +11384,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -11356,7 +11452,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-partial-exclusion-3-providers-b-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-partial-exclusion-3-providers-b-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -11372,6 +11468,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -11436,7 +11536,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-partial-exclusion-3-providers-c-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-partial-exclusion-3-providers-c-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -11452,6 +11552,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -12582,7 +12686,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-model-gated-provider-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-model-gated-provider-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -12598,6 +12702,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -12662,7 +12770,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-model-gated-provider-b-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-model-gated-provider-b-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -12678,6 +12786,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -13670,7 +13782,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-blacklisted-provider-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-blacklisted-provider-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -13686,6 +13798,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -13750,7 +13866,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-blacklisted-provider-b-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-blacklisted-provider-b-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -13766,6 +13882,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -14758,7 +14878,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-disabled-key-provider-b-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-lb-skips-disabled-key-provider-b-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -14774,6 +14894,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -15766,7 +15890,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-cross-provider-allowlist-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-cross-provider-allowlist-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -15782,6 +15906,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -15846,7 +15974,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-cross-provider-allowlist-b-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-cross-provider-allowlist-b-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -15862,6 +15990,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -16480,7 +16612,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-cross-provider-same-model-lb-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-cross-provider-same-model-lb-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -16496,6 +16628,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -16560,7 +16696,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=vertex&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=vertex&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -16576,6 +16712,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -16640,7 +16780,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=bedrock&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=bedrock&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -16656,6 +16796,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -17247,7 +17391,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-cross-provider-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-cross-provider-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -17263,6 +17407,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -17327,7 +17475,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-cross-provider-b-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-cross-provider-b-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -17343,6 +17491,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -17820,7 +17972,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-chain-first-healthy-wins-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-chain-first-healthy-wins-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -17836,6 +17988,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -17900,7 +18056,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-chain-first-healthy-wins-b-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-chain-first-healthy-wins-b-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -17916,6 +18072,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -17980,7 +18140,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-chain-first-healthy-wins-c-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-chain-first-healthy-wins-c-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -17996,6 +18156,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -18715,7 +18879,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-pruned-by-vk-allowlist-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-pruned-by-vk-allowlist-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -18731,6 +18895,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -18795,7 +18963,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-pruned-by-vk-allowlist-b-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-fallback-pruned-by-vk-allowlist-b-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -18811,6 +18979,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -19232,7 +19404,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-exhausted-fallback-headers-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-exhausted-fallback-headers-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -19248,6 +19420,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -19312,7 +19488,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-exhausted-fallback-headers-b-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-exhausted-fallback-headers-b-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -19328,6 +19504,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -19951,7 +20131,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-anthropic-route-catalog-candidates-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-anthropic-route-catalog-candidates-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -19967,6 +20147,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -20031,7 +20215,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-anthropic-route-catalog-candidates-b-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-anthropic-route-catalog-candidates-b-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -20047,6 +20231,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -20568,7 +20756,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-auto-attached-fallback-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-auto-attached-fallback-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -20584,6 +20772,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -20648,7 +20840,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-auto-attached-fallback-b-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-auto-attached-fallback-b-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -20664,6 +20856,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -21305,7 +21501,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=openai&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=openai&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -21321,6 +21517,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -21639,7 +21839,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=openai&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=openai&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -21655,6 +21855,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -22238,7 +22442,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-allowed-models-exclude-provider-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-allowed-models-exclude-provider-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -22254,6 +22458,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -22318,7 +22526,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-allowed-models-exclude-provider-b-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-allowed-models-exclude-provider-b-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -22334,6 +22542,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -23463,7 +23675,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-named-provider-skips-load-balancing-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-named-provider-skips-load-balancing-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -23479,6 +23691,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -23543,7 +23759,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -23559,6 +23775,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -24798,7 +25018,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-model-whitelist-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-model-whitelist-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -24814,6 +25034,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -25167,7 +25391,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-blacklist-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-blacklist-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -25183,6 +25407,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -25307,6 +25535,879 @@
                     "api",
                     "providers",
                     "catwiring-rt-vk-blacklist-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "VK wildcard is not bounded by the key gate for a caller's own credential",
+      "description": "A VK allowed_models=[\"*\"] is matched against what the configured keys serve only when one of them serves the request. The provider's one key gates a single model; a request for another model is refused by governance on that key, and reaches the provider with a direct key or a Claude Code OAuth token. Both credentials are made up, so the provider's own 401 is the proof that the request reached it and nothing is billed. A model the VK blacklists stays refused whatever the credential.",
+      "item": [
+        {
+          "id": "rt-vk-wildcard-caller-credential-01-add-provider",
+          "name": "01. add provider [vk-wildcard-caller-credential]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [vk-wildcard-caller-credential]\";",
+                  "pm.test(\"01. add provider [vk-wildcard-caller-credential]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"anthropic\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-vk-wildcard-caller-credential-02-add-key",
+          "name": "02. add key k1 [vk-wildcard-caller-credential]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [vk-wildcard-caller-credential]\";",
+                  "pm.test(\"02. add key k1 [vk-wildcard-caller-credential]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/anthropic/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "anthropic",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-vk-wildcard-caller-credential-k1-{{run_id}}\",\"models\":[\"claude-sonnet-5-5\"],\"enabled\":true,\"value\":\"env.ANTHROPIC_API_KEY\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-vk-wildcard-caller-credential-03-create-vk",
+          "name": "03. create vk [vk-wildcard-caller-credential]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [vk-wildcard-caller-credential]\";",
+                  "var ok = pm.response.code === 200 || pm.response.code === 201;",
+                  "pm.test(\"03. create vk [vk-wildcard-caller-credential]\", function () {",
+                  "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (ok) {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  pm.collectionVariables.set('vkval_vk-wildcard-caller-credential', vk.value || '');",
+                  "  pm.collectionVariables.set('vkid_vk-wildcard-caller-credential', vk.id || '');",
+                  "  var pcIds = {};",
+                  "  (vk.provider_configs || []).forEach(function (pc) { pcIds[pc.provider] = pc.id; });",
+                  "  pm.collectionVariables.set('vkpc_vk-wildcard-caller-credential', JSON.stringify(pcIds));",
+                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rtvk-vk-wildcard-caller-credential-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"anthropic\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[\"claude-opus-5-5\"],\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-vk-wildcard-caller-credential-04-read-config",
+          "name": "04. read the client config [vk-wildcard-caller-credential]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"04. read the client config [vk-wildcard-caller-credential]\", function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                  "if (pm.response.code !== 200) { pm.execution.setNextRequest(\"cleanup: delete vk [vk-wildcard-caller-credential]\"); return; }",
+                  "var cc = (pm.response.json() || {}).client_config || {};",
+                  "if (!(cc.log_retention_days >= 1)) { cc.log_retention_days = 365; }",
+                  "pm.collectionVariables.set('rtdk_restore_vk-wildcard-caller-credential', JSON.stringify({ client_config: cc }));",
+                  "cc.allow_direct_keys = true;",
+                  "pm.collectionVariables.set('rtdk_body_vk-wildcard-caller-credential', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-vk-wildcard-caller-credential-05-allow-direct-keys",
+          "name": "05. allow direct keys [vk-wildcard-caller-credential]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete vk [vk-wildcard-caller-credential]\";",
+                  "pm.test(\"05. allow direct keys [vk-wildcard-caller-credential]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{rtdk_body_vk-wildcard-caller-credential}}"
+            }
+          }
+        },
+        {
+          "id": "rt-vk-wildcard-caller-credential-06-await-catalog",
+          "name": "06. wait for the catalog to list the provider's models [vk-wildcard-caller-credential]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [vk-wildcard-caller-credential]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"anthropic\";",
+                  "  var expected = [\"claude-sonnet-5-5\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. wait for the catalog to list the provider's models [vk-wildcard-caller-credential]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. wait for the catalog to list the provider's models [vk-wildcard-caller-credential]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=anthropic&limit=1000&include_deprecated=true",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "anthropic"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-vk-wildcard-caller-credential-07-route",
+          "name": "07. /v1: on the configured key a model it does not gate is blocked (403) [vk-wildcard-caller-credential]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [vk-wildcard-caller-credential]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 403) { throw new Error('expected status 403 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"Model 'claude-haiku-5-5' is not allowed for virtual key\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  if (body.type !== \"model_blocked\") { throw new Error('error type=' + body.type + ' expected model_blocked'); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"07. /v1: on the configured key a model it does not gate is blocked (403) [vk-wildcard-caller-credential]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_vk-wildcard-caller-credential}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-haiku-5-5\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "rt-vk-wildcard-caller-credential-08-route",
+          "name": "08. /v1: with a direct key the same model reaches Anthropic (its 401) [vk-wildcard-caller-credential]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [vk-wildcard-caller-credential]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"x-api-key\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"08. /v1: with a direct key the same model reaches Anthropic (its 401) [vk-wildcard-caller-credential]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_vk-wildcard-caller-credential}}"
+              },
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer not-a-key"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-haiku-5-5\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "rt-vk-wildcard-caller-credential-09-route",
+          "name": "09. /anthropic: with a direct key the same model reaches Anthropic (its 401) [vk-wildcard-caller-credential]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [vk-wildcard-caller-credential]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"x-api-key\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"09. /anthropic: with a direct key the same model reaches Anthropic (its 401) [vk-wildcard-caller-credential]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_vk-wildcard-caller-credential}}"
+              },
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer not-a-key"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/anthropic/v1/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-haiku-5-5\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "rt-vk-wildcard-caller-credential-10-route",
+          "name": "10. /anthropic: a direct key with a bare model the catalog cannot resolve goes to Anthropic (its 401) [vk-wildcard-caller-credential]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [vk-wildcard-caller-credential]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"x-api-key\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"10. /anthropic: a direct key with a bare model the catalog cannot resolve goes to Anthropic (its 401) [vk-wildcard-caller-credential]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_vk-wildcard-caller-credential}}"
+              },
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer not-a-key"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/anthropic/v1/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"claude-haiku-5-5\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "rt-vk-wildcard-caller-credential-11-route",
+          "name": "11. /anthropic: a Claude Code OAuth token reaches Anthropic with a bare model (its 401) [vk-wildcard-caller-credential]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [vk-wildcard-caller-credential]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 401) { throw new Error('expected status 401 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"OAuth access token is invalid\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"11. /anthropic: a Claude Code OAuth token reaches Anthropic with a bare model (its 401) [vk-wildcard-caller-credential]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_vk-wildcard-caller-credential}}"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-ant-oat01-not-a-token"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.0.0 (external, cli)"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/anthropic/v1/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"claude-haiku-5-5\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "rt-vk-wildcard-caller-credential-12-route",
+          "name": "12. /v1: a blacklisted model stays blocked with a direct key (403) [vk-wildcard-caller-credential]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [vk-wildcard-caller-credential]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 403) { throw new Error('expected status 403 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"is not allowed\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  if (body.type !== \"model_blocked\") { throw new Error('error type=' + body.type + ' expected model_blocked'); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"12. /v1: a blacklisted model stays blocked with a direct key (403) [vk-wildcard-caller-credential]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_vk-wildcard-caller-credential}}"
+              },
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer not-a-key"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "id": "rt-vk-wildcard-caller-credential-13-route",
+          "name": "13. /anthropic: a blacklisted model stays blocked with an OAuth token (403) [vk-wildcard-caller-credential]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [vk-wildcard-caller-credential]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 403) { throw new Error('expected status 403 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"Model 'claude-opus-5-5' is not allowed for virtual key\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"13. /anthropic: a blacklisted model stays blocked with an OAuth token (403) [vk-wildcard-caller-credential]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_vk-wildcard-caller-credential}}"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-ant-oat01-not-a-token"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.0.0 (external, cli)"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/anthropic/v1/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5}"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-vk-wildcard-caller-credential-cleanup-vk",
+              "name": "cleanup: delete vk [vk-wildcard-caller-credential]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete vk [vk-wildcard-caller-credential]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_vk-wildcard-caller-credential}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "virtual-keys",
+                    "{{vkid_vk-wildcard-caller-credential}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-vk-wildcard-caller-credential-cleanup-client-config",
+              "name": "cleanup: restore the client config [vk-wildcard-caller-credential]",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('rtdk_restore_vk-wildcard-caller-credential')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: restore the client config [vk-wildcard-caller-credential]\", function () {",
+                      "  pm.expect(pm.response.code, 'restore status ' + pm.response.code + ' ' + pm.response.text().slice(0, 300)).to.eql(200);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/api/config",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "config"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{{rtdk_restore_vk-wildcard-caller-credential}}"
+                }
+              }
+            },
+            {
+              "id": "rt-vk-wildcard-caller-credential-cleanup-provider-self",
+              "name": "cleanup: delete provider [vk-wildcard-caller-credential]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [vk-wildcard-caller-credential]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/anthropic",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "anthropic"
                   ]
                 }
               }
@@ -25536,7 +26637,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-wildcard-bounded-by-key-gate-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-wildcard-bounded-by-key-gate-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -25552,6 +26653,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -25854,7 +26959,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-catalog-gate-blocks-no-vk-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-catalog-gate-blocks-no-vk-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -25870,6 +26975,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -26185,7 +27294,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-alias-whitelisted-by-name-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-alias-whitelisted-by-name-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -26201,6 +27310,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -26555,7 +27668,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-alias-of-allowed-model-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-alias-of-allowed-model-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -26571,6 +27684,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -26925,7 +28042,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-alias-vs-whitelist-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-alias-vs-whitelist-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -26941,6 +28058,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -27294,7 +28415,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-empty-configs-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-vk-empty-configs-{{run_id}}&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -27310,6 +28431,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -27663,7 +28788,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=openai&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=openai&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -27679,6 +28804,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -28032,7 +29161,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=openai&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=openai&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -28048,6 +29177,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -28401,7 +29534,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=openai&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=openai&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -28417,6 +29550,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }

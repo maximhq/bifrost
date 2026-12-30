@@ -48,7 +48,7 @@ export class ProviderSettingsPage extends BasePage {
    * Select a configuration tab
    */
   async selectConfigTab(
-    tabName: 'network' | 'proxy' | 'performance' | 'governance' | 'debugging' | 'tools' | 'passthrough',
+    tabName: 'network' | 'proxy' | 'performance' | 'governance' | 'debugging' | 'tools' | 'passthrough' | 'openai-config',
   ): Promise<void> {
     await this.openConfigSheet()
 
@@ -406,6 +406,37 @@ export class ProviderSettingsPage extends BasePage {
     if (await this.getPassthroughSaveBtn().isEnabled()) {
       await this.savePassthrough(provider)
     }
+  }
+
+  /**
+   * Get the disable_store switch on the OpenAI Config tab
+   */
+  getDisableStoreSwitch(): Locator {
+    return this.page.getByTestId('provider-openai-disable-store-switch')
+  }
+
+  /**
+   * Get the exclude_chatgpt_passthrough_from_limits switch on the OpenAI Config tab (OpenAI only)
+   */
+  getExcludeChatGPTPassthroughSwitch(): Locator {
+    return this.page.getByTestId('provider-openai-exclude-chatgpt-passthrough-switch')
+  }
+
+  /**
+   * Save the OpenAI Config tab, assert the PUT succeeded, and return the body it sent
+   */
+  async saveOpenAIConfig(provider: string): Promise<{
+    openai_config?: { disable_store?: boolean; exclude_chatgpt_passthrough_from_limits?: boolean }
+  }> {
+    const saved = this.page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname.endsWith(`/api/providers/${provider}`) && response.request().method() === 'PUT',
+    )
+    await this.page.getByTestId('provider-openai-config-save-btn').click()
+    const response = await saved
+    expect(response.status(), await response.text()).toBe(200)
+    await this.waitForSuccessToast()
+    return response.request().postDataJSON()
   }
 
   /**

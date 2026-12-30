@@ -662,6 +662,7 @@
 	},
 	"duration": {
 		"unknown": "Неизвестно",
+		"never": "никогда",
 		"second_one": "{{count}} секунда",
 		"second_other": "{{count}} секунд",
 		"minute_one": "{{count}} минута",
