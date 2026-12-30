@@ -141,15 +141,15 @@ func videoAnswerReceives(answer string, selectCodec func([]webrtc.RTPCodecParame
 // input to the negotiated receiver and one active source, so simulcast streams are not mixed.
 // 中文：只接受已协商的接收器以及一路活跃源，避免将不同视频流的 RTP 包混到同一轨道。
 // 保留压缩后的媒体载荷、时间戳和序号；每段 WebRTC 自己负责加密和传输控制。
-func (v *webrtcVideoInput) forwardTrack(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+func (v *webrtcVideoInput) forwardTrack(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) error {
 	if receiver != v.receiver || !v.source.CompareAndSwap(nil, track) {
-		return
+		return nil
 	}
 	defer v.source.CompareAndSwap(track, nil)
 	for {
 		packet, _, err := track.ReadRTP()
 		if err != nil {
-			return
+			return nil
 		}
 		// Only the negotiated codec's payload type is valid on this input track.
 		// 中文：只转发已协商的编码，避免将意外的其它编码当作当前格式发送。
@@ -164,7 +164,7 @@ func (v *webrtcVideoInput) forwardTrack(track *webrtc.TrackRemote, receiver *web
 		packet.ExtensionProfile = 0
 		packet.Extensions = nil
 		if err := v.track.WriteRTP(packet); err != nil {
-			return
+			return err
 		}
 	}
 }

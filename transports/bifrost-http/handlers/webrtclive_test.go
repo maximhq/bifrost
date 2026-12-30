@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -73,6 +74,36 @@ func TestLiveWebRTCRawHTTPError(t *testing.T) {
 			assert.Equal(t, "upstream", string(ctx.Response.Header.Peek("X-Bifrost-Error-Source")))
 		})
 	}
+}
+
+// TestLiveWebRTCMediaWriteFailure verifies a local media relay failure becomes a
+// terminal gateway error rather than silently dropping a track.
+// 中文：模拟 RTP 写入失败，确保客户端收到明确的中转报错。
+func TestLiveWebRTCMediaWriteFailure(t *testing.T) {
+	if logger == nil {
+		SetLogger(&mockLogger{})
+	}
+	runner := &fakeLiveRunner{}
+	meter := newTestLiveMeter(runner)
+	require.Nil(t, meter.admit("gpt-live-1", ""))
+	messages := &liveWebRTCMessages{}
+	messages.liveSessionController = newTestLiveController(fakeLiveModels{allowed: true}, meter, messages)
+	closed := make(chan struct{})
+	relay := &webrtcRelay{handler: messages, onClose: func() { close(closed) }}
+	messages.relay = relay
+	require.True(t, relay.markEstablished())
+	relay.mediaWriteFailed("video", nil, errors.New("local write failed"))
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("media relay did not close")
+	}
+	relay.channelMu.Lock()
+	defer relay.channelMu.Unlock()
+	require.Len(t, relay.pendingToDownstream, 1)
+	event := gjson.ParseBytes(relay.pendingToDownstream[0].payload)
+	assert.Equal(t, "error", event.Get("type").Str)
+	assert.Equal(t, "failed to forward WebRTC video RTP", event.Get("error.message").Str)
 }
 
 // fakeLiveWebRTCProvider records the create body and answers with a fixed session.
@@ -1039,4 +1070,103 @@ func TestLiveWebRTCVideoRTPRelay(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("camera did not receive the translated keyframe request")
 	}
+}
+
+// TestLiveWebRTCAudioRTPRelay makes both audio peers send RTP and verifies that
+// Opus is delivered without decoding, including when no video track is offered.
+// 中文：分别验证麦克风和上游语音两个方向的 Opus 压缩数据直转，纯语音会话不创建视频轨道。
+func TestLiveWebRTCAudioRTPRelay(t *testing.T) {
+	SetLogger(&mockLogger{})
+	browser, provider := newWebRTCTestPeer(t), newWebRTCTestPeer(t)
+	mic, err := webrtc.NewTrackLocalStaticRTP(defaultAudioCodec, "mic", "browser")
+	require.NoError(t, err)
+	voice, err := webrtc.NewTrackLocalStaticRTP(defaultAudioCodec, "voice", "provider")
+	require.NoError(t, err)
+	_, err = browser.pc.AddTrack(mic)
+	require.NoError(t, err)
+	_, err = provider.pc.AddTrack(voice)
+	require.NoError(t, err)
+	browserDC, err := browser.pc.CreateDataChannel(liveWebRTCDataChannelLabel, nil)
+	require.NoError(t, err)
+	browser.bind(browserDC)
+	provider.pc.OnDataChannel(provider.bind)
+
+	receive := func(pc *webrtc.PeerConnection) chan *rtp.Packet {
+		got := make(chan *rtp.Packet, 1)
+		pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+			if track.Kind() == webrtc.RTPCodecTypeAudio {
+				packet, _, readErr := track.ReadRTP()
+				if readErr == nil {
+					got <- packet
+				}
+			}
+		})
+		return got
+	}
+	toBrowser, toProvider := receive(browser.pc), receive(provider.pc)
+
+	offer, err := browser.pc.CreateOffer(nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	var relay *webrtcRelay
+	answer, bifrostErr := establishWebRTCRelay(webrtcRelaySetup{
+		requestType:      schemas.LiveRequest,
+		handler:          newFakeWebRTCHandler(),
+		dataChannelLabel: liveWebRTCDataChannelLabel,
+		browserOffer:     gatheredSDP(t, browser.pc, offer),
+		handshakeCtx:     ctx,
+		selectVideoCodec: selectLiveVideoCodec,
+		exchangeSDP: func(upstreamOffer string) (string, *schemas.BifrostError) {
+			require.NoError(t, provider.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: upstreamOffer}))
+			providerAnswer, answerErr := provider.pc.CreateAnswer(nil)
+			require.NoError(t, answerErr)
+			return gatheredSDP(t, provider.pc, providerAnswer), nil
+		},
+		onCreate: func(r *webrtcRelay) {
+			relay = r
+			t.Cleanup(relay.close)
+		},
+		cancel: cancel,
+	})
+	require.Nil(t, bifrostErr)
+	require.Nil(t, relay.videoInput)
+	require.NoError(t, browser.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}))
+	browser.waitOpen(t)
+	provider.waitOpen(t)
+
+	// One standard 20 ms silence frame is enough to test byte preservation, not
+	// speech quality. Distinct sequence ranges identify the two RTP directions.
+	// 中文：使用 20ms Opus 静音包验证字节保真，两端使用不同的序号区间确认方向。
+	payload := []byte{0xf8, 0xff, 0xfe}
+	write := func(track *webrtc.TrackLocalStaticRTP, seq uint16) {
+		require.NoError(t, track.WriteRTP(&rtp.Packet{
+			Header:  rtp.Header{Version: 2, SequenceNumber: seq, Timestamp: uint32(seq) * 960},
+			Payload: payload,
+		}))
+	}
+	ticker := time.NewTicker(30 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	var gotBrowser, gotProvider *rtp.Packet
+	var sequence uint16
+	for gotBrowser == nil || gotProvider == nil {
+		select {
+		case gotBrowser = <-toBrowser:
+		case gotProvider = <-toProvider:
+		case <-ticker.C:
+			sequence++
+			write(mic, sequence)
+			write(voice, 1000+sequence)
+		case <-deadline.C:
+			t.Fatal("both directions of Opus RTP were not delivered")
+		}
+	}
+	for _, packet := range []*rtp.Packet{gotBrowser, gotProvider} {
+		assert.Equal(t, payload, packet.Payload)
+		assert.Equal(t, uint32(packet.SequenceNumber)*960, packet.Timestamp)
+	}
+	assert.Greater(t, gotBrowser.SequenceNumber, uint16(1000))
+	assert.Less(t, gotProvider.SequenceNumber, uint16(1000))
 }

@@ -317,10 +317,12 @@ func (r *webrtcRelay) installTrackForwarders() {
 	r.downstreamPC.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
 		switch track.Kind() {
 		case webrtc.RTPCodecTypeAudio:
-			r.forwardRTPTrack(track, r.browserToProviderTrack)
+			r.forwardRTPTrack(track, r.browserToProviderTrack, r.upstreamPC)
 		case webrtc.RTPCodecTypeVideo:
 			if r.videoInput != nil {
-				r.videoInput.forwardTrack(track, receiver)
+				if err := r.videoInput.forwardTrack(track, receiver); err != nil {
+					r.mediaWriteFailed("video", r.upstreamPC, err)
+				}
 			}
 		}
 	})
@@ -329,7 +331,7 @@ func (r *webrtcRelay) installTrackForwarders() {
 		if track.Kind() != webrtc.RTPCodecTypeAudio {
 			return
 		}
-		r.forwardRTPTrack(track, r.providerToBrowserTrack)
+		r.forwardRTPTrack(track, r.providerToBrowserTrack, r.downstreamPC)
 	})
 }
 
@@ -440,16 +442,38 @@ func (r *webrtcRelay) waitForUpstream(ctx context.Context) error {
 	}
 }
 
-func (r *webrtcRelay) forwardRTPTrack(track *webrtc.TrackRemote, target *webrtc.TrackLocalStaticRTP) {
+func (r *webrtcRelay) forwardRTPTrack(track *webrtc.TrackRemote, target *webrtc.TrackLocalStaticRTP, targetPC *webrtc.PeerConnection) {
 	for {
 		packet, _, err := track.ReadRTP()
 		if err != nil {
 			return
 		}
 		if err := target.WriteRTP(packet); err != nil {
+			r.mediaWriteFailed("audio", targetPC, err)
 			return
 		}
 	}
+}
+
+// mediaWriteFailed reports a broken relay output rather than silently leaving the
+// browser with a dead audio/video track. An input track ending normally is not a failure.
+// 中文：媒体转发写入失败时通知下游，不让客户端在会话仍连接时无声丢失音视频；
+// 正常关闭摄像头或源轨道 EOF 不属于中转故障。
+func (r *webrtcRelay) mediaWriteFailed(kind string, target *webrtc.PeerConnection, err error) {
+	// Peer teardown already has its own drain path. Don't interrupt final usage
+	// after a browser/provider closes just because an in-flight RTP packet cannot be sent.
+	// 中文：连接关闭本身已有收尾逻辑，不能因为最后一个 RTP 包写入失败而提前终止用量结算。
+	if target != nil {
+		switch target.ConnectionState() {
+		case webrtc.PeerConnectionStateClosed, webrtc.PeerConnectionStateFailed:
+			return
+		}
+	}
+	logger.Warn("WebRTC %s RTP forwarding failed: %v", kind, err)
+	r.channelMu.Lock()
+	r.recordFailureLocked("failed to forward WebRTC " + kind + " RTP")
+	r.channelMu.Unlock()
+	go r.close()
 }
 
 func (r *webrtcRelay) forwardRTCP(sender *webrtc.RTPSender, target *webrtc.PeerConnection) {

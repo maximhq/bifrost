@@ -116,8 +116,9 @@ events without re-serializing them. The gateway uses its own normal error respon
 when no upstream HTTP response exists; `X-Bifrost-Error-Source` distinguishes
 `upstream` from `gateway` on session creation. Diagnostic headers such as request ID
 and Retry-After are preserved; hop-by-hop headers, cookies and auth headers are not.
-A terminal transport failure is sent before teardown when the downstream channel
-is still usable. An explicit `allowed_server_events` list is still respected.
+A terminal transport failure (including a failed RTP output write during an active session)
+is sent before teardown when the downstream channel is still usable. Normal peer teardown
+continues to drain final usage. An explicit `allowed_server_events` list is still respected.
 
 中文：握手阶段保留上游原始状态码与响应内容，并用响应头区分上游和网关错误；
 会话期间按原始字节转发上游错误事件，只遵循客户端明确要求的事件筛选规则。
@@ -125,5 +126,5 @@ is still usable. An explicit `allowed_server_events` list is still respected.
 
 ```bash
 make test-live TESTCASE=TestAdmission_LiveWebRTCErrors
-(cd transports && go test ./bifrost-http/handlers -run 'TestLiveWebRTC(RawHTTPError|RelayEndToEnd)|TestWebRTCRelayQueues' -count=1)
+(cd transports && go test ./bifrost-http/handlers -run 'TestLiveWebRTC(RawHTTPError|RelayEndToEnd|MediaWriteFailure|AudioRTPRelay)|TestWebRTCRelayQueues' -count=1)
 ```
