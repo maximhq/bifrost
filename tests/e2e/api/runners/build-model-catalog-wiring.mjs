@@ -160,17 +160,18 @@ function inferenceSuccessLines() {
   return [
     "if (pm.response.code !== 200) { throw new Error('inference status ' + pm.response.code + ' body ' + pm.response.text()); }",
     "var body = pm.response.json();",
-    "if (!body.choices || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
+    "if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('inference returned no choices'); }",
   ];
 }
 
-function inferenceAssertLines(resolvedModel, provider, expectedKey) {
+function inferenceAssertLines(resolvedModel, provider, expectedKey, requestModel) {
   return [
     ...inferenceSuccessLines(),
     ...(provider === GNANI ? [
       "var route = (body.extra_fields || {}).routing_info || {};",
       `var expectedKey = pm.variables.replaceIn(${JSON.stringify(expectedKey)});`,
       "if (route.provider !== 'gnani' || route.key !== expectedKey) { throw new Error('unexpected alias provider or key'); }",
+      `if (route.model !== pm.variables.replaceIn(${JSON.stringify(requestModel)})) { throw new Error('unexpected requested alias ' + route.model); }`,
       `if (!route.resolved_key_alias || route.resolved_key_alias.model_id !== ${JSON.stringify(resolvedModel)}) { throw new Error('unexpected alias target'); }`,
     ] : []),
     "var used = body.model || '';",
@@ -352,7 +353,7 @@ function expandScenario(sc) {
         // Sent once: the catalog read before it already waited for the alias to be listed, and a
         // poll that re-sent the request would only prove the alias resolved once in several tries.
         items.push(item(nextId("assert-inference"), name, request("POST", url(["v1", "chat", "completions"]), body),
-          events(null, singleTest(name, inferenceAssertLines(step.expectResolved, provider, keyName(sid, step.expectKeyId)), cleanupName))));
+          events(null, singleTest(name, inferenceAssertLines(step.expectResolved, provider, keyName(sid, step.expectKeyId), step.requestModel), cleanupName))));
         break;
       }
       case "cleanup":
