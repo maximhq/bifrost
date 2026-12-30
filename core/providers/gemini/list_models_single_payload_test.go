@@ -2,8 +2,12 @@ package gemini
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -228,5 +232,259 @@ func TestHandleGeminiStreams_StripsForwardedAuthorization(t *testing.T) {
 				assert.Equal(t, tc.wantAuth, headers.Get("Authorization"), "Authorization header")
 			})
 		}
+	}
+}
+
+func listModelsKey(id string) schemas.Key {
+	return schemas.Key{ID: id, Value: *schemas.NewSecretVar(id), Models: schemas.WhiteList{"*"}}
+}
+
+func modelIDs(resp *schemas.BifrostListModelsResponse) []string {
+	ids := make([]string, len(resp.Data))
+	for i, m := range resp.Data {
+		ids[i] = m.ID
+	}
+	return ids
+}
+
+func TestGeminiListModelsPagination(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		failA bool
+	}{
+		{"complete", false}, {"second page failure", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			calls := map[string][]string{}
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				key, q := r.Header.Get("x-goog-api-key"), r.URL.Query()
+				token := q.Get("pageToken")
+				assert.Equal(t, http.MethodGet, r.Method)
+				assert.Equal(t, "/v1beta/models", r.URL.Path)
+				assert.Equal(t, []string{"1000"}, q["pageSize"])
+				assert.Equal(t, token != "", q.Has("pageToken"))
+				mu.Lock()
+				calls[key] = append(calls[key], token)
+				mu.Unlock()
+				switch key + ":" + token {
+				case "A:":
+					fmt.Fprint(w, `{"models":[{"name":"models/alpha"},{"name":"models/shared"}],"nextPageToken":"A+/=&?"}`)
+				case "A:A+/=&?":
+					if tc.failA {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						fmt.Fprint(w, `{"error":{"code":503,"message":"unavailable"}}`)
+						return
+					}
+					fmt.Fprint(w, `{"models":[{"name":"models/delta"}]}`)
+				case "B:":
+					fmt.Fprint(w, `{"models":[{"name":"models/beta"}],"nextPageToken":"B-1"}`)
+				case "B:B-1":
+					fmt.Fprint(w, `{"models":[],"nextPageToken":"B-2"}`)
+				case "B:B-2":
+					fmt.Fprint(w, `{"models":[{"name":"models/shared"},{"name":"models/gamma"}]}`)
+				default:
+					t.Errorf("unexpected key/token %q/%q", key, token)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer ts.Close()
+			p := NewGeminiProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: ts.URL + "/v1beta"}}, testNoopLogger{})
+			keys := []schemas.Key{listModelsKey("A"), listModelsKey("B")}
+			req := schemas.BifrostListModelsRequest{Provider: schemas.Gemini, PageSize: 2}
+			want := []string{"gemini/alpha", "gemini/beta", "gemini/delta", "gemini/gamma", "gemini/shared"}
+			if tc.failA {
+				want = []string{"gemini/beta", "gemini/gamma", "gemini/shared"}
+			}
+			for offset := 0; offset < len(want); offset += req.PageSize {
+				before := req
+				resp, err := p.ListModels(schemas.NewBifrostContext(t.Context(), schemas.NoDeadline), keys, &req)
+				require.Nil(t, err)
+				require.Equal(t, before, req)
+				mu.Lock()
+				assert.Equal(t, map[string][]string{"A": {"", "A+/=&?"}, "B": {"", "B-1", "B-2"}}, calls)
+				clear(calls)
+				mu.Unlock()
+				end := min(offset+req.PageSize, len(want))
+				require.Equal(t, want[offset:end], modelIDs(resp))
+				require.Equal(t, end < len(want), resp.NextPageToken != "")
+				req.PageToken = resp.NextPageToken
+				require.Len(t, resp.KeyStatuses, 2)
+				statuses := map[string]schemas.KeyStatus{}
+				for _, status := range resp.KeyStatuses {
+					statuses[status.KeyID] = status
+				}
+				require.Equal(t, schemas.KeyStatusSuccess, statuses["B"].Status)
+				if tc.failA {
+					require.Equal(t, schemas.KeyStatusListModelsFailed, statuses["A"].Status)
+					require.Equal(t, http.StatusServiceUnavailable, statuses["A"].Error.EffectiveHTTPStatus())
+				} else {
+					require.Equal(t, schemas.KeyStatusSuccess, statuses["A"].Status)
+				}
+			}
+		})
+	}
+}
+
+func TestGeminiListModelsPaginationBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		tokens    []string
+		wantCalls int
+		failed    bool
+	}{
+		{"one page", nil, 1, false},
+		{"empty terminal page", []string{"one"}, 2, false},
+		{"repeated", []string{"one", "one"}, 2, true},
+		{"cycle", []string{"one", "two", "one"}, 3, true},
+		{"at limit", make([]string, schemas.MaxPaginationRequests-1), schemas.MaxPaginationRequests, false},
+		{"over limit", make([]string, schemas.MaxPaginationRequests), schemas.MaxPaginationRequests, true},
+		{"malformed", []string{"bad"}, 2, true},
+		{"cancelled", []string{"cancel"}, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			var calls atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				i := int(calls.Add(1)) - 1
+				switch r.URL.Query().Get("pageToken") {
+				case "bad":
+					fmt.Fprint(w, "{")
+					return
+				case "cancel":
+					ctx.Cancel()
+					select {
+					case <-r.Context().Done():
+					case <-time.After(3 * time.Second):
+						t.Error("request still running after cancellation")
+					}
+					return
+				}
+				if i >= len(tc.tokens) {
+					fmt.Fprint(w, `{"models":[]}`)
+					return
+				}
+				next := tc.tokens[i]
+				if next == "" {
+					next = fmt.Sprint(i + 1)
+				}
+				fmt.Fprintf(w, `{"models":[{"name":"models/a"}],"nextPageToken":%q}`, next)
+			}))
+			defer ts.Close()
+			p := NewGeminiProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: ts.URL}}, testNoopLogger{})
+			resp, err := p.ListModels(ctx, []schemas.Key{listModelsKey("A")}, &schemas.BifrostListModelsRequest{Provider: schemas.Gemini})
+			require.Equal(t, tc.wantCalls, int(calls.Load()))
+			if tc.failed {
+				require.Nil(t, resp)
+				require.NotNil(t, err)
+				require.Len(t, err.ExtraFields.KeyStatuses, 1)
+				assert.Equal(t, schemas.KeyStatusListModelsFailed, err.ExtraFields.KeyStatuses[0].Status)
+				if tc.name == "cancelled" {
+					require.ErrorIs(t, err.Error.Error, context.Canceled)
+				}
+				return
+			}
+			require.Nil(t, err)
+			if tc.wantCalls > 1 {
+				require.Equal(t, []string{"gemini/a"}, modelIDs(resp))
+			}
+			require.Empty(t, resp.NextPageToken)
+		})
+	}
+}
+
+func TestGeminiListModelsPaginationFiltering(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("pageToken") == "" {
+			fmt.Fprint(w, `{"models":[{"name":"models/denied"}],"nextPageToken":"next"}`)
+		} else {
+			fmt.Fprint(w, `{"models":[{"name":"models/real","displayName":"Real metadata"}]}`)
+		}
+	}))
+	defer ts.Close()
+	p := NewGeminiProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: ts.URL}}, testNoopLogger{})
+	k := listModelsKey("A")
+	k.Models = schemas.WhiteList{"alias", "denied"}
+	k.BlacklistedModels = schemas.BlackList{"denied"}
+	k.Aliases = schemas.KeyAliases{"alias": {ModelID: "real"}}
+	for _, unfiltered := range []bool{false, true} {
+		resp, err := p.ListModels(schemas.NewBifrostContext(t.Context(), schemas.NoDeadline), []schemas.Key{k}, &schemas.BifrostListModelsRequest{Provider: schemas.Gemini, Unfiltered: unfiltered})
+		require.Nil(t, err)
+		want := []string{"gemini/alias"}
+		if unfiltered {
+			want = append(want, "gemini/denied", "gemini/real")
+		}
+		require.Equal(t, want, modelIDs(resp))
+		require.Equal(t, "Real metadata", *resp.Data[0].Name)
+		require.Equal(t, "real", *resp.Data[0].Alias)
+	}
+}
+
+func TestGeminiListModelsPaginationKeyless(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Empty(t, r.Header.Get("x-goog-api-key"))
+		if r.URL.Path == "/custom/models" {
+			fmt.Fprint(w, `{"models":[{"name":"models/z"},{"name":"models/a"}]}`)
+			return
+		}
+		assert.Equal(t, "/custom/catalog", r.URL.Path)
+		assert.Equal(t, "x", r.URL.Query().Get("tenant"))
+		if r.URL.Query().Get("pageToken") == "" {
+			fmt.Fprint(w, `{"models":[{"name":"models/z"}],"nextPageToken":"next"}`)
+		} else {
+			assert.Equal(t, "next", r.URL.Query().Get("pageToken"))
+			fmt.Fprint(w, `{"models":[{"name":"models/a"},{"name":"models/z"}]}`)
+		}
+	}))
+	defer ts.Close()
+	p := NewGeminiProvider(&schemas.ProviderConfig{
+		NetworkConfig:        schemas.NetworkConfig{BaseURL: ts.URL + "/custom"},
+		CustomProviderConfig: &schemas.CustomProviderConfig{CustomProviderKey: "local", BaseProviderType: schemas.Gemini, IsKeyLess: true},
+		SendBackRawResponse:  true,
+	}, testNoopLogger{})
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	unpaged, err := p.ListModels(ctx, nil, &schemas.BifrostListModelsRequest{Provider: "local"})
+	require.Nil(t, err)
+	require.Equal(t, []string{"local/z", "local/a"}, modelIDs(unpaged))
+	require.JSONEq(t, `{"models":[{"name":"models/z"},{"name":"models/a"}]}`, string(unpaged.ExtraFields.RawResponse.(json.RawMessage)))
+
+	ctx.SetValue(schemas.BifrostContextKeyURLPath, "/catalog?tenant=x")
+	req := &schemas.BifrostListModelsRequest{Provider: "local", PageSize: 1}
+	for _, id := range []string{"local/a", "local/z"} {
+		resp, err := p.ListModels(ctx, nil, req)
+		require.Nil(t, err)
+		require.Equal(t, []string{id}, modelIDs(resp))
+		require.Len(t, resp.ExtraFields.RawResponse, 2)
+		require.Equal(t, []schemas.KeyStatus{{Provider: "local", Status: schemas.KeyStatusSuccess}}, resp.KeyStatuses)
+		require.Equal(t, id == "local/a", resp.NextPageToken != "")
+		req.PageToken = resp.NextPageToken
+	}
+}
+
+func BenchmarkGeminiListModels(b *testing.B) {
+	for _, tc := range []struct {
+		name        string
+		pages, keys int
+	}{{"one", 1, 1}, {"multi", 2, 1}, {"twoKeys", 2, 2}} {
+		b.Run(tc.name, func(b *testing.B) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.pages > 1 && r.URL.Query().Get("pageToken") == "" {
+					fmt.Fprint(w, `{"models":[{"name":"models/a"}],"nextPageToken":"next"}`)
+					return
+				}
+				fmt.Fprint(w, `{"models":[{"name":"models/b"}]}`)
+			}))
+			defer ts.Close()
+			p := NewGeminiProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: ts.URL}}, testNoopLogger{})
+			keys := []schemas.Key{listModelsKey("A"), listModelsKey("B")}[:tc.keys]
+			req := &schemas.BifrostListModelsRequest{Provider: schemas.Gemini}
+			ctx := schemas.NewBifrostContext(b.Context(), schemas.NoDeadline)
+			for b.Loop() {
+				if _, err := p.ListModels(ctx, keys, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
