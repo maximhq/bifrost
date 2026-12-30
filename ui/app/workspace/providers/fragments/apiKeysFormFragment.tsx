@@ -37,7 +37,8 @@ type VertexAuthType = "service_account" | "service_account_json" | "api_key" | "
 // Select value for "no key-level service tier"; Radix Select reserves the empty string.
 const NO_SERVICE_TIER = "__none__";
 
-const BATCH_SUPPORTED_PROVIDERS = ["openai", "bedrock", "anthropic", "gemini", "azure", "vertex", "wafer"];
+// Providers whose batch or file operations need a key with use_for_batch_api.
+const BATCH_SUPPORTED_PROVIDERS = ["openai", "bedrock", "anthropic", "gemini", "azure", "vertex", "wafer", "subq"];
 
 interface Props {
 	control: Control<any>;
@@ -48,8 +49,8 @@ interface Props {
 	form: UseFormReturn<any>;
 }
 
-// Batch API form field for all providers
-function BatchAPIFormField({ control }: { control: Control<any>; form: UseFormReturn<any> }) {
+// Batch API form field for all providers. filesOnly swaps the help text for providers that have files but no batch API.
+function BatchAPIFormField({ control, filesOnly = false }: { control: Control<any>; form: UseFormReturn<any>; filesOnly?: boolean }) {
 	const { t } = useTranslation("models");
 	return (
 		<FormField
@@ -59,10 +60,10 @@ function BatchAPIFormField({ control }: { control: Control<any>; form: UseFormRe
 				<FormItem className="flex flex-row items-center justify-between rounded-sm border p-2">
 					<div className="space-y-1.5">
 						<FormLabel>{t("providers.keys.useForBatch")}</FormLabel>
-						<FormDescription>{t("providers.keys.useForBatchHelp")}</FormDescription>
+						<FormDescription>{filesOnly ? t("providers.keys.useForFilesHelp") : t("providers.keys.useForBatchHelp")}</FormDescription>
 					</div>
 					<FormControl>
-						<Switch checked={field.value ?? false} onCheckedChange={field.onChange} />
+						<Switch data-testid="apikey-use-for-batch-switch" checked={field.value ?? false} onCheckedChange={field.onChange} />
 					</FormControl>
 				</FormItem>
 			)}
@@ -634,7 +635,9 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 					)}
 				/>
 			</>
-			{supportsBatchAPI && !isBedrock && !isAzure && !isVertex && <BatchAPIFormField control={control} form={form} />}
+			{supportsBatchAPI && !isBedrock && !isAzure && !isVertex && (
+				<BatchAPIFormField control={control} form={form} filesOnly={effectiveProvider === "subq"} />
+			)}
 			{!isAzure && !isVertex && <ServiceTierFormField control={control} tiers={serviceTiers} />}
 			{isAzure && (
 				<div className="space-y-4 px-0.5">

@@ -6135,6 +6135,177 @@ func TestToOpenAIResponsesRequest_MessageItemWithEncryptedContent(t *testing.T) 
 	}
 }
 
+func TestToOpenAIResponsesRequest_SubqDropsEffortNone(t *testing.T) {
+	req := ToOpenAIResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+		Provider: schemas.Subq,
+		Model:    "subq-savant-1.4",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			Reasoning: &schemas.ResponsesParametersReasoning{
+				Effort: schemas.Ptr(schemas.ReasoningEffortNone),
+			},
+		},
+	})
+	require.NotNil(t, req)
+	require.Nil(t, req.Reasoning, "Subq rejects effort none; an emptied reasoning object must not go out as nulls")
+
+	convert := func(reasoning *schemas.ResponsesParametersReasoning) *OpenAIResponsesRequest {
+		return ToOpenAIResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+			Provider: schemas.Subq,
+			Model:    "subq-savant-1.4",
+			Input: []schemas.ResponsesMessage{{
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+			}},
+			Params: &schemas.ResponsesParameters{Reasoning: reasoning},
+		})
+	}
+	// Subq reads only reasoning.effort, so without one the object is dropped whatever else it held.
+	for _, unset := range []*schemas.ResponsesParametersReasoning{
+		{Effort: schemas.Ptr(schemas.ReasoningEffortNone), Summary: schemas.Ptr("auto")},
+		{Summary: schemas.Ptr("auto")},
+	} {
+		wire, err := convert(unset).MarshalJSON()
+		require.NoError(t, err)
+		require.False(t, gjson.GetBytes(wire, "reasoning").Exists(), string(wire))
+	}
+	for _, effort := range []string{schemas.ReasoningEffortMinimal, schemas.ReasoningEffortMax} {
+		native := convert(&schemas.ResponsesParametersReasoning{Effort: schemas.Ptr(effort)})
+		require.NotNil(t, native.Reasoning)
+		require.Equal(t, effort, *native.Reasoning.Effort)
+	}
+
+	kept := ToOpenAIResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+		Provider: schemas.Subq,
+		Model:    "subq-savant-1.4",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			Reasoning: &schemas.ResponsesParametersReasoning{
+				Effort: schemas.Ptr(schemas.ReasoningEffortHigh),
+			},
+		},
+	})
+	require.NotNil(t, kept.Reasoning)
+	require.NotNil(t, kept.Reasoning.Effort)
+	require.Equal(t, schemas.ReasoningEffortHigh, *kept.Reasoning.Effort)
+}
+
+func BenchmarkToOpenAIResponsesRequestSubq(b *testing.B) {
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Subq} {
+		req := &schemas.BifrostResponsesRequest{
+			Provider: provider,
+			Model:    "subq-savant-1.4",
+			Input: []schemas.ResponsesMessage{{
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+			}},
+			Params: &schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr(schemas.ReasoningEffortNone)}},
+		}
+		b.Run(string(provider), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ToOpenAIResponsesRequest(nil, req)
+			}
+		})
+	}
+}
+
+func TestToOpenAIResponsesRequest_SubqDowngradesForcedToolChoice(t *testing.T) {
+	req := ToOpenAIResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+		Provider: schemas.Subq,
+		Model:    "subq-savant-1.4",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("ping")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			ToolChoice: &schemas.ResponsesToolChoice{
+				ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeRequired)),
+			},
+		},
+	})
+	require.NotNil(t, req)
+	require.NotNil(t, req.ToolChoice)
+	require.NotNil(t, req.ToolChoice.ResponsesToolChoiceStr)
+	require.Equal(t, string(schemas.ResponsesToolChoiceTypeAuto), *req.ToolChoice.ResponsesToolChoiceStr)
+
+	none := ToOpenAIResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+		Provider: schemas.Subq,
+		Model:    "subq-savant-1.4",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("ping")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			ToolChoice: &schemas.ResponsesToolChoice{
+				ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone)),
+			},
+		},
+	})
+	require.NotNil(t, none.ToolChoice)
+	require.NotNil(t, none.ToolChoice.ResponsesToolChoiceStr)
+	require.Equal(t, string(schemas.ResponsesToolChoiceTypeNone), *none.ToolChoice.ResponsesToolChoiceStr)
+
+	for _, tc := range []struct {
+		name   string
+		choice schemas.ResponsesToolChoiceStruct
+		want   string
+	}{
+		{"mode-only none", schemas.ResponsesToolChoiceStruct{Mode: schemas.Ptr("none")}, `"none"`},
+		{"structured none", schemas.ResponsesToolChoiceStruct{Type: schemas.ResponsesToolChoiceTypeNone}, `"none"`},
+		{"structured auto", schemas.ResponsesToolChoiceStruct{Type: schemas.ResponsesToolChoiceTypeAuto}, `"auto"`},
+		{"mode-only required", schemas.ResponsesToolChoiceStruct{Mode: schemas.Ptr("required")}, `"auto"`},
+		{"allowed_tools with nothing allowed", schemas.ResponsesToolChoiceStruct{
+			Type:  schemas.ResponsesToolChoiceTypeAllowedTools,
+			Mode:  schemas.Ptr("auto"),
+			Tools: []schemas.ResponsesToolChoiceAllowedToolDef{{Type: "function", Name: schemas.Ptr("missing")}},
+		}, `"none"`},
+	} {
+		choice := tc.choice
+		out := ToOpenAIResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+			Provider: schemas.Subq,
+			Model:    "subq-savant-1.4",
+			Input: []schemas.ResponsesMessage{{
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("ping")},
+			}},
+			Params: &schemas.ResponsesParameters{ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &choice}},
+		})
+		wire, err := sonic.Marshal(out.ToolChoice)
+		require.NoError(t, err, tc.name)
+		require.Equal(t, tc.want, string(wire), tc.name)
+	}
+
+	functionTool := func(name string) schemas.ResponsesTool {
+		return schemas.ResponsesTool{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr(name)}
+	}
+	restricted := ToOpenAIResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+		Provider: schemas.Subq,
+		Model:    "subq-savant-1.4",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("ping")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{functionTool("read_file"), functionTool("delete_file")},
+			ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+				Type:  schemas.ResponsesToolChoiceTypeAllowedTools,
+				Mode:  schemas.Ptr("auto"),
+				Tools: []schemas.ResponsesToolChoiceAllowedToolDef{{Type: "function", Name: schemas.Ptr("read_file")}},
+			}},
+		},
+	})
+	require.Len(t, restricted.Tools, 1, "allowed_tools must limit the outgoing tools")
+	require.Equal(t, "read_file", *restricted.Tools[0].Name)
+	require.Equal(t, string(schemas.ResponsesToolChoiceTypeAuto), *restricted.ToolChoice.ResponsesToolChoiceStr)
+}
+
 // Codex replays function_call items carrying encrypted_content, which decodes into the
 // embedded ResponsesReasoning; the request then went out with summary:null and OpenAI
 // rejected it with "Unknown parameter: 'input[N].summary'".

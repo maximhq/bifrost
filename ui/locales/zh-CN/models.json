@@ -583,6 +583,7 @@
 		"keys": {
 			"useForBatch": "用于 Batch API",
 			"useForBatchHelp": "为此密钥启用 batch API 操作。只有启用此项的密钥才会用于 batch 请求。",
+			"useForFilesHelp": "为此密钥启用文件上传。只有启用此项的密钥才能上传文件。",
 			"serviceTier": "服务层级",
 			"serviceTierHelp": "在 chat 和 responses 请求中发送，替代请求自身指定的任何服务层级。各提供商只转发其模型支持的层级。",
 			"serviceTierNotSet": "未设置",

@@ -1,0 +1,162 @@
+---
+title: "Subq"
+description: "Subq provider guide - Savant chat and Responses, Snap decisions, Files API, and Subq-specific parameter rewrites"
+icon: "square-root-variable"
+---
+
+## Overview
+
+Subq is an OpenAI-compatible provider at `https://api.subq.ai`. Bifrost registers it as `subq` and covers:
+
+- **Chat Completions and Responses** for `subq-savant-1.4` (alias `subq-savant-latest`) — preview, 4M-token context, always reasons
+- **Decisions** for `subq-snap-1.3` (alias `subq-snap-latest`) via Subq's System One endpoint (`/v1/systemone`)
+- **Files** — upload, list, retrieve, and delete (`purpose=assistants` only; no content download)
+- **List Models** — OpenAI list shape from `GET /v1/models`
+
+### Supported Operations
+
+| Operation | Non-Streaming | Streaming | Endpoint |
+|-----------|---------------|-----------|----------|
+| Chat Completions | ✅ | ✅ | `/v1/chat/completions` |
+| Responses API | ✅ | ✅ | `/v1/responses` |
+| Decisions | ✅ | - | `/v1/decisions` → `/v1/systemone` |
+| List Models | ✅ | - | `/v1/models` |
+| Files (upload/list/retrieve/delete) | ✅ | - | `/v1/files` |
+| File Content | ❌ | - | - |
+| Embeddings | ❌ | ❌ | - |
+| Text Completions | ❌ | ❌ | - |
+| Image / Audio / Batch / Containers | ❌ | ❌ | - |
+
+<Note>
+**Model access**: `subq-savant-1.4` is in public preview. `subq-savant-1.5` is in early access, and a key without access gets `403 model_not_allowed`. `GET /v1/models` lists the models your key can use.
+
+**Responses store**: Subq stores conversation state server-side by default. Send `store: false` on the request to skip storage for that turn, or set `Params.Store` to `false` in the Go SDK.
+</Note>
+
+## Setup & Configuration
+
+Configure Subq with a bearer API key.
+
+<Tabs>
+<Tab title="Web UI">
+
+1. Navigate to **Models** > **Model Providers**. Add **Subq** if it is missing.
+2. Click **Add Key** or edit an existing key.
+3. Paste your API key or use an environment variable (for example, `env.SUBQ_API_KEY`).
+4. Set **Allowed Models** to **All Models** or the models this key should serve (`subq-savant-1.4`, `subq-snap-1.3`).
+5. To upload files, enable **Use for Batch APIs** on the key (this flag also gates file uploads).
+6. Save the provider configuration.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "subq": {
+      "keys": [
+        {
+          "name": "subq-key-1",
+          "value": "env.SUBQ_API_KEY",
+          "models": ["*"],
+          "weight": 1.0,
+          "use_for_batch_api": true
+        }
+      ]
+    }
+  }
+}
+```
+
+</Tab>
+<Tab title="API">
+Refer to the API documentation for [Provider Keys Management](https://docs.getbifrost.ai/api-reference/providers/create-a-key-for-a-provider).
+</Tab>
+<Tab title="Go SDK">
+
+```go
+case schemas.Subq:
+    return []schemas.Key{{
+        Name:           "subq-key-1",
+        Value:          *schemas.NewSecretVar("env.SUBQ_API_KEY"),
+        Models:         []string{"*"},
+        Weight:         1.0,
+        UseForBatchAPI: bifrost.Ptr(true),
+    }}, nil
+```
+
+</Tab>
+</Tabs>
+
+---
+
+# 1. Chat Completions
+
+Use `subq/subq-savant-1.4` (or `subq-savant-latest`). Bifrost rewrites requests to match Subq's Chat Completions contract:
+
+| Client sends | Bifrost sends to Subq |
+|--------------|------------------------|
+| `temperature` other than `1` | Field omitted |
+| `temperature: 1` | Kept |
+| `max_completion_tokens` | Moved to `max_tokens` |
+| `reasoning_effort: "none"` or `reasoning.enabled: false` | Dropped (Subq always reasons) |
+| `reasoning_effort` `low` / `high` / `max` | Passed through |
+| `reasoning_effort` `minimal` / `medium` / `xhigh` | Passed through; Subq runs them as `low` / `high` / `max` |
+| Forced `tool_choice` (specific function) or `"required"` | Downgraded to `"auto"` |
+| `allowed_tools` `tool_choice` | `tools` narrowed to the allowed set with `"auto"`, or `"none"` when no tool is left |
+| `tool_choice` `"auto"` / `"none"` | Kept |
+| `stop` with more than 4 entries | Truncated to 4 |
+| `prompt_cache_key` | Kept |
+
+<Warning>
+Forced `tool_choice` cannot be honored on Subq. Bifrost downgrades it to `"auto"` rather than failing the request.
+</Warning>
+
+Reasoning tokens count toward `max_tokens`. Subq recommends a limit above 16,000, or none at all, because a small limit can be used up before the answer starts.
+
+Reasoning comes back as an opaque encrypted string in `message.reasoning` (or `delta.reasoning` when streaming). Include it unchanged on the assistant message in later turns so the model keeps its earlier reasoning.
+
+Send images as base64 `data:` URIs. Subq rejects `http(s)` image URLs.
+
+---
+
+# 2. Responses API
+
+`POST /v1/responses` is native on Subq. Bifrost applies the same effort and tool-choice rules as Chat Completions: `reasoning` is dropped when its `effort` is `"none"` or unset, forced and `"required"` `tool_choice` values are downgraded to `"auto"`, and `allowed_tools` narrows `tools`. Temperature on Responses is accepted and ignored by Subq, so Bifrost leaves it alone.
+
+Subq's Responses API reads images itself, either inline as a base64 `data:` URI in `input_image.image_url` or uploaded as `input_image.file_id`. Images work together with `previous_response_id` and `conversation`. Add a `{ "type": "web_search_preview" }` tool to let Subq search the web.
+
+---
+
+# 3. Decisions
+
+`POST /v1/decisions` with `subq/subq-snap-1.3` maps to Subq's System One API (`POST /v1/systemone`). Question types match Bifrost's Typesafe/System One shape (`predicate`/`noul`, `choice`, `score`). A request can carry up to 256 questions, and a `choice` question up to 2,500 options.
+
+Images must be inline base64 `data:` URIs of type `image/png`, `image/jpeg`, or `image/webp`, up to 16 per request. Bifrost converts them to Subq's `{mediaType, base64}` objects and rejects `http(s)` URLs and asset references with a 400 before the request leaves the gateway.
+
+Subq stores decision inputs and outputs by default. To skip storage for one request, send `"store": false` at the top level of the body with the header `x-bf-passthrough-extra-params: true`.
+
+Snap models are recognized as native decision models, so they can also classify for [routers](/features/routers#choosing-the-decision-model).
+
+---
+
+# 4. Files
+
+Supported: upload, list, retrieve, delete. Only keys with `use_for_batch_api` enabled can upload files.
+
+Bifrost forces `purpose=assistants`, the only value Subq accepts. The upload keeps the MIME type you send in the `content_type` form field or on the file part. Without one, or with `application/octet-stream`, Subq detects the type from the file's bytes and name.
+
+Reference an uploaded document by `file_id` once its `status` is `processed`. File content download is not supported upstream and returns an `unsupported_operation` error.
+
+---
+
+# 5. Pricing
+
+| Model | Input / 1M tokens | Cached input / 1M | Output / 1M |
+|-------|-------------------|-------------------|-------------|
+| `subq-savant-1.4` | $0.10 | $0.01 | $0.50 |
+| `subq-snap-1.3` | $0.04 | — | Free |
+
+Subq bills image input tokens at a higher rate than text, and web search per query. See [Subq's models page](https://docs.subq.ai/using-the-api/models/) for current rates.
+
+Catalog rates follow the datasheet sync once Subq models are published there; until then, use [pricing overrides](/providers/custom-pricing) if you need billed costs in Bifrost.

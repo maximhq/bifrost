@@ -64,6 +64,7 @@ All Bifrost providers are included except **sgl** and **ollama** (excluded in `r
 - `bifrost-v1-parasail.postman_environment.json`
 - `bifrost-v1-perplexity.postman_environment.json`
 - `bifrost-v1-replicate.postman_environment.json`
+- `bifrost-v1-subq.postman_environment.json`
 - `bifrost-v1-vertex.postman_environment.json`
 - `bifrost-v1-xai.postman_environment.json`
 

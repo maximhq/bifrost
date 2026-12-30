@@ -10,6 +10,7 @@ import {
 	OPENROUTER_DECISION_MODEL,
 	PERPLEXITY_DECISION_MODEL,
 	SELF_HOSTED_DECISION_MODELS,
+	SUBQ_DECISION_MODEL,
 } from "@/lib/types/modelRouters";
 import type { ModelResponse } from "@/lib/store/apis/providersApi";
 import type { ModelProvider } from "@/lib/types/config";
@@ -118,7 +119,7 @@ export function selfHostedModelGroups(providerName: string): SelfHostedModelGrou
 
 // defaultDecisionModel is the model a newly selected provider starts on: Jev's
 // latest alias (named per provider), Clef Flash on Cloudflare, Rune on Fireworks,
-// Azure's and Databricks' decision models, OpenAI's and Gemini's decision
+// Snap on Subq, Azure's and Databricks' decision models, OpenAI's and Gemini's decision
 // models, the Clef model a custom provider's Cloudflare URL serves, or the first
 // checkpoint of the model a self-hosted provider is named after (Laya starts on
 // english). Any other provider starts on the first decision model the gateway
@@ -126,6 +127,7 @@ export function selfHostedModelGroups(providerName: string): SelfHostedModelGrou
 // it lists none, since only the operator knows which model it runs.
 export function defaultDecisionModel(provider: ModelProvider | undefined, listed: readonly string[] = []): string {
 	if (provider?.name === "typesafe") return DEFAULT_DECISION_MODEL;
+	if (provider?.name === "subq") return SUBQ_DECISION_MODEL;
 	if (provider?.name === "openrouter") return OPENROUTER_DECISION_MODEL;
 	if (provider?.name === "cloudflare") return CLOUDFLARE_DECISION_MODEL;
 	if (provider?.name === "perplexity") return PERPLEXITY_DECISION_MODEL;

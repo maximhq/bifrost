@@ -405488,6 +405488,895 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "605. Subq provider (subq provider)",
+      "item": [
+        {
+          "name": "/v1/chat/completions - Savant answers - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('answer served by subq with usage', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.choices[0].message.content, 'empty content: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('subq');",
+                  "  pm.expect(j.usage.total_tokens, 'usage missing').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 * 23? Answer with just the number.\"\n    }\n  ],\n  \"max_tokens\": 4096,\n  \"reasoning_effort\": \"low\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/chat/completions stream - SSE chunks - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('subq chat stream ends cleanly', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(body, 'missing SSE data').to.include('data:');",
+                  "  var events = body.split('\\n').filter(function (l) { return l.indexOf('data:') === 0; }).map(function (l) { return l.slice(5).trim(); });",
+                  "  pm.expect(events[events.length - 1], 'stream must end with [DONE]: ' + body).to.eql('[DONE]');",
+                  "  var chunks = events.filter(function (e) { return e !== '[DONE]'; }).map(function (e) { return JSON.parse(e); });",
+                  "  var finished = chunks.some(function (c) { return (c.choices || []).some(function (ch) { return ch.finish_reason; }); });",
+                  "  pm.expect(finished, 'no chunk carried a non-null finish_reason: ' + body).to.eql(true);",
+                  "  var content = chunks.map(function (c) { return (c.choices || []).map(function (ch) { return (ch.delta && ch.delta.content) || ''; }).join(''); }).join('');",
+                  "  pm.expect(content.length, 'stream carried no content: ' + body).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in one short sentence.\"\n    }\n  ],\n  \"max_tokens\": 4096,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  },\n  \"reasoning_effort\": \"low\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/chat/completions - temperature, max_completion_tokens and stop are rewritten - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('subq receives the rewritten parameters', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.temperature, JSON.stringify(rr)).to.be.undefined;",
+                  "  pm.expect(rr.max_completion_tokens, JSON.stringify(rr)).to.be.undefined;",
+                  "  pm.expect(rr.max_tokens, JSON.stringify(rr)).to.eql(4096);",
+                  "  pm.expect(rr.stop, JSON.stringify(rr)).to.have.lengthOf(4);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the word ok.\"\n    }\n  ],\n  \"temperature\": 0.2,\n  \"max_completion_tokens\": 4096,\n  \"stop\": [\n    \"a1\",\n    \"b2\",\n    \"c3\",\n    \"d4\",\n    \"e5\"\n  ],\n  \"reasoning_effort\": \"low\"\n}"
+            }
+          }
+        },
+        {
+          "name": "/v1/chat/completions - effort max, prompt_cache_key and replayed reasoning are kept - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('subq native fields reach subq', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.reasoning_effort, JSON.stringify(rr)).to.eql('max');",
+                  "  pm.expect(rr.prompt_cache_key, JSON.stringify(rr)).to.eql('bifrost-harness');",
+                  "  pm.expect(rr.messages[1].reasoning, JSON.stringify(rr)).to.eql('rt1.harness');",
+                  "  pm.expect(rr.messages[1].reasoning_content, JSON.stringify(rr)).to.be.undefined;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hi.\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": \"Hi!\",\n      \"reasoning\": \"rt1.harness\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 2 + 2? Answer with just the number.\"\n    }\n  ],\n  \"reasoning_effort\": \"max\",\n  \"prompt_cache_key\": \"bifrost-harness\",\n  \"max_tokens\": 4096\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/responses - native Responses API - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('responses served by subq', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.extra_fields.provider).to.eql('subq');",
+                  "  pm.expect(j.output, 'missing output').to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": \"Name one primary color.\",\n  \"max_output_tokens\": 4096,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/responses stream - native SSE events - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('subq responses stream ends cleanly', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  pm.expect(pm.response.headers.get('Content-Type') || '', 'not SSE: ' + pm.response.text()).to.include('text/event-stream');",
+                  "  var body = pm.response.text();",
+                  "  var events = body.split('\\n').filter(function (l) { return l.indexOf('data:') === 0; }).map(function (l) { return l.slice(5).trim(); }).filter(function (e) { return e && e !== '[DONE]'; }).map(function (e) { return JSON.parse(e); });",
+                  "  pm.expect(events.length, 'missing SSE data: ' + body).to.be.above(0);",
+                  "  pm.expect(events[events.length - 1].type, 'stream must end with response.completed: ' + body).to.eql('response.completed');",
+                  "  var text = events.filter(function (e) { return e.type === 'response.output_text.delta'; }).map(function (e) { return e.delta || ''; }).join('');",
+                  "  pm.expect(text.length, 'stream carried no text: ' + body).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": \"Name one primary color.\",\n  \"max_output_tokens\": 4096,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/decisions - Snap System One - subq/subq-snap-1.3",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('decision served by subq snap', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.extra_fields.provider).to.eql('subq');",
+                  "  pm.expect(j.answers, 'missing answers').to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-snap-1.3\",\n  \"input\": \"The sky is blue on a clear day.\",\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"is_blue\",\n      \"instructions\": \"Is the sky described as blue?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/decisions - five images and 300 choices - subq/subq-snap-1.3",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('snap 1.3 limits are honored', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.images, JSON.stringify(rr)).to.have.lengthOf(5);",
+                  "  pm.expect(rr.images[0].mediaType).to.eql('image/png');",
+                  "  pm.expect(Object.keys(rr.questions.pick.criteria)).to.have.lengthOf(300);",
+                  "  pm.expect(j.answers, 'missing answers').to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-snap-1.3\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Five sample swatches.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"choice\",\n      \"name\": \"pick\",\n      \"instructions\": \"Which swatch number fits best?\",\n      \"choices\": [{\"value\": \"swatch-0\"}, {\"value\": \"swatch-1\"}, {\"value\": \"swatch-2\"}, {\"value\": \"swatch-3\"}, {\"value\": \"swatch-4\"}, {\"value\": \"swatch-5\"}, {\"value\": \"swatch-6\"}, {\"value\": \"swatch-7\"}, {\"value\": \"swatch-8\"}, {\"value\": \"swatch-9\"}, {\"value\": \"swatch-10\"}, {\"value\": \"swatch-11\"}, {\"value\": \"swatch-12\"}, {\"value\": \"swatch-13\"}, {\"value\": \"swatch-14\"}, {\"value\": \"swatch-15\"}, {\"value\": \"swatch-16\"}, {\"value\": \"swatch-17\"}, {\"value\": \"swatch-18\"}, {\"value\": \"swatch-19\"}, {\"value\": \"swatch-20\"}, {\"value\": \"swatch-21\"}, {\"value\": \"swatch-22\"}, {\"value\": \"swatch-23\"}, {\"value\": \"swatch-24\"}, {\"value\": \"swatch-25\"}, {\"value\": \"swatch-26\"}, {\"value\": \"swatch-27\"}, {\"value\": \"swatch-28\"}, {\"value\": \"swatch-29\"}, {\"value\": \"swatch-30\"}, {\"value\": \"swatch-31\"}, {\"value\": \"swatch-32\"}, {\"value\": \"swatch-33\"}, {\"value\": \"swatch-34\"}, {\"value\": \"swatch-35\"}, {\"value\": \"swatch-36\"}, {\"value\": \"swatch-37\"}, {\"value\": \"swatch-38\"}, {\"value\": \"swatch-39\"}, {\"value\": \"swatch-40\"}, {\"value\": \"swatch-41\"}, {\"value\": \"swatch-42\"}, {\"value\": \"swatch-43\"}, {\"value\": \"swatch-44\"}, {\"value\": \"swatch-45\"}, {\"value\": \"swatch-46\"}, {\"value\": \"swatch-47\"}, {\"value\": \"swatch-48\"}, {\"value\": \"swatch-49\"}, {\"value\": \"swatch-50\"}, {\"value\": \"swatch-51\"}, {\"value\": \"swatch-52\"}, {\"value\": \"swatch-53\"}, {\"value\": \"swatch-54\"}, {\"value\": \"swatch-55\"}, {\"value\": \"swatch-56\"}, {\"value\": \"swatch-57\"}, {\"value\": \"swatch-58\"}, {\"value\": \"swatch-59\"}, {\"value\": \"swatch-60\"}, {\"value\": \"swatch-61\"}, {\"value\": \"swatch-62\"}, {\"value\": \"swatch-63\"}, {\"value\": \"swatch-64\"}, {\"value\": \"swatch-65\"}, {\"value\": \"swatch-66\"}, {\"value\": \"swatch-67\"}, {\"value\": \"swatch-68\"}, {\"value\": \"swatch-69\"}, {\"value\": \"swatch-70\"}, {\"value\": \"swatch-71\"}, {\"value\": \"swatch-72\"}, {\"value\": \"swatch-73\"}, {\"value\": \"swatch-74\"}, {\"value\": \"swatch-75\"}, {\"value\": \"swatch-76\"}, {\"value\": \"swatch-77\"}, {\"value\": \"swatch-78\"}, {\"value\": \"swatch-79\"}, {\"value\": \"swatch-80\"}, {\"value\": \"swatch-81\"}, {\"value\": \"swatch-82\"}, {\"value\": \"swatch-83\"}, {\"value\": \"swatch-84\"}, {\"value\": \"swatch-85\"}, {\"value\": \"swatch-86\"}, {\"value\": \"swatch-87\"}, {\"value\": \"swatch-88\"}, {\"value\": \"swatch-89\"}, {\"value\": \"swatch-90\"}, {\"value\": \"swatch-91\"}, {\"value\": \"swatch-92\"}, {\"value\": \"swatch-93\"}, {\"value\": \"swatch-94\"}, {\"value\": \"swatch-95\"}, {\"value\": \"swatch-96\"}, {\"value\": \"swatch-97\"}, {\"value\": \"swatch-98\"}, {\"value\": \"swatch-99\"}, {\"value\": \"swatch-100\"}, {\"value\": \"swatch-101\"}, {\"value\": \"swatch-102\"}, {\"value\": \"swatch-103\"}, {\"value\": \"swatch-104\"}, {\"value\": \"swatch-105\"}, {\"value\": \"swatch-106\"}, {\"value\": \"swatch-107\"}, {\"value\": \"swatch-108\"}, {\"value\": \"swatch-109\"}, {\"value\": \"swatch-110\"}, {\"value\": \"swatch-111\"}, {\"value\": \"swatch-112\"}, {\"value\": \"swatch-113\"}, {\"value\": \"swatch-114\"}, {\"value\": \"swatch-115\"}, {\"value\": \"swatch-116\"}, {\"value\": \"swatch-117\"}, {\"value\": \"swatch-118\"}, {\"value\": \"swatch-119\"}, {\"value\": \"swatch-120\"}, {\"value\": \"swatch-121\"}, {\"value\": \"swatch-122\"}, {\"value\": \"swatch-123\"}, {\"value\": \"swatch-124\"}, {\"value\": \"swatch-125\"}, {\"value\": \"swatch-126\"}, {\"value\": \"swatch-127\"}, {\"value\": \"swatch-128\"}, {\"value\": \"swatch-129\"}, {\"value\": \"swatch-130\"}, {\"value\": \"swatch-131\"}, {\"value\": \"swatch-132\"}, {\"value\": \"swatch-133\"}, {\"value\": \"swatch-134\"}, {\"value\": \"swatch-135\"}, {\"value\": \"swatch-136\"}, {\"value\": \"swatch-137\"}, {\"value\": \"swatch-138\"}, {\"value\": \"swatch-139\"}, {\"value\": \"swatch-140\"}, {\"value\": \"swatch-141\"}, {\"value\": \"swatch-142\"}, {\"value\": \"swatch-143\"}, {\"value\": \"swatch-144\"}, {\"value\": \"swatch-145\"}, {\"value\": \"swatch-146\"}, {\"value\": \"swatch-147\"}, {\"value\": \"swatch-148\"}, {\"value\": \"swatch-149\"}, {\"value\": \"swatch-150\"}, {\"value\": \"swatch-151\"}, {\"value\": \"swatch-152\"}, {\"value\": \"swatch-153\"}, {\"value\": \"swatch-154\"}, {\"value\": \"swatch-155\"}, {\"value\": \"swatch-156\"}, {\"value\": \"swatch-157\"}, {\"value\": \"swatch-158\"}, {\"value\": \"swatch-159\"}, {\"value\": \"swatch-160\"}, {\"value\": \"swatch-161\"}, {\"value\": \"swatch-162\"}, {\"value\": \"swatch-163\"}, {\"value\": \"swatch-164\"}, {\"value\": \"swatch-165\"}, {\"value\": \"swatch-166\"}, {\"value\": \"swatch-167\"}, {\"value\": \"swatch-168\"}, {\"value\": \"swatch-169\"}, {\"value\": \"swatch-170\"}, {\"value\": \"swatch-171\"}, {\"value\": \"swatch-172\"}, {\"value\": \"swatch-173\"}, {\"value\": \"swatch-174\"}, {\"value\": \"swatch-175\"}, {\"value\": \"swatch-176\"}, {\"value\": \"swatch-177\"}, {\"value\": \"swatch-178\"}, {\"value\": \"swatch-179\"}, {\"value\": \"swatch-180\"}, {\"value\": \"swatch-181\"}, {\"value\": \"swatch-182\"}, {\"value\": \"swatch-183\"}, {\"value\": \"swatch-184\"}, {\"value\": \"swatch-185\"}, {\"value\": \"swatch-186\"}, {\"value\": \"swatch-187\"}, {\"value\": \"swatch-188\"}, {\"value\": \"swatch-189\"}, {\"value\": \"swatch-190\"}, {\"value\": \"swatch-191\"}, {\"value\": \"swatch-192\"}, {\"value\": \"swatch-193\"}, {\"value\": \"swatch-194\"}, {\"value\": \"swatch-195\"}, {\"value\": \"swatch-196\"}, {\"value\": \"swatch-197\"}, {\"value\": \"swatch-198\"}, {\"value\": \"swatch-199\"}, {\"value\": \"swatch-200\"}, {\"value\": \"swatch-201\"}, {\"value\": \"swatch-202\"}, {\"value\": \"swatch-203\"}, {\"value\": \"swatch-204\"}, {\"value\": \"swatch-205\"}, {\"value\": \"swatch-206\"}, {\"value\": \"swatch-207\"}, {\"value\": \"swatch-208\"}, {\"value\": \"swatch-209\"}, {\"value\": \"swatch-210\"}, {\"value\": \"swatch-211\"}, {\"value\": \"swatch-212\"}, {\"value\": \"swatch-213\"}, {\"value\": \"swatch-214\"}, {\"value\": \"swatch-215\"}, {\"value\": \"swatch-216\"}, {\"value\": \"swatch-217\"}, {\"value\": \"swatch-218\"}, {\"value\": \"swatch-219\"}, {\"value\": \"swatch-220\"}, {\"value\": \"swatch-221\"}, {\"value\": \"swatch-222\"}, {\"value\": \"swatch-223\"}, {\"value\": \"swatch-224\"}, {\"value\": \"swatch-225\"}, {\"value\": \"swatch-226\"}, {\"value\": \"swatch-227\"}, {\"value\": \"swatch-228\"}, {\"value\": \"swatch-229\"}, {\"value\": \"swatch-230\"}, {\"value\": \"swatch-231\"}, {\"value\": \"swatch-232\"}, {\"value\": \"swatch-233\"}, {\"value\": \"swatch-234\"}, {\"value\": \"swatch-235\"}, {\"value\": \"swatch-236\"}, {\"value\": \"swatch-237\"}, {\"value\": \"swatch-238\"}, {\"value\": \"swatch-239\"}, {\"value\": \"swatch-240\"}, {\"value\": \"swatch-241\"}, {\"value\": \"swatch-242\"}, {\"value\": \"swatch-243\"}, {\"value\": \"swatch-244\"}, {\"value\": \"swatch-245\"}, {\"value\": \"swatch-246\"}, {\"value\": \"swatch-247\"}, {\"value\": \"swatch-248\"}, {\"value\": \"swatch-249\"}, {\"value\": \"swatch-250\"}, {\"value\": \"swatch-251\"}, {\"value\": \"swatch-252\"}, {\"value\": \"swatch-253\"}, {\"value\": \"swatch-254\"}, {\"value\": \"swatch-255\"}, {\"value\": \"swatch-256\"}, {\"value\": \"swatch-257\"}, {\"value\": \"swatch-258\"}, {\"value\": \"swatch-259\"}, {\"value\": \"swatch-260\"}, {\"value\": \"swatch-261\"}, {\"value\": \"swatch-262\"}, {\"value\": \"swatch-263\"}, {\"value\": \"swatch-264\"}, {\"value\": \"swatch-265\"}, {\"value\": \"swatch-266\"}, {\"value\": \"swatch-267\"}, {\"value\": \"swatch-268\"}, {\"value\": \"swatch-269\"}, {\"value\": \"swatch-270\"}, {\"value\": \"swatch-271\"}, {\"value\": \"swatch-272\"}, {\"value\": \"swatch-273\"}, {\"value\": \"swatch-274\"}, {\"value\": \"swatch-275\"}, {\"value\": \"swatch-276\"}, {\"value\": \"swatch-277\"}, {\"value\": \"swatch-278\"}, {\"value\": \"swatch-279\"}, {\"value\": \"swatch-280\"}, {\"value\": \"swatch-281\"}, {\"value\": \"swatch-282\"}, {\"value\": \"swatch-283\"}, {\"value\": \"swatch-284\"}, {\"value\": \"swatch-285\"}, {\"value\": \"swatch-286\"}, {\"value\": \"swatch-287\"}, {\"value\": \"swatch-288\"}, {\"value\": \"swatch-289\"}, {\"value\": \"swatch-290\"}, {\"value\": \"swatch-291\"}, {\"value\": \"swatch-292\"}, {\"value\": \"swatch-293\"}, {\"value\": \"swatch-294\"}, {\"value\": \"swatch-295\"}, {\"value\": \"swatch-296\"}, {\"value\": \"swatch-297\"}, {\"value\": \"swatch-298\"}, {\"value\": \"swatch-299\"}]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/chat/completions - tool_choice required is sent as auto - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('forced chat tool_choice is downgraded', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.tool_choice, JSON.stringify(rr)).to.eql('auto');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris?\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get the weather\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          }\n        }\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_tokens\": 4096,\n  \"reasoning_effort\": \"low\"\n}"
+            }
+          }
+        },
+        {
+          "name": "/v1/chat/completions - allowed_tools keeps only the allowed tool - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('restriction survives on chat', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.tool_choice, JSON.stringify(rr)).to.eql('auto');",
+                  "  pm.expect(rr.tools.map(function (t) { return t.function.name; })).to.eql(['get_weather']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris?\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get the weather\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          }\n        }\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"delete_city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {}\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"allowed_tools\",\n    \"allowed_tools\": {\n      \"mode\": \"auto\",\n      \"tools\": [\n        {\n          \"type\": \"function\",\n          \"function\": {\n            \"name\": \"get_weather\"\n          }\n        }\n      ]\n    }\n  },\n  \"max_tokens\": 4096,\n  \"reasoning_effort\": \"low\"\n}"
+            }
+          }
+        },
+        {
+          "name": "/v1/responses - tool_choice required is sent as auto - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('forced responses tool_choice is downgraded', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.tool_choice, JSON.stringify(rr)).to.eql('auto');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris?\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        }\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_output_tokens\": 4096,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "/v1/responses - reasoning effort none is dropped - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('effort none never reaches subq', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.reasoning, JSON.stringify(rr)).to.be.undefined;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": \"Name one primary color.\",\n  \"reasoning\": {\n    \"effort\": \"none\",\n    \"summary\": \"auto\"\n  },\n  \"max_output_tokens\": 4096\n}"
+            }
+          }
+        },
+        {
+          "name": "/v1/responses - input_image stays on native Responses - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('image goes to subq as a responses request', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.input, JSON.stringify(rr)).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(rr.messages, JSON.stringify(rr)).to.be.undefined;",
+                  "  pm.expect(JSON.stringify(rr.input)).to.include('input_image');",
+                  "  pm.expect(j.output).to.be.an('array').that.is.not.empty;",
+                  "  pm.collectionVariables.set('subqResponseId', j.id);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"What color is this image?\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"max_output_tokens\": 4096,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/responses - allowed_tools keeps only the allowed tool - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('restriction survives on responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.tool_choice, JSON.stringify(rr)).to.eql('auto');",
+                  "  pm.expect(rr.tools.map(function (t) { return t.name; })).to.eql(['get_weather']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"What color is this image?\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        }\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"name\": \"delete_city\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"allowed_tools\",\n    \"mode\": \"auto\",\n    \"tools\": [\n      {\n        \"type\": \"function\",\n        \"name\": \"get_weather\"\n      }\n    ]\n  },\n  \"max_output_tokens\": 4096,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/responses - input_image with previous_response_id continues natively - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('image and history reach subq together', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.previous_response_id, JSON.stringify(rr)).to.eql(pm.collectionVariables.get('subqResponseId'));",
+                  "  pm.expect(JSON.stringify(rr.input)).to.include('input_image');",
+                  "  pm.expect(j.output).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"What color is this image?\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC\"\n        }\n      ]\n    }\n  ],\n  \"previous_response_id\": \"{{subqResponseId}}\",\n  \"max_output_tokens\": 4096,\n  \"reasoning\": {\n    \"effort\": \"low\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/responses - reasoning effort max passes through - subq/subq-savant-1.4",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('max effort reaches subq on responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  var rr = (j.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect((rr.reasoning || {}).effort, JSON.stringify(rr)).to.eql('max');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"subq/subq-savant-1.4\",\n  \"input\": \"What is 2 + 2? Answer with just the number.\",\n  \"reasoning\": {\n    \"effort\": \"max\"\n  },\n  \"max_output_tokens\": 4096\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/files upload - purpose is forced to assistants and subq detects the type - subq",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('upload succeeds with purpose assistants', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.id, pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.purpose).to.eql('assistants');",
+                  "  pm.collectionVariables.set('subqFileId', j.id);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "multipart/form-data; boundary=subqHarnessBoundary"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/files",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "files"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "--subqHarnessBoundary\r\nContent-Disposition: form-data; name=\"provider\"\r\n\r\nsubq\r\n--subqHarnessBoundary\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n--subqHarnessBoundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"subq-harness\"\r\nContent-Type: application/octet-stream\r\n\r\n%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n4 0 obj\n<< /Length 47 >>\nstream\nBT /F1 12 Tf 10 50 Td (subq harness file) Tj ET\nendstream\nendobj\n5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\nxref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000241 00000 n \n0000000338 00000 n \ntrailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n408\n%%EOF\n\r\n--subqHarnessBoundary--\r\n"
+            }
+          }
+        },
+        {
+          "name": "/v1/files list - subq",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('list returns files', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  pm.expect(pm.response.json().data, pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/files?provider=subq",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "files"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "subq"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/files retrieve - subq",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('retrieve returns the uploaded file', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  pm.expect(pm.response.json().id, pm.response.text()).to.eql(pm.collectionVariables.get('subqFileId'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/files/{{subqFileId}}?provider=subq",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "files",
+                "{{subqFileId}}"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "subq"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "cleanup: /v1/files delete - subq",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('delete confirms', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  pm.expect(pm.response.json().deleted, pm.response.text()).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/files/{{subqFileId}}?provider=subq",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "files",
+                "{{subqFileId}}"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "subq"
+                }
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

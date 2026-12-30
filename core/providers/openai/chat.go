@@ -36,12 +36,12 @@ func (req *OpenAIChatRequest) ToBifrostChatRequest(ctx *schemas.BifrostContext) 
 // chatToolImagesSupported reports whether a tool's images may move into user
 // content for this destination. The datasheet's supports_vision decides when the
 // model has a record. Without one, only OpenAI and Azure OpenAI (and custom
-// providers built on them) default to yes: every other OpenAI-compatible host
+// providers built on them) and Subq default to yes: every other OpenAI-compatible host
 // serves text-only models that reject an image_url part with a 400, so they keep
 // the placeholder.
 func chatToolImagesSupported(ctx *schemas.BifrostContext, caps schemas.ModelCaps, provider schemas.ModelProvider) bool {
 	base := schemas.ResolveBaseProvider(ctx, provider)
-	return caps.SupportsVision(base == schemas.OpenAI || base == schemas.Azure)
+	return caps.SupportsVision(base == schemas.OpenAI || base == schemas.Azure || base == schemas.Subq)
 }
 
 // ToOpenAIChatRequest converts a Bifrost chat completion request to OpenAI format
@@ -260,6 +260,14 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 			openaiReq.ChatParameters.PromptCacheKey = promptCacheKey
 		}
 		openaiReq.applyAlchemyCompatibility()
+		return openaiReq
+	case schemas.Subq:
+		promptCacheKey := openaiReq.ChatParameters.PromptCacheKey
+		openaiReq.filterOpenAISpecificParameters(caps)
+		if !caps.FieldUnsupported(schemas.FieldPromptCacheKey, false) {
+			openaiReq.ChatParameters.PromptCacheKey = promptCacheKey
+		}
+		openaiReq.applySubqCompatibility()
 		return openaiReq
 	case schemas.OpencodeGo, schemas.OpencodeZen:
 		openaiReq.filterOpenAISpecificParameters(caps)
@@ -594,6 +602,82 @@ func (req *OpenAIChatRequest) applyAlchemyCompatibility() {
 	p.ContextManagement = nil
 	p.IncludeServerSideToolInvocations = nil
 	req.PromptCacheIsolationKey = nil
+}
+
+// applySubqCompatibility rewrites a chat request for Subq's Chat Completions
+// contract: temperature must be 1 or omitted, max_completion_tokens becomes
+// max_tokens, reasoning cannot be turned off, tool_choice is only auto/none, and
+// stop is capped at 4 sequences. Forced tool choices downgrade to auto. Replayed
+// reasoning goes back under "reasoning", the key Subq reads.
+func (req *OpenAIChatRequest) applySubqCompatibility() {
+	req.renameAssistantReasoningToAlias()
+	if req.MaxCompletionTokens != nil {
+		req.MaxTokens = req.MaxCompletionTokens
+		req.MaxCompletionTokens = nil
+	}
+	if req.Temperature != nil && *req.Temperature != 1 {
+		req.Temperature = nil
+	}
+	if req.Reasoning != nil {
+		if req.Reasoning.Enabled != nil && !*req.Reasoning.Enabled {
+			req.Reasoning = nil
+		} else if req.Reasoning.Effort != nil && *req.Reasoning.Effort == schemas.ReasoningEffortNone {
+			req.Reasoning = nil
+		}
+	}
+	if len(req.Stop) > 4 {
+		req.Stop = req.Stop[:4]
+	}
+	if req.ToolChoice == nil {
+		return
+	}
+	if req.ToolChoice.ChatToolChoiceStr != nil {
+		switch schemas.ChatToolChoiceType(*req.ToolChoice.ChatToolChoiceStr) {
+		case schemas.ChatToolChoiceTypeNone, schemas.ChatToolChoiceTypeAuto:
+			return
+		default:
+			req.ToolChoice = &schemas.ChatToolChoice{ChatToolChoiceStr: schemas.Ptr(string(schemas.ChatToolChoiceTypeAuto))}
+			return
+		}
+	}
+	if s := req.ToolChoice.ChatToolChoiceStruct; s != nil {
+		choice := schemas.ChatToolChoiceTypeAuto
+		switch s.Type {
+		case schemas.ChatToolChoiceTypeNone:
+			choice = schemas.ChatToolChoiceTypeNone
+		case schemas.ChatToolChoiceTypeAllowedTools:
+			// allowed_tools is a restriction, not a forcing: keep it by sending only the allowed tools.
+			var allowed []schemas.ChatToolChoiceAllowedToolsTool
+			if s.AllowedTools != nil {
+				allowed = s.AllowedTools.Tools
+			}
+			req.Tools = filterSubqAllowedChatTools(req.Tools, allowed)
+			if len(req.Tools) == 0 {
+				req.Tools = nil
+				choice = schemas.ChatToolChoiceTypeNone
+			}
+		}
+		req.ToolChoice = &schemas.ChatToolChoice{ChatToolChoiceStr: schemas.Ptr(string(choice))}
+	}
+}
+
+// filterSubqAllowedChatTools returns the chat tools an allowed_tools choice
+// permits, matched by type and function or custom tool name.
+func filterSubqAllowedChatTools(tools []schemas.ChatTool, allowed []schemas.ChatToolChoiceAllowedToolsTool) []schemas.ChatTool {
+	kept := make([]schemas.ChatTool, 0, len(tools))
+	for _, tool := range tools {
+		for _, def := range allowed {
+			if def.Type != string(tool.Type) {
+				continue
+			}
+			if tool.Function != nil && def.Function.Name == tool.Function.Name ||
+				tool.Custom != nil && def.Custom != nil && def.Custom.Name == tool.Custom.Name {
+				kept = append(kept, tool)
+				break
+			}
+		}
+	}
+	return kept
 }
 
 // clampBasetenResponsesEffort fits an effort to the minimal..high range Baseten's

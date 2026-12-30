@@ -826,6 +826,63 @@ test.describe("Providers", () => {
       await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
     });
 
+    test("should enable a Subq key for file operations and persist it across reload", async ({
+      providersPage,
+      page,
+    }) => {
+      if (!(await providersPage.providerExists("subq"))) {
+        await providersPage.addKnownProviderFromDropdown("subq");
+        createdProviders.push("subq");
+      }
+      await expect(providersPage.getProviderItem("subq")).toBeVisible({
+        timeout: 15000,
+      });
+      await providersPage.selectProvider("subq");
+
+      const keyName = `Subq-Key-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      createdKeys.push({ provider: "subq", keyName });
+
+      await providersPage.dismissToasts();
+      await providersPage.addKeyBtn.click();
+      await expect(providersPage.keyForm).toBeVisible();
+
+      await page.getByLabel("Name").fill(keyName);
+      await page.getByLabel("API Key").fill("e2e-subq-api-key");
+      // Subq has no batch API, but its file operations only use keys with this flag.
+      const batchSwitch = page.getByTestId("apikey-use-for-batch-switch");
+      await expect(batchSwitch).toBeVisible();
+      await expect(
+        providersPage.keyForm.getByText("Only keys with this enabled can upload files."),
+      ).toBeVisible();
+      await batchSwitch.click();
+      await expect(batchSwitch).toBeChecked();
+
+      // Model discovery runs on save and fails against a fake key; the key must still save.
+      await providersPage.keySaveBtn.click();
+      await providersPage.waitForSuccessToast();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+      expect(await providersPage.keyExists(keyName)).toBe(true);
+
+      const keysResponse = await page.request.get("/api/providers/subq/keys");
+      expect(keysResponse.ok()).toBe(true);
+      const provider = (await keysResponse.json()) as {
+        keys: { name: string; use_for_batch_api?: boolean }[];
+      };
+      const saved = provider.keys.find((k) => k.name === keyName);
+      expect(saved, "saved key must be listed").toBeTruthy();
+      expect(saved?.use_for_batch_api).toBe(true);
+
+      await page.reload();
+      await providersPage.selectProvider("subq");
+      await providersPage.dismissToasts();
+      await providersPage.getKeyRow(keyName).getByTestId("key-actions-trigger").click();
+      await page.getByRole("menuitem", { name: /Edit/i }).click();
+      await expect(providersPage.keyForm).toBeVisible();
+      await expect(page.getByTestId("apikey-use-for-batch-switch")).toBeChecked();
+      await providersPage.keyCancelBtn.click();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+    });
+
     test("should add MachGen from the provider list and save a key", async ({
       providersPage,
       page,

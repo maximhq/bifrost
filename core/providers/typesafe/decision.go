@@ -68,6 +68,12 @@ func validStructuredValue(value interface{}) bool {
 // is never stricter than the official SDKs' types: null state, null or absent
 // instructions, and null descriptions are forwarded for the endpoint to judge.
 func ToTypesafeDecisionRequest(request *schemas.BifrostDecisionRequest) (*TypesafeDecisionRequest, error) {
+	return ToTypesafeDecisionRequestWithChoiceLimit(request, typesafeMaxChoiceOptions)
+}
+
+// ToTypesafeDecisionRequestWithChoiceLimit is ToTypesafeDecisionRequest for a
+// systemone endpoint whose cap on choice options differs from Typesafe's.
+func ToTypesafeDecisionRequestWithChoiceLimit(request *schemas.BifrostDecisionRequest, maxChoiceOptions int) (*TypesafeDecisionRequest, error) {
 	if len(request.Questions) == 0 {
 		return nil, providerUtils.InvalidRequestErrorf("decision request requires at least one question")
 	}
@@ -91,7 +97,7 @@ func ToTypesafeDecisionRequest(request *schemas.BifrostDecisionRequest) (*Typesa
 
 	questions := make(map[string]TypesafeQuestion, len(request.Questions))
 	for i, question := range request.Questions {
-		native, err := toTypesafeQuestion(names[i], question)
+		native, err := toTypesafeQuestion(names[i], question, maxChoiceOptions)
 		if err != nil {
 			return nil, err
 		}
@@ -202,7 +208,7 @@ func typesafeState(input schemas.DecisionInput) interface{} {
 
 // toTypesafeQuestion converts one normalized question to the native shape and
 // validates it.
-func toTypesafeQuestion(name string, question schemas.DecisionQuestion) (*TypesafeQuestion, error) {
+func toTypesafeQuestion(name string, question schemas.DecisionQuestion, maxChoiceOptions int) (*TypesafeQuestion, error) {
 	nativeType, ok := typesafeQuestionTypes[question.Type]
 	if !ok {
 		return nil, providerUtils.InvalidRequestErrorf("question %q has unsupported type %q; expected predicate, choice, score, or box", name, question.Type)
@@ -251,7 +257,7 @@ func toTypesafeQuestion(name string, question schemas.DecisionQuestion) (*Typesa
 			}
 			options = descriptions
 		}
-		criteria, err := choiceCriteria(name, options)
+		criteria, err := choiceCriteria(name, options, maxChoiceOptions)
 		if err != nil {
 			return nil, err
 		}
@@ -297,7 +303,7 @@ func noulCriteria(name string, criteria interface{}) (interface{}, error) {
 // choiceCriteria validates the required option -> description map. A
 // description is a string, object, or array, or null when an option needs no
 // extra detail.
-func choiceCriteria(name string, criteria interface{}) (map[string]any, error) {
+func choiceCriteria(name string, criteria interface{}, maxChoiceOptions int) (map[string]any, error) {
 	if criteria == nil {
 		return nil, providerUtils.InvalidRequestErrorf("question %q has kind choice and requires criteria options", name)
 	}
@@ -308,7 +314,10 @@ func choiceCriteria(name string, criteria interface{}) (map[string]any, error) {
 	if len(m) == 0 {
 		return nil, providerUtils.InvalidRequestErrorf("question %q has kind choice and requires criteria options", name)
 	}
-	if len(m) > typesafeMaxChoiceOptions {
+	if len(m) > maxChoiceOptions {
+		if maxChoiceOptions != typesafeMaxChoiceOptions {
+			return nil, providerUtils.InvalidRequestErrorf("question %q has %d choice options; this provider allows at most %d", name, len(m), maxChoiceOptions)
+		}
 		return nil, providerUtils.InvalidRequestErrorf("question %q has %d choice options; Typesafe allows at most %d", name, len(m), typesafeMaxChoiceOptions)
 	}
 	return m, nil

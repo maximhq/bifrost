@@ -583,6 +583,7 @@
 		"keys": {
 			"useForBatch": "Usar para Batch APIs",
 			"useForBatchHelp": "Ative esta chave para operações de Batch API. Só as chaves com isto ativado serão usadas para pedidos batch.",
+			"useForFilesHelp": "Ative esta chave para o upload de arquivos. Só as chaves com isto ativado podem enviar arquivos.",
 			"serviceTier": "Nível de serviço",
 			"serviceTierHelp": "Enviado nas solicitações de chat e responses no lugar de qualquer nível de serviço definido pela solicitação. Cada provedor encaminha apenas os níveis compatíveis com o seu modelo.",
 			"serviceTierNotSet": "Não definido",

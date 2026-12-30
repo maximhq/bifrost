@@ -583,6 +583,7 @@
 		"keys": {
 			"useForBatch": "Use for Batch APIs",
 			"useForBatchHelp": "Enable this key for batch API operations. Only keys with this enabled will be used for batch requests.",
+			"useForFilesHelp": "Enable this key for file uploads. Only keys with this enabled can upload files.",
 			"serviceTier": "Service tier",
 			"serviceTierHelp": "Sent on chat and responses requests in place of any service tier the request sets. Each provider forwards only the tiers its model supports.",
 			"serviceTierNotSet": "Not set",
