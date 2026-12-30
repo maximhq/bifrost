@@ -558,8 +558,10 @@ func PeriodLength(period string) time.Duration {
 
 // V2LimitEdit is a change of a limit by a caller that knows it as budgets and a rate limit. A nil CalendarAligned,
 // Budgets or RateLimit leaves that part as it is stored. Budgets are all the limit is to have: one with an ID is the
-// window of that ID, one without is new. A RateLimit without a cap takes the token and request caps off, and one with
-// KeepStoredExcludeCachedReadTokens leaves what the limit does with cached reads as it is.
+// window of that ID, one without is new. A RateLimit replaces the token and the request cap V2FromLimit shows. A longer
+// period's cap it does not show stays while the RateLimit caps tokens, or requests, and goes with a RateLimit that caps
+// none. One with KeepStoredExcludeCachedReadTokens leaves what the limit does with cached reads as it is, when both have a
+// token or request cap: a limit without one has no rate limit yet, or no longer.
 type V2LimitEdit struct {
 	CalendarAligned *bool
 	Budgets         *[]TableBudget
@@ -573,25 +575,52 @@ func (c LimitConfig) EditV2(edit V2LimitEdit) LimitConfig {
 	if edit.CalendarAligned != nil {
 		first.CalendarAligned = *edit.CalendarAligned
 	}
+	exclude := false // cached reads, as the edit's rate limit has it
+	if r := edit.RateLimit; r != nil {
+		exclude = r.ExcludeCachedReadTokens
+		if r.KeepStoredExcludeCachedReadTokens {
+			exclude = c.ExcludeCachedReadTokens && (r.TokenMaxLimit != nil || r.RequestMaxLimit != nil) &&
+				slices.ContainsFunc(c.Windows, func(w LimitWindowConfig) bool { return w.Tokens != nil || w.Requests != nil })
+		}
+	}
 	var rest []V2LimitSource
 	for _, w := range c.Windows {
 		if edit.Budgets == nil && w.Cost != nil {
 			first.Budgets = append(first.Budgets, TableBudget{ID: w.ID, MaxLimit: *w.Cost, ResetDuration: w.Reset, ResetConfig: w.ResetConfig})
 		}
-		if edit.RateLimit == nil && (w.Tokens != nil || w.Requests != nil) {
-			rest = append(rest, V2LimitSource{RateLimit: &TableRateLimit{TokenMaxLimit: w.Tokens, TokenResetDuration: &w.Reset,
-				RequestMaxLimit: w.Requests, RequestResetDuration: &w.Reset, ExcludeCachedReadTokens: c.ExcludeCachedReadTokens}})
+		kept := TableRateLimit{TokenMaxLimit: w.Tokens, TokenResetDuration: &w.Reset, RequestMaxLimit: w.Requests, RequestResetDuration: &w.Reset}
+		if r := edit.RateLimit; r != nil {
+			// The merge takes the lower cap of one period, so the period the edit names is the edit's.
+			if r.TokenMaxLimit == nil || w.Reset == periodOrNone(r.TokenResetDuration) || c.shortest(w.Reset, func(o LimitWindowConfig) *int64 { return o.Tokens }) {
+				kept.TokenMaxLimit = nil
+			}
+			if r.RequestMaxLimit == nil || w.Reset == periodOrNone(r.RequestResetDuration) || c.shortest(w.Reset, func(o LimitWindowConfig) *int64 { return o.Requests }) {
+				kept.RequestMaxLimit = nil
+			}
+			kept.ExcludeCachedReadTokens = exclude
+		} else {
+			kept.ExcludeCachedReadTokens = c.ExcludeCachedReadTokens
+		}
+		if kept.TokenMaxLimit != nil || kept.RequestMaxLimit != nil {
+			rest = append(rest, V2LimitSource{RateLimit: &kept})
 		}
 	}
 	if edit.Budgets != nil {
 		first.Budgets = *edit.Budgets
 	}
-	if first.RateLimit = edit.RateLimit; first.RateLimit != nil && first.RateLimit.KeepStoredExcludeCachedReadTokens {
-		r := *first.RateLimit
-		r.ExcludeCachedReadTokens = c.ExcludeCachedReadTokens
+	if edit.RateLimit != nil {
+		r := *edit.RateLimit
+		r.ExcludeCachedReadTokens = exclude
 		first.RateLimit = &r
 	}
 	return LimitFromV2(append([]V2LimitSource{first}, rest...)...)
+}
+
+// shortest says whether reset is the shortest of the periods whose window has a cap of the kind that of reads.
+func (c LimitConfig) shortest(reset string, of func(LimitWindowConfig) *int64) bool {
+	return !slices.ContainsFunc(c.Windows, func(w LimitWindowConfig) bool {
+		return of(w) != nil && PeriodLength(w.Reset) < PeriodLength(reset)
+	})
 }
 
 // periodOrNone returns the reset period of a rate limit's cap, "" when it has none.

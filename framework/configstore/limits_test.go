@@ -268,6 +268,61 @@ func testLimitOverridesBelongToOneConsumer(t *testing.T, s *RDBConfigStore) {
 	require.ErrorIs(t, grant("1", 1, tables.BudgetOverrideModeForever, 0), ErrNotFound)
 }
 
+// The owner's own raise is set and cleared on the cost cap as a budget, which keeps its cap, usage and period, and belongs
+// to nobody else. One for a number of periods counts from the start of the period open now, on the grid the limit is on.
+func TestAnOwnersRaiseIsSetOnItsCostCap(t *testing.T) {
+	onEachLimitStore(t, testAnOwnersRaiseIsSetOnItsCostCap)
+}
+
+// testAnOwnersRaiseIsSetOnItsCostCap is TestAnOwnersRaiseIsSetOnItsCostCap on one store.
+func testAnOwnersRaiseIsSetOnItsCostCap(t *testing.T, s *RDBConfigStore) {
+	ctx, tokens, now := context.Background(), int64(500), time.Now().UTC().Truncate(time.Microsecond)
+	for _, aligned := range []bool{false, true} {
+		limit := everyModel(costWindow("", "1d", 100), tables.LimitWindowConfig{Reset: "1h", Tokens: &tokens})
+		limit.Config.CalendarAligned = aligned
+		windows := saveLimits(t, s, false, limit)
+		day := windows["1d"]
+		created, start := now.Add(-50*time.Hour), now.Add(-2*time.Hour)
+		if aligned {
+			start = tables.GetCalendarPeriodStart("1d", now, tables.QuarterStartNotApplicable)
+		}
+		require.NoError(t, s.DB().Model(&day).UpdateColumn("created_at", created).Error)
+		require.NoError(t, s.DB().Create(&tables.TableLimitCounter{WindowID: day.ID, Cost: 40, WindowStart: &start}).Error)
+
+		saved, err := s.UpdateOwnerOverride(ctx, day.ID, func(b *tables.TableBudget) error {
+			require.Equal(t, []float64{100, 40}, []float64{b.MaxLimit, b.CurrentUsage})
+			return b.SetOverride(25, tables.BudgetOverrideModeCycles, 4)
+		})
+		require.NoError(t, err)
+		require.Equal(t, []any{100.0, 40.0, 25.0, 4, 4}, []any{saved.MaxLimit, saved.CurrentUsage, saved.OverrideAmount, saved.OverrideCyclesRemaining, saved.OverrideCyclesTotal})
+		require.WithinDuration(t, start, *saved.OverrideAnchorReset, 0, "aligned %v", aligned)
+		var row tables.TableLimitOverride
+		require.NoError(t, s.DB().Where("window_id = ?", day.ID).First(&row).Error)
+		require.Equal(t, []any{"", "", 25.0, 4}, []any{row.ConsumerType, row.ConsumerID, row.Amount, row.CyclesTotal})
+
+		refusal := errors.New("no")
+		_, err = s.UpdateOwnerOverride(ctx, day.ID, func(b *tables.TableBudget) error {
+			require.Equal(t, 25.0, b.OverrideAmount, "the raise it has")
+			b.ClearOverride()
+			return refusal
+		})
+		require.ErrorIs(t, err, refusal)
+		require.NoError(t, s.DB().Where("window_id = ?", day.ID).First(&tables.TableLimitOverride{}).Error, "a refused change saves nothing")
+
+		saved, err = s.UpdateOwnerOverride(ctx, day.ID, func(b *tables.TableBudget) error { b.ClearOverride(); return nil })
+		require.NoError(t, err)
+		require.False(t, saved.HasActiveOverride())
+		require.ErrorIs(t, s.DB().Where("window_id = ?", day.ID).First(&tables.TableLimitOverride{}).Error, gorm.ErrRecordNotFound)
+
+		raise := func(b *tables.TableBudget) error { return b.SetOverride(1, tables.BudgetOverrideModeForever, 0) }
+		for _, id := range []string{windows["1h"].ID, "gone"} {
+			_, err = s.UpdateOwnerOverride(ctx, id, raise)
+			require.ErrorIs(t, err, ErrNotFound)
+		}
+		saveLimits(t, s, false)
+	}
+}
+
 // saveOneLimit saves one limit of the global scope in a transaction of its own and returns its ID.
 func saveOneLimit(t *testing.T, s *RDBConfigStore, limitID string, l PlacedLimit) string {
 	t.Helper()
@@ -879,6 +934,46 @@ func testAModelConfigStoredAsALimit(t *testing.T, s *RDBConfigStore) {
 		var rows int64
 		require.NoError(t, s.DB().Model(model).Count(&rows).Error)
 		require.Zero(t, rows, "%T", model)
+	}
+}
+
+// TestAPeriodThatEndedReadsAsUnused checks the usage last saved is shown for as long as its period lasts: once the next one
+// has begun it reads as none, whether or not a node has saved the new period.
+func TestAPeriodThatEndedReadsAsUnused(t *testing.T) {
+	onEachLimitStore(t, testAPeriodThatEndedReadsAsUnused)
+}
+
+// testAPeriodThatEndedReadsAsUnused is TestAPeriodThatEndedReadsAsUnused on one store.
+func testAPeriodThatEndedReadsAsUnused(t *testing.T, s *RDBConfigStore) {
+	ctx, now := context.Background(), time.Now().UTC().Truncate(time.Second)
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	made := now.Add(-50 * time.Hour)
+	for _, tc := range []struct {
+		name, period string
+		calendar     bool
+		began        time.Time
+		used         float64
+		start        time.Time
+	}{
+		{"a day, now", "1d", false, made.Add(48 * time.Hour), 4, made.Add(48 * time.Hour)},
+		{"a day, ended", "1d", false, made.Add(24 * time.Hour), 0, made.Add(48 * time.Hour)},
+		{"a day longer than the one it began in", "1w", false, made.Add(48 * time.Hour), 4, made.Add(48 * time.Hour)},
+		{"never", "never", false, made, 4, made},
+		{"a calendar day, now", "1d", true, today, 4, today},
+		{"a calendar day, ended", "1d", true, today.Add(-24 * time.Hour), 0, today},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mc := &tables.TableModelConfig{ID: "mc", ModelName: "*", CalendarAligned: tc.calendar}
+			saved := saveModelConfig(t, s, mc, ModelConfigLimitEdit{V2LimitEdit: tables.V2LimitEdit{Budgets: &[]tables.TableBudget{{MaxLimit: 10, ResetDuration: tc.period}}}}, true)
+			window := saved.Budgets[0].ID
+			require.NoError(t, s.DB().Model(&tables.TableLimitWindow{}).Where("id = ?", window).UpdateColumn("created_at", made).Error)
+			require.NoError(t, s.DB().Create(&tables.TableLimitCounter{WindowID: window, Cost: 4, WindowStart: &tc.began, UsageResetAt: &tc.began}).Error)
+			got, err := s.GetModelConfigByID(ctx, "mc")
+			require.NoError(t, err)
+			require.Equal(t, tc.used, got.Budgets[0].CurrentUsage)
+			require.WithinDuration(t, tc.start, got.Budgets[0].LastReset, 0)
+			require.NoError(t, s.DeleteModelConfig(ctx, "mc"))
+		})
 	}
 }
 

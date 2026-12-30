@@ -24,8 +24,8 @@ type fileLimit struct {
 	Sources []configstoreTables.V2LimitSource
 }
 
-// fileLimitSet is what config.json says about the limits of virtual keys, model configs, providers, teams and
-// customers: Limits are those it declares, at most one a place, in the order of LimitPlace.Compare; keeps
+// fileLimitSet is what config.json says about the limits of model configs, providers and the owners limitOwners describes:
+// Limits are those it declares, at most one a place, in the order of LimitPlace.Compare; keeps
 // answers for what is stored and in none of them, and movedWindows for what is stored at another place.
 type fileLimitSet struct {
 	Limits []fileLimit
@@ -35,12 +35,9 @@ type fileLimitSet struct {
 	protected   map[string]bool                  // virtual keys that stay though the file leaves them out
 	governed    func(scope, scopeID string) bool // owners whose limits an access profile replaces
 	sources     map[fileLimitSourceKey]*fileLimitSource
-	budgets     map[string]bool                               // governance.budgets, by ID
-	rateLimits  map[string]bool                               // governance.rate_limits, by ID
-	keys        map[string]*configstoreTables.TableVirtualKey // governance.virtual_keys, by ID
-	storedKeys  map[string]*configstoreTables.TableVirtualKey
-	teams       map[string]bool // the teams there are, by ID, true for one in the file
-	customers   map[string]bool // the same for customers
+	budgets     map[string]bool       // governance.budgets, by ID
+	rateLimits  map[string]bool       // governance.rate_limits, by ID
+	owners      map[ownerID]fileOwner // the owners of limitOwners there are
 
 	// budgetPlaces and rateLimitPlaces are the place that has each budget and rate limit an entry names.
 	budgetPlaces, rateLimitPlaces map[string]configstoreTables.LimitPlace
@@ -58,7 +55,8 @@ type fileLimitSourceKey struct {
 type fileLimitSource struct {
 	aligned     bool
 	rateLimitID string
-	unnamed     []configstoreTables.TableBudget // budgets without an ID, which nothing else can name
+	rateLimit   *configstoreTables.TableRateLimit // the one an entry states itself
+	unnamed     []configstoreTables.TableBudget   // budgets without an ID, which nothing else can name
 	modelConfig *configstoreTables.TableModelConfig
 	storedID    string // the stored model config a budget of the file names, when the file does not have it
 	entry       bool
@@ -76,6 +74,7 @@ type fileLimitReader struct {
 	providerConfigs map[uint]configstoreTables.LimitPlace
 	providers       map[string]bool
 	budgetOwner     map[string]fileLimitSourceKey
+	unmoved         func(b *configstoreTables.TableBudget, to configstoreTables.LimitPlace) bool
 	warn, fail      func(string, ...any)
 }
 
@@ -84,8 +83,9 @@ type fileLimitReader struct {
 // database, which gives an entry without an ID the ID it is stored under, a virtual key tier's model config the
 // stored one's, and every entry its hash; and before any write. stored is the database before that comparison: it
 // supplies what an entry names and the file does not declare, the providers there are and the virtual key
-// of a provider config's number. protected are the virtual keys the prune guard keeps, and governed
-// reports an owner whose limits an access profile replaces, which gets none here (nil for none).
+// of a provider config's number. protected are the virtual keys the prune guard keeps, governed
+// reports an owner whose limits an access profile replaces, which gets none here, and unmoved a row of
+// governance.budgets that stays where it is stored though it names the limit at to (nil for none of either).
 //
 // What the entries mean:
 //   - A key has its own budgets and those of governance.budgets that name it or its provider config, and one
@@ -94,15 +94,17 @@ type fileLimitReader struct {
 //   - A model config's budget_ids is the whole list; without it, it has the budgets that name it. Its budget_id
 //     and a provider config's model_budgets limit nothing.
 //   - A provider's budget_id and rate_limit_id join the limit of its model config for every model.
-//   - Of two model configs at one place the higher ID counts. A budget named twice goes to the entry that is
-//     written last, a rate limit to the first place in the order of LimitPlace.Compare, each with a warning.
+//   - Of two model configs at one place the higher ID counts. A budget that entries of two places name goes to the one that
+//     is written last, which fail is told, since the other then has one cap less than the file says. A rate limit goes to the
+//     first place in the order of LimitPlace.Compare, with a warning.
 //   - A limit on a provider that is not configured is left out with a warning, as it could refuse nothing.
 //
 // An entry that names a budget, rate limit or owner that does not exist is an error, but for three that fail is told of and
-// that limit nothing: the model config of a virtual key there is none of, the budget of a provider config there is none of,
-// and, when the file decides, the link to a budget or rate limit its section leaves out. That one does not exist then, stored
-// or not, as a model config its section leaves out does not, but for a rate limit a key names.
-func declaredLimits(configData *ConfigData, stored *configstore.GovernanceConfig, protected map[string]bool, governed func(scope, scopeID string) bool, warn, fail func(string, ...any)) (*fileLimitSet, error) {
+// that limit nothing: the model config of an owner there is none of, the budget of a provider config there is none of, and,
+// when the file decides, the link to a budget or rate limit its section leaves out. That one does not exist then, stored or
+// not, as a model config its section leaves out does not, but for a rate limit a key names.
+func declaredLimits(configData *ConfigData, stored *configstore.GovernanceConfig, protected map[string]bool, governed func(scope, scopeID string) bool,
+	unmoved func(b *configstoreTables.TableBudget, to configstoreTables.LimitPlace) bool, warn, fail func(string, ...any)) (*fileLimitSet, error) {
 	if configData == nil || configData.Governance == nil || stored == nil {
 		return nil, fmt.Errorf("working out the limits of config.json needs its governance section and the stored one")
 	}
@@ -111,22 +113,20 @@ func declaredLimits(configData *ConfigData, stored *configstore.GovernanceConfig
 			section: configData.governanceSectionPresent, fileDecides: configData.isConfigJSONSourceOfTruth(),
 			protected: protected, governed: governed, sources: map[fileLimitSourceKey]*fileLimitSource{},
 			budgets: map[string]bool{}, rateLimits: map[string]bool{},
-			keys: map[string]*configstoreTables.TableVirtualKey{}, storedKeys: map[string]*configstoreTables.TableVirtualKey{},
-			teams: map[string]bool{}, customers: map[string]bool{},
+			owners: map[ownerID]fileOwner{},
 		},
-		file: configData.Governance, stored: stored, warn: warn, fail: fail,
+		file: configData.Governance, stored: stored, unmoved: unmoved, warn: warn, fail: fail,
 		budgetRows: map[string]*configstoreTables.TableBudget{}, rateLimitRows: map[string]*configstoreTables.TableRateLimit{},
 		providerConfigs: map[uint]configstoreTables.LimitPlace{}, providers: map[string]bool{},
 		budgetOwner: map[string]fileLimitSourceKey{},
 	}
 	r.index()
-	// In the order the sync writes them, since a later entry takes a budget from an earlier one. Both a key and
-	// governance.budgets can declare a key's budget: the key's entry is read last when the file decides, and
-	// first when it does not.
+	// In the order the sync writes them, since a later entry takes a budget from an earlier one. Both a key, which
+	// shares its places with model configs, and governance.budgets can declare a key's budget: the key's entry is read
+	// last when the file decides, and first when it does not.
 	r.readProviders()
-	r.readTeams()
-	r.readCustomers()
-	steps := []func() error{r.readModelConfigs, r.readBudgetOwners, r.readVirtualKeys}
+	r.readOwners(false)
+	steps := []func() error{r.readModelConfigs, r.readBudgetOwners, func() error { r.readOwners(true); return nil }}
 	if !r.fileDecides {
 		steps[1], steps[2] = steps[2], steps[1]
 	}
@@ -156,11 +156,27 @@ func (r *fileLimitReader) index() {
 				r.rateLimitRows[governance.RateLimits[i].ID] = &governance.RateLimits[i]
 			}
 		}
-		for i := range governance.Teams {
-			r.teams[governance.Teams[i].ID] = governance == r.file
-		}
-		for i := range governance.Customers {
-			r.customers[governance.Customers[i].ID] = governance == r.file
+	}
+	for i := range limitOwners {
+		o := &limitOwners[i]
+		for _, governance := range []*configstore.GovernanceConfig{r.stored, r.file} {
+			entries := o.entries(governance)
+			for j := range entries {
+				e := &entries[j]
+				id := ownerID{o.scope, e.id}
+				owner := r.owners[id]
+				if governance == r.file {
+					owner.file = e
+				} else {
+					owner.stored = e
+				}
+				r.owners[id] = owner
+				for _, l := range e.limits {
+					if _, taken := r.providerConfigs[l.number]; l.number != 0 && !taken {
+						r.providerConfigs[l.number] = l.place(o, e.id)
+					}
+				}
+			}
 		}
 	}
 	for i := range r.file.Budgets {
@@ -172,28 +188,6 @@ func (r *fileLimitReader) index() {
 	for i := range r.stored.Providers {
 		r.providers[r.stored.Providers[i].Name] = true
 	}
-	for _, from := range []struct {
-		rows []configstoreTables.TableVirtualKey
-		keys map[string]*configstoreTables.TableVirtualKey
-	}{{r.stored.VirtualKeys, r.storedKeys}, {r.file.VirtualKeys, r.keys}} {
-		for i := range from.rows {
-			vk := &from.rows[i]
-			from.keys[vk.ID] = vk
-			for j := range vk.ProviderConfigs {
-				id := vk.ProviderConfigs[j].ID
-				if _, taken := r.providerConfigs[id]; id != 0 && !taken {
-					place := ownerPlace(configstoreTables.ModelConfigScopeVirtualKey, vk.ID)
-					place.Provider = vk.ProviderConfigs[j].Provider
-					r.providerConfigs[id] = place
-				}
-			}
-		}
-	}
-}
-
-// key returns a virtual key by ID, the file's entry before the stored row, nil when neither exists.
-func (r *fileLimitReader) key(id string) *configstoreTables.TableVirtualKey {
-	return cmp.Or(r.keys[id], r.storedKeys[id])
 }
 
 // source returns what the file says about a place through link, nil when the file cannot set a limit there: the
@@ -213,15 +207,15 @@ func (r *fileLimitReader) source(place configstoreTables.LimitPlace, link string
 func (r *fileLimitReader) take(place configstoreTables.LimitPlace, link string, ids ...string) {
 	key := fileLimitSourceKey{place, link}
 	for _, id := range ids {
-		if held, ok := r.budgetOwner[id]; ok && held != key {
-			r.warn("config.json names budget %q for more than one owner: %s has it, and %s has no budget from it", id, place, held.LimitPlace)
+		if held, ok := r.budgetOwner[id]; ok && held.LimitPlace != place {
+			r.fail("config.json names budget %q for more than one owner: %s has it, and %s has no budget from it", id, place, held.LimitPlace)
 		}
 		r.budgetOwner[id] = key
 	}
 }
 
 // inline gives the entry at place the budgets it declares itself. Of a budget governance.budgets lists too, that
-// row's cap counts, or the entry's with overrides.
+// row's cap counts, or the entry's with overrides; the hash is that row's either way, as its entry is the one compared.
 func (r *fileLimitReader) inline(place configstoreTables.LimitPlace, link string, s *fileLimitSource, budgets []configstoreTables.TableBudget, overrides bool) {
 	for i := range budgets {
 		b := &budgets[i]
@@ -229,15 +223,19 @@ func (r *fileLimitReader) inline(place configstoreTables.LimitPlace, link string
 			s.unnamed = append(s.unnamed, *b)
 			continue
 		}
-		if overrides || !r.budgets[b.ID] {
-			r.budgetRows[b.ID] = b
+		if listed := r.budgets[b.ID]; overrides || !listed {
+			row := *b
+			if listed {
+				row.ConfigHash = r.budgetRows[b.ID].ConfigHash
+			}
+			r.budgetRows[b.ID] = &row
 		}
 		r.take(place, link, b.ID)
 	}
 }
 
-// rateLimit returns the ID of the rate limit an entry names, or of the one it declares itself.
-func (r *fileLimitReader) rateLimit(id *string, inline *configstoreTables.TableRateLimit) string {
+// rateLimit returns the ID of the rate limit an entry names, or of the one it declares itself, which s keeps.
+func (r *fileLimitReader) rateLimit(s *fileLimitSource, id *string, inline *configstoreTables.TableRateLimit) string {
 	if id != nil && *id != "" {
 		return *id
 	}
@@ -245,7 +243,7 @@ func (r *fileLimitReader) rateLimit(id *string, inline *configstoreTables.TableR
 		return ""
 	}
 	if !r.rateLimits[inline.ID] {
-		r.rateLimitRows[inline.ID] = inline
+		r.rateLimitRows[inline.ID], s.rateLimit = inline, inline
 	}
 	return inline.ID
 }
@@ -259,38 +257,68 @@ func (r *fileLimitReader) readProviders() {
 		if s == nil {
 			continue
 		}
-		s.rateLimitID, s.entry = r.rateLimit(p.RateLimitID, nil), true
+		s.rateLimitID, s.entry = r.rateLimit(s, p.RateLimitID, nil), true
 		if p.BudgetID != nil && *p.BudgetID != "" {
 			r.take(place, configstoreTables.V2LinkConfigProvider, *p.BudgetID)
 		}
 	}
 }
 
-// readTeams reads the budgets and rate limit of each team.
-func (r *fileLimitReader) readTeams() {
-	for i := range r.file.Teams {
-		t := &r.file.Teams[i]
-		place := ownerPlace(configstoreTables.LimitScopeTeam, t.ID)
-		if s := r.source(place, configstoreTables.V2LinkTeam); s != nil {
-			s.aligned, s.rateLimitID, s.entry = t.CalendarAligned, r.rateLimit(t.RateLimitID, t.RateLimit), true
-			r.inline(place, configstoreTables.V2LinkTeam, s, t.Budgets, false)
+// readOwners reads the limits that the entries of the owners state: of the kinds that share their places with model
+// configs, or of the others.
+func (r *fileLimitReader) readOwners(withModelConfigs bool) {
+	for i := range limitOwners {
+		o := &limitOwners[i]
+		if (o.link == configstoreTables.V2LinkModelConfig) != withModelConfigs {
+			continue
+		}
+		for _, e := range o.entries(r.file) {
+			for _, l := range e.limits {
+				place := l.place(o, e.id)
+				s := r.source(place, o.link)
+				if s == nil {
+					continue
+				}
+				if withModelConfigs {
+					r.readSharedPlace(place, s, *e.aligned, *l.budgets, r.rateLimit(s, *l.rateLimitID, *l.rateLimit))
+					continue
+				}
+				s.aligned, s.rateLimitID, s.entry = *e.aligned, r.rateLimit(s, *l.rateLimitID, *l.rateLimit), true
+				r.inline(place, o.link, s, *l.budgets, false)
+				if l.budgetID != nil && *l.budgetID != nil && **l.budgetID != "" {
+					r.take(place, o.link, **l.budgetID)
+				}
+			}
 		}
 	}
 }
 
-// readCustomers reads the budgets and rate limit of each customer.
-func (r *fileLimitReader) readCustomers() {
-	for i := range r.file.Customers {
-		c := &r.file.Customers[i]
-		place := ownerPlace(configstoreTables.LimitScopeCustomer, c.ID)
-		if s := r.source(place, configstoreTables.V2LinkCustomer); s != nil {
-			s.aligned, s.rateLimitID, s.entry = c.CalendarAligned, r.rateLimit(c.RateLimitID, c.RateLimit), true
-			r.inline(place, configstoreTables.V2LinkCustomer, s, c.Budgets, false)
-			if c.BudgetID != nil && *c.BudgetID != "" {
-				r.take(place, configstoreTables.V2LinkCustomer, *c.BudgetID)
+// readSharedPlace reads what an owner's entry states at a place it shares with a model config, whose own rate limit and
+// calendar setting count first.
+func (r *fileLimitReader) readSharedPlace(place configstoreTables.LimitPlace, s *fileLimitSource, aligned bool, budgets []configstoreTables.TableBudget, rateLimitID string) {
+	if s.modelConfig == nil {
+		s.aligned = aligned
+	}
+	if s.modelConfig == nil || r.rateLimit(s, s.modelConfig.RateLimitID, s.modelConfig.RateLimit) == "" {
+		s.rateLimitID = rateLimitID
+		if r.rateLimitRows[rateLimitID] == nil {
+			// The start keeps a stored rate limit such an entry names, whether its section lists it or not.
+			if i := slices.IndexFunc(r.stored.RateLimits, func(rl configstoreTables.TableRateLimit) bool { return rl.ID == rateLimitID }); i >= 0 {
+				r.rateLimitRows[rateLimitID] = &r.stored.RateLimits[i]
 			}
 		}
 	}
+	// A budget without an ID is not read here.
+	budgets = slices.DeleteFunc(slices.Clone(budgets), func(b configstoreTables.TableBudget) bool { return b.ID == "" })
+	s.stated = s.stated || len(budgets) > 0 || rateLimitID != ""
+	r.inline(place, configstoreTables.V2LinkModelConfig, s, budgets, true)
+}
+
+// place is the place of the limit l states about the owner id.
+func (l *ownerLimits) place(o *limitOwner, id string) configstoreTables.LimitPlace {
+	place := ownerPlace(o.scope, id)
+	place.Provider = l.provider
+	return place
 }
 
 // readModelConfigs reads governance.model_configs, the entry with the higher ID of two at one place.
@@ -298,8 +326,8 @@ func (r *fileLimitReader) readModelConfigs() error {
 	for i := range r.file.ModelConfigs {
 		mc := &r.file.ModelConfigs[i]
 		place := modelConfigPlace(mc)
-		if place.Scope == configstoreTables.ModelConfigScopeVirtualKey && (r.key(place.ScopeID) == nil || r.removes(place)) {
-			r.fail("config.json: model config %q names virtual key %q, which does not exist, and limits nothing", mc.ID, place.ScopeID)
+		if o := limitOwnerOf(place.Scope); o != nil && (r.owners[ownerID{place.Scope, place.ScopeID}].entry() == nil || r.removes(place)) {
+			r.fail("config.json: model config %q names %s %q, which does not exist, and limits nothing", mc.ID, o.noun, place.ScopeID)
 			continue
 		}
 		s := r.source(place, configstoreTables.V2LinkModelConfig)
@@ -320,50 +348,12 @@ func (r *fileLimitReader) readModelConfigs() error {
 				return key == fileLimitSourceKey{place, configstoreTables.V2LinkModelConfig}
 			})
 		}
-		s.modelConfig, s.aligned, s.rateLimitID = mc, mc.CalendarAligned, r.rateLimit(mc.RateLimitID, mc.RateLimit)
+		s.modelConfig, s.aligned, s.rateLimitID = mc, mc.CalendarAligned, r.rateLimit(s, mc.RateLimitID, mc.RateLimit)
 		if ids := budgetIDsOf(mc); len(ids) > 0 {
 			r.take(place, configstoreTables.V2LinkModelConfig, ids...)
 			continue
 		}
 		r.inline(place, configstoreTables.V2LinkModelConfig, s, mc.Budgets, false)
-	}
-	return nil
-}
-
-// readVirtualKeys reads the limits on each virtual key and on its provider configs. They are the model configs' of
-// those places, whose own rate limit and calendar setting count first.
-func (r *fileLimitReader) readVirtualKeys() error {
-	tier := func(place configstoreTables.LimitPlace, aligned bool, budgets []configstoreTables.TableBudget, rateLimitID string) {
-		s := r.source(place, configstoreTables.V2LinkModelConfig)
-		if s == nil {
-			return
-		}
-		if s.modelConfig == nil {
-			s.aligned = aligned
-		}
-		if s.modelConfig == nil || r.rateLimit(s.modelConfig.RateLimitID, s.modelConfig.RateLimit) == "" {
-			s.rateLimitID = rateLimitID
-			if r.rateLimitRows[rateLimitID] == nil {
-				// The start keeps a stored rate limit a key names, whether its section lists it or not.
-				if i := slices.IndexFunc(r.stored.RateLimits, func(rl configstoreTables.TableRateLimit) bool { return rl.ID == rateLimitID }); i >= 0 {
-					r.rateLimitRows[rateLimitID] = &r.stored.RateLimits[i]
-				}
-			}
-		}
-		// A key's budget without an ID is not read.
-		budgets = slices.DeleteFunc(slices.Clone(budgets), func(b configstoreTables.TableBudget) bool { return b.ID == "" })
-		s.stated = s.stated || len(budgets) > 0 || rateLimitID != ""
-		r.inline(place, configstoreTables.V2LinkModelConfig, s, budgets, r.fileDecides) // the key's entry is then written last
-	}
-	for i := range r.file.VirtualKeys {
-		vk := &r.file.VirtualKeys[i]
-		place := ownerPlace(configstoreTables.ModelConfigScopeVirtualKey, vk.ID)
-		tier(place, vk.CalendarAligned, vk.Budgets, r.rateLimit(vk.RateLimitID, vk.RateLimit))
-		for j := range vk.ProviderConfigs {
-			pc := &vk.ProviderConfigs[j]
-			place.Provider = pc.Provider
-			tier(place, vk.CalendarAligned, pc.Budgets, r.rateLimit(pc.RateLimitID, pc.RateLimit))
-		}
 	}
 	return nil
 }
@@ -375,19 +365,10 @@ func (r *fileLimitReader) readBudgetOwners() error {
 		var place configstoreTables.LimitPlace
 		var mc, stored *configstoreTables.TableModelConfig // the model config that has it, and the same when only the store does
 		link := configstoreTables.V2LinkModelConfig
+		o := budgetNames(b)
 		switch {
-		case b.TeamID != nil:
-			place, link = ownerPlace(configstoreTables.LimitScopeTeam, *b.TeamID), configstoreTables.V2LinkTeam
-			if _, ok := r.teams[*b.TeamID]; !ok {
-				return fmt.Errorf("budget %q names team %q, which does not exist", b.ID, *b.TeamID)
-			}
-		case b.CustomerID != nil:
-			place, link = ownerPlace(configstoreTables.LimitScopeCustomer, *b.CustomerID), configstoreTables.V2LinkCustomer
-			if _, ok := r.customers[*b.CustomerID]; !ok {
-				return fmt.Errorf("budget %q names customer %q, which does not exist", b.ID, *b.CustomerID)
-			}
-		case b.VirtualKeyID != nil:
-			place = ownerPlace(configstoreTables.ModelConfigScopeVirtualKey, *b.VirtualKeyID)
+		case o != nil:
+			place, link = ownerPlace(o.scope, **o.budget(b)), o.link
 		case b.ProviderConfigID != nil:
 			var ok bool
 			if place, ok = r.providerConfigs[*b.ProviderConfigID]; !ok {
@@ -413,35 +394,47 @@ func (r *fileLimitReader) readBudgetOwners() error {
 		default:
 			continue
 		}
-		s := r.source(place, link)
+		if r.unmoved != nil && r.unmoved(b, place) {
+			continue
+		}
+		s, owner := r.source(place, link), r.owners[ownerID{place.Scope, place.ScopeID}].entry()
+		if o := limitOwnerOf(place.Scope); o != nil && owner == nil && (s != nil || link != configstoreTables.V2LinkModelConfig) {
+			if mc != nil {
+				continue // the model config is left out too
+			}
+			return fmt.Errorf("budget %q names %s %q, which does not exist", b.ID, o.noun, place.ScopeID)
+		}
 		if s == nil {
 			continue
 		}
-		if vk := r.key(place.ScopeID); place.Scope == configstoreTables.ModelConfigScopeVirtualKey {
-			if vk == nil && mc != nil {
-				continue // the model config is left out too
-			}
-			if vk == nil {
-				return fmt.Errorf("budget %q names virtual key %q, which does not exist", b.ID, place.ScopeID)
-			}
-			if s.modelConfig == nil {
-				s.aligned = vk.CalendarAligned
-			}
+		if link == configstoreTables.V2LinkModelConfig && owner != nil && s.modelConfig == nil {
+			s.aligned = *owner.aligned
 		}
 		if stored != nil && s.modelConfig == nil {
 			s.storedID, s.aligned = stored.ID, stored.CalendarAligned
 		}
 		s.stated = s.stated || b.ModelConfigID == nil
+		r.budgetRows[b.ID] = b
 		r.take(place, link, b.ID)
 	}
 	return nil
 }
 
+// budgetNames is the kind of owner a row of governance.budgets names by a field of its own, nil for none.
+func budgetNames(b *configstoreTables.TableBudget) *limitOwner {
+	for i := range limitOwners {
+		if o := &limitOwners[i]; *o.budget(b) != nil {
+			return o
+		}
+	}
+	return nil
+}
+
 // storedModelConfig returns the stored model config with this ID, nil for none and for one the start removes. The
-// limit on every model of a key stays while a budget names it, and one of a scope the file cannot declare always.
+// limit on every model of an owner stays while a budget names it, and one of a scope the file cannot declare always.
 func (r *fileLimitReader) storedModelConfig(id string) *configstoreTables.TableModelConfig {
 	mc := findModelConfig(r.stored.ModelConfigs, id)
-	if mc == nil || !r.speaksFor("model_configs") || !fileManagedModelConfigScope(mc.Scope) || mc.Scope == configstoreTables.ModelConfigScopeVirtualKey && mc.ModelName == configstoreTables.ModelConfigAllModels {
+	if mc == nil || !r.speaksFor("model_configs") || !fileManagedModelConfigScope(mc.Scope) || limitOwnerOf(mc.Scope) != nil && mc.ModelName == configstoreTables.ModelConfigAllModels {
 		return mc
 	}
 	return nil
@@ -481,6 +474,16 @@ func (r *fileLimitReader) build() error {
 	}
 	keptBy := map[string]configstoreTables.LimitPlace{}
 	r.rateLimitPlaces = keptBy
+	unstated := map[string]configstoreTables.LimitPlace{} // the rate limits of the limits the file cannot state
+	for i := range r.stored.ModelConfigs {
+		mc := &r.stored.ModelConfigs[i]
+		if mc.RateLimitID == nil || !configstore.ModelConfigsAreLimits(mc.Scope) || fileStatesLimitsOf(mc.Scope) {
+			continue
+		}
+		if to := findModelConfig(r.file.ModelConfigs, mc.ID); to == nil || modelConfigPlace(to) == modelConfigPlace(mc) {
+			unstated[*mc.RateLimitID] = modelConfigPlace(mc)
+		}
+	}
 	for i, key := range keys {
 		s := r.sources[key]
 		if i == 0 || keys[i-1].LimitPlace != key.LimitPlace {
@@ -498,10 +501,18 @@ func (r *fileLimitReader) build() error {
 		}
 		if id := s.rateLimitID; id != "" && (key.Provider == "" || r.providers[key.Provider]) {
 			row := r.rateLimitRows[id]
+			if s.rateLimit != nil && s.rateLimit.ID == id {
+				row = s.rateLimit // another entry can state the same ID with other caps
+			}
 			if row == nil && !r.speaksFor("rate_limits") {
 				return fmt.Errorf("%s names rate limit %q, which does not exist", r.entryName(key), id)
 			}
-			switch held, named := keptBy[id]; {
+			held, named := keptBy[id]
+			if !named && limitsHaveWindows(key.Scope) {
+				held, named = unstated[id]
+				named = named && held != key.LimitPlace
+			}
+			switch {
 			case row == nil:
 				r.fail("config.json: %s names rate limit %q, which governance.rate_limits does not have, and gets no rate limit from it", r.entryName(key), id)
 			case !named:
@@ -566,16 +577,13 @@ func (f *fileLimitSet) keeps(place configstoreTables.LimitPlace, row configstore
 			return !ownerEdited
 		}
 		return left && !f.speaksFor("providers")
-	case configstoreTables.V2LinkTeam:
+	}
+	owner := limitOwnerOf(place.Scope)
+	if owner != nil && key.link == owner.link && owner.link != configstoreTables.V2LinkModelConfig {
 		if source == nil || !source.entry {
 			return left
 		}
-		return !ownerEdited || cost && left
-	case configstoreTables.V2LinkCustomer:
-		if source == nil || !source.entry {
-			return left
-		}
-		return !ownerEdited
+		return !ownerEdited || cost && left && !owner.allBudgets
 	}
 	if !fileManagedModelConfigScope(place.Scope) && (source == nil || source.modelConfig == nil) {
 		return true // whoever has the scope removes its limits
@@ -587,31 +595,31 @@ func (f *fileLimitSet) keeps(place configstoreTables.LimitPlace, row configstore
 	if mc != nil && modelConfigEdited && (!cost || len(budgetIDsOf(mc)) > 0) {
 		return false
 	}
-	if place.Scope != configstoreTables.ModelConfigScopeVirtualKey || place.Model != configstoreTables.ModelConfigAllModels {
+	if owner == nil || place.Model != configstoreTables.ModelConfigAllModels {
 		return left && (mc != nil || !f.speaksFor("model_configs"))
 	}
-	return f.keepsKeyTier(place, source, mc, cost, listed, left, ownerEdited)
+	return f.keepsSharedPlace(owner, place, source, mc, cost, listed, left, ownerEdited)
 }
 
-// keepsKeyTier is keeps for the limit on every model of a virtual key or of one of its providers, which the
-// key's entry speaks for beside the model config's.
-func (f *fileLimitSet) keepsKeyTier(place configstoreTables.LimitPlace, source *fileLimitSource, mc *configstoreTables.TableModelConfig, cost, listed, left, ownerEdited bool) bool {
-	// Limits the file leaves alone: it does not speak for keys' limits without both sections, or it states another here.
-	spared := !f.section("virtual_keys") || !f.section("budgets") || f.protected[place.ScopeID] || source != nil && source.stated
+// keepsSharedPlace is keeps for the limit on every model of an owner or of one of its providers, which the
+// owner's entry speaks for beside the model config's.
+func (f *fileLimitSet) keepsSharedPlace(o *limitOwner, place configstoreTables.LimitPlace, source *fileLimitSource, mc *configstoreTables.TableModelConfig, cost, listed, left, ownerEdited bool) bool {
+	// Limits the file leaves alone: it does not speak for the owner's limits without both sections, or it states another here.
+	spared := !f.section(o.section) || !f.section("budgets") || f.isProtected(place) || source != nil && source.stated
 	left = left || spared
 	if f.speaksFor("model_configs") && mc == nil && !spared {
 		return false
 	}
-	vk := f.keys[place.ScopeID]
-	if vk == nil || !ownerEdited {
+	owner := f.owners[ownerID{place.Scope, place.ScopeID}]
+	if owner.file == nil || !ownerEdited {
 		return left
 	}
-	hasProvider := func(vk *configstoreTables.TableVirtualKey) bool {
-		return vk != nil && slices.ContainsFunc(vk.ProviderConfigs, func(pc configstoreTables.TableVirtualKeyProviderConfig) bool { return pc.Provider == place.Provider })
+	hasProvider := func(e *ownerEntry) bool {
+		return e != nil && slices.ContainsFunc(e.limits, func(l ownerLimits) bool { return l.provider == place.Provider })
 	}
-	if place.Provider != "" && !hasProvider(vk) {
-		// A provider the key's entry dropped takes its limit along, unless the file has a model config for it.
-		return left && (mc != nil || !hasProvider(f.storedKeys[place.ScopeID]))
+	if place.Provider != "" && !hasProvider(owner.file) {
+		// A provider the owner's entry dropped takes its limit along, but for the budgets of one the file has a model config for.
+		return left && (cost && mc != nil || !hasProvider(owner.stored))
 	}
 	if cost {
 		return !f.fileDecides || listed
@@ -658,16 +666,13 @@ func (f *fileLimitSet) speaksFor(section string) bool { return f.fileDecides && 
 
 // removes reports whether the start removes the owner of a place, because the file decides and leaves it out.
 func (f *fileLimitSet) removes(place configstoreTables.LimitPlace) bool {
-	id := place.ScopeID
-	switch place.Scope {
-	case configstoreTables.ModelConfigScopeVirtualKey:
-		return f.speaksFor("virtual_keys") && !f.protected[id] && f.keys[id] == nil
-	case configstoreTables.LimitScopeTeam:
-		return f.speaksFor("teams") && !f.teams[id]
-	case configstoreTables.LimitScopeCustomer:
-		return f.speaksFor("customers") && !f.customers[id]
-	}
-	return false
+	o := limitOwnerOf(place.Scope)
+	return o != nil && f.speaksFor(o.section) && !f.isProtected(place) && f.owners[ownerID{place.Scope, place.ScopeID}].file == nil
+}
+
+// isProtected reports whether place is of a virtual key that stays though the file leaves it out.
+func (f *fileLimitSet) isProtected(place configstoreTables.LimitPlace) bool {
+	return place.Scope == configstoreTables.ModelConfigScopeVirtualKey && f.protected[place.ScopeID]
 }
 
 // ownerPlace is the place of an owner's limit on every provider and model.
@@ -700,8 +705,10 @@ func budgetIDsOf(mc *configstoreTables.TableModelConfig) []string {
 
 // findModelConfig returns the model config with this ID, nil for none.
 func findModelConfig(configs []configstoreTables.TableModelConfig, id string) *configstoreTables.TableModelConfig {
-	if i := slices.IndexFunc(configs, func(mc configstoreTables.TableModelConfig) bool { return mc.ID == id }); i >= 0 {
-		return &configs[i]
+	for i := range configs {
+		if configs[i].ID == id {
+			return &configs[i]
+		}
 	}
 	return nil
 }

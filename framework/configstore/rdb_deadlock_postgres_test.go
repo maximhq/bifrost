@@ -636,7 +636,7 @@ func TestPostgresLockScopeLimitsTakesProvidersFirst(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-			limits, err := LockScopeLimits(ctx, tx, tables.ModelConfigScopeGlobal)
+			limits, err := LockScopeLimits(ctx, tx, nil, tables.ModelConfigScopeGlobal)
 			if err == nil && len(limits) != 1 {
 				err = fmt.Errorf("read %d limits, want 1", len(limits))
 			}
