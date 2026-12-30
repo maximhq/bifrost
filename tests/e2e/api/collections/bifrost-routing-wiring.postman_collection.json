@@ -6657,7 +6657,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=gnani&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=gnani&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -6673,6 +6673,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
@@ -7209,7 +7213,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=openai&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=openai&limit=1000&include_deprecated=true",
               "host": [
                 "{{base_url}}"
               ],
@@ -7225,6 +7229,10 @@
                 {
                   "key": "limit",
                   "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
                 }
               ]
             }
