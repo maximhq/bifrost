@@ -1465,6 +1465,81 @@ func TestProcessStreamingChunk_PricesAtRequestStartTime(t *testing.T) {
 	require.InDelta(t, 0.001, *result.Cost, 1e-12)
 }
 
+// The streamed total must be priced against the request's regional row, not the
+// bare one: the accumulator context is fresh, so the Bedrock region stamp has
+// to be copied from the request context for the regional pricing pass to run
+// at all. Both Bedrock and Bedrock Mantle stamp the same key, so one copy
+// covers both.
+func TestProcessStreamingChunk_PricesWithRequestRegion(t *testing.T) {
+	ds := datasheetForTest(t, nil, bifrost.NewNoOpLogger(), datasheet.Config{})
+	ds.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
+		{
+			Model:              "us-gov-west-1/unpriced-model",
+			Provider:           "bedrock",
+			Mode:               "chat",
+			InputCostPerToken:  bifrost.Ptr(0.000001),
+			OutputCostPerToken: bifrost.Ptr(0.000002),
+		},
+		{
+			Model:              "unpriced-model",
+			Provider:           "bedrock",
+			Mode:               "chat",
+			InputCostPerToken:  bifrost.Ptr(0.000009),
+			OutputCostPerToken: bifrost.Ptr(0.000009),
+		},
+	})
+	catalog := catalogWithDatasheetForTest(t, ds)
+	catalog.SetIgnoreProviderCost("bedrock", true)
+	tracer := NewTracer(NewTraceStore(time.Hour, nil), catalog, bifrost.NewNoOpLogger())
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyBedrockRegion, "us-gov-west-1")
+	result := streamBedrockCostChunks(t, tracer, ctx)
+
+	// 1000*0.000001 + 500*0.000002 — the regional row, not the bare 0.000009 one.
+	require.NotNil(t, result.Cost)
+	require.InDelta(t, 0.002, *result.Cost, 1e-12)
+}
+
+// streamBedrockCostChunks streams a two-chunk Bedrock chat response whose
+// final chunk carries usage, priced with a catalog rather than the
+// provider-reported cost, and returns the accumulated result. Regional and
+// bare rates must be distinct in the seeded rows for the region assertions to
+// mean anything.
+func streamBedrockCostChunks(t *testing.T, tracer *Tracer, ctx *schemas.BifrostContext) *schemas.StreamAccumulatorResult {
+	t.Helper()
+	traceID := "trace-stream-bedrock-region-cost"
+	tracer.GetAccumulator().CreateStreamAccumulator(traceID, time.Now())
+	t.Cleanup(func() { tracer.ForceCleanupStreamAccumulator(traceID) })
+
+	extra := schemas.BifrostResponseExtraFields{
+		RequestType: schemas.ChatCompletionStreamRequest,
+		RoutingInfo: schemas.RoutingInfo{Provider: "bedrock", Model: "unpriced-model"},
+	}
+	content := "hi"
+	first := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+		Choices: []schemas.BifrostResponseChoice{{ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{
+			Delta: &schemas.ChatStreamResponseChoiceDelta{Content: &content},
+		}}},
+		ExtraFields: extra,
+	}}
+	tracer.ProcessStreamingChunk(ctx, traceID, false, first, nil)
+
+	extra.ChunkIndex = 1
+	last := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+		Usage: &schemas.BifrostLLMUsage{
+			PromptTokens:     1000,
+			CompletionTokens: 500,
+			TotalTokens:      1500,
+			Cost:             &schemas.BifrostCost{TotalCost: 1067},
+		},
+		ExtraFields: extra,
+	}}
+	result := tracer.ProcessStreamingChunk(ctx, traceID, true, last, nil)
+	require.NotNil(t, result)
+	return result
+}
+
 // headerCapturingObservabilityPlugin opts into request-header capture with the given patterns.
 type headerCapturingObservabilityPlugin struct {
 	testRealtimeObservabilityPlugin

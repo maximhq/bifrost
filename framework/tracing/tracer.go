@@ -1198,6 +1198,11 @@ func (t *Tracer) ProcessStreamingChunk(ctx *schemas.BifrostContext, traceID stri
 		accumCtx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, ctx.Value(schemas.BifrostContextKeyGovernanceVirtualKeyID))
 		accumCtx.SetValue(schemas.BifrostContextKeyUserID, ctx.Value(schemas.BifrostContextKeyUserID))
 		accumCtx.SetValue(schemas.BifrostContextKeyRequestStartTime, ctx.Value(schemas.BifrostContextKeyRequestStartTime))
+		// The Bedrock region stamp scopes regional pricing rows; forward it so
+		// the streamed total is priced against the same regional row as the
+		// request's own cost breakdown (the accumulator context is fresh, so
+		// without this copy LookupScopesFromContext sees no region at all).
+		accumCtx.SetValue(schemas.BifrostContextKeyBedrockRegion, ctx.Value(schemas.BifrostContextKeyBedrockRegion))
 	}
 
 	processedResp, processErr := t.accumulator.ProcessStreamingResponse(accumCtx, result, err)
