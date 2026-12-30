@@ -53,9 +53,9 @@ func TestWebRTCNetworkFallback(t *testing.T) {
 		{"invalid switch", webrtcFixedPortEnv, "invalid", webrtcFixedPortEnv},
 		{"missing listener", webrtcUDPPortEnv, "", webrtcUDPPortEnv},
 		{"missing public address", webrtcPublicAddressEnv, "", webrtcPublicAddressEnv},
-		{"missing public port", webrtcPublicPortEnv, "", webrtcPublicPortEnv},
 		{"invalid listener", webrtcUDPPortEnv, "65536", webrtcUDPPortEnv},
 		{"invalid public port", webrtcPublicPortEnv, "0", webrtcPublicPortEnv},
+		{"non-numeric public port", webrtcPublicPortEnv, "not-a-port", webrtcPublicPortEnv},
 		{"invalid address format", webrtcPublicAddressEnv, "https://rtc.example.org", webrtcPublicAddressEnv},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -89,6 +89,33 @@ func TestWebRTCNetworkFallback(t *testing.T) {
 		require.Len(t, log.warnings, 1)
 		assert.Contains(t, log.warnings[0], "cannot bind UDP port")
 	})
+}
+
+func TestWebRTCNetworkDefaultPublicPort(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{"empty", ""},
+		{"whitespace", " \t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			port := freeWebRTCUDPPort(t)
+			configureWebRTCNetwork(t, "203.0.113.10", port, port)
+			t.Setenv(webrtcPublicPortEnv, tc.value)
+			log := &webrtcNetworkTestLogger{}
+			network := NewWebRTCNetwork(log)
+			require.NotNil(t, network)
+			t.Cleanup(network.Close)
+
+			assert.Equal(t, port, network.publicPort)
+			api := network.apiForSession(context.Background())
+			require.NotSame(t, webrtcRelayAPI, api)
+			pc := networkTestPeer(t, api)
+			assertNetworkCandidate(t, pc, "203.0.113.10", port)
+			assert.Empty(t, log.warnings)
+		})
+	}
 }
 
 func TestWebRTCNetworkDNSRefresh(t *testing.T) {

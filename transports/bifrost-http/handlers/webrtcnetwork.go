@@ -59,7 +59,7 @@ func NewWebRTCNetwork(logger schemas.Logger) *WebRTCNetwork {
 	}
 
 	var missing []string
-	for _, name := range []string{webrtcUDPPortEnv, webrtcPublicAddressEnv, webrtcPublicPortEnv} {
+	for _, name := range []string{webrtcUDPPortEnv, webrtcPublicAddressEnv} {
 		if strings.TrimSpace(os.Getenv(name)) == "" {
 			missing = append(missing, name)
 		}
@@ -74,10 +74,16 @@ func NewWebRTCNetwork(logger schemas.Logger) *WebRTCNetwork {
 		logger.Warn("WebRTC fixed-port mode disabled: %v; using ordinary ICE", err)
 		return nil
 	}
-	publicPort, err := webrtcEnvPort(webrtcPublicPortEnv)
-	if err != nil {
-		logger.Warn("WebRTC fixed-port mode disabled: %v; using ordinary ICE", err)
-		return nil
+	// Most deployments publish the same UDP port as the listener. Only override it
+	// when NAT or a UDP proxy maps a different external port.
+	// 中文：内外端口相同时只需配置监听端口；仅当 NAT 或 UDP 反代转换端口时才单独配置公网端口。
+	publicPort := udpPort
+	if strings.TrimSpace(os.Getenv(webrtcPublicPortEnv)) != "" {
+		publicPort, err = webrtcEnvPort(webrtcPublicPortEnv)
+		if err != nil {
+			logger.Warn("WebRTC fixed-port mode disabled: %v; using ordinary ICE", err)
+			return nil
+		}
 	}
 	address := strings.TrimSpace(os.Getenv(webrtcPublicAddressEnv))
 	if _, err := netip.ParseAddr(address); err != nil && strings.ContainsAny(address, ":/ \t\r\n") {
