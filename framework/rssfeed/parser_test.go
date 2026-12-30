@@ -96,6 +96,93 @@ func TestParseAtom(t *testing.T) {
 	}
 }
 
+// Podcast and media feeds repeat title, link and description under their own
+// namespaces inside each item. Those must not replace the item's own values.
+func TestParseIgnoresExtensionElementsWithTheSameName(t *testing.T) {
+	const namespaces = `xmlns:media="http://search.yahoo.com/mrss/" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:atom="http://www.w3.org/2005/Atom"`
+	for _, tc := range []struct {
+		name, feed string
+		want       Item
+	}{
+		{
+			name: "rss 2.0",
+			feed: `<rss version="2.0" ` + namespaces + `><channel><item>
+				<title>Own title</title><link>https://example.com/a</link><description>Own text</description>
+				<itunes:title>Short title</itunes:title><atom:link href="https://example.com/a.json" rel="alternate"/>
+				<media:title>photo.jpg</media:title><media:description>A photo</media:description>
+			</item></channel></rss>`,
+			want: Item{GUID: "https://example.com/a", Title: "Own title", Link: "https://example.com/a", Summary: "Own text"},
+		},
+		{
+			name: "extension element first",
+			feed: `<rss version="2.0" ` + namespaces + `><channel><item>
+				<media:title>photo.jpg</media:title><title>Own title</title><link>https://example.com/a</link>
+			</item></channel></rss>`,
+			want: Item{GUID: "https://example.com/a", Title: "Own title", Link: "https://example.com/a"},
+		},
+		{
+			name: "rss 1.0",
+			feed: `<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/" ` + namespaces + `><item>
+				<title>Own title</title><link>https://example.com/a</link><media:title>photo.jpg</media:title>
+			</item></rdf:RDF>`,
+			want: Item{GUID: "https://example.com/a", Title: "Own title", Link: "https://example.com/a"},
+		},
+		{
+			name: "atom",
+			feed: `<feed xmlns="http://www.w3.org/2005/Atom" ` + namespaces + `><entry>
+				<id>1</id><title>Own title</title><media:link href="https://example.com/photo"/>
+				<link href="https://example.com/a"/><content>Own text</content>
+				<media:title>photo.jpg</media:title><media:content url="https://example.com/photo.jpg"/>
+			</entry></feed>`,
+			want: Item{GUID: "1", Title: "Own title", Link: "https://example.com/a", Summary: "Own text"},
+		},
+		{
+			name: "own body before an extension summary",
+			feed: `<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" ` + namespaces + `><channel><item>
+				<title>Own title</title><link>https://example.com/a</link>
+				<content:encoded>Own text</content:encoded><media:description>A photo</media:description>
+			</item></channel></rss>`,
+			want: Item{GUID: "https://example.com/a", Title: "Own title", Link: "https://example.com/a", Summary: "Own text"},
+		},
+		{
+			name: "blank own elements",
+			feed: `<rss version="2.0" ` + namespaces + `><channel><item>
+				<title/><link>https://example.com/a</link><description> </description>
+				<media:title>Media title</media:title><media:description>Media text</media:description>
+			</item></channel></rss>`,
+			want: Item{GUID: "https://example.com/a", Title: "Media title", Link: "https://example.com/a", Summary: "Media text"},
+		},
+		{
+			name: "own elements with markup only",
+			feed: `<rss version="2.0" ` + namespaces + `><channel><item>
+				<title>&lt;br&gt;</title><link>https://example.com/a</link><description><![CDATA[<img src="a.jpg"/>]]></description>
+				<media:title>Media title</media:title><media:description>Media text</media:description>
+			</item></channel></rss>`,
+			want: Item{GUID: "https://example.com/a", Title: "Media title", Link: "https://example.com/a", Summary: "Media text"},
+		},
+		{
+			name: "only an extension title",
+			feed: `<rss version="2.0" ` + namespaces + `><channel><item>
+				<link>https://example.com/a</link><media:title>Media title</media:title>
+			</item></channel></rss>`,
+			want: Item{GUID: "https://example.com/a", Title: "Media title", Link: "https://example.com/a"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items, err := Parse([]byte(tc.feed))
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if len(items) != 1 {
+				t.Fatalf("expected 1 item, got %d", len(items))
+			}
+			if items[0] != tc.want {
+				t.Errorf("got %+v, want %+v", items[0], tc.want)
+			}
+		})
+	}
+}
+
 func TestParseRejectsNonFeeds(t *testing.T) {
 	if _, err := Parse([]byte(`<!DOCTYPE html><html><body>nope</body></html>`)); !errors.Is(err, ErrNotAFeed) {
 		t.Errorf("html page: expected ErrNotAFeed, got %v", err)

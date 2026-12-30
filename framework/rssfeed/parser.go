@@ -50,28 +50,77 @@ type rssDocument struct {
 }
 
 type rssItem struct {
-	Title       string `xml:"title"`
-	Link        string `xml:"link"`
-	GUID        string `xml:"guid"`
-	Description string `xml:"description"`
-	Content     string `xml:"http://purl.org/rss/1.0/modules/content/ encoded"`
-	PubDate     string `xml:"pubDate"`
-	DCDate      string `xml:"http://purl.org/dc/elements/1.1/ date"`
+	XMLName     xml.Name
+	Title       feedText `xml:"title"`
+	Link        feedText `xml:"link"`
+	GUID        string   `xml:"guid"`
+	Description feedText `xml:"description"`
+	Content     string   `xml:"http://purl.org/rss/1.0/modules/content/ encoded"`
+	PubDate     string   `xml:"pubDate"`
+	DCDate      string   `xml:"http://purl.org/dc/elements/1.1/ date"`
 }
 
 type atomEntry struct {
+	XMLName   xml.Name
 	ID        string     `xml:"id"`
-	Title     string     `xml:"title"`
+	Title     feedText   `xml:"title"`
 	Links     []atomLink `xml:"link"`
-	Summary   string     `xml:"summary"`
-	Content   string     `xml:"content"`
+	Summary   feedText   `xml:"summary"`
+	Content   feedText   `xml:"content"`
 	Published string     `xml:"published"`
 	Updated   string     `xml:"updated"`
 }
 
+// feedText collects every child element with one local name. A tag without a
+// namespace matches any namespace, so an extension element such as media:title,
+// itunes:title or atom:link lands in the same field as the item's own.
+type feedText []struct {
+	XMLName xml.Name
+	Value   string `xml:",chardata"`
+}
+
+// own returns the first value with visible text in the item's own namespace.
+func (t feedText) own(space string) string {
+	for _, element := range t {
+		if element.XMLName.Space == space && hasText(element.Value) {
+			return element.Value
+		}
+	}
+	return ""
+}
+
+// value returns the item's own value, or an extension's when the item has none.
+func (t feedText) value(space string) string {
+	if own := t.own(space); own != "" {
+		return own
+	}
+	for _, element := range t {
+		if hasText(element.Value) {
+			return element.Value
+		}
+	}
+	return ""
+}
+
+// hasText reports whether anything is left of value once its markup is stripped.
+func hasText(value string) bool {
+	return cleanText(value, 1) != ""
+}
+
+// firstWithText picks the first value that hasText.
+func firstWithText(values ...string) string {
+	for _, value := range values {
+		if hasText(value) {
+			return value
+		}
+	}
+	return ""
+}
+
 type atomLink struct {
-	Href string `xml:"href,attr"`
-	Rel  string `xml:"rel,attr"`
+	XMLName xml.Name
+	Href    string `xml:"href,attr"`
+	Rel     string `xml:"rel,attr"`
 }
 
 // Parse decodes an RSS 2.0, RSS 1.0 or Atom document into at most
@@ -118,15 +167,13 @@ func Parse(data []byte) ([]Item, error) {
 }
 
 func normalizeRSSItem(raw *rssItem) (Item, bool) {
-	link := strings.TrimSpace(raw.Link)
-	title := cleanText(raw.Title, maxTitleRunes)
+	space := raw.XMLName.Space
+	link := strings.TrimSpace(raw.Link.value(space))
+	title := cleanText(raw.Title.value(space), maxTitleRunes)
 	if link == "" || title == "" {
 		return Item{}, false
 	}
-	summary := raw.Description
-	if strings.TrimSpace(summary) == "" {
-		summary = raw.Content
-	}
+	summary := firstWithText(raw.Description.own(space), raw.Content, raw.Description.value(space))
 	guid := strings.TrimSpace(raw.GUID)
 	if guid == "" {
 		guid = link
@@ -139,24 +186,26 @@ func normalizeRSSItem(raw *rssItem) (Item, bool) {
 }
 
 func normalizeAtomEntry(raw *atomEntry) (Item, bool) {
+	space := raw.XMLName.Space
 	link := ""
 	for _, l := range raw.Links {
-		if l.Rel == "" || l.Rel == "alternate" {
-			link = strings.TrimSpace(l.Href)
+		href := strings.TrimSpace(l.Href)
+		if href == "" {
+			continue
+		}
+		if l.XMLName.Space == space && (l.Rel == "" || l.Rel == "alternate") {
+			link = href
 			break
 		}
+		if link == "" {
+			link = href
+		}
 	}
-	if link == "" && len(raw.Links) > 0 {
-		link = strings.TrimSpace(raw.Links[0].Href)
-	}
-	title := cleanText(raw.Title, maxTitleRunes)
+	title := cleanText(raw.Title.value(space), maxTitleRunes)
 	if link == "" || title == "" {
 		return Item{}, false
 	}
-	summary := raw.Summary
-	if strings.TrimSpace(summary) == "" {
-		summary = raw.Content
-	}
+	summary := firstWithText(raw.Summary.own(space), raw.Content.own(space), raw.Summary.value(space), raw.Content.value(space))
 	guid := strings.TrimSpace(raw.ID)
 	if guid == "" {
 		guid = link
