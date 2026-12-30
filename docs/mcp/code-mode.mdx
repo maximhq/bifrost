@@ -538,7 +538,7 @@ The ranker is deployment configuration, set in the `server` block of `config.jso
 
 `BIFROST_CODE_MODE_DISCOVERY_RANKER_DECISION_MODEL` overrides `decision_model` and keeps the file's `fallbacks` and `timeout_seconds`. An invalid setting stops Bifrost at startup. Without a decision model, `listToolFiles(query=...)` ranks lexically as described above.
 
-Each query that is not an exact tool reference, when the caller can see at least one Code Mode tool, sends a decision request with two questions, with the query as the input:
+Each query that is not an exact tool reference and has no cached ranking, when the caller can see at least one Code Mode tool, sends a decision request with two questions, with the query as the input:
 
 - A `choice` question with one choice per candidate tool, keyed by its file path and described by `server/name`, the start of its description and its parameter names. Each choice's probability becomes that tool's relevance, shown as `relevance=` beside each file. When the model reports no probabilities, only the chosen tool is listed, at the answer's confidence (or 1 when none is reported).
 - A `predicate` question asking whether the candidate tools cover the request. Below 0.5 the shortlist tells the model to fall back to the complete listing.
