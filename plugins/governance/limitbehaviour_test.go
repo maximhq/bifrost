@@ -504,7 +504,7 @@ func TestTheOlderOfTwoSpentCostCapsIsNamed(t *testing.T) {
 			{"made at once, the month with the lower ID", []placedCost{day("b", older), month("a", older)}, monthText},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				for _, at := range []limitPlace{onKey, onProvider} {
+				for _, at := range []limitPlace{onKey, onProvider, onTeam, onCustomer} {
 					g := placeLimits(t, form, nil, placedLimit{at: at, costs: tc.costs})
 					requireRefusal(t, g.ask(resolverCtx(g.store, limitPlacesKeyValue), limitPlacesModel), DecisionBudgetExceeded,
 						"Budget exceeded: "+namedInRefusals[at]+" budget exceeded: "+tc.want+" dollars")
@@ -530,12 +530,14 @@ func TestOneRequestIsChargedOnceAtEveryPlaceItAnswersTo(t *testing.T) {
 // Every cost cap of a place is charged by the one request, whatever its period.
 func TestOneRequestIsChargedToEveryCostCapOfAPlace(t *testing.T) {
 	inEveryForm(t, func(t *testing.T, form limitForm) {
-		g := placeLimits(t, form, nil, placedLimit{at: onKey, costs: []placedCost{{id: "day", cap: 10, reset: "1d"}, {id: "month", cap: 100, reset: "1M"}}})
-		ctx := resolverCtx(g.store, limitPlacesKeyValue)
-		require.Nil(t, g.ask(ctx, limitPlacesModel))
-		g.answer(ctx, limitPlacesModel)
-		for _, id := range []string{"day", "month"} {
-			assert.InDelta(t, providerScopeTestOpenAICost, g.usageOf(onKey, id).cost, 1e-9, id)
+		for _, at := range []limitPlace{onKey, onTeam, onCustomer} {
+			g := placeLimits(t, form, nil, placedLimit{at: at, costs: []placedCost{{id: "day", cap: 10, reset: "1d"}, {id: "month", cap: 100, reset: "1M"}}})
+			ctx := resolverCtx(g.store, limitPlacesKeyValue)
+			require.Nil(t, g.ask(ctx, limitPlacesModel))
+			g.answer(ctx, limitPlacesModel)
+			for _, id := range []string{"day", "month"} {
+				assert.InDelta(t, providerScopeTestOpenAICost, g.usageOf(at, id).cost, 1e-9, "%s of the %s", id, at)
+			}
 		}
 	})
 }

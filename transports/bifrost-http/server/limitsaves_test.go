@@ -284,6 +284,27 @@ func capIDs(limits ...shownLimit) []string {
 type savedLimit struct {
 	update func(fields string) (int, string)
 	read   func() shownLimit
+	// newCapAtZero is set for an owner whose new cost cap starts at zero whatever it already used.
+	newCapAtZero bool
+}
+
+// organizationLimit creates a team or a customer, named by the route's collection and the answer's key,
+// with these limit fields.
+func organizationLimit(s *limitSaves, collection, kind, fields string) savedLimit {
+	s.t.Helper()
+	id := createdID(s.t, s.must(fasthttp.MethodPost, collection, `{"name":"ml",`+fields+`}`), kind)
+	return savedLimit{
+		update: func(fields string) (int, string) {
+			if fields == "" {
+				fields = `"name":"ml-2"`
+			}
+			return s.call(fasthttp.MethodPut, collection+"/"+id, "{"+fields+"}")
+		},
+		read: func() shownLimit {
+			return under[limitInAnswer](s.t, s.must(fasthttp.MethodGet, collection+"/"+id, ""), kind).shown()
+		},
+		newCapAtZero: kind == "team",
+	}
 }
 
 // limitOwners lists every owner whose limit is saved through a route, each with how to create it with
@@ -366,6 +387,10 @@ var limitOwners = []struct {
 			},
 		}
 	}},
+	{"team", fasthttp.StatusBadRequest, func(s *limitSaves, fields string) savedLimit { return organizationLimit(s, "teams", "team", fields) }},
+	{"customer", fasthttp.StatusBadRequest, func(s *limitSaves, fields string) savedLimit {
+		return organizationLimit(s, "customers", "customer", fields)
+	}},
 }
 
 // eachLimitOwner runs test on every owner of a limit, created on a server of its own with a $10 day and
@@ -437,17 +462,23 @@ func TestASavedCapKeepsItsUsageThroughANewMaximumAndANewPeriod(t *testing.T) {
 }
 
 // A new cost cap starts with the usage of the closest shorter period the owner had, whether that one
-// stays or goes, and at zero when every period it had is longer.
+// stays or goes, and at zero when every period it had is longer. A team's starts at zero always.
 func TestANewCostCapStartsWithTheUsageOfTheClosestShorterPeriod(t *testing.T) {
 	eachLimitOwner(t, func(t *testing.T, s *limitSaves, owner savedLimit, _ int) {
+		inherited := func(usage float64) float64 {
+			if owner.newCapAtZero {
+				return 0
+			}
+			return usage
+		}
 		after := owner.save(t, sentLimit([]sentCap{{cost: 10, period: "1d"}, {cost: 40, period: "1w"}}, nil))
 		require.Equal(t, 4.0, after.costs["1d"].usage)
-		require.Equal(t, 4.0, after.costs["1w"].usage, "the week starts with the day's usage")
+		require.Equal(t, inherited(4), after.costs["1w"].usage, "the week starts with the day's usage")
 
 		s.spend(shownLimit{costs: map[string]shownCap{"1w": after.costs["1w"]}}, 9, 0)
 		after = owner.save(t, sentLimit([]sentCap{{cost: 1, period: "1h"}, {cost: 10, period: "1d"}, {cost: 100, period: "1M"}}, nil))
 		require.Len(t, after.costs, 3)
-		require.Equal(t, 9.0, after.costs["1M"].usage, "the month starts with the week's usage, the closest shorter one, though the week goes")
+		require.Equal(t, inherited(9), after.costs["1M"].usage, "the month starts with the week's usage, the closest shorter one, though the week goes")
 		require.Zero(t, after.costs["1h"].usage, "no shorter period, so the hour starts at zero")
 	})
 }
@@ -771,6 +802,9 @@ func TestASaveKeepsATokenCapTheAnswerCannotShow(t *testing.T) {
 func TestARequestCapOnAPeriodTheLimitHasCountsWhatThatPeriodUsed(t *testing.T) {
 	ctx := context.Background()
 	for _, row := range limitOwners {
+		if row.name == "team" || row.name == "customer" {
+			continue // its limit has no windows
+		}
 		t.Run(row.name, func(t *testing.T) {
 			s := newLimitSaves(t)
 			costAndTokens := sentLimit([]sentCap{{cost: 10, period: "1d"}}, schemas.Ptr(1000))
