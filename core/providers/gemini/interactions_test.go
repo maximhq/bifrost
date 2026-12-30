@@ -1611,36 +1611,53 @@ func TestToGeminiInteractionsThinkingLevelClampedPerModel(t *testing.T) {
 
 // TestToGeminiInteractionsThinkingLevelReadsDatasheet pins that the Interactions clamp uses the
 // datasheet's effort levels when it publishes them, and the name table only when it does not, the
-// same precedence the generateContent path follows.
+// same precedence the generateContent path follows. Gemini and Vertex publish different ladders for
+// the same model here, so each request must be clamped by its own provider's record.
 func TestToGeminiInteractionsThinkingLevelReadsDatasheet(t *testing.T) {
-	records := map[string]*schemas.ModelCapabilities{
-		"gemini-4-argon":         {ReasoningEffortLevels: []string{"low", "medium", "high", "xhigh"}},
-		"gemini-3-flash-preview": {ReasoningEffortLevels: []string{"low", "high"}},
+	records := map[schemas.ModelProvider]map[string]*schemas.ModelCapabilities{
+		schemas.Gemini: {
+			"gemini-4-argon":         {ReasoningEffortLevels: []string{"low", "medium", "high", "xhigh"}},
+			"gemini-3-flash-preview": {ReasoningEffortLevels: []string{"low", "high"}},
+		},
+		schemas.Vertex: {
+			"gemini-4-argon":         {ReasoningEffortLevels: []string{"low", "medium", "high"}},
+			"gemini-3-flash-preview": {ReasoningEffortLevels: []string{"minimal", "low", "medium", "high"}},
+		},
 	}
-	schemas.SetCapabilityResolver(func(_ schemas.ModelProvider, m string) *schemas.ModelCapabilities {
-		return records[m]
+	schemas.SetCapabilityResolver(func(p schemas.ModelProvider, m string) *schemas.ModelCapabilities {
+		return records[p][m]
 	})
 	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
 
-	for _, tc := range []struct{ model, effort, want string }{
-		{"gemini-4-argon", "xhigh", "xhigh"},         // the datasheet lists xhigh; the name table does not
-		{"gemini-4-argon", "max", "xhigh"},           // max lands on the highest Gemini rung
-		{"gemini-3-flash-preview", "minimal", "low"}, // the datasheet drops minimal; the name table keeps it
-		{"gemini-3-flash-preview", "medium", "high"}, // ties break upward on the datasheet ladder
-		{"gemini-4-hydrogen", "xhigh", "xhigh"},      // no record: the name table answers
-		{"gemini-3-pro-preview", "xhigh", "high"},    // no record: the name table answers
+	for _, tc := range []struct {
+		provider            schemas.ModelProvider
+		model, effort, want string
+	}{
+		{schemas.Gemini, "gemini-4-argon", "xhigh", "xhigh"},             // the Gemini record lists xhigh; the name table does not
+		{schemas.Gemini, "gemini-4-argon", "max", "xhigh"},               // max lands on the highest Gemini rung
+		{schemas.Vertex, "gemini-4-argon", "xhigh", "high"},              // the Vertex record tops out at high
+		{schemas.Vertex, "gemini-4-argon", "max", "high"},                // max lands on the highest Vertex rung
+		{schemas.Gemini, "gemini-3-flash-preview", "minimal", "low"},     // the Gemini record drops minimal
+		{schemas.Gemini, "gemini-3-flash-preview", "medium", "high"},     // ties break upward on the Gemini ladder
+		{schemas.Vertex, "gemini-3-flash-preview", "minimal", "minimal"}, // the Vertex record keeps minimal
+		{schemas.Vertex, "gemini-3-flash-preview", "medium", "medium"},   // the Vertex record keeps medium
+		{schemas.Gemini, "gemini-4-hydrogen", "xhigh", "xhigh"},          // no record: the name table answers
+		{schemas.Vertex, "gemini-4-hydrogen", "xhigh", "xhigh"},          // no record: the name table answers
+		{schemas.Gemini, "gemini-3-pro-preview", "xhigh", "high"},        // no record: the name table answers
+		{schemas.Vertex, "gemini-3-pro-preview", "xhigh", "high"},        // no record: the name table answers
 	} {
+		label := string(tc.provider) + " " + tc.model + " " + tc.effort
 		req := &schemas.BifrostResponsesRequest{
-			Provider: schemas.Gemini,
+			Provider: tc.provider,
 			Model:    tc.model,
 			Input:    []schemas.ResponsesMessage{interactionsUserText("hi")},
 			Params:   &schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr(tc.effort)}},
 		}
 		native, err := ToGeminiInteractionsRequest(req)
-		require.NoError(t, err, tc.model+" "+tc.effort)
-		require.NotNil(t, native.GenerationConfig, tc.model+" "+tc.effort)
-		require.NotNil(t, native.GenerationConfig.ThinkingLevel, tc.model+" "+tc.effort)
-		assert.Equal(t, tc.want, *native.GenerationConfig.ThinkingLevel, tc.model+" "+tc.effort)
+		require.NoError(t, err, label)
+		require.NotNil(t, native.GenerationConfig, label)
+		require.NotNil(t, native.GenerationConfig.ThinkingLevel, label)
+		assert.Equal(t, tc.want, *native.GenerationConfig.ThinkingLevel, label)
 	}
 }
 

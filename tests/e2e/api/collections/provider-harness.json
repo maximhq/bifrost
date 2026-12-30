@@ -405491,7 +405491,7 @@
     },
     {
       "name": "494. Gemini 4 Hydrogen xhigh thinking level (gemini 4 hydrogen thinking level)",
-      "description": "Gemini 4 Hydrogen (gemini-4-hydrogen) takes thinkingLevel low, medium, high (default) and xhigh, and rejects minimal. Bifrost had no thinking-level entry for it, so it used the low/medium/high fallback and clamped reasoning_effort xhigh (and max) down to high, and the typed /genai ingress turned a native xhigh into medium. These cases assert the OUTBOUND payload, so they do not depend on model behaviour: /v1/chat/completions and /v1/responses read it through x-bf-send-back-raw-request, /genai and /anthropic/v1/messages read it from the log row because those responses have no extra_fields. Each route is covered on both the gemini and vertex providers, which share the thinking-level table. gemini-4-argon, which has no xhigh rung, must still receive high. On the Interactions API (a /v1/responses turn continuing a stored run with previous_response_id), reasoning.effort xhigh must reach gemini-4-argon as thinking_level high and gemini-4-hydrogen as xhigh; the folder stores a seed run for those turns and deletes it last. Source: https://ai.google.dev/gemini-api/docs/thinking#thinking-levels",
+      "description": "Gemini 4 Hydrogen (gemini-4-hydrogen) takes thinkingLevel low, medium, high (default) and xhigh, and rejects minimal. Bifrost had no thinking-level entry for it, so it used the low/medium/high fallback and clamped reasoning_effort xhigh (and max) down to high, and the typed /genai ingress turned a native xhigh into medium. These cases assert the OUTBOUND payload, so they do not depend on model behaviour: /v1/chat/completions and /v1/responses read it through x-bf-send-back-raw-request, /genai and /anthropic/v1/messages read it from the log row because those responses have no extra_fields. Each route is covered on both the gemini and vertex providers, which share the thinking-level table. gemini-4-argon, which has no xhigh rung, must still receive high. On the Interactions API (a /v1/responses turn continuing a stored run with previous_response_id), reasoning.effort xhigh must reach gemini-4-argon as thinking_level high and gemini-4-hydrogen as xhigh on gemini, and gemini-4-hydrogen as xhigh on vertex; the folder stores a seed run per provider for those turns and deletes them last. Source: https://ai.google.dev/gemini-api/docs/thinking#thinking-levels",
       "item": [
         {
           "name": "gemini gemini/gemini-4-hydrogen /v1/chat/completions reasoning_effort xhigh sent as thinkingLevel xhigh",
@@ -406290,6 +406290,130 @@
           ]
         },
         {
+          "name": "vertex gemini-3.6-flash /genai v1beta1 interactions create stored, producer for the Vertex Interactions thinking_level turn",
+          "description": "Stores a short Interactions run on Vertex so the vertex /v1/responses turn below can continue it with previous_response_id, which routes it to the Interactions API instead of generateContent. The key is pinned to a global-location Vertex key, where Interactions runs are stored and the continuation can reach them. Deleted by the vertex cleanup case at the end of the folder.",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (Gemini 3)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini-3.6-flash\",\n  \"input\": \"Reply with the single word OK.\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta1/projects/{{vertexProject}}/locations/global/interactions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta1",
+                "projects",
+                "{{vertexProject}}",
+                "locations",
+                "global",
+                "interactions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gemini-3.6-flash /genai v1beta1 interactions create stored, producer for the Vertex Interactions thinking_level turn: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.within(200, 299);",
+                  "});",
+                  "if (pm.response.code < 200 || pm.response.code >= 300) { return; }",
+                  "pm.test('vertex gemini-3.6-flash /genai v1beta1 interactions create stored, producer for the Vertex Interactions thinking_level turn: served by vertex', function () {",
+                  "  pm.expect(pm.response.headers.get('x-bifrost-provider'), pm.response.text().slice(0, 400)).to.eql('vertex');",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "pm.test('vertex gemini-3.6-flash /genai v1beta1 interactions create stored, producer for the Vertex Interactions thinking_level turn: a stored run id', function () {",
+                  "  pm.expect(j.id, 'body: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.collectionVariables.set('h494VertexInteractionsSeedId', j.id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "vertex vertex/gemini-4-hydrogen /v1/responses on interactions reasoning.effort xhigh sent as thinking_level xhigh",
+          "description": "On the Interactions API, reasoning.effort xhigh must reach gemini-4-hydrogen on Vertex as its xhigh rung, clamped by Vertex's own capability record. previous_response_id routes the turn to Interactions; the outbound body is read through x-bf-send-back-raw-request. Source: https://ai.google.dev/gemini-api/docs/thinking#thinking-levels",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (Gemini 3)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-4-hydrogen\",\n  \"previous_response_id\": \"{{h494VertexInteractionsSeedId}}\",\n  \"store\": false,\n  \"input\": \"Reply with the single word OK.\",\n  \"reasoning\": {\n    \"effort\": \"xhigh\"\n  },\n  \"max_output_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex vertex/gemini-4-hydrogen /v1/responses on interactions reasoning.effort xhigh sent as thinking_level xhigh: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.within(200, 299);",
+                  "});",
+                  "if (pm.response.code < 200 || pm.response.code >= 300) { return; }",
+                  "pm.test('vertex vertex/gemini-4-hydrogen /v1/responses on interactions reasoning.effort xhigh sent as thinking_level xhigh: served by vertex', function () {",
+                  "  pm.expect(pm.response.headers.get('x-bifrost-provider'), pm.response.text().slice(0, 400)).to.eql('vertex');",
+                  "});",
+                  "var body = pm.response.json() || {};",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('vertex vertex/gemini-4-hydrogen /v1/responses on interactions reasoning.effort xhigh sent as thinking_level xhigh: raw_request captured', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored').to.be.an('object');",
+                  "});",
+                  "if (!rr || typeof rr !== 'object') { return; }",
+                  "pm.test('vertex vertex/gemini-4-hydrogen /v1/responses on interactions reasoning.effort xhigh sent as thinking_level xhigh: sent to the Interactions API as a continuation', function () {",
+                  "  pm.expect(rr.previous_interaction_id, 'raw_request: ' + JSON.stringify(rr).slice(0, 600)).to.eql(pm.collectionVariables.get('h494VertexInteractionsSeedId'));",
+                  "});",
+                  "var gc = rr.generation_config || {};",
+                  "pm.test('vertex vertex/gemini-4-hydrogen /v1/responses on interactions reasoning.effort xhigh sent as thinking_level xhigh: xhigh effort sent as thinking_level xhigh', function () {",
+                  "  pm.expect(gc.thinking_level, 'generation_config: ' + JSON.stringify(gc)).to.eql('xhigh');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "gemini interactions cleanup: delete the Interactions thinking_level seed run",
           "request": {
             "method": "DELETE",
@@ -406314,6 +406438,48 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('gemini interactions cleanup: delete the Interactions thinking_level seed run: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.within(200, 299);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "vertex interactions cleanup: delete the Vertex Interactions thinking_level seed run",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (Gemini 3)"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/{{h494VertexInteractionsSeedId}}?provider=vertex",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "{{h494VertexInteractionsSeedId}}"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex interactions cleanup: delete the Vertex Interactions thinking_level seed run: 2xx', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.within(200, 299);",
                   "});"
                 ]
