@@ -1,13 +1,11 @@
 package server
 
 import (
-	"context"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
-	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -202,48 +200,29 @@ func TestACustomersSingleBudgetFieldEditsItsOnlyCostCap(t *testing.T) {
 	require.Equal(t, several, s.organizationLimitOf("customers", id))
 }
 
-// Turning a team's or a customer's calendar on keeps the usage of an open period. Turning it off keeps it
-// until the next reset sweep, which clears a customer's cap whose rolling period began after the calendar one. A
-// team's cap moves its open period with the switch, so the sweep finds nothing to clear.
-func TestATeamsOrCustomersCalendarSwitchKeepsUsageUntilTheSweep(t *testing.T) {
+// Turning a team's or a customer's calendar on and off again keeps the usage of an open period: the switch moves the
+// period with it, so the sweep after it finds nothing to clear.
+func TestATeamsOrCustomersCalendarSwitchKeepsUsage(t *testing.T) {
 	now := time.Now().UTC()
 	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	for collection := range organizationKinds {
-		for name, tc := range map[string]struct {
-			made time.Time
-			left float64
-		}{
-			"made at this time of day, three days ago":  {now.Add(-72 * time.Hour), 0},
-			"made just before midnight, three days ago": {midnight.Add(-48*time.Hour - time.Millisecond), 7},
+		for name, made := range map[string]time.Time{
+			"made at this time of day, three days ago":  now.Add(-72 * time.Hour),
+			"made just before midnight, three days ago": midnight.Add(-48*time.Hour - time.Millisecond),
 		} {
 			t.Run(collection+"/"+name, func(t *testing.T) {
-				left := tc.left
-				if collection == "teams" {
-					left = 7
-				}
 				s := newLimitSaves(t)
 				id := createdID(t, s.must(fasthttp.MethodPost, collection, `{"name":"ml",`+sentLimit([]sentCap{{cost: 10, period: "1d"}}, nil)+`}`), organizationKinds[collection])
 				caps := s.limitsLeft()
 				require.Len(t, caps, 1)
-				usage := func() float64 { return heldBudget(s.gs, caps[0]).CurrentUsage }
-				sweep := func() {
-					s.gs.ResetExpiredBudgetsInMemory(context.Background(), true)
+				ageLimits(t, s.server, made, caps, nil)
+				require.True(t, countOnLimit(s.gs, caps, governance.CounterUsage{Cost: 7}))
+				for _, aligned := range []bool{true, false} {
+					s.must(fasthttp.MethodPut, collection+"/"+id, fmt.Sprintf(`{"calendar_aligned":%t}`, aligned))
+					require.Equal(t, 7.0, heldBudget(s.gs, caps[0]).CurrentUsage, "calendar aligned %t", aligned)
 					s.gs.ResetExpiredCounters()
+					require.Equal(t, 7.0, heldBudget(s.gs, caps[0]).CurrentUsage, "calendar aligned %t, after a sweep", aligned)
 				}
-				require.NoError(t, s.server.Config.ConfigStore.DB().Model(&configstoreTables.TableBudget{}).Where("id IN ?", caps).UpdateColumn("created_at", tc.made).Error)
-				ageLimits(t, s.server, tc.made, caps, nil)
-				if collection == "teams" {
-					require.True(t, countOnLimit(s.gs, caps, governance.CounterUsage{Cost: 7}))
-				}
-
-				s.must(fasthttp.MethodPut, collection+"/"+id, `{"calendar_aligned":true}`)
-				require.Equal(t, 7.0, usage(), "turning the calendar on keeps the usage")
-				sweep()
-				require.Equal(t, 7.0, usage(), "and so does the sweep after it")
-				s.must(fasthttp.MethodPut, collection+"/"+id, `{"calendar_aligned":false}`)
-				require.Equal(t, 7.0, usage(), "turning it off keeps the usage")
-				sweep()
-				require.Equal(t, left, usage(), "until the sweep")
 			})
 		}
 	}

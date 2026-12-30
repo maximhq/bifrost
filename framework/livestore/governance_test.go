@@ -132,30 +132,38 @@ func TestRemoveOfKeyDropsWhatItHolds(t *testing.T) {
 	require.True(t, ok)
 }
 
-// TestRefreshOfTeamRereadsItsLimit checks that refreshing only a team re-reads the limit it owns: a changed cap takes its
+// TestRefreshOfAnOwnerRereadsItsLimit checks that refreshing only a team, or a customer, re-reads the limit it owns: a changed cap takes its
 // new value, a limit made since, which no ref named, is found, and one whose row is gone is dropped.
-func TestRefreshOfTeamRereadsItsLimit(t *testing.T) {
-	ctx := context.Background()
-	db := governanceDB(t).DB()
-	s := loadedGovernance(t, db)
-	held := func() []*registry.Limit {
-		return s.Collections.Limits.List(registry.LimitByScope, registry.LimitScopeKey(tables.LimitScopeTeam, "team-1"))
-	}
-	refresh := func() { t.Helper(); require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindTeam, ID: "team-1"}})) }
-	require.Len(t, held(), 1)
+func TestRefreshOfAnOwnerRereadsItsLimit(t *testing.T) {
+	for kind, scope := range map[Kind]string{KindTeam: tables.LimitScopeTeam, KindCustomer: tables.LimitScopeCustomer} {
+		t.Run(scope, func(t *testing.T) {
+			ctx, db, owner := context.Background(), governanceDB(t).DB(), "owner-1"
+			require.NoError(t, db.Create(&tables.TableTeam{ID: owner, Name: owner}).Error)
+			require.NoError(t, db.Create(&tables.TableCustomer{ID: owner, Name: owner}).Error)
+			limit := func(id string, cost float64) {
+				require.NoError(t, db.Create(&tables.TableLimit{ID: "l-" + id, Scope: scope, ScopeID: &owner, Model: "*"}).Error)
+				require.NoError(t, db.Create(&tables.TableLimitWindow{ID: "w-" + id, LimitID: "l-" + id, ResetPeriod: "1w", MaxCost: &cost}).Error)
+			}
+			limit("old", 10)
+			s := loadedGovernance(t, db)
+			held := func() []*registry.Limit {
+				return s.Collections.Limits.List(registry.LimitByScope, registry.LimitScopeKey(scope, owner))
+			}
+			refresh := func() { t.Helper(); require.NoError(t, s.Refresh(ctx, []Ref{{Kind: kind, ID: owner}})) }
+			require.Len(t, held(), 1)
 
-	require.NoError(t, db.Model(&tables.TableLimitWindow{}).Where("id = ?", "w-team").UpdateColumn("max_cost", 25).Error)
-	refresh()
-	require.Equal(t, 25.0, *held()[0].Windows[0].MaxCost)
-	require.NoError(t, db.Where("limit_id = ?", "l-team").Delete(&tables.TableLimitWindow{}).Error)
-	require.NoError(t, db.Delete(&tables.TableLimit{ID: "l-team"}).Error)
-	refresh()
-	require.Empty(t, held())
-	team, cost := "team-1", 5.0
-	require.NoError(t, db.Create(&tables.TableLimit{ID: "l-new", Scope: tables.LimitScopeTeam, ScopeID: &team, Model: "*"}).Error)
-	require.NoError(t, db.Create(&tables.TableLimitWindow{ID: "w-new", LimitID: "l-new", ResetPeriod: "1w", MaxCost: &cost}).Error)
-	refresh()
-	require.Equal(t, "l-new", held()[0].ID)
+			require.NoError(t, db.Model(&tables.TableLimitWindow{}).Where("id = ?", "w-old").UpdateColumn("max_cost", 25).Error)
+			refresh()
+			require.Equal(t, 25.0, *held()[0].Windows[0].MaxCost)
+			require.NoError(t, db.Where("limit_id = ?", "l-old").Delete(&tables.TableLimitWindow{}).Error)
+			require.NoError(t, db.Delete(&tables.TableLimit{ID: "l-old"}).Error)
+			refresh()
+			require.Empty(t, held())
+			limit("new", 5)
+			refresh()
+			require.Equal(t, "l-new", held()[0].ID)
+		})
+	}
 }
 
 // TestDeleteOfTeamRereadsItsKeys checks that deleting a team and refreshing a Remove ref of it
@@ -201,15 +209,15 @@ func TestLimitOwnersFlagUnheldLimits(t *testing.T) {
 		t.Helper()
 		require.NoError(t, db.Exec("INSERT INTO build_limit_owners (id, budget_id, rate_limit_id, calendar_aligned) VALUES (?, ?, ?, ?)", id, budgetID, rateLimitID, aligned).Error)
 	}
-	rolling := "customer-build-rolling"
-	require.NoError(t, db.Create(&tables.TableCustomer{ID: rolling, Name: "rolling"}).Error)
+	rolling := "config-build-rolling"
+	require.NoError(t, db.Create(&tables.TableModelConfig{ID: rolling, ModelName: "gpt-4o", Scope: tables.ModelConfigScopeProject, ScopeID: &rolling}).Error)
 	require.NoError(t, db.Create(&tables.TableBudget{ID: "b-build-owned", MaxLimit: 1, ResetDuration: "1d"}).Error)
 	require.NoError(t, db.Create(&tables.TableBudget{ID: "b-build-plain", MaxLimit: 1, ResetDuration: "1d"}).Error)
-	require.NoError(t, db.Create(&tables.TableBudget{ID: "b-build-customer", MaxLimit: 1, ResetDuration: "1d", CustomerID: &rolling}).Error)
+	require.NoError(t, db.Create(&tables.TableBudget{ID: "b-build-config", MaxLimit: 1, ResetDuration: "1d", ModelConfigID: &rolling}).Error)
 	require.NoError(t, db.Create(&tables.TableRateLimit{ID: "rl-build-owned", RequestMaxLimit: &requests, RequestResetDuration: &window}).Error)
 	owner("o-1", "b-build-owned", "", false)
 	owner("o-2", "b-build-owned", "rl-build-owned", true)
-	owner("o-3", "b-build-customer", "", true)
+	owner("o-3", "b-build-config", "", true)
 
 	budgetOwners := []registry.LimitOwner{{From: "build_limit_owners o", Column: "o.budget_id", Calendar: "o.calendar_aligned"}}
 	rateLimitOwners := []registry.LimitOwner{{From: "build_limit_owners o", Column: "o.rate_limit_id", Calendar: "o.calendar_aligned"}}
@@ -226,7 +234,7 @@ func TestLimitOwnersFlagUnheldLimits(t *testing.T) {
 	}
 	require.True(t, budgetAligned("b-build-owned"), "an unheld budget an aligned owner holds is calendar aligned")
 	require.False(t, budgetAligned("b-build-plain"))
-	require.False(t, budgetAligned("b-build-customer"), "a customer's budget takes its customer's flag, not a build owner's")
+	require.False(t, budgetAligned("b-build-config"), "a model config's budget takes its config's flag, not a build owner's")
 	r, ok := cols.RateLimits.Get("rl-build-owned")
 	require.True(t, ok)
 	require.True(t, r.IsCalendarAligned)

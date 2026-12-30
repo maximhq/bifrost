@@ -39,16 +39,16 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 		holds  func(budget *configstoreTables.TableBudget, id string)
 	}
 	owners := map[string]owner{
-		"customer": {
-			table: &configstoreTables.TableCustomer{},
+		"model config": {
+			table: &configstoreTables.TableModelConfig{},
 			create: func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error {
-				return store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: id, Name: id, RateLimitID: rateLimitID})
+				project := "project"
+				return store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: id, ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeProject, ScopeID: &project, RateLimitID: rateLimitID})
 			},
 			reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
-				err := server.ReloadCustomer(ctx, id)
-				return err
+				return server.ReloadModelConfig(ctx, id)
 			},
-			holds: func(budget *configstoreTables.TableBudget, id string) { budget.CustomerID = &id },
+			holds: func(budget *configstoreTables.TableBudget, id string) { budget.ModelConfigID = &id },
 		},
 	}
 	for name, o := range owners {

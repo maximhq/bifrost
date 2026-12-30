@@ -802,9 +802,6 @@ func TestASaveKeepsATokenCapTheAnswerCannotShow(t *testing.T) {
 func TestARequestCapOnAPeriodTheLimitHasCountsWhatThatPeriodUsed(t *testing.T) {
 	ctx := context.Background()
 	for _, row := range limitOwners {
-		if row.name == "customer" {
-			continue // its limit has no windows
-		}
 		t.Run(row.name, func(t *testing.T) {
 			s := newLimitSaves(t)
 			costAndTokens := sentLimit([]sentCap{{cost: 10, period: "1d"}}, schemas.Ptr(1000))

@@ -57,12 +57,6 @@ type GovernanceManager interface {
 	// enforces spend, leaving each reset boundary untouched. Enterprise also
 	// propagates the reset to cluster peers, which is what owner addresses.
 	ResetBudgetUsageInMemory(ctx context.Context, owner BudgetUsageResetOwner, budgetIDs []string) error
-	// AdoptCalendarAlignmentInMemory re-anchors the given budgets and rate limit
-	// onto the calendar boundaries they have just been told to follow, preserving
-	// their usage. Called only on the transition from rolling to calendar-aligned;
-	// without it that switch clears the usage of every window that opened before
-	// the current boundary.
-	AdoptCalendarAlignmentInMemory(ctx context.Context, owner BudgetUsageResetOwner, budgetIDs []string, rateLimitIDs []string) error
 	// RemoveVirtualKey, RemoveTeam, RemoveCustomer, RemoveModelConfig and RemoveVirtualMCP make memory
 	// follow a delete the handler committed: the deleted record is dropped without reading its row,
 	// and the live store follows its links in the same refresh, removing the records it owns and
@@ -114,7 +108,6 @@ type BudgetUsageResetOwner struct {
 
 // Budget owner kinds, matching the enterprise cluster entity type values.
 const (
-	BudgetOwnerCustomer    = "customer"
 	BudgetOwnerModelConfig = "model_config"
 )
 
@@ -981,38 +974,6 @@ func (r *budgetUsageReset) apply(ctx context.Context, store configstore.ConfigSt
 	return nil
 }
 
-// adoptCalendarAlignment re-anchors an owner's open windows after calendar
-// alignment was switched on, and is a no-op on every other write.
-//
-// The switch is otherwise destructive. The reset sweep treats a window as due
-// whenever its boundary is later than its last reset, and a freshly aligned window
-// is measured against the most recent calendar boundary, so anything that opened
-// before that boundary is due immediately and its usage is cleared on the next
-// tick. For a monthly budget that is most of the month.
-//
-// Adoption moves each window's boundary forward onto the grid instead, which the
-// forward-only guard permits, so the window reads as current and its usage
-// survives until the next real boundary. Every window is judged on its own
-// duration, so a monthly budget can adopt while an hourly counter beside it stays
-// rolling untouched.
-//
-// Runs after the in-memory reload, for the same reason the usage reset does: the
-// reload carries cached values forward and would otherwise overwrite the change.
-func (h *GovernanceHandler) adoptCalendarAlignment(ctx context.Context, switchedOn bool, owner BudgetUsageResetOwner, budgets []configstoreTables.TableBudget, rateLimitID *string) error {
-	if !switchedOn {
-		return nil
-	}
-	budgetIDs := make([]string, 0, len(budgets))
-	for _, budget := range budgets {
-		budgetIDs = append(budgetIDs, budget.ID)
-	}
-	var rateLimitIDs []string
-	if rateLimitID != nil && *rateLimitID != "" {
-		rateLimitIDs = append(rateLimitIDs, *rateLimitID)
-	}
-	return h.manager.AdoptCalendarAlignmentInMemory(ctx, owner, budgetIDs, rateLimitIDs)
-}
-
 // overlayVirtualKeyUsage is the manager's OverlayLiveUsage over every tier a key's response shows: the key's own
 // limits, each provider config's and those of each per-model budget under it.
 func (h *GovernanceHandler) overlayVirtualKeyUsage(ctx context.Context, vk *configstoreTables.TableVirtualKey) {
@@ -1040,8 +1001,7 @@ const (
 	// NewBudgetStartsAtZero starts every new budget at zero usage.
 	NewBudgetStartsAtZero NewBudgetUsage = iota
 	// NewBudgetInheritsShorterWindow starts a new budget with the usage of the owner's closest shorter
-	// window, since that spend happened inside the new window too. Customers and model configs work
-	// this way.
+	// window, since that spend happened inside the new window too. Model configs work this way.
 	NewBudgetInheritsShorterWindow
 )
 
@@ -1181,21 +1141,6 @@ func (h *GovernanceHandler) reconcileModelConfigBudgets(ctx context.Context, tx 
 		return err
 	}
 	mc.Budgets = reconciled
-	return nil
-}
-
-// reconcileCustomerBudgets upserts the desired set of budgets owned by a customer
-// (via TableBudget.CustomerID), preserving usage on matched rows and deleting removed ones.
-// It mutates customer.Budgets to the reconciled set. Mirrors reconcileModelConfigBudgets.
-func (h *GovernanceHandler) reconcileCustomerBudgets(ctx context.Context, tx *gorm.DB, customer *configstoreTables.TableCustomer, requests []CreateBudgetRequest, usageReset *budgetUsageReset) error {
-	cid := customer.ID
-	reconciled, err := ReconcileOwnedBudgets(ctx, h.configStore, tx, customer.Budgets, requests, customer.CalendarAligned, func(b *configstoreTables.TableBudget) {
-		b.CustomerID = &cid
-	}, usageReset, NewBudgetInheritsShorterWindow)
-	if err != nil {
-		return err
-	}
-	customer.Budgets = reconciled
 	return nil
 }
 
@@ -3354,18 +3299,14 @@ func (h *GovernanceHandler) getTeams(ctx *fasthttp.RequestCtx) {
 	})
 }
 
-// teamLimitEdit returns what a request changes of a team's limit. stored is the team as it is saved, nil for a new one: a
-// budget keeps the ID it matches there, by ID or else by reset window, and a cap sent without a period the period it has.
-// A request that breaks a rule is a *badRequestError. reset clears the usage of the windows that cap cost, when the
-// request sends budgets. A budget of a new window starts at zero, also when a shorter one has usage.
-func teamLimitEdit(stored *configstoreTables.TableTeam, budgets []CreateBudgetRequest, rateLimit *UpdateRateLimitRequest, reset bool) (configstore.OwnerLimitEdit, error) {
+// ownerLimitEdit returns what a request changes of the limit of a team or a customer. hadBudgets and hadRateLimit show the
+// limit as it is saved: a budget keeps the ID it matches there, by ID or else by reset window, and a cap sent without a
+// period the period it has. A request that breaks a rule is a *badRequestError. reset clears the usage of the windows that
+// cap cost, when the request sends budgets.
+func ownerLimitEdit(hadBudgets []configstoreTables.TableBudget, hadRateLimit *configstoreTables.TableRateLimit, budgets []CreateBudgetRequest, rateLimit *UpdateRateLimitRequest, reset bool) (configstore.OwnerLimitEdit, error) {
 	var edit configstore.OwnerLimitEdit
-	var had []configstoreTables.TableBudget
-	if stored != nil {
-		had = stored.Budgets
-	}
 	if budgets != nil {
-		planned, err := planOwnedBudgets(had, budgets)
+		planned, err := planOwnedBudgets(hadBudgets, budgets)
 		if err != nil {
 			return edit, err
 		}
@@ -3373,8 +3314,8 @@ func teamLimitEdit(stored *configstoreTables.TableTeam, budgets []CreateBudgetRe
 	}
 	if rateLimit != nil {
 		wanted := configstoreTables.TableRateLimit{}
-		if stored != nil && stored.RateLimit != nil {
-			wanted = *stored.RateLimit
+		if hadRateLimit != nil {
+			wanted = *hadRateLimit
 		}
 		applyRateLimitUpdate(&wanted, rateLimit) // without a maximum it has no cap left, which takes the limit's away
 		if err := validateRateLimit(&wanted); err != nil {
@@ -3386,13 +3327,24 @@ func teamLimitEdit(stored *configstoreTables.TableTeam, budgets []CreateBudgetRe
 }
 
 // saveTeamLimit saves what edit changes of the limit of team, whose row tx has written, with the calendar switch of that
-// row, and returns the team as it is stored then.
+// row, and returns the team as it is stored then. A budget of a new window starts at zero, also when a shorter one has
+// usage, unlike a customer's.
 func (h *GovernanceHandler) saveTeamLimit(ctx context.Context, tx *gorm.DB, team *configstoreTables.TableTeam, edit configstore.OwnerLimitEdit) (*configstoreTables.TableTeam, error) {
 	edit.CalendarAligned = &team.CalendarAligned
 	if err := configstore.SaveOwnerV2Limit(ctx, h.configStore, tx, configstoreTables.LimitScopeTeam, team.ID, edit); err != nil {
 		return nil, err
 	}
 	return h.configStore.GetTeam(ctx, team.ID, tx)
+}
+
+// saveCustomerLimit does for customer what saveTeamLimit does for a team. A budget of a new window starts with what the
+// closest shorter one has used.
+func (h *GovernanceHandler) saveCustomerLimit(ctx context.Context, tx *gorm.DB, customer *configstoreTables.TableCustomer, edit configstore.OwnerLimitEdit) (*configstoreTables.TableCustomer, error) {
+	edit.CalendarAligned, edit.NewWindowTakesShorterCost = &customer.CalendarAligned, true
+	if err := configstore.SaveOwnerV2Limit(ctx, h.configStore, tx, configstoreTables.LimitScopeCustomer, customer.ID, edit); err != nil {
+		return nil, err
+	}
+	return h.configStore.GetCustomer(ctx, customer.ID, tx)
 }
 
 // createTeam handles POST /api/governance/teams - Create a new team
@@ -3423,7 +3375,7 @@ func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 	for i := range req.Budgets { // a new team has no budget that an ID could name
 		req.Budgets[i].ID = ""
 	}
-	edit, err := teamLimitEdit(nil, req.Budgets, (*UpdateRateLimitRequest)(req.RateLimit), false)
+	edit, err := ownerLimitEdit(nil, nil, req.Budgets, (*UpdateRateLimitRequest)(req.RateLimit), false)
 	if err != nil {
 		SendError(ctx, 400, err.Error())
 		return
@@ -3583,7 +3535,7 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 		if err != nil {
 			return err
 		}
-		edit, err := teamLimitEdit(stored, req.Budgets, req.RateLimit, req.ResetBudgetUsage != nil && *req.ResetBudgetUsage)
+		edit, err := ownerLimitEdit(stored.Budgets, stored.RateLimit, req.Budgets, req.RateLimit, req.ResetBudgetUsage != nil && *req.ResetBudgetUsage)
 		if err != nil {
 			return err
 		}
@@ -3768,6 +3720,11 @@ func (h *GovernanceHandler) createCustomer(ctx *fasthttp.RequestCtx) {
 			ResetDuration: req.Budget.ResetDuration,
 		}}
 	}
+	edit, err := ownerLimitEdit(nil, nil, budgetRequests, (*UpdateRateLimitRequest)(req.RateLimit), false)
+	if err != nil {
+		SendError(ctx, 400, err.Error())
+		return
+	}
 	var customer configstoreTables.TableCustomer
 	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
 		customer = configstoreTables.TableCustomer{
@@ -3778,30 +3735,11 @@ func (h *GovernanceHandler) createCustomer(ctx *fasthttp.RequestCtx) {
 		if err := h.configStore.CreateCustomer(ctx, &customer, tx); err != nil {
 			return err
 		}
-		if len(budgetRequests) > 0 {
-			if err := h.reconcileCustomerBudgets(ctx, tx, &customer, budgetRequests, nil); err != nil {
-				return err
-			}
+		saved, err := h.saveCustomerLimit(ctx, tx, &customer, edit)
+		if err != nil {
+			return err
 		}
-		if req.RateLimit != nil {
-			rateLimit := configstoreTables.TableRateLimit{
-				ID:                      uuid.NewString(),
-				TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
-				TokenResetDuration:      req.RateLimit.TokenResetDuration,
-				RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
-				RequestResetDuration:    req.RateLimit.RequestResetDuration,
-				ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
-				TokenLastReset:          time.Now(),
-				RequestLastReset:        time.Now(),
-			}
-			if err := h.configStore.CreateRateLimit(ctx, &rateLimit, tx); err != nil {
-				return err
-			}
-			customer.RateLimitID = &rateLimit.ID
-			if err := h.configStore.UpdateCustomer(ctx, &customer, tx); err != nil {
-				return err
-			}
-		}
+		customer = *saved
 		return nil
 	}); err != nil {
 		var badReqErr *badRequestError
@@ -3818,10 +3756,6 @@ func (h *GovernanceHandler) createCustomer(ctx *fasthttp.RequestCtx) {
 	}
 	rec := lib.RecordAuditChange(ctx, "customer.created", "customer", customer.ID, customer.Name, nil, auditCustomer(&customer))
 	if err := h.manager.ReloadCustomer(ctx, customer.ID); err != nil {
-		// The committed row lacks the rate limit and budgets saved beside it; record them when the database answers.
-		if saved, readErr := h.configStore.GetCustomer(ctx, customer.ID); readErr == nil && saved != nil {
-			rec.SetAfter(auditCustomer(saved))
-		}
 		logger.Error("failed to reload customer after create: %v", err)
 		SendReloadFailure(ctx, "Customer created")
 		return
@@ -3861,6 +3795,28 @@ func (h *GovernanceHandler) getCustomer(ctx *fasthttp.RequestCtx) {
 	})
 }
 
+// customerBudgetRequests returns the budgets a request sets on a customer that has had, nil when it names none. The single
+// budget of the deprecated field stands for all of them, and is refused when the customer has more.
+func customerBudgetRequests(req *UpdateCustomerRequest, had []configstoreTables.TableBudget) ([]CreateBudgetRequest, error) {
+	budgets := req.Budgets
+	if budgets == nil && req.Budget != nil {
+		if len(had) > 1 {
+			return nil, &badRequestError{err: fmt.Errorf("deprecated 'budget' field cannot be used when multiple budgets already exist; use 'budgets'")}
+		}
+		var existing *configstoreTables.TableBudget
+		if len(had) == 1 {
+			existing = &had[0]
+		}
+		if budgets = BudgetsFromSingleBudgetUpdate(req.Budget, existing); budgets == nil && !isBudgetRemovalRequest(req.Budget) {
+			return nil, &badRequestError{err: fmt.Errorf("both max_limit and reset_duration are required when creating a new budget")}
+		}
+	}
+	if budgets == nil {
+		return nil, nil
+	}
+	return append([]CreateBudgetRequest{}, *budgets...), nil
+}
+
 // updateCustomer handles PUT /api/governance/customers/{customer_id} - Update a customer
 func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
 	customerID := ctx.UserValue("customer_id").(string)
@@ -3869,13 +3825,6 @@ func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, "Invalid JSON")
 		return
 	}
-	// The operator's explicit "reset usage" choice. Carried into budget
-	// reconciliation and collected there, so the in-memory store can be cleared
-	// once the transaction commits.
-	usageReset := &budgetUsageReset{requested: req.ResetBudgetUsage != nil && *req.ResetBudgetUsage}
-	// See adoptCalendarAlignment: captured before the update so open windows are
-	// re-anchored rather than reset when alignment is switched on.
-	alignmentSwitchedOn := false
 	if req.Budgets != nil && req.Budget != nil {
 		SendError(ctx, 400, "only one of 'budget' or 'budgets' may be set")
 		return
@@ -3911,94 +3860,33 @@ func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
 	before := auditCustomer(customer)
 	// Updating customer in database
 	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		var rateLimitIDToDelete string
-
-		// Update fields if provided
 		if req.Name != nil {
 			customer.Name = *req.Name
 		}
 		if req.CalendarAligned != nil {
-			alignmentSwitchedOn = !customer.CalendarAligned && *req.CalendarAligned
 			customer.CalendarAligned = *req.CalendarAligned
 		}
-		// Handle budget updates: prefer Budgets slice; coerce legacy Budget if needed.
-		effectiveBudgets := req.Budgets
-		if effectiveBudgets == nil && req.Budget != nil {
-			if len(customer.Budgets) > 1 {
-				return &badRequestError{err: fmt.Errorf("deprecated 'budget' field cannot be used when multiple budgets already exist; use 'budgets'")}
-			}
-			var existingBudget *configstoreTables.TableBudget
-			if len(customer.Budgets) == 1 {
-				existingBudget = &customer.Budgets[0]
-			}
-			effectiveBudgets = BudgetsFromSingleBudgetUpdate(req.Budget, existingBudget)
-			if effectiveBudgets == nil && !isBudgetRemovalRequest(req.Budget) {
-				return &badRequestError{err: fmt.Errorf("both max_limit and reset_duration are required when creating a new budget")}
-			}
-		}
-		if effectiveBudgets != nil {
-			if err := h.reconcileCustomerBudgets(ctx, tx, customer, *effectiveBudgets, usageReset); err != nil {
-				return err
-			}
-		}
-		// Handle rate limit updates
-		if req.RateLimit != nil {
-			// Check if rate limit values are empty - means remove rate limit (reset durations don't matter)
-			rateLimitIsEmpty := req.RateLimit.TokenMaxLimit == nil && req.RateLimit.RequestMaxLimit == nil
-			if rateLimitIsEmpty {
-				// Mark rate limit for deletion after FK is removed
-				if customer.RateLimitID != nil {
-					rateLimitIDToDelete = *customer.RateLimitID
-					customer.RateLimitID = nil
-					customer.RateLimit = nil
-				}
-			} else if customer.RateLimitID != nil {
-				// Update existing rate limit
-				rateLimit := configstoreTables.TableRateLimit{}
-				if err := tx.First(&rateLimit, "id = ?", *customer.RateLimitID).Error; err != nil {
-					return err
-				}
-				applyRateLimitUpdate(&rateLimit, req.RateLimit)
-				if err := validateRateLimit(&rateLimit); err != nil {
-					return err
-				}
-				if err := h.configStore.UpdateRateLimit(ctx, &rateLimit, tx); err != nil {
-					return err
-				}
-				customer.RateLimit = &rateLimit
-			} else {
-				// Create new rate limit
-				rateLimit := configstoreTables.TableRateLimit{
-					ID:                      uuid.NewString(),
-					TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
-					TokenResetDuration:      req.RateLimit.TokenResetDuration,
-					RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
-					RequestResetDuration:    req.RateLimit.RequestResetDuration,
-					ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
-					TokenLastReset:          time.Now(),
-					RequestLastReset:        time.Now(),
-				}
-				if err := validateRateLimit(&rateLimit); err != nil {
-					return err
-				}
-				if err := h.configStore.CreateRateLimit(ctx, &rateLimit, tx); err != nil {
-					return err
-				}
-				customer.RateLimitID = &rateLimit.ID
-				customer.RateLimit = &rateLimit
-			}
-		}
-
 		if err := h.configStore.UpdateCustomer(ctx, customer, tx); err != nil {
 			return err
 		}
-
-		if rateLimitIDToDelete != "" {
-			if err := tx.Delete(&configstoreTables.TableRateLimit{}, "id = ?", rateLimitIDToDelete).Error; err != nil {
-				return err
-			}
+		// The write of the row holds it, so the limit is read as no other save of this customer changes it any more.
+		stored, err := h.configStore.GetCustomer(ctx, customer.ID, tx)
+		if err != nil {
+			return err
 		}
-
+		budgets, err := customerBudgetRequests(&req, stored.Budgets)
+		if err != nil {
+			return err
+		}
+		edit, err := ownerLimitEdit(stored.Budgets, stored.RateLimit, budgets, req.RateLimit, req.ResetBudgetUsage != nil && *req.ResetBudgetUsage)
+		if err != nil {
+			return err
+		}
+		saved, err := h.saveCustomerLimit(ctx, tx, customer, edit)
+		if err != nil {
+			return err
+		}
+		customer = saved
 		return nil
 	}); err != nil {
 		var badReqErr *badRequestError
@@ -4010,35 +3898,15 @@ func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Not swallowed on this path: the usage reset below is ordered after the reload
-	// and depends on it, so continuing would clear usage against stale in-memory
-	// config and still answer 200 with the pre-update customer.
+	// Not swallowed on this path: the database already holds the new limit while requests are held to the previous one.
 	rec := lib.RecordAuditChange(ctx, "customer.updated", "customer", customer.ID, customer.Name, before, auditCustomer(customer))
 	if err := h.manager.ReloadCustomer(ctx, customer.ID); err != nil {
 		logger.Error("failed to reload customer: %v", err)
 		SendReloadFailure(ctx, "Customer updated")
 		return
 	}
-	// Clear usage in the store that enforces spend. This runs after the reload,
-	// which deliberately carries each budget's cached usage forward and would
-	// otherwise undo the reset. Enterprise propagates it to cluster peers.
-	if len(usageReset.budgetIDs) > 0 {
-		if err := h.manager.ResetBudgetUsageInMemory(ctx, BudgetUsageResetOwner{Kind: BudgetOwnerCustomer, ID: customer.ID}, usageReset.budgetIDs); err != nil {
-			logger.Error("failed to reset in-memory budget usage for Customer: %v", err)
-			SendReloadFailure(ctx, "Customer updated")
-			return
-		}
-	}
-	// The written row holds the budget and rate limit IDs the transaction stored.
-	if err := h.adoptCalendarAlignment(ctx, alignmentSwitchedOn,
-		BudgetUsageResetOwner{Kind: BudgetOwnerCustomer, ID: customer.ID}, customer.Budgets, customer.RateLimitID); err != nil {
-		logger.Error("failed to adopt calendar alignment for Customer: %v", err)
-		SendReloadFailure(ctx, "Customer updated")
-		return
-	}
-	// The row the response shows, read back once the reload, the usage reset and the calendar adoption
-	// ran, with the retries a reload gives its re-read; a read that still fails is answered as a failed
-	// read-back, not with the row as written.
+	// The row the response shows, read back once the reload ran, with the retries a reload gives its
+	// re-read; a read that still fails is answered as a failed read-back, not with the row as written.
 	preloadedCustomer, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TableCustomer, error) {
 		return h.configStore.GetCustomer(readCtx, customer.ID)
 	})
@@ -4047,7 +3915,6 @@ func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
 		sendReadBackFailure(ctx, err, "Customer updated", func(error) { SendError(ctx, 404, "Customer not found") })
 		return
 	}
-	// After the reload and its follow-ups, so the response shows the usage they left.
 	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedCustomer.Budgets}, []*configstoreTables.TableRateLimit{preloadedCustomer.RateLimit})
 	rec.SetAfter(auditCustomer(preloadedCustomer))
 	SendJSON(ctx, map[string]interface{}{

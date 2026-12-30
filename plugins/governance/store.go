@@ -1231,8 +1231,8 @@ func (gs *LocalGovernanceStore) GetGovernanceData(ctx context.Context) *Governan
 // customer and model config as the config store loads them, with their budgets and rate limits
 // replaced by the live ones in liveBudgets and liveRateLimits. The from_memory admin reads serve it,
 // so their responses carry every column of the rows and list each key once, under its ID, as the
-// database listing does, a key whose value no longer resolves included. A team, and a model config stored as a limit, is read with its
-// budgets and rate limit, and overlay, a store's OverlayLiveUsage, gives those their live usage.
+// database listing does, a key whose value no longer resolves included. A team, a customer, and a
+// model config stored as a limit, is read with its budgets and rate limit, and overlay, a store's OverlayLiveUsage, gives those their live usage.
 func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigStore, liveBudgets map[string]*configstoreTables.TableBudget, liveRateLimits map[string]*configstoreTables.TableRateLimit, overlay func(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit)) (*GovernanceData, error) {
 	src, err := loadSnapshotSources(ctx, configStore, liveBudgets, liveRateLimits, overlay)
 	if err != nil {
@@ -1270,25 +1270,6 @@ func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigS
 		clone := *customer
 		clone.Teams = make([]configstoreTables.TableTeam, 0)
 		clone.VirtualKeys = make([]configstoreTables.TableVirtualKey, 0)
-		// Refresh each owned budget from the live budget map.
-		refreshedBudgets := make([]configstoreTables.TableBudget, 0, len(clone.Budgets))
-		for _, b := range clone.Budgets {
-			if liveBudget, exists := src.budgets.Load(b.ID); exists && liveBudget != nil {
-				if lb, ok := liveBudget.(*configstoreTables.TableBudget); ok {
-					refreshedBudgets = append(refreshedBudgets, *lb)
-					continue
-				}
-			}
-			refreshedBudgets = append(refreshedBudgets, b)
-		}
-		clone.Budgets = refreshedBudgets
-		if clone.RateLimitID != nil {
-			if liveRL, exists := src.rateLimits.Load(*clone.RateLimitID); exists && liveRL != nil {
-				if rl, ok := liveRL.(*configstoreTables.TableRateLimit); ok {
-					clone.RateLimit = rl
-				}
-			}
-		}
 		customers[key.(string)] = &clone
 		return true // continue iteration
 	})
@@ -1434,7 +1415,7 @@ type snapshotSources struct {
 
 // loadSnapshotSources reads the configuration rows from configStore with the loaders the store
 // once loaded itself from, and takes budgets and rate limits, with their live usage, from budgets
-// and rateLimits, and those of teams and of model configs stored as limits from the rows, by overlay.
+// and rateLimits, and those of teams, customers and model configs stored as limits from the rows, by overlay.
 func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStore, budgets map[string]*configstoreTables.TableBudget, rateLimits map[string]*configstoreTables.TableRateLimit, overlay func(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit)) (*snapshotSources, error) {
 	src := &snapshotSources{
 		virtualKeys: snapshotSource{}, teams: snapshotSource{}, customers: snapshotSource{}, budgets: snapshotSource{},
@@ -1476,25 +1457,25 @@ func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStor
 	}
 	var ofLimits [][]configstoreTables.TableBudget
 	var ratesOfLimits []*configstoreTables.TableRateLimit
+	add := func(budgets []configstoreTables.TableBudget, rateLimit *configstoreTables.TableRateLimit) {
+		ofLimits, ratesOfLimits = append(ofLimits, budgets), append(ratesOfLimits, rateLimit)
+		for i := range budgets {
+			src.budgets[budgets[i].ID] = &budgets[i]
+		}
+		if rateLimit != nil {
+			src.rateLimits[rateLimit.ID] = rateLimit
+		}
+	}
 	for i := range modelConfigs {
 		if mc := &modelConfigs[i]; configstore.ModelConfigsAreLimits(mc.Scope) {
-			ofLimits, ratesOfLimits = append(ofLimits, mc.Budgets), append(ratesOfLimits, mc.RateLimit)
-			for j := range mc.Budgets {
-				src.budgets[mc.Budgets[j].ID] = &mc.Budgets[j]
-			}
-			if mc.RateLimit != nil {
-				src.rateLimits[mc.RateLimit.ID] = mc.RateLimit
-			}
+			add(mc.Budgets, mc.RateLimit)
 		}
 	}
 	for i := range teams {
-		ofLimits, ratesOfLimits = append(ofLimits, teams[i].Budgets), append(ratesOfLimits, teams[i].RateLimit)
-		for j := range teams[i].Budgets {
-			src.budgets[teams[i].Budgets[j].ID] = &teams[i].Budgets[j]
-		}
-		if teams[i].RateLimit != nil {
-			src.rateLimits[teams[i].RateLimit.ID] = teams[i].RateLimit
-		}
+		add(teams[i].Budgets, teams[i].RateLimit)
+	}
+	for i := range customers {
+		add(customers[i].Budgets, customers[i].RateLimit)
 	}
 	overlay(ctx, ofLimits, ratesOfLimits)
 	return src, nil
@@ -1963,14 +1944,15 @@ func (gs *LocalGovernanceStore) PermitProviderLimits(context.Context, schemas.Pe
 // Nothing downstream asks what kind of owner came back, so answering with a project's limits, or a
 // user's, or both according to how that deployment is configured, needs no other path to change.
 //
-// A key's own limits are limits on every model, which PermitModelLimits returns. A team's have windows, a customer's do not.
+// A key's own limits are limits on every model, which PermitModelLimits returns. A team's and a customer's have windows,
+// so no budget or rate limit is among them.
 func (gs *LocalGovernanceStore) OwnerLimits(ctx context.Context, permit schemas.Permit) (budgets, rateLimits, limits []schemas.Limit) {
 	vk := gs.virtualKeyOf(ctx, permit)
 	if vk == nil {
 		return nil, nil, nil
 	}
 
-	return gs.organizationLimitsForVirtualKey(ctx, vk)
+	return nil, nil, gs.organizationLimitsForVirtualKey(ctx, vk)
 }
 
 // The team and customer rows an owner sits under, read straight from the in-memory maps.
@@ -2001,57 +1983,32 @@ func (gs *LocalGovernanceStore) TeamLimits(teamID string) []schemas.Limit {
 	return gs.limitsOfTeam(team)
 }
 
+// CustomerLimits returns the limits a customer has of its own, as TeamLimits does for a team.
+func (gs *LocalGovernanceStore) CustomerLimits(customerID string) []schemas.Limit {
+	customer, ok := gs.live.Collections.Customers.Get(customerID)
+	if !ok {
+		return nil
+	}
+	return gs.limitsOfCustomer(customer)
+}
+
 // limitsOfTeam is TeamLimits for a team already looked up.
 func (gs *LocalGovernanceStore) limitsOfTeam(team *registry.Team) []schemas.Limit {
+	return grant.LimitsOwnedBy(grant.LimitOwnerTeam, team.ID, team.Name, "", "", gs.limitIDsOf(configstoreTables.LimitScopeTeam, team.ID)...)
+}
+
+// limitsOfCustomer is CustomerLimits for a customer already looked up.
+func (gs *LocalGovernanceStore) limitsOfCustomer(customer *registry.Customer) []schemas.Limit {
+	return grant.LimitsOwnedBy(grant.LimitOwnerCustomer, customer.ID, customer.Name, "", "", gs.limitIDsOf(configstoreTables.LimitScopeCustomer, customer.ID)...)
+}
+
+// limitIDsOf returns the IDs of the limits with windows of the owner (scope, id).
+func (gs *LocalGovernanceStore) limitIDsOf(scope, id string) []string {
 	var ids []string
-	for _, limit := range gs.ScopedLimits(configstoreTables.LimitScopeTeam, team.ID) {
+	for _, limit := range gs.ScopedLimits(scope, id) {
 		ids = append(ids, limit.ID)
 	}
-	return grant.LimitsOwnedBy(grant.LimitOwnerTeam, team.ID, team.Name, "", "", ids...)
-}
-
-// CollectCustomerBudgets returns the live budgets a customer holds, or nil when the customer is
-// unknown or holds none.
-func (gs *LocalGovernanceStore) CollectCustomerBudgets(ctx context.Context, customerID string) []*configstoreTables.TableBudget {
-	customer, ok := gs.live.Collections.Customers.Get(customerID)
-	if !ok {
-		return nil
-	}
-	return gs.loadBudgets(ctx, customer.BudgetIDs)
-}
-
-// CollectCustomerRateLimits returns the live rate limit a customer holds (at most one), or nil when
-// the customer is unknown or holds none.
-func (gs *LocalGovernanceStore) CollectCustomerRateLimits(ctx context.Context, customerID string) []*configstoreTables.TableRateLimit {
-	customer, ok := gs.live.Collections.Customers.Get(customerID)
-	if !ok {
-		return nil
-	}
-	return gs.loadRateLimits(ctx, customer.RateLimitID)
-}
-
-// loadBudgets returns the live budgets with these IDs, leaving out any this store does not hold,
-// or nil when none is held.
-func (gs *LocalGovernanceStore) loadBudgets(ctx context.Context, ids []string) []*configstoreTables.TableBudget {
-	var list []*configstoreTables.TableBudget
-	for _, id := range ids {
-		if hot := gs.LoadBudget(ctx, id); hot != nil {
-			list = append(list, hot)
-		}
-	}
-	return list
-}
-
-// loadRateLimits returns the live rate limit with this ID as a list, or nil for "" or one this
-// store does not hold.
-func (gs *LocalGovernanceStore) loadRateLimits(ctx context.Context, id string) []*configstoreTables.TableRateLimit {
-	if id == "" {
-		return nil
-	}
-	if rl := gs.LoadRateLimit(ctx, id); rl != nil {
-		return []*configstoreTables.TableRateLimit{rl}
-	}
-	return nil
+	return ids
 }
 
 // organizationLimitsForVirtualKey collects the limits a key answers to because of where it sits in
@@ -2062,13 +2019,11 @@ func (gs *LocalGovernanceStore) loadRateLimits(ctx context.Context, id string) [
 // against the customer containing it. Team and customer limits are provider-agnostic (they govern
 // everything under them, whichever provider serves it), so they carry no provider of their own.
 //
-// The key names its team and customer by ID; the team's limits are found by its ID, the
-// customer's come from its record.
-func (gs *LocalGovernanceStore) organizationLimitsForVirtualKey(ctx context.Context, vk *registry.VirtualKey) (budgets, rateLimits, limits []schemas.Limit) {
+// The key names its team and customer by ID, and their limits are found by those.
+func (gs *LocalGovernanceStore) organizationLimitsForVirtualKey(ctx context.Context, vk *registry.VirtualKey) (limits []schemas.Limit) {
 	org := keyOrganizationOf(gs.live, vk)
-	var held GatheredLimits
 	if org.team != nil {
-		held.Add(nil, nil, gs.limitsOfTeam(org.team))
+		limits = gs.limitsOfTeam(org.team)
 	}
 
 	customer := org.customer
@@ -2084,21 +2039,9 @@ func (gs *LocalGovernanceStore) organizationLimitsForVirtualKey(ctx context.Cont
 		}
 	}
 	if customer != nil {
-		held.Add(grant.LimitsOwnedBy(grant.LimitOwnerCustomer, customer.ID, customer.Name, "", "", customer.BudgetIDs...),
-			grant.LimitsOwnedBy(grant.LimitOwnerCustomer, customer.ID, customer.Name, "", "", idList(customer.RateLimitID)...), nil)
+		limits = append(limits, gs.limitsOfCustomer(customer)...)
 	}
-	return held.Budgets, held.RateLimits, held.Limits
-}
-
-// idList names an owner's single optional limit as the list a grant records. A key, a
-// provider config, a team and a customer each carry at most one, but how many limits an owner
-// answers to is the owner's business: a caller written against exactly one would have to be
-// rewritten for the first owner with two.
-func idList(id string) []string {
-	if id == "" {
-		return nil
-	}
-	return []string{id}
+	return limits
 }
 
 // checkRateLimit reports whether one rate limit, held by the named entity, is exhausted once the

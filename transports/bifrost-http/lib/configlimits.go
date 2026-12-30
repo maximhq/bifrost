@@ -215,7 +215,8 @@ func (r *fileLimitReader) take(place configstoreTables.LimitPlace, link string, 
 }
 
 // inline gives the entry at place the budgets it declares itself. Of a budget governance.budgets lists too, that
-// row's cap counts, or the entry's with overrides; the hash is that row's either way, as its entry is the one compared.
+// row's cap counts, or the entry's with overrides; the hash is that row's either way, as its entry is the one compared, and
+// says when the cap is the entry's (entryDecides). An entry that is not applied has the stored hash.
 func (r *fileLimitReader) inline(place configstoreTables.LimitPlace, link string, s *fileLimitSource, budgets []configstoreTables.TableBudget, overrides bool) {
 	for i := range budgets {
 		b := &budgets[i]
@@ -225,13 +226,49 @@ func (r *fileLimitReader) inline(place configstoreTables.LimitPlace, link string
 		}
 		if listed := r.budgets[b.ID]; overrides || !listed {
 			row := *b
-			if listed {
-				row.ConfigHash = r.budgetRows[b.ID].ConfigHash
+			if listed && row.ConfigHash == "" {
+				row.ConfigHash = entryDecides(r.budgetRows[b.ID].ConfigHash)
 			}
 			r.budgetRows[b.ID] = &row
 		}
 		r.take(place, link, b.ID)
 	}
+}
+
+// decidedByEntry starts the hash of a budget of governance.budgets whose cap and period are the ones its owner's entry states.
+const decidedByEntry = "entry:"
+
+// entryDecides is the hash such a budget is stored with, from the hash of its row in governance.budgets.
+func entryDecides(listedHash string) string {
+	if strings.HasPrefix(listedHash, decidedByEntry) {
+		return listedHash
+	}
+	return decidedByEntry + listedHash
+}
+
+// listedBudgetIsAsApplied reports whether a row of governance.budgets, with the hash listed, is as the store has it. One
+// whose cap an owner's entry decided is not once no entry states it (stated): the row's own cap counts again.
+func listedBudgetIsAsApplied(stored, listed string, stated bool) bool {
+	return stored == listed || stated && stored == entryDecides(listed)
+}
+
+// budgetsEntriesDecide are the IDs of the budgets that entries of owners state whose caps count before those governance.budgets
+// has for them.
+func budgetsEntriesDecide(governance *configstore.GovernanceConfig) map[string]bool {
+	ids := map[string]bool{}
+	for _, o := range limitOwners {
+		if o.keepsBudgets {
+			continue
+		}
+		for _, e := range o.entries(governance) {
+			for _, l := range e.limits {
+				for i := range *l.budgets {
+					ids[(*l.budgets)[i].ID] = true
+				}
+			}
+		}
+	}
+	return ids
 }
 
 // rateLimit returns the ID of the rate limit an entry names, or of the one it declares itself, which s keeps.

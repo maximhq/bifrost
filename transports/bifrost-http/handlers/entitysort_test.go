@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -38,27 +39,33 @@ func listIDs(t testing.TB, handler fasthttp.RequestHandler, path, field, query s
 	return ids, total, fasthttp.StatusOK
 }
 
+// storeCustomerCap writes the limit of a customer: a month's cost cap, what was used of it and what it is raised by for
+// good, if anything.
+func storeCustomerCap(t testing.TB, store configstore.ConfigStore, id string, maxCost, used, raised float64) {
+	t.Helper()
+	storeOwnerLimit(t, store, configstoreTables.LimitScopeCustomer, id, configstoreTables.TableLimitWindow{ID: "w-" + id, ResetPeriod: "1M", MaxCost: &maxCost}, configstoreTables.TableLimitCounter{Cost: used})
+	if raised > 0 {
+		require.NoError(t, store.DB().Create(&configstoreTables.TableLimitOverride{WindowID: "w-" + id, Amount: raised, Mode: configstoreTables.BudgetOverrideModeForever}).Error)
+	}
+}
+
 func TestGetCustomers_Sort(t *testing.T) {
 	store := newTestConfigStore(t)
 	h := &GovernanceHandler{configStore: store}
 	ctx := context.Background()
 	base := time.Now().Add(-time.Hour)
-	seed := func(id, name string, offset time.Duration, budgets ...configstoreTables.TableBudget) {
+	seed := func(id, name string, offset time.Duration) {
 		require.NoError(t, store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: id, Name: name, CreatedAt: base.Add(offset)}))
-		for i := range budgets {
-			budgets[i].CustomerID = &id
-			require.NoError(t, store.CreateBudget(ctx, &budgets[i]))
-		}
 	}
 	// 90% used.
-	seed("c-a", "Bravo", 0, configstoreTables.TableBudget{ID: "b-a", MaxLimit: 100, CurrentUsage: 90, ResetDuration: "1M"})
+	seed("c-a", "Bravo", 0)
+	storeCustomerCap(t, store, "c-a", 100, 90, 0)
 	// 50% used, the most spent.
-	seed("c-b", "alpha", time.Minute, configstoreTables.TableBudget{ID: "b-b", MaxLimit: 1000, CurrentUsage: 500, ResetDuration: "1M"})
+	seed("c-b", "alpha", time.Minute)
+	storeCustomerCap(t, store, "c-b", 1000, 500, 0)
 	// $9 of $10, but a $90 override lifts the limit to $100: 9%.
-	seed("c-c", "Charlie", 2*time.Minute, configstoreTables.TableBudget{
-		ID: "b-c", MaxLimit: 10, CurrentUsage: 9, ResetDuration: "1M",
-		OverrideAmount: 90, OverrideMode: configstoreTables.BudgetOverrideModeForever,
-	})
+	seed("c-c", "Charlie", 2*time.Minute)
+	storeCustomerCap(t, store, "c-c", 10, 9, 90)
 	// No budget of its own; an access profile governs it at 70%.
 	seed("c-d", "delta", 3*time.Minute)
 
@@ -116,8 +123,8 @@ func TestGetTeams_Sort(t *testing.T) {
 	for id, name := range map[string]string{"t-a": "Ops", "t-b": "data", "t-c": "Eng"} {
 		require.NoError(t, store.CreateTeam(context.Background(), &configstoreTables.TableTeam{ID: id, Name: name}))
 	}
-	storeTeamLimit(t, store, "t-a", configstoreTables.TableLimitWindow{ID: "w-a", ResetPeriod: "1h", MaxTokens: new(int64(1000))}, configstoreTables.TableLimitCounter{Tokens: 900})
-	storeTeamLimit(t, store, "t-b", configstoreTables.TableLimitWindow{ID: "w-b", ResetPeriod: "1h", MaxRequests: new(int64(100))}, configstoreTables.TableLimitCounter{Requests: 20})
+	storeOwnerLimit(t, store, configstoreTables.LimitScopeTeam, "t-a", configstoreTables.TableLimitWindow{ID: "w-a", ResetPeriod: "1h", MaxTokens: new(int64(1000))}, configstoreTables.TableLimitCounter{Tokens: 900})
+	storeOwnerLimit(t, store, configstoreTables.LimitScopeTeam, "t-b", configstoreTables.TableLimitWindow{ID: "w-b", ResetPeriod: "1h", MaxRequests: new(int64(100))}, configstoreTables.TableLimitCounter{Requests: 20})
 
 	const path = "/api/governance/teams"
 	ids, total, _ := listIDs(t, h.getTeams, path, "teams", "sort_by=rate_limit_used&order=desc&limit=25")
@@ -158,7 +165,7 @@ func BenchmarkGetCustomers_Sort(b *testing.B) {
 	for i := range 500 {
 		id := fmt.Sprintf("c-%03d", i)
 		require.NoError(b, store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: id, Name: "customer " + id}))
-		require.NoError(b, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "b-" + id, MaxLimit: 100, CurrentUsage: float64(i % 100), ResetDuration: "1M", CustomerID: &id}))
+		storeCustomerCap(b, store, id, 100, float64(i%100), 0)
 	}
 	for _, sortBy := range []string{"budget_used", "name"} {
 		b.Run(sortBy, func(b *testing.B) {
@@ -173,18 +180,12 @@ func BenchmarkGetCustomers_Sort(b *testing.B) {
 func TestGetCustomers_SortByBudgetLimitCountsTheOverride(t *testing.T) {
 	store := newTestConfigStore(t)
 	h := &GovernanceHandler{configStore: store}
-	ctx := context.Background()
-	seed := func(id string, budget configstoreTables.TableBudget) {
-		require.NoError(t, store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: id, Name: id}))
-		budget.CustomerID = &id
-		require.NoError(t, store.CreateBudget(ctx, &budget))
+	for _, id := range []string{"c-fifty", "c-lifted"} {
+		require.NoError(t, store.CreateCustomer(context.Background(), &configstoreTables.TableCustomer{ID: id, Name: id}))
 	}
-	seed("c-fifty", configstoreTables.TableBudget{ID: "b-fifty", MaxLimit: 50, ResetDuration: "1M"})
+	storeCustomerCap(t, store, "c-fifty", 50, 0, 0)
 	// $10 on its own, but a $90 override lifts it to $100, above the $50 customer.
-	seed("c-lifted", configstoreTables.TableBudget{
-		ID: "b-lifted", MaxLimit: 10, ResetDuration: "1M",
-		OverrideAmount: 90, OverrideMode: configstoreTables.BudgetOverrideModeForever,
-	})
+	storeCustomerCap(t, store, "c-lifted", 10, 0, 90)
 
 	ids, _, _ := listIDs(t, h.getCustomers, "/api/governance/customers", "customers", "sort_by=budget_limit&order=desc&limit=25")
 	require.Equal(t, []string{"c-lifted", "c-fifty"}, ids)

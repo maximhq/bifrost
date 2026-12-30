@@ -629,22 +629,15 @@ func (s *BifrostHTTPServer) OverlayLiveUsage(ctx context.Context, budgets [][]ta
 	return true
 }
 
-// heldUnaligned reports whether the live store holds the owner of this kind and ID with calendar
-// alignment off, so a row of it read with alignment on is the owner switching it on.
-func (s *BifrostHTTPServer) heldUnaligned(kind livestore.Kind, id string) bool {
+// heldUnaligned reports whether the live store holds model config id with calendar alignment off, so a row of it
+// read with alignment on is the config switching it on.
+func (s *BifrostHTTPServer) heldUnaligned(id string) bool {
 	live, err := s.liveStore()
 	if err != nil {
 		return false
 	}
-	switch kind {
-	case livestore.KindCustomer:
-		rec, ok := live.Collections.Customers.Get(id)
-		return ok && !rec.CalendarAligned
-	case livestore.KindModelConfig:
-		rec, ok := live.Collections.ModelConfigs.Get(id)
-		return ok && !rec.CalendarAligned
-	}
-	return false
+	rec, ok := live.Collections.ModelConfigs.Get(id)
+	return ok && !rec.CalendarAligned
 }
 
 // adoptCalendarBeforeRefresh moves onto the calendar grid the open windows of the limits a written
@@ -925,27 +918,23 @@ func (s *BifrostHTTPServer) RemoveTeam(ctx context.Context, id string) error {
 	return s.removeGoverned(ctx, livestore.KindTeam, id)
 }
 
-// ReloadCustomer brings a written customer into memory, as ReloadTeam brings a team; a handler that
-// answers with the customer reads its row itself after the reload. The row is read first, for the
-// calendar adoption below, through lib.ReadDBRowWithRetries with opts, as ReloadTeam reads its own.
-// The customer is then refreshed in the live store, which re-reads its budgets and rate limit with
-// it. The live store is refreshed even without the governance plugin, whose absence is still the
-// error returned.
-// A write switching calendar alignment on has its limits' open windows moved first; see
-// adoptCalendarBeforeRefresh.
+// ReloadCustomer brings a written customer into memory, as ReloadTeam brings a team: its row is read first, the usage the
+// limit's new windows begin with is loaded, and the live store then re-reads the customer and its limit.
 func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return fmt.Errorf("config store not found")
 	}
-	customer, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableCustomer, error) {
+	if _, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableCustomer, error) {
 		return s.Config.ConfigStore.GetCustomer(ctx, id)
-	}, opts...)
-	if err != nil {
+	}, opts...); err != nil {
 		return err
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
-	if pluginErr == nil && customer != nil {
-		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), customer.CalendarAligned && s.heldUnaligned(livestore.KindCustomer, id), customer.Budgets, customer.RateLimitID)
+	if pluginErr == nil {
+		if err := s.loadLimitUsage(ctx, governancePlugin.GetGovernanceStore(), limitsOfOwners(tables.LimitScopeCustomer, id), opts...); err != nil {
+			logger.Error("failed to load the usage of customer %s: %v", id, err)
+			return &lib.SavedNotAppliedError{Err: err}
+		}
 	}
 	refreshErr := s.refreshRow(ctx, livestore.KindCustomer, id, opts...)
 	if pluginErr != nil {
@@ -958,8 +947,8 @@ func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts 
 	return nil
 }
 
-// RemoveCustomer drops a deleted customer from memory, without reading its row, with its budgets
-// and rate limit; the teams and keys under it are re-read with the customer cleared; see
+// RemoveCustomer drops a deleted customer from memory, without reading its row, with its limit;
+// the teams and keys under it are re-read with the customer cleared; see
 // removeGoverned.
 func (s *BifrostHTTPServer) RemoveCustomer(ctx context.Context, id string) error {
 	return s.removeGoverned(ctx, livestore.KindCustomer, id)
@@ -1023,7 +1012,7 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 			}
 		}
 	} else if pluginErr == nil && modelConfig != nil {
-		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), modelConfig.CalendarAligned && s.heldUnaligned(livestore.KindModelConfig, id), modelConfig.Budgets, modelConfig.RateLimitID)
+		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), modelConfig.CalendarAligned && s.heldUnaligned(id), modelConfig.Budgets, modelConfig.RateLimitID)
 	}
 	refreshErr := s.refreshRow(readCtx, kind, id, opts...)
 	if pluginErr != nil {

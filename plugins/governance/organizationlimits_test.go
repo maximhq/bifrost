@@ -102,13 +102,12 @@ func organizationKeyValue(name string) string { return "sk-bf-organization " + n
 // useLimit counts a cost and tokens on an owner's limit.
 func useLimit(g *limitedGateway, owner organizationOwner, cost float64, tokens int64) {
 	g.t.Helper()
-	ctx := context.Background()
-	if teamID, isTeam := strings.CutPrefix(string(owner), "team "); isTeam {
-		g.store.ChargeLimits(ctx, g.store.TeamLimits(teamID), CounterUsage{Cost: cost, Tokens: tokens})
-		return
+	limits := g.store.TeamLimits
+	id, isTeam := strings.CutPrefix(string(owner), "team ")
+	if !isTeam {
+		limits, id = g.store.CustomerLimits, strings.TrimPrefix(id, "customer ")
 	}
-	require.NoError(g.t, g.store.BumpBudgetUsage(ctx, "budget of "+string(owner), cost))
-	require.NoError(g.t, g.store.BumpRateLimitUsage(ctx, "rate limit of "+string(owner), tokens, true, false))
+	g.store.ChargeLimits(context.Background(), limits(id), CounterUsage{Cost: cost, Tokens: tokens})
 }
 
 // spentAt returns what an owner's limit has counted.

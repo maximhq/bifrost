@@ -236,7 +236,7 @@ reviews:
           ahead of the database. Node-owned state (usage, reset times and epochs, discovery status) is exempt. A new partial
           update adds a row to TestEveryPartialUpdateMergesOntoTheDatabase.
         - Limit owners behave alike (AGENTS.md "Limit owners behave alike"): every owner of budgets and rate limits (a
-          virtual key and each of its tiers, customer, a holder a build adds)
+          virtual key and each of its tiers, a holder a build adds)
           takes one adoption step and one overlay. A write that switches calendar alignment on moves the open windows of
           the owner's limits before the refresh (adoptCalendarBeforeRefresh, a key's tiers included), and the governance
           store adopts the rest for any holder registry.SameBudgetHolder / SameRateLimitHolder calls unchanged. A switch
@@ -255,12 +255,12 @@ reviews:
           or a key's provider config, a read of those tables without the WithoutKept* filters, and a refresh of a limit
           before the saved counters of its new windows are loaded, or a load of those of a window memory holds. A model
           limit without a cap is not stored, on purpose.
-        - A team's own limit is a limit with windows of scope team (AGENTS.md "An owner's own limit is a limit with
-          windows"), shown and edited as budgets and a rate limit by the same translation. Its record holds no limit.
-          Flag a budget written with a team_id, a team's rate_limit_id written or read outside a migration, a team
-          limit saved without the team's row locked (SaveOwnerV2Limit), a team read that answers the API without
-          ShowTeamLimits, and a calendar switch that does not reach the limit. The switch is kept on the team's row
-          also without a limit, on purpose.
+        - The own limit of a team or a customer is a limit with windows of scope team or customer (AGENTS.md "An
+          owner's own limit is a limit with windows"), shown and edited as budgets and a rate limit by the same
+          translation. The owner's record holds no limit. Flag a budget written with a team_id or a customer_id, the
+          owner's rate_limit_id written or read outside a migration, a limit saved without the owner's row locked
+          (SaveOwnerV2Limit), a read that answers the API without ShowTeamLimits or ShowCustomerLimits, and a calendar
+          switch that does not reach the limit. The switch is kept on the owner's row also without a limit, on purpose.
         - Only an explicit delete removes a record without reading it. A reload or reconcile that lists rows itself and
           finds a held record missing from that list must re-read that record (a plain ref), not remove it. RefreshKind
           lists and publishes under every record lock, so its listing is never older than a held record and its

@@ -633,17 +633,10 @@ func TestCapsAFileHasNoSayIn(t *testing.T) {
 	}
 }
 
-// TestADescribedOwnersLimitsAreStoredWithWindows checks that the description of a kind of owner is all that decides how its
-// limits are stored: described with windows, a team's and a customer's entries become limits with windows, which a start on
-// the same file leaves alone, an edited cap changes in place, and an entry that is left out takes along. A budget a team's
-// entry states itself is only made from it (keepsBudgets).
+// TestADescribedOwnersLimitsAreStoredWithWindows checks that a team's and a customer's entries become limits with windows,
+// which a start on the same file leaves alone, an edited cap changes in place, and an entry that is left out takes along.
+// A budget a team's entry states itself is only made from it (keepsBudgets).
 func TestADescribedOwnersLimitsAreStoredWithWindows(t *testing.T) {
-	was := slices.Clone(limitOwners)
-	t.Cleanup(func() { limitOwners = was })
-	limitOwners = slices.Clone(limitOwners)
-	for i := range limitOwners {
-		limitOwners[i].windows = true
-	}
 	file := func(cap int) string {
 		return fmt.Sprintf(`{
 	"budgets": [{"id": "listed", "max_limit": %[1]d, "reset_duration": "1M", "team_id": "ml"}, {"id": "linked", "max_limit": %[1]d, "reset_duration": "1M"}],

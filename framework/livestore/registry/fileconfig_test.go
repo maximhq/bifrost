@@ -1,7 +1,6 @@
 package registry
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -46,7 +45,7 @@ func TestFromConfigJoins(t *testing.T) {
 			{ID: "b-unheld", MaxLimit: 11, ResetDuration: "1d"},
 		},
 		RateLimits: []tables.TableRateLimit{
-			{ID: "rl-cust", RequestMaxLimit: ptr(int64(99))},
+			{ID: "rl-cust", RequestMaxLimit: ptr(int64(99)), RequestResetDuration: ptr("1h")},
 			{ID: "rl-prov", RequestMaxLimit: ptr(int64(10))},
 			{ID: "rl-unheld", RequestMaxLimit: ptr(int64(11))},
 		},
@@ -84,25 +83,19 @@ func TestFromConfigJoins(t *testing.T) {
 		schemas.OpenAI: {}, schemas.Anthropic: {}, schemas.Gemini: {},
 	}, ProviderKeys: map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: {{ID: "k1"}}}, Governance: cfg})
 	budgets, rateLimits := budgetsByID(g.Budgets), rateLimitsByID(g.RateLimits)
-	require.ElementsMatch(t, []string{"b-cust", "b-mc1", "b-mc-listed", "b-mc-ignored", "b-unheld"}, keysOf(budgets),
-		"every listed budget is loaded, with the ones each holder holds, but those of a provider's, a key's and a team's limits")
-	require.ElementsMatch(t, []string{"rl-cust", "rl-unheld"}, keysOfRateLimits(rateLimits),
-		"every listed rate limit is loaded, with the ones each holder names, but those of a provider's, a key's and a team's limits")
+	require.ElementsMatch(t, []string{"b-mc1", "b-mc-listed", "b-mc-ignored", "b-unheld"}, keysOf(budgets),
+		"every listed budget is loaded, with the ones each holder holds, but those of a provider's, a key's, a team's and a customer's limits")
+	require.ElementsMatch(t, []string{"rl-unheld"}, keysOfRateLimits(rateLimits),
+		"every listed rate limit is loaded, with the ones each holder names, but those of a provider's, a key's, a team's and a customer's limits")
 	for _, id := range []string{"b-unheld", "b-mc-ignored"} {
 		require.False(t, budgets[id].IsCalendarAligned, "%s, which no holder takes, has the flag off", id)
 	}
 	require.False(t, rateLimits["rl-unheld"].IsCalendarAligned)
-	require.Empty(t, rateLimits["rl-unheld"].CustomerID+rateLimits["rl-unheld"].ModelConfigID)
+	require.Empty(t, rateLimits["rl-unheld"].ModelConfigID)
 	require.NotContains(t, g.ModelConfigs[0].BudgetIDs, "b-mc-ignored", "a config nesting budgets does not take listed ones naming it")
 
 	require.Len(t, g.Customers, 1)
-	require.Equal(t, &Customer{ID: "cust-1", Name: "Acme", RateLimitID: "rl-cust", BudgetIDs: []string{"b-cust"}, CalendarAligned: true}, g.Customers[0])
-	require.Equal(t, 99.0, budgets["b-cust"].MaxLimit, "the listed budget replaces the nested one")
-	require.True(t, budgets["b-cust"].IsCalendarAligned)
-	require.Equal(t, "cust-1", BudgetCustomerID(budgets["b-cust"]))
-	require.Equal(t, int64(99), *rateLimits["rl-cust"].RequestMaxLimit, "the listed rate limit replaces the nested one")
-	require.Equal(t, "cust-1", rateLimits["rl-cust"].CustomerID)
-	require.True(t, rateLimits["rl-cust"].IsCalendarAligned)
+	require.Equal(t, &Customer{ID: "cust-1", Name: "Acme"}, g.Customers[0])
 
 	require.Len(t, g.Teams, 1)
 	require.Equal(t, &Team{ID: "team-1", Name: "Platform", CustomerID: "cust-1"}, g.Teams[0])
@@ -120,10 +113,13 @@ func TestFromConfigJoins(t *testing.T) {
 		{Name: schemas.OpenAI},
 	}, g.Providers, "each configured provider, in name order, with its settings only")
 	require.Equal(t, []*ProviderKey{{Provider: schemas.OpenAI, Key: schemas.Key{ID: "k1"}}}, g.ProviderKeys, "a provider's keys are records of their own")
-	require.Len(t, g.Limits, 5)
+	require.Len(t, g.Limits, 6)
 	require.Equal(t, []any{"anthropic", "b-anth", 12.0}, []any{*g.Limits[0].Provider, g.Limits[0].Windows[0].ID, *g.Limits[0].Windows[0].MaxCost}, "a provider's nested budget is used when none is listed")
 	require.Equal(t, []any{"openai", "b-prov", 10.0, false}, []any{*g.Limits[1].Provider, g.Limits[1].Windows[0].ID, *g.Limits[1].Windows[0].MaxCost, g.Limits[1].CalendarAligned})
-	ofTeam := g.Limits[4]
+	ofTeam, ofCustomer := g.Limits[4], g.Limits[5]
+	require.Equal(t, []string{LimitScopeKey(tables.LimitScopeCustomer, "cust-1")}, LimitScope(ofCustomer))
+	require.Equal(t, []any{true, 2, "b-cust"}, []any{ofCustomer.CalendarAligned, len(ofCustomer.Windows), ofCustomer.Windows[0].ID})
+	require.Equal(t, []any{99.0, int64(99)}, []any{*ofCustomer.Windows[0].MaxCost, *ofCustomer.Windows[1].MaxRequests}, "a listed budget and rate limit replace the nested ones")
 	require.Equal(t, []string{LimitScopeKey(tables.LimitScopeTeam, "team-1")}, LimitScope(ofTeam))
 	require.Equal(t, []any{"*", false, 3}, []any{ofTeam.Model, ofTeam.CalendarAligned, len(ofTeam.Windows)}, "one window for its day of cost, its week, its requests")
 	require.Equal(t, []string{"b-team", "b-team-listed"}, []string{ofTeam.Windows[0].ID, ofTeam.Windows[1].ID}, "a team holds its nested budgets and the listed ones naming it")
@@ -283,19 +279,4 @@ func TestFromConfigGlobalLimits(t *testing.T) {
 		"1d": {"b-day", ptr(10.0), noCap, ptr(int64(7))}, "1M": {"b-month", ptr(100.0), noCap, noCap},
 		"1h": {tables.DerivedWindowID("mc-openai", "1h"), noCost, ptr(int64(9)), noCap},
 	}, caps)
-}
-
-// TestACustomerLosesARateLimitALimitWasMadeFrom checks a customer that names a rate limit a global model config had too is
-// loaded without it, and one that names its own with it.
-func TestACustomerLosesARateLimitALimitWasMadeFrom(t *testing.T) {
-	ctx, db := context.Background(), newProviderDB(t, nil).DB()
-	limitHolders(t, db)
-	insert(t, db, &tables.TableCustomer{ID: "cust-b", Name: "b", RateLimitID: ptr("rl-prov")})
-	customers, err := CustomersByID(ctx, db, []string{"cust-a", "cust-b"})
-	require.NoError(t, err)
-	got := map[string]string{}
-	for _, c := range customers {
-		got[c.ID] = c.RateLimitID
-	}
-	require.Equal(t, map[string]string{"cust-a": "rl-cust", "cust-b": ""}, got)
 }

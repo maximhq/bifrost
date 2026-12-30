@@ -2,7 +2,6 @@ package registry
 
 import (
 	"context"
-	"slices"
 
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
@@ -23,44 +22,9 @@ type Team struct {
 	DisableContentLogging *bool
 }
 
-// Customer is one customer as request handling reads it: its name, and its budgets and rate
-// limit by ID.
-type Customer struct {
-	ID, Name        string
-	RateLimitID     string
-	BudgetIDs       []string
-	CalendarAligned bool
-}
-
-// orgRow is the columns a team or customer record is read from. Only teams have a
-// content-logging column, so only the team select fills DisableContentLogging.
-type orgRow struct {
-	ID                    string
-	Name                  string
-	CustomerID            *string
-	RateLimitID           *string
-	CalendarAligned       bool
-	DisableContentLogging *bool
-}
-
-// dropLostRateLimits takes the rate limit off rows that share it with an owner whose limits are windows now: that
-// owner kept it, so it holds them to nothing.
-func dropLostRateLimits(ctx context.Context, db *gorm.DB, rows []orgRow) error {
-	named := make([]*string, len(rows))
-	for i := range rows {
-		named[i] = rows[i].RateLimitID
-	}
-	held, err := HeldRateLimits(ctx, db, named)
-	if err != nil {
-		return err
-	}
-	for i := range rows {
-		if r := &rows[i]; r.RateLimitID != nil && !slices.Contains(held, *r.RateLimitID) {
-			r.RateLimitID = nil
-		}
-	}
-	return nil
-}
+// Customer is one customer as request handling reads it: its name. What it may use is its limit, a record of its own
+// (LimitByScope).
+type Customer struct{ ID, Name string }
 
 // HeldRateLimits returns which of the rate limits named, nil for none, belong to who names them: one an owner whose
 // limits are windows now kept is left out.
@@ -109,7 +73,11 @@ func TeamsByCustomers(ctx context.Context, db *gorm.DB, customerIDs []string) ([
 
 // readTeams loads the team rows where selects.
 func readTeams(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB) ([]*Team, error) {
-	var rows []orgRow
+	var rows []struct {
+		ID, Name              string
+		CustomerID            *string
+		DisableContentLogging *bool
+	}
 	q := db.WithContext(ctx).Table("governance_teams").Select("id, name, customer_id, disable_content_logging")
 	if err := where(q).Scan(&rows).Error; err != nil {
 		return nil, err
@@ -146,34 +114,9 @@ func CustomersByID(ctx context.Context, db *gorm.DB, ids []string) ([]*Customer,
 	return readCustomers(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "id", ids)) })
 }
 
-// readCustomers loads the customer rows where selects, with the IDs of their budgets.
+// readCustomers loads the customer rows where selects.
 func readCustomers(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.DB) ([]*Customer, error) {
-	var rows []orgRow
-	q := db.WithContext(ctx).Table("governance_customers").Select("id, name, rate_limit_id, calendar_aligned")
-	if err := where(q).Scan(&rows).Error; err != nil {
-		return nil, err
-	}
-	if err := dropLostRateLimits(ctx, db, rows); err != nil {
-		return nil, err
-	}
-	budgets, err := budgetIDsBy(ctx, db, "customer_id", orgIDs(rows))
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*Customer, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, &Customer{
-			ID: r.ID, Name: r.Name, RateLimitID: deref(r.RateLimitID), BudgetIDs: budgets[r.ID], CalendarAligned: r.CalendarAligned,
-		})
-	}
-	return out, nil
-}
-
-// orgIDs lists the IDs of rows.
-func orgIDs(rows []orgRow) []string {
-	ids := make([]string, 0, len(rows))
-	for _, r := range rows {
-		ids = append(ids, r.ID)
-	}
-	return ids
+	var rows []*Customer
+	err := where(db.WithContext(ctx).Table("governance_customers").Select("id, name")).Scan(&rows).Error
+	return rows, err
 }

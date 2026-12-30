@@ -33,9 +33,6 @@ func (pricingOverrideTestGovernanceManager) OverlayLiveUsage(context.Context, []
 func (pricingOverrideTestGovernanceManager) ResetBudgetUsageInMemory(context.Context, BudgetUsageResetOwner, []string) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) AdoptCalendarAlignmentInMemory(context.Context, BudgetUsageResetOwner, []string, []string) error {
-	return nil
-}
 
 // ReloadVirtualKey reloads nothing.
 func (pricingOverrideTestGovernanceManager) ReloadVirtualKey(context.Context, string, ...livestore.RefreshOption) error {

@@ -225,7 +225,7 @@ func TestLimitLinksOnlyForOwnersWithAParent(t *testing.T) {
 		}
 		return out
 	}
-	registryParents := []Kind{KindCustomer, KindModelConfig}
+	registryParents := []Kind{KindModelConfig}
 	flagOnly := []registry.LimitOwner{{From: "build_limit_owners o", Column: "o.budget_id", Calendar: "o.calendar_aligned"}}
 	for name, opts := range map[string][]StoreOption{"no owners": nil, "flag-only owners": {LimitOwners(flagOnly, flagOnly)}} {
 		s, err := New(opts...)
@@ -245,6 +245,6 @@ func TestLimitLinksOnlyForOwnersWithAParent(t *testing.T) {
 
 	_, err = New(LimitOwners([]registry.LimitOwner{{From: "t o", Column: "o.budget_id", Parent: string(kindWidget)}}, nil))
 	require.Error(t, err, "a Parent without a HolderID")
-	_, err = New(LimitOwners([]registry.LimitOwner{{From: "t o", Column: "o.budget_id", Parent: string(KindCustomer), HolderID: "o.id"}}, nil))
+	_, err = New(LimitOwners([]registry.LimitOwner{{From: "t o", Column: "o.budget_id", Parent: string(KindModelConfig), HolderID: "o.id"}}, nil))
 	require.Error(t, err, "a second link to a kind the registry already links")
 }
