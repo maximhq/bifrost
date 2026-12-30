@@ -110,6 +110,27 @@ func TestDeepCopyResponsesMessageCopiesStructuredErrorPointers(t *testing.T) {
 	require.Equal(t, "upstream failed", *originalError.Message)
 }
 
+func TestStreamedImageGenerationActionRoundTrip(t *testing.T) {
+	var item schemas.ResponsesMessage
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"ig_1","type":"image_generation_call","action":"generate","result":"image-data"}`), &item))
+
+	messages := BuildResponsesMessagesFromChunks([]*ResponsesStreamChunk{{
+		StreamResponse: &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputItemDone,
+			Item: &item,
+		},
+	}})
+	require.Len(t, messages, 1)
+	encoded, err := json.Marshal(messages[0])
+	require.NoError(t, err)
+	require.JSONEq(t, `{"id":"ig_1","type":"image_generation_call","action":"generate","result":"image-data"}`, string(encoded))
+
+	copiedAction := messages[0].ResponsesToolMessage.Action.ResponsesToolCallActionStr
+	require.NotNil(t, copiedAction)
+	*copiedAction = "edit"
+	require.Equal(t, "generate", *item.ResponsesToolMessage.Action.ResponsesToolCallActionStr)
+}
+
 func TestAccumulatedResponsesStreamPreservesServiceTierBeforeUsageOnlyChunk(t *testing.T) {
 	acc := testResponsesAccumulator(t)
 	requestID := "responses-service-tier"
