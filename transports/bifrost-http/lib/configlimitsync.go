@@ -25,6 +25,12 @@ import (
 // An entry that did not change in the file keeps what is stored, a dashboard's edit included, one that did replaces
 // it, and fileLimitSet.keeps decides about the caps no entry states. A window has one cap for all the entries that feed
 // it, the lowest, so an entry whose window loses or changes another one goes by the file again (showUnsettled).
+//
+// The limits of a scope a build registers (configstore.RegisterLimitModelConfigScope) are kept beside them. config.json
+// cannot declare a model config of such a scope (fileManagedModelConfigScope), so one that is new or changed is refused.
+// One an earlier version took from the file may still be there as it was, and the budgets and rate limits the file has of
+// such a limit are applied to it. Whatever else the limit has stays: the file does not remove it, but for a budget that a
+// file which decides gives to another owner.
 type globalLimitSync struct {
 	stored []configstore.StoredLimit
 	before *configstore.GovernanceConfig // the store as config.json would state it, before the comparison replaces entries
@@ -76,12 +82,12 @@ type governanceChanges struct {
 	providersToAdd, providersToUpdate       []configstoreTables.TableProvider
 }
 
-// newGlobalLimitSync locks the stored limits of the global scope and shows them in snapshot as config.json states them:
+// newGlobalLimitSync locks the stored limits of these scopes and shows them in snapshot as config.json states them:
 // each model config, budget and rate limit under the ID its entry has, with the hash the entry had when it was applied.
 func newGlobalLimitSync(ctx context.Context, tx *gorm.DB, snapshot *configstore.GovernanceConfig) (*globalLimitSync, error) {
-	stored, err := configstore.LockScopeLimits(ctx, tx, configstoreTables.ModelConfigScopeGlobal)
+	stored, err := configstore.LockScopeLimits(ctx, tx, configstore.LimitModelConfigScopes()...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read the limits of the global scope: %w", err)
+		return nil, fmt.Errorf("failed to read the limits stored with windows: %w", err)
 	}
 	limitIDs := map[string]bool{}
 	for i := range stored {
@@ -160,7 +166,7 @@ func nameBudgets(limits []configstore.StoredLimit, stated map[string]bool) {
 // showStoredLimit adds limit to snapshot as the entries of config.json it was made from, and as the model config the
 // dashboard shows when no entry declared that one. A cap that is gone since has no entry left.
 func showStoredLimit(limit *configstore.StoredLimit, snapshot *configstore.GovernanceConfig) {
-	mc := configstoreTables.TableModelConfig{ID: limit.ID, ModelName: limit.Model, Provider: limit.Provider, Scope: limit.Scope, CalendarAligned: limit.CalendarAligned}
+	mc := configstoreTables.TableModelConfig{ID: limit.ID, ModelName: limit.Model, Provider: limit.Provider, Scope: limit.Scope, ScopeID: limit.ScopeID, CalendarAligned: limit.CalendarAligned}
 	named := false
 	shown := map[string]bool{}
 	var modelConfigs []configstoreTables.TableModelConfig
@@ -275,6 +281,9 @@ func rateLimitOf(limit *configstore.StoredLimit, row *configstoreTables.TableLim
 func (g *globalLimitSync) split(ctx context.Context, tx *gorm.DB, configData *ConfigData, protected map[string]bool, changes *governanceChanges) error {
 	file := configData.Governance
 	nameBudgets(g.stored, statedBudgets(file))
+	if err := refuseUndeclarable(ctx, tx, configData, changes); err != nil {
+		return err
+	}
 	if err := g.findMovedConfigs(ctx, tx, changes); err != nil {
 		return err
 	}
@@ -411,6 +420,57 @@ func (g *globalLimitSync) split(ctx context.Context, tx *gorm.DB, configData *Co
 			customers[i].Budgets = own(customers[i].Budgets)
 			if customers[i].BudgetID != nil && budgetTaken(*customers[i].BudgetID) {
 				customers[i].BudgetID = nil
+			}
+		}
+	}
+	return nil
+}
+
+// refuseUndeclarable refuses a model config the file adds or changes in a scope config.json cannot declare, which the
+// check of its row would refuse, were it still one. An entry that is as its kept row was applied is neither: its limit is
+// gone, or it never had a cap. Unless the file decides, it is taken out of the file and changes, since it states nothing.
+func refuseUndeclarable(ctx context.Context, tx *gorm.DB, configData *ConfigData, changes *governanceChanges) error {
+	undeclarable := func(mc configstoreTables.TableModelConfig) bool {
+		return configstore.ModelConfigsAreLimits(mc.Scope) && !fileManagedModelConfigScope(mc.Scope)
+	}
+	refuse := func(verb string, mc *configstoreTables.TableModelConfig) error {
+		return fmt.Errorf("failed to %s model config %s: invalid scope %q for model config", verb, mc.ID, mc.Scope)
+	}
+	if i := slices.IndexFunc(changes.modelConfigsToUpdate, undeclarable); i >= 0 {
+		return refuse("update", &changes.modelConfigsToUpdate[i])
+	}
+	var ids []string
+	for i := range changes.modelConfigsToAdd {
+		if mc := &changes.modelConfigsToAdd[i]; undeclarable(*mc) {
+			ids = append(ids, mc.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var kept []configstoreTables.TableModelConfig
+	if !configData.isConfigJSONSourceOfTruth() {
+		if err := tx.WithContext(ctx).Select("id", "config_hash").Where("id IN ?", ids).Find(&kept).Error; err != nil {
+			return err
+		}
+	}
+	asApplied := map[string]bool{}
+	for i := range changes.modelConfigsToAdd {
+		if mc := &changes.modelConfigsToAdd[i]; undeclarable(*mc) {
+			if row := findModelConfig(kept, mc.ID); row == nil || row.ConfigHash != mc.ConfigHash {
+				return refuse("create", mc)
+			}
+			asApplied[mc.ID] = true
+		}
+	}
+	file := configData.Governance
+	for _, configs := range []*[]configstoreTables.TableModelConfig{&file.ModelConfigs, &changes.modelConfigsToAdd} {
+		*configs = slices.DeleteFunc(*configs, func(mc configstoreTables.TableModelConfig) bool { return asApplied[mc.ID] })
+	}
+	for _, budgets := range [][]configstoreTables.TableBudget{file.Budgets, changes.budgetsToAdd, changes.budgetsToUpdate} {
+		for i := range budgets {
+			if b := &budgets[i]; b.ModelConfigID != nil && asApplied[*b.ModelConfigID] {
+				b.ModelConfigID = nil
 			}
 		}
 	}
@@ -813,7 +873,7 @@ func (g *globalLimitSync) limitLinkers(configData *ConfigData, changes *governan
 			global: configstore.ModelConfigsAreLimits(mc.Scope), applied: applied[mc.ID]})
 	}
 	for i := range g.before.ModelConfigs {
-		if mc := &g.before.ModelConfigs[i]; !inFile[mc.ID] && !removes("model_configs") {
+		if mc := &g.before.ModelConfigs[i]; !inFile[mc.ID] && !(removes("model_configs") && fileManagedModelConfigScope(mc.Scope)) {
 			linkers = append(linkers, limitLinker{kind: "model config", id: mc.ID, rateLimitID: mc.RateLimitID, global: configstore.ModelConfigsAreLimits(mc.Scope)})
 		}
 	}
@@ -1062,6 +1122,9 @@ func (g *globalLimitSync) pair() {
 				continue
 			}
 			from := storedPlace(&own.TableLimit)
+			if from.Scope != l.Scope {
+				continue // a limit stays with its owner: the config's caps and usage go to a new one
+			}
 			id := from.DerivedLimitID()
 			if byID[id] != nil {
 				id = uuid.NewString()
@@ -1202,6 +1265,18 @@ func (g *globalLimitSync) applies(row configstoreTables.TableLimitV2Row) bool {
 	return row.Kind == configstoreTables.V2KindBudget && g.budgets[row.V2ID] || row.Kind == configstoreTables.V2KindRateLimit && g.rateLimits[row.V2ID]
 }
 
+// givesAway reports whether the file has a budget of stored on an owner whose limits are rows.
+func (g *globalLimitSync) givesAway(stored *configstore.StoredLimit) bool {
+	toRow := func(id string) bool {
+		to, given := g.file.budgetPlaces[id]
+		return id != "" && given && !configstore.ModelConfigsAreLimits(to.Scope)
+	}
+	return slices.ContainsFunc(stored.Windows, func(w configstoreTables.TableLimitWindow) bool { return toRow(w.ID) }) ||
+		slices.ContainsFunc(stored.V2Rows, func(row configstoreTables.TableLimitV2Row) bool {
+			return row.Kind == configstoreTables.V2KindBudget && toRow(row.V2ID)
+		})
+}
+
 // findUnsettled adds to unsettled the entries that share a cap of a stored window when one of them is applied or leaves
 // the limit, and reports whether it found new ones.
 func (g *globalLimitSync) findUnsettled() bool {
@@ -1305,7 +1380,7 @@ func (g *globalLimitSync) save(ctx context.Context, store configstore.ConfigStor
 	}
 	for i := range g.steps {
 		s := &g.steps[i]
-		applied := g.file.fileDecides || robbed[s.place] || g.modelConfigs[s.place] || g.providers[s.place] || s.stored == nil || s.whole != nil || slices.ContainsFunc(s.rows(), g.applies)
+		applied := g.file.fileDecides && (fileManagedModelConfigScope(s.place.Scope) || s.stored != nil && g.givesAway(s.stored)) || robbed[s.place] || g.modelConfigs[s.place] || g.providers[s.place] || s.stored == nil || s.whole != nil || slices.ContainsFunc(s.rows(), g.applies)
 		if s.stored != nil {
 			from := storedPlace(&s.stored.TableLimit)
 			applied = applied || from != s.place || robbed[from] || g.left[s.stored.ID] || slices.ContainsFunc(s.stored.V2Rows, func(row configstoreTables.TableLimitV2Row) bool {
@@ -1348,7 +1423,7 @@ func (g *globalLimitSync) saveLimit(ctx context.Context, store configstore.Confi
 	}
 	newID := cmp.Or(file.ID, s.place.DerivedLimitID())
 	if slices.ContainsFunc(g.stored, func(l configstore.StoredLimit) bool { return l.ID == newID }) {
-		newID = "" // another place's limit has it
+		newID = uuid.NewString() // another place's limit has it
 	}
 	inPlace, counted := stored, stored
 	if s.whole != nil {
@@ -1360,7 +1435,7 @@ func (g *globalLimitSync) saveLimit(ctx context.Context, store configstore.Confi
 		}
 	}
 	nameWindows(config.Windows, sources, inPlace, cmp.Or(stored.ID, newID), held)
-	saved, err := store.SaveLimit(ctx, tx, s.place.Scope, "", stored.ID, configstore.PlacedLimit{Provider: providerOrNil(s.place.Provider), Model: s.place.Model, Config: config,
+	saved, err := store.SaveLimit(ctx, tx, s.place.Scope, s.place.ScopeID, stored.ID, configstore.PlacedLimit{Provider: providerOrNil(s.place.Provider), Model: s.place.Model, Config: config,
 		NewID: newID, NewWindowsTakeTheirIDs: true, NewWindowUsage: g.windowUsage(sources, counted, s.from)})
 	if err != nil || saved == "" {
 		return err
@@ -1649,7 +1724,11 @@ func (g *globalLimitSync) keptCaps(place configstoreTables.LimitPlace, file *fil
 		if row.Kind == configstoreTables.V2KindRateLimit {
 			places = g.file.rateLimitPlaces
 		}
-		if to, given := places[row.V2ID]; row.V2ID != "" && (given && to != place || slices.ContainsFunc(file.Rows, sameEntry(row))) {
+		to, given := places[row.V2ID]
+		if given && row.Kind == configstoreTables.V2KindRateLimit && !fileManagedModelConfigScope(place.Scope) && !configstore.ModelConfigsAreLimits(to.Scope) {
+			given = false // the file cannot take it from here: both owners have one
+		}
+		if row.V2ID != "" && (given && to != place || slices.ContainsFunc(file.Rows, sameEntry(row))) {
 			return false
 		}
 		return g.file.keeps(place, *row, ownerEdited, modelConfigEdited)
@@ -1691,7 +1770,7 @@ func (g *globalLimitSync) keptCaps(place configstoreTables.LimitPlace, file *fil
 	for _, row := range stored.V2Rows {
 		switch row.Kind {
 		case configstoreTables.V2KindModelConfig:
-			if !g.left[stored.ID] && !g.file.speaksFor("model_configs") && !slices.ContainsFunc(file.Rows, sameEntry(&row)) {
+			if !g.left[stored.ID] && !(g.file.speaksFor("model_configs") && fileManagedModelConfigScope(place.Scope)) && !slices.ContainsFunc(file.Rows, sameEntry(&row)) {
 				if mc := findModelConfig(g.now.ModelConfigs, row.V2ID); mc != nil {
 					row.ConfigHash = v2RowOf(row.Kind, row.V2ID, row.Link, mc.ConfigHash).ConfigHash // it states no cap any more
 				}

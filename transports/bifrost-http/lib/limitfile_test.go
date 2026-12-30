@@ -79,7 +79,7 @@ func storedLimits(t *testing.T, config *Config) map[string][]string {
 		return place
 	}
 	var configs []tables.TableModelConfig
-	require.NoError(t, db.Preload("Budgets").Where("scope <> ?", tables.ModelConfigScopeGlobal).Find(&configs).Error)
+	require.NoError(t, db.Preload("Budgets").Where("scope NOT IN ?", configstore.LimitModelConfigScopes()).Find(&configs).Error)
 	for _, mc := range configs {
 		place := placeOf(mc.ScopeID, mc.Provider, mc.ModelName)
 		for _, b := range mc.Budgets {
@@ -121,10 +121,10 @@ func storedLimits(t *testing.T, config *Config) map[string][]string {
 						if row.Link == tables.V2LinkConfigProvider {
 							return row.V2ID, *limit.Provider
 						}
-						return row.V2ID, placeOf(nil, limit.Provider, limit.Model)
+						return row.V2ID, placeOf(limit.ScopeID, limit.Provider, limit.Model)
 					}
 				}
-				return w.ID, placeOf(nil, limit.Provider, limit.Model)
+				return w.ID, placeOf(limit.ScopeID, limit.Provider, limit.Model)
 			}
 			if w.MaxCost != nil {
 				id, place := named(tables.V2KindBudget, func(row tables.TableLimitV2Row) *string { return row.WindowID })
@@ -215,7 +215,7 @@ func backToVersion2(t *testing.T, config *Config) {
 	ctx, db, now := context.Background(), config.ConfigStore.DB(), time.Now()
 	rows := &configstore.GovernanceConfig{}
 	require.NoError(t, db.Select("name").Find(&rows.Providers).Error)
-	limits, err := configstore.LockScopeLimits(ctx, db, tables.ModelConfigScopeGlobal)
+	limits, err := configstore.LockScopeLimits(ctx, db, configstore.LimitModelConfigScopes()...)
 	require.NoError(t, err)
 	for i := range limits {
 		showStoredLimit(&limits[i], rows)
@@ -1024,6 +1024,113 @@ func TestAModelConfigAFilePutsBackCountsAgain(t *testing.T) {
 				limits := f.start(linked, nil)
 				require.Equal(t, []string{"b 10/1M used 0", "r 1000 tokens/1h used 0"}, limits[owner.place])
 				require.Equal(t, []string{"all 9000 tokens/1h used 0", "own 10/1d used 0"}, limits[owner.widePlace])
+			}
+		})
+	}
+}
+
+// The limits of a scope a build registers came from a file while that scope was still one a file could declare. A file that
+// has their entries as they were starts, and what it changes of their budgets and rate limits is applied to them. It takes
+// none of them away, by leaving entries out or by a section without them, and an entry of such a model config that is
+// changed or new is refused, as the check of its row refuses it.
+func TestAFileKeepsTheLimitsOfARegisteredScope(t *testing.T) {
+	const scope = "person"
+	tables.RegisterModelConfigScope(scope)
+	budget := func(cost int, period string) string {
+		return fmt.Sprintf(`"budgets":[{"id":"b","max_limit":%d,"reset_duration":%q}]`, cost, period)
+	}
+	tokens := func(limit int) string {
+		return fmt.Sprintf(`"rate_limits":[{"id":"r","token_max_limit":%d,"token_reset_duration":"1h"}]`, limit)
+	}
+	config := func(id, model, links string) string {
+		return fmt.Sprintf(`"model_configs":[{"id":%q,"model_name":%q,"scope":"person","scope_id":"ann"%s}]`, id, model, links)
+	}
+	const customer, links = `"customers":[{"id":"ann","name":"ann"}]`, `,"budget_ids":["b"],"rate_limit_id":"r"`
+	first := []string{customer, budget(10, "1d"), tokens(100), config("m", "gpt-4o", links)}
+	both, split, file := []string{"", SourceOfTruthConfigJSON}, []string{""}, []string{SourceOfTruthConfigJSON}
+	caps := func(lines ...string) map[string][]string { return map[string][]string{"ann: gpt-4o": lines} }
+	kept := caps("b 10/1d used 3", "r 100 tokens/1h used 4")
+	const teamsBudget = `"teams":[{"id":"t","name":"t"}],"budgets":[{"id":"b","max_limit":10,"reset_duration":"1d","team_id":"t"}]`
+	for _, tc := range []struct {
+		name    string
+		modes   []string
+		second  []string
+		want    map[string][]string
+		refused string
+	}{
+		{"the file as it was", split, first, kept, ""},
+		{"another budget cap", split, []string{customer, budget(20, "1d"), tokens(100), first[3]}, caps("b 20/1d used 3", "r 100 tokens/1h used 4"), ""},
+		{"another budget period", split, []string{customer, budget(10, "1M"), tokens(100), first[3]}, caps("b 10/1M used 3", "r 100 tokens/1h used 4"), ""},
+		{"another token cap", split, []string{customer, budget(10, "1d"), tokens(200), first[3]}, caps("b 10/1d used 3", "r 200 tokens/1h used 4"), ""},
+		{"no entry for the model config", both, []string{customer, budget(20, "1d"), tokens(200)}, caps("b 20/1d used 3", "r 200 tokens/1h used 4"), ""},
+		{"no entry for the model config among others", both, []string{customer, budget(20, "1d"), tokens(100), `"model_configs":[]`}, caps("b 20/1d used 3", "r 100 tokens/1h used 4"), ""},
+		{"nothing left of it", both, []string{customer}, kept, ""},
+		{"sections without it", both, []string{customer, `"budgets":[],"rate_limits":[],"model_configs":[]`}, kept, ""},
+		{"its budget names a team", split, []string{customer, teamsBudget, tokens(100)}, kept, ""},
+		{"its budget is a team's", file, []string{customer, teamsBudget, tokens(100)},
+			map[string][]string{"team t": {"b 10/1d used 0"}, "ann: gpt-4o": {"r 100 tokens/1h used 4"}}, ""},
+		{"its rate limit is a team's too", both, []string{customer, `"teams":[{"id":"t","name":"t","rate_limit_id":"r"}]`, budget(20, "1d"), tokens(100)}, caps("b 20/1d used 3", "r 100 tokens/1h used 4"), ""},
+		{"its budget is a model's of everyone's", both, []string{customer, budget(20, "1d"), `"model_configs":[{"id":"all","model_name":"gpt-4o","budget_ids":["b"]}]`},
+			map[string][]string{"gpt-4o": {"b 20/1d used 0"}, "ann: gpt-4o": {"r 100 tokens/1h used 4"}}, ""},
+		{"its model config is a model's of everyone's", both, []string{customer, budget(20, "1d"), tokens(100), `"model_configs":[{"id":"m","model_name":"gpt-4o"` + links + `}]`},
+			map[string][]string{"gpt-4o": {"b 20/1d used 3", "r 100 tokens/1h used 4"}}, ""},
+		{"its rate limit is a model's of everyone's too", both, []string{customer, tokens(100), `"model_configs":[{"id":"all","model_name":"gpt-4o","rate_limit_id":"r"}]`}, kept,
+			`rate_limit_id "r" is already linked to model config "m"; cannot link to model config "all"`},
+		{"its model config is changed", both, []string{customer, budget(10, "1d"), tokens(100), config("m", "gpt-5", links)}, kept, `failed to update model config m: invalid scope "person" for model config`},
+		{"its model config is as it was and the file decides", file, first, kept, `failed to update model config m: invalid scope "person" for model config`},
+		{"another model config of it", both, []string{customer, `"model_configs":[{"id":"n","model_name":"gpt-5","scope":"person","scope_id":"ann"}]`}, kept, `failed to create model config n: invalid scope "person" for model config`},
+	} {
+		for _, mode := range tc.modes {
+			t.Run(fmt.Sprintf("%s/source_of_truth=%s", tc.name, mode), func(t *testing.T) {
+				log := initTestLogger()
+				f := &limitFile{t: t, dir: createTempDir(t)}
+				f.start("{"+strings.Join(first, ",")+"}", func(config *Config) {
+					useLimits(t, config)
+					require.NoError(t, configstore.ConvertV2Limits(context.Background(), config.ConfigStore.DB(), log, "test_convert_people", scope, "governance_customers"))
+				})
+				configstore.RegisterLimitModelConfigScope(scope)
+				t.Cleanup(func() { configstore.UnregisterLimitModelConfigScope(scope) })
+				f.sourceOfTruth = mode
+				for range 2 {
+					require.Equal(t, tc.want, f.start("{"+strings.Join(tc.second, ",")+"}", nil))
+					if tc.refused == "" {
+						require.Empty(t, log.fatals)
+					} else {
+						require.Contains(t, strings.Join(log.fatals, " "), tc.refused)
+					}
+				}
+			})
+		}
+	}
+}
+
+// An entry of a registered scope's model config whose limit is gone, or that never had a cap, stays in the file as an
+// earlier version applied it. The gateway starts on it and does not make the limit again; a file that decides is refused.
+func TestAnEntryOfARegisteredScopeWithoutALimitStarts(t *testing.T) {
+	const scope = "person"
+	tables.RegisterModelConfigScope(scope)
+	file := `{"customers":[{"id":"ann","name":"ann"}],"budgets":[{"id":"b","max_limit":10,"reset_duration":"1d","model_config_id":"n"}],
+		"model_configs":[{"id":"m","model_name":"gpt-4o","scope":"person","scope_id":"ann"},{"id":"n","model_name":"gpt-5","scope":"person","scope_id":"ann"}]}`
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			log := initTestLogger()
+			f := &limitFile{t: t, dir: createTempDir(t)}
+			f.start(file, func(config *Config) {
+				require.NoError(t, configstore.ConvertV2Limits(context.Background(), config.ConfigStore.DB(), log, "test_convert_people", scope, "governance_customers"))
+				configstore.RegisterLimitModelConfigScope(scope)
+				require.NoError(t, config.ConfigStore.DeleteModelConfig(context.Background(), "n"))
+			})
+			t.Cleanup(func() { configstore.UnregisterLimitModelConfigScope(scope) })
+			require.Empty(t, log.fatals)
+			f.sourceOfTruth = mode
+			for range 2 {
+				log = initTestLogger()
+				require.Empty(t, f.start(file, nil))
+				if mode == "" {
+					require.Empty(t, log.fatals)
+				} else {
+					require.Contains(t, strings.Join(log.fatals, " "), `failed to create model config m: invalid scope "person" for model config`)
+				}
 			}
 		})
 	}

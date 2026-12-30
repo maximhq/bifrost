@@ -6667,12 +6667,12 @@ func (s *RDBConfigStore) UpdateBudgetUsage(ctx context.Context, id string, curre
 // WithoutKeptModelConfigs narrows a query of model configs to the scopes whose configs are stored in that table. The rows
 // of the other scopes are what limits with windows were made from.
 func WithoutKeptModelConfigs(q *gorm.DB) *gorm.DB {
-	return q.Where("governance_model_configs.scope NOT IN ?", limitModelConfigScopes)
+	return q.Where("governance_model_configs.scope NOT IN ?", slices.Concat(LimitModelConfigScopes(), keptLimitsOf(q).ModelConfigScopes))
 }
 
 // GetModelConfigs retrieves all model configs from the database, in ID order.
 func (s *RDBConfigStore) GetModelConfigs(ctx context.Context) ([]tables.TableModelConfig, error) {
-	allModelConfigs, err := ModelConfigsFromLimits(ctx, s.DB(), nil)
+	allModelConfigs, err := ModelConfigsFromLimits(ctx, s.DB())
 	if err != nil {
 		return nil, err
 	}
@@ -6844,16 +6844,19 @@ func loadModelConfigRelations(db *gorm.DB, configs []tables.TableModelConfig) er
 // GetProviderGovernanceModelConfigs retrieves the wildcard "all models on a provider" configs
 func (s *RDBConfigStore) GetProviderGovernanceModelConfigs(ctx context.Context) ([]tables.TableModelConfig, error) {
 	return ModelConfigsFromLimits(ctx, s.DB(), func(q *gorm.DB) *gorm.DB {
-		return q.Where("model = ? AND provider IS NOT NULL", tables.ModelConfigAllModels)
+		return q.Where("scope = ? AND model = ? AND provider IS NOT NULL", tables.ModelConfigScopeGlobal, tables.ModelConfigAllModels)
 	})
 }
 
 // GetModelConfigsPaginated retrieves model configs with pagination, filtering, and search support, newest first. Those of
-// a scope stored as limits and those of the model config table come as one list. The limits have no owner, so a caller
-// whose row visibility is restricted sees them all.
+// a scope stored as limits and those of the model config table come as one list. A QueryScope on ctx narrows both, and
+// the total with them.
 func (s *RDBConfigStore) GetModelConfigsPaginated(ctx context.Context, params ModelConfigsQueryParams) ([]tables.TableModelConfig, int64, error) {
 	rows := WithoutKeptModelConfigs(s.ScopedDB(ctx).Model(&tables.TableModelConfig{}))
-	limits := s.DB().WithContext(ctx).Model(&tables.TableLimit{}).Where("scope = ?", tables.ModelConfigScopeGlobal)
+	limits := s.DB().WithContext(ctx).Model(&tables.TableLimit{}).Where("scope IN ?", LimitModelConfigScopes())
+	if visible := VisibleLimits(ctx); visible != nil {
+		limits = visible(limits)
+	}
 
 	if params.Search != "" {
 		search := "%" + strings.ToLower(params.Search) + "%"
@@ -6919,7 +6922,8 @@ func (s *RDBConfigStore) GetModelConfigsPaginated(ctx context.Context, params Mo
 func (s *RDBConfigStore) GetModelConfig(ctx context.Context, scope string, scopeID *string, modelName string, provider *string) (*tables.TableModelConfig, error) {
 	if ModelConfigsAreLimits(scope) {
 		return firstModelConfig(ModelConfigsFromLimits(ctx, s.DB(), func(q *gorm.DB) *gorm.DB {
-			return q.Where("model = ? AND COALESCE(provider, '') = ?", modelName, derefStr(provider))
+			return q.Where("scope = ? AND COALESCE(scope_id, '') = ?", cmp.Or(scope, tables.ModelConfigScopeGlobal), derefStr(scopeID)).
+				Where("model = ? AND COALESCE(provider, '') = ?", modelName, derefStr(provider))
 		}))
 	}
 	var modelConfig tables.TableModelConfig
@@ -6954,11 +6958,11 @@ func firstModelConfig(configs []tables.TableModelConfig, err error) (*tables.Tab
 	return &configs[0], nil
 }
 
-// GetModelConfigByID retrieves a specific model config from the database by ID. It reads
-// through ScopedDB, so a caller whose row visibility is restricted reads a config it may not
-// see as not found. One stored as a limit belongs to nobody, and every caller may see it.
+// GetModelConfigByID retrieves a specific model config from the database by ID. A QueryScope on ctx
+// narrows the read, so a caller whose visibility is restricted reads a config it may not see as not
+// found, one stored as a limit too.
 func (s *RDBConfigStore) GetModelConfigByID(ctx context.Context, id string) (*tables.TableModelConfig, error) {
-	ofLimit, err := firstModelConfig(ModelConfigsFromLimits(ctx, s.DB(), func(q *gorm.DB) *gorm.DB { return q.Where("id = ?", id) }))
+	ofLimit, err := firstModelConfig(ModelConfigsFromLimits(ctx, s.DB(), func(q *gorm.DB) *gorm.DB { return q.Where("id = ?", id) }, VisibleLimits(ctx)))
 	if err == nil || !errors.Is(err, ErrNotFound) {
 		return ofLimit, err
 	}
@@ -7196,7 +7200,7 @@ func (s *RDBConfigStore) DeleteModelConfig(ctx context.Context, id string, tx ..
 
 	txDB := tx[0]
 	var limits []tables.TableLimit
-	if err := dbForUpdate(txDB.WithContext(ctx)).Where("id = ? AND scope = ?", id, tables.ModelConfigScopeGlobal).Find(&limits).Error; err != nil {
+	if err := dbForUpdate(txDB.WithContext(ctx)).Where("id = ? AND scope IN ?", id, LimitModelConfigScopes()).Find(&limits).Error; err != nil {
 		return err
 	}
 	if len(limits) > 0 {
@@ -7283,7 +7287,7 @@ func (s *RDBConfigStore) GetGovernanceConfig(ctx context.Context, tx ...*gorm.DB
 	if err := WithoutKeptModelConfigs(db.WithContext(ctx)).Find(&modelConfigs).Error; err != nil {
 		return nil, err
 	}
-	fromLimits, err := ModelConfigsFromLimits(ctx, db, nil)
+	fromLimits, err := ModelConfigsFromLimits(ctx, db)
 	if err != nil {
 		return nil, err
 	}
