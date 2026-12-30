@@ -1,3 +1,4 @@
+import { AWSSigV4Fields, awsSigV4Payload } from "@/components/awsSigV4Fields";
 import { HeadersTable } from "@/components/ui/headersTable";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -5,7 +6,8 @@ import { SecretVarInput } from "@/components/ui/secretVarInput";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import type { AgentAuthType, AgentOAuthConfig, AgentTLSConfig, AgentUpstreamAuth } from "@/lib/types/agents";
-import type { SecretVar } from "@/lib/types/schemas";
+import type { AWSSigV4Service } from "@/lib/types/awsSigV4";
+import { awsSigV4Issues, awsSigV4ReservedHeader, type SecretVar } from "@/lib/types/schemas";
 import type { ParseKeys, TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 
@@ -16,7 +18,11 @@ const AUTH_TYPE_LABEL_KEYS: Record<AgentAuthType, ParseKeys<"observability">> = 
 	none: "agentGateway.authFields.typeNone",
 	headers: "agentGateway.authFields.typeHeaders",
 	oauth: "agentGateway.authFields.typeOauth",
+	aws_sigv4: "agentGateway.authFields.typeAwsSigV4",
 };
+
+// The AWS services that host agents.
+const AGENT_SIGV4_SERVICES: AWSSigV4Service[] = ["bedrock-agentcore", "lambda", "execute-api"];
 
 export function hasTLS(tls?: AgentTLSConfig): boolean {
 	return !!(
@@ -37,10 +43,16 @@ export function normalizeAuth(auth: AgentUpstreamAuth): AgentUpstreamAuth | unde
 		type: auth.type,
 		headers: Object.keys(auth.headers ?? {}).length ? auth.headers : undefined,
 		oauth: auth.type === "oauth" ? auth.oauth : undefined,
+		aws_sigv4: auth.type === "aws_sigv4" ? awsSigV4Payload(auth.aws_sigv4) : undefined,
 		security_schemes: auth.security_schemes?.length ? auth.security_schemes : undefined,
 		advanced: auth.advanced || undefined,
 		tls,
 	};
+}
+
+// isAuthComplete reports whether the server would accept the settings the form checks itself.
+export function isAuthComplete(auth: AgentUpstreamAuth): boolean {
+	return auth.type !== "aws_sigv4" || (awsSigV4Issues(auth.aws_sigv4).length === 0 && !awsSigV4ReservedHeader(auth.headers));
 }
 
 // One-line summary for collapsed auth sections, e.g. "Headers · custom TLS".
@@ -178,19 +190,27 @@ export function AuthFields({
 	readOnlyAuth = false,
 	disabled = false,
 	requiredHeaderKeys = [],
+	showErrors = false,
+	forCardFetch = false,
+	testIdPrefix,
 }: {
 	value: AgentUpstreamAuth;
 	onChange: (next: AgentUpstreamAuth) => void;
 	readOnlyAuth?: boolean;
 	disabled?: boolean;
 	requiredHeaderKeys?: string[];
+	showErrors?: boolean;
+	forCardFetch?: boolean;
+	testIdPrefix: string;
 }) {
 	const { t } = useTranslation("observability");
+	const reservedHeader = value.type === "aws_sigv4" ? awsSigV4ReservedHeader(value.headers) : undefined;
 	const changeKind = (type: AgentAuthType) =>
 		onChange({
 			...emptyAuth(),
 			type,
 			oauth: type === "oauth" ? (value.oauth ?? { client_id: emptySecret(), client_secret: emptySecret() }) : undefined,
+			aws_sigv4: type === "aws_sigv4" ? (value.aws_sigv4 ?? { region: emptySecret() }) : undefined,
 			tls: value.tls,
 			advanced: value.advanced,
 		});
@@ -200,13 +220,16 @@ export function AuthFields({
 			<div className="flex flex-col gap-2">
 				<Label>{t("agentGateway.authFields.type")}</Label>
 				<Select value={value.type} onValueChange={changeKind} disabled={readOnlyAuth}>
-					<SelectTrigger className="w-full">
+					<SelectTrigger className="w-full" data-testid={`${testIdPrefix}-type-select`}>
 						<SelectValue placeholder={t("agentGateway.authFields.typePlaceholder")} />
 					</SelectTrigger>
 					<SelectContent>
 						<SelectItem value="none">{t(AUTH_TYPE_LABEL_KEYS.none)}</SelectItem>
 						<SelectItem value="headers">{t(AUTH_TYPE_LABEL_KEYS.headers)}</SelectItem>
 						<SelectItem value="oauth">{t("agentGateway.authFields.typeOauthClientCredentials")}</SelectItem>
+						<SelectItem value="aws_sigv4" data-testid={`${testIdPrefix}-type-aws-sigv4`}>
+							{t(AUTH_TYPE_LABEL_KEYS.aws_sigv4)}
+						</SelectItem>
 					</SelectContent>
 				</Select>
 			</div>
@@ -246,6 +269,33 @@ export function AuthFields({
 						useSecretVarInput
 						label={t("agentGateway.authFields.extraHeaders")}
 					/>
+				</div>
+			)}
+			{value.type === "aws_sigv4" && (
+				<div className="space-y-4" data-testid={`${testIdPrefix}-aws-sigv4-fields`}>
+					<p className="text-muted-foreground text-xs">
+						{forCardFetch ? t("agentGateway.authFields.awsSigV4CardHelp") : t("agentGateway.authFields.awsSigV4Help")}
+					</p>
+					<AWSSigV4Fields
+						value={value.aws_sigv4 ?? {}}
+						onChange={(next) => onChange({ ...value, aws_sigv4: { ...next, region: next.region ?? emptySecret() } })}
+						errors={
+							showErrors ? Object.fromEntries(awsSigV4Issues(value.aws_sigv4).map(({ path, message }) => [path, message])) : undefined
+						}
+						disabled={disabled}
+						services={AGENT_SIGV4_SERVICES}
+						serviceHelp={t("agentGateway.authFields.awsSigV4ServiceHelp")}
+						testIdPrefix={`${testIdPrefix}-aws-sigv4`}
+					/>
+					<HeadersTable
+						value={value.headers ?? {}}
+						onChange={(headers) => onChange({ ...value, headers })}
+						useSecretVarInput
+						label={t("agentGateway.authFields.extraHeaders")}
+					/>
+					{reservedHeader && (
+						<p className="text-destructive text-sm">{t("agentGateway.authFields.awsSigV4ReservedHeader", { name: reservedHeader })}</p>
+					)}
 				</div>
 			)}
 		</fieldset>

@@ -2258,7 +2258,7 @@ func TestModelConfigScopesForIgnoresExtraScopedIDsResolvers(t *testing.T) {
 // With no guard registered - every OSS build - nothing is governed and nothing is refused, whatever
 // is asked about.
 func TestLegacyLimitsGovernedByAnswersNothingWhenUnregistered(t *testing.T) {
-	governedBy, err := LegacyLimitsGovernedBy(context.Background(), LegacyLimitHolderTeam, "team-1")
+	governedBy, err := LegacyLimitsGovernedBy(context.Background(), nil, LegacyLimitHolderTeam, "team-1")
 	require.NoError(t, err)
 	assert.Empty(t, governedBy)
 }
@@ -2269,7 +2269,7 @@ func TestLegacyLimitsGovernedByUsesTheRegisteredGuard(t *testing.T) {
 	t.Cleanup(func() { RegisterLegacyLimitGuard(nil) })
 
 	var askedKind, askedID string
-	RegisterLegacyLimitGuard(func(_ context.Context, holderKind, holderID string) (string, error) {
+	RegisterLegacyLimitGuard(func(_ context.Context, _ *gorm.DB, holderKind, holderID string) (string, error) {
 		askedKind, askedID = holderKind, holderID
 		if holderID == "customer-governed" {
 			return "platform-access", nil
@@ -2280,25 +2280,61 @@ func TestLegacyLimitsGovernedByUsesTheRegisteredGuard(t *testing.T) {
 		return "", nil
 	})
 
-	governedBy, err := LegacyLimitsGovernedBy(context.Background(), LegacyLimitHolderCustomer, "customer-governed")
+	governedBy, err := LegacyLimitsGovernedBy(context.Background(), nil, LegacyLimitHolderCustomer, "customer-governed")
 	require.NoError(t, err)
 	assert.Equal(t, "platform-access", governedBy)
 	assert.Equal(t, LegacyLimitHolderCustomer, askedKind)
 	assert.Equal(t, "customer-governed", askedID)
 
-	governedBy, err = LegacyLimitsGovernedBy(context.Background(), LegacyLimitHolderTeam, "team-free")
+	governedBy, err = LegacyLimitsGovernedBy(context.Background(), nil, LegacyLimitHolderTeam, "team-free")
 	require.NoError(t, err)
 	assert.Empty(t, governedBy, "an entity nothing governs keeps its own budgets")
 
-	_, err = LegacyLimitsGovernedBy(context.Background(), LegacyLimitHolderCustomer, "customer-unknowable")
+	_, err = LegacyLimitsGovernedBy(context.Background(), nil, LegacyLimitHolderCustomer, "customer-unknowable")
 	require.Error(t, err, "an unanswerable question is an error, not a silent yes")
 
 	// An empty id is nobody: the guard is not asked, so a caller with no owner in hand writes as usual.
 	askedID = ""
-	governedBy, err = LegacyLimitsGovernedBy(context.Background(), LegacyLimitHolderTeam, "")
+	governedBy, err = LegacyLimitsGovernedBy(context.Background(), nil, LegacyLimitHolderTeam, "")
 	require.NoError(t, err)
 	assert.Empty(t, governedBy)
 	assert.Empty(t, askedID, "the guard must not be asked about an entity with no id")
+}
+
+// With a transaction the guard reads through it, so it sees rows the caller wrote, and a guard whose
+// query fails on Postgres returns its error without aborting the caller's transaction.
+func TestLegacyLimitsGovernedByRunsTheGuardInsideTheCallersTransaction(t *testing.T) {
+	db := openDumpGuardPostgres(t)
+	t.Cleanup(func() { RegisterLegacyLimitGuard(nil) })
+	ctx := context.Background()
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	defer tx.Rollback()
+	require.NoError(t, tx.Create(buildRateLimitWithUsage("rl-in-tx", 1_000, 0, 10, 0)).Error)
+
+	RegisterLegacyLimitGuard(func(ctx context.Context, tx *gorm.DB, _, holderID string) (string, error) {
+		if holderID == "broken" {
+			return "", tx.WithContext(ctx).Exec("SELECT * FROM no_such_table").Error
+		}
+		var n int64
+		if err := tx.WithContext(ctx).Table("governance_rate_limits").Where("id = ?", "rl-in-tx").Count(&n).Error; err != nil {
+			return "", err
+		}
+		if n == 1 {
+			return "profile-sees-tx", nil
+		}
+		return "", nil
+	})
+
+	governedBy, err := LegacyLimitsGovernedBy(ctx, tx, LegacyLimitHolderTeam, "team-1")
+	require.NoError(t, err)
+	assert.Equal(t, "profile-sees-tx", governedBy, "the guard did not read through the caller's transaction")
+
+	_, err = LegacyLimitsGovernedBy(ctx, tx, LegacyLimitHolderTeam, "broken")
+	require.Error(t, err)
+	var n int64
+	require.NoError(t, tx.Table("governance_rate_limits").Count(&n).Error, "the failed guard aborted the caller's transaction")
+	assert.Equal(t, int64(1), n)
 }
 
 // modelKeyStore builds a store over the given model configs with the offline pricing catalog, so
@@ -3859,4 +3895,130 @@ func TestOverlayLiveUsageCarriesMemoryState(t *testing.T) {
 	require.Equal(t, resetAt.UnixNano(), rateLimit.TokenUsageResetEpoch, "memory's reset epochs")
 	require.Equal(t, resetAt.UnixNano(), rateLimit.RequestUsageResetEpoch)
 	require.Equal(t, 2.0, store.LoadBudget(ctx, "b").CurrentUsage, "the overlay writes nothing to memory")
+}
+
+// TestChargeInWindowKeepsLateUsageInItsWindow pins the windowed charge a usage sync makes for a log row found
+// late. The windows below are due but not reset yet, which is where a check followed by ChargeBudgets or
+// ChargeRateLimits went wrong: the charge reset the counter first and billed the row to the next window. The
+// windowed charge leaves the window where it is, and adds a row's requests in one step.
+func TestChargeInWindowKeepsLateUsageInItsWindow(t *testing.T) {
+	ctx := context.Background()
+	h, store := calendarHarness(t)
+	window := time.Now().Add(-2 * time.Hour)
+	budget := buildBudgetWithUsage("b", 1000, 40, "1h")
+	budget.LastReset, budget.CreatedAt = window, window
+	h.putBudget(budget)
+	rateLimit := buildRateLimitWithUsage("r", 1_000_000, 400, 1_000, 40)
+	hour := "1h"
+	rateLimit.TokenResetDuration, rateLimit.RequestResetDuration = &hour, &hour
+	rateLimit.TokenLastReset, rateLimit.RequestLastReset = window, window
+	h.putRateLimit(rateLimit)
+
+	require.True(t, store.ChargeBudgetInWindow("b", 5, window))
+	require.True(t, store.ChargeRateLimitInWindow("r", 7, 0, window))
+	require.True(t, store.ChargeRateLimitInWindow("r", 0, 3, window))
+
+	gotBudget := store.LoadBudget(ctx, "b")
+	require.Equal(t, 45.0, gotBudget.CurrentUsage)
+	require.True(t, gotBudget.LastReset.Equal(window), "the charge moved the budget's window")
+	gotRateLimit := store.LoadRateLimit(ctx, "r")
+	require.Equal(t, int64(407), gotRateLimit.TokenCurrentUsage)
+	require.Equal(t, int64(43), gotRateLimit.RequestCurrentUsage)
+	require.True(t, gotRateLimit.TokenLastReset.Equal(window), "the charge moved the token window")
+	require.True(t, gotRateLimit.RequestLastReset.Equal(window), "the charge moved the request window")
+}
+
+// TestChargeInWindowSkipsAWindowThatMoved checks that a windowed charge for a window the counter has already
+// left charges nothing, so late usage never lands in the window after the one it belongs to.
+func TestChargeInWindowSkipsAWindowThatMoved(t *testing.T) {
+	ctx := context.Background()
+	h, store := calendarHarness(t)
+	previous := time.Now().Add(-time.Hour)
+	h.putBudget(buildBudgetWithUsage("b", 1000, 40, "1h"))
+	h.putRateLimit(buildRateLimitWithUsage("r", 1_000_000, 400, 1_000, 40))
+
+	require.False(t, store.ChargeBudgetInWindow("b", 5, previous))
+	require.False(t, store.ChargeRateLimitInWindow("r", 7, 0, previous))
+	require.False(t, store.ChargeRateLimitInWindow("r", 0, 3, previous))
+	require.False(t, store.ChargeBudgetInWindow("missing", 5, previous))
+
+	require.Equal(t, 40.0, store.LoadBudget(ctx, "b").CurrentUsage)
+	require.Equal(t, int64(400), store.LoadRateLimit(ctx, "r").TokenCurrentUsage)
+	require.Equal(t, int64(40), store.LoadRateLimit(ctx, "r").RequestCurrentUsage)
+}
+
+// TestSetBudgetUsageInMemoryInstallsUsageAndBaseline checks that SetBudgetUsageInMemory sets both the current
+// usage and the database baseline, leaves the reset boundary where it was, and moves the reset generation so a
+// dump captured before it cannot write the old value back. An unknown budget reports false.
+func TestSetBudgetUsageInMemoryInstallsUsageAndBaseline(t *testing.T) {
+	ctx := context.Background()
+	h, store := calendarHarness(t)
+	boundary := time.Now().Add(-30 * time.Minute)
+	budget := buildBudgetWithUsage("b", 1000, 40, "1h")
+	budget.LastReset, budget.CreatedAt = boundary, boundary
+	h.putBudget(budget)
+	_, before, ok := store.budgetAt("b")
+	require.True(t, ok)
+
+	require.True(t, store.SetBudgetUsageInMemory(ctx, "b", 12.5))
+
+	got := store.LoadBudget(ctx, "b")
+	require.Equal(t, 12.5, got.CurrentUsage)
+	require.True(t, got.LastReset.Equal(boundary), "setting usage moved the reset boundary")
+	_, after, ok := store.budgetAt("b")
+	require.True(t, ok)
+	require.Equal(t, 12.5, after.LastDBUsage[BudgetSlot].Dollars())
+	require.NotEqual(t, before.ResetGen, after.ResetGen, "setting usage did not move the reset generation")
+
+	require.False(t, store.SetBudgetUsageInMemory(ctx, "missing", 1))
+}
+
+// TestSetRateLimitUsageInMemoryInstallsUsageAndBaseline checks that SetRateLimitUsageInMemory sets the current
+// usage and database baseline of each dimension it is given, leaves both window boundaries where they were, and
+// leaves a dimension passed a negative value untouched, usage and baseline alike. An unknown rate limit reports
+// false.
+func TestSetRateLimitUsageInMemoryInstallsUsageAndBaseline(t *testing.T) {
+	ctx := context.Background()
+	tokenBoundary := time.Now().Add(-40 * time.Second)
+	requestBoundary := time.Now().Add(-20 * time.Second)
+
+	for _, tc := range []struct {
+		name                     string
+		tokens, requests         int64
+		wantTokens, wantRequests int64
+	}{
+		{name: "both", tokens: 70, requests: 7, wantTokens: 70, wantRequests: 7},
+		{name: "tokens only", tokens: 70, requests: -1, wantTokens: 70, wantRequests: 40},
+		{name: "requests only", tokens: -1, requests: 7, wantTokens: 400, wantRequests: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, store := calendarHarness(t)
+			rateLimit := buildRateLimitWithUsage("r", 1_000_000, 400, 1_000, 40)
+			rateLimit.TokenLastReset, rateLimit.RequestLastReset = tokenBoundary, requestBoundary
+			h.putRateLimit(rateLimit)
+			_, seeded, ok := store.rateLimitAt("r")
+			require.True(t, ok)
+			wantTokenBaseline, wantRequestBaseline := seeded.LastDBUsage[TokenSlot].Whole(), seeded.LastDBUsage[RequestSlot].Whole()
+			if tc.tokens >= 0 {
+				wantTokenBaseline = tc.wantTokens
+			}
+			if tc.requests >= 0 {
+				wantRequestBaseline = tc.wantRequests
+			}
+
+			require.True(t, store.SetRateLimitUsageInMemory(ctx, "r", tc.tokens, tc.requests))
+
+			got := store.LoadRateLimit(ctx, "r")
+			require.Equal(t, tc.wantTokens, got.TokenCurrentUsage)
+			require.Equal(t, tc.wantRequests, got.RequestCurrentUsage)
+			require.True(t, got.TokenLastReset.Equal(tokenBoundary), "setting usage moved the token window")
+			require.True(t, got.RequestLastReset.Equal(requestBoundary), "setting usage moved the request window")
+			_, after, ok := store.rateLimitAt("r")
+			require.True(t, ok)
+			require.Equal(t, wantTokenBaseline, after.LastDBUsage[TokenSlot].Whole())
+			require.Equal(t, wantRequestBaseline, after.LastDBUsage[RequestSlot].Whole())
+
+			require.False(t, store.SetRateLimitUsageInMemory(ctx, "missing", 1, 1))
+		})
+	}
 }

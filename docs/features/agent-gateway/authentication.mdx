@@ -27,7 +27,7 @@ In **Agent Gateway**, add or edit an agent. Expand the card options next to the 
   />
 </Frame>
 
-Choose **No authentication** for a public card, **Headers** for a token or custom header, or **OAuth 2.0 client credentials** when Bifrost must obtain an access token.
+Choose **No authentication** for a public card, **Headers** for a token or custom header, **OAuth 2.0 client credentials** when Bifrost must obtain an access token, or **AWS IAM (SigV4)** for an [agent hosted on AWS](#agents-on-amazon-bedrock-agentcore).
 
 Using `env.` or `vault.` references for card credentials, request credentials, or TLS settings requires dashboard authentication when inspecting, creating, or editing an agent. Preserving stored secrets through masked placeholders on an update also requires dashboard authentication. Operator declarations in config.json can use secret references even when dashboard authentication is disabled.
 
@@ -61,6 +61,7 @@ If the card offers alternatives, select a **Card requirement**. Names joined wit
 | --- | --- |
 | Headers | The required header values, such as `Authorization: Bearer …` or `X-Agent-Key` |
 | OAuth 2.0 client credentials | Client ID, client secret, token endpoint or discovery information, and any required scopes or resource |
+| AWS IAM (SigV4) | The AWS region, and optionally a role to assume. Turn on **Configure manually** to choose it, because an agent card cannot ask for it. |
 | No authentication | No runtime credential. Custom TLS can still be configured. |
 
 ### Additional agent endpoints
@@ -197,6 +198,122 @@ This option applies to request authentication. Card authentication is always con
 <Warning>
 Selecting **No authentication** means Bifrost sends no configured runtime credential. Use it when your agent accepts unauthenticated requests or authenticates with the caller's forwarded credential.
 </Warning>
+
+## Agents on Amazon Bedrock AgentCore
+
+Agents on Amazon Bedrock AgentCore Runtime accept requests signed with AWS credentials. With **AWS IAM (SigV4)**, Bifrost signs the card fetch and every call to the agent with the AWS identity it runs as: EKS Pod Identity, IRSA, an instance profile, or AWS credentials in its environment. No AWS keys are stored with the agent. AgentCore serves A2A over `JSONRPC`. Signing also works for agents behind other AWS services that use `HTTP+JSON`, but not for `GRPC`.
+
+### Prepare the runtime
+
+- **Permissions.** Allow Bifrost's identity, or the role it assumes, to call `bedrock-agentcore:GetAgentCard` and `bedrock-agentcore:InvokeAgentRuntime` on the runtime and its endpoints: list both `<runtime ARN>` and `<runtime ARN>/*` as resources. Leave out `bedrock-agentcore:InvokeAgentRuntimeForUser` unless your agent needs it: it lets a caller act as any user ID they send.
+- **Request headers.** Add `A2A-Version` to the runtime's request header allowlist. Bifrost calls agents with A2A v1, and an agent that does not receive this header assumes v0.3 and refuses the call. Add `x-bf-vk` too if you turn on **Forward Bifrost authentication**.
+- **Agent card.** The interface URL in the card must be the runtime's public invocation URL, not a container address.
+
+### Register the agent
+
+Use the runtime's card URL, with the runtime ARN percent-encoded (`:` as `%3A`, `/` as `%2F`):
+
+```text
+https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/arn%3Aaws%3Abedrock-agentcore%3Aus-east-1%3A123456789012%3Aruntime%2Fresearch-abc123/invocations/.well-known/agent-card.json?qualifier=DEFAULT
+```
+
+Bifrost adds the `qualifier` to [every call](./transports-and-recovery#query-parameters). To expose several endpoints of one runtime, register one agent per qualifier.
+
+<Tabs group="config-method">
+<Tab title="Web UI">
+Under **Card fetch options**, select **AWS IAM (SigV4)** and enter the region, then select **Fetch**. Under **Request authentication**, turn on **Configure manually**, select **AWS IAM (SigV4)** and enter the same region.
+</Tab>
+<Tab title="API">
+Send both blocks in `POST /api/agents`:
+
+```json
+{
+  "name": "agentcore-research",
+  "agent_card_url": "https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/arn%3Aaws%3Abedrock-agentcore%3Aus-east-1%3A123456789012%3Aruntime%2Fresearch-abc123/invocations/.well-known/agent-card.json?qualifier=DEFAULT",
+  "discovery_auth": {
+    "type": "aws_sigv4",
+    "aws_sigv4": { "region": "us-east-1" }
+  },
+  "runtime_auth": {
+    "type": "aws_sigv4",
+    "advanced": true,
+    "aws_sigv4": { "region": "us-east-1" }
+  }
+}
+```
+</Tab>
+<Tab title="config.json">
+```json
+{
+  "agents": [
+    {
+      "name": "agentcore-research",
+      "agent_card_url": "https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/arn%3Aaws%3Abedrock-agentcore%3Aus-east-1%3A123456789012%3Aruntime%2Fresearch-abc123/invocations/.well-known/agent-card.json?qualifier=DEFAULT",
+      "discovery_auth": {
+        "type": "aws_sigv4",
+        "aws_sigv4": {
+          "region": "us-east-1",
+          "role_arn": "env.AGENTCORE_ROLE_ARN"
+        }
+      },
+      "runtime_auth": {
+        "type": "aws_sigv4",
+        "aws_sigv4": {
+          "region": "us-east-1",
+          "role_arn": "env.AGENTCORE_ROLE_ARN"
+        }
+      }
+    }
+  ]
+}
+```
+</Tab>
+<Tab title="Helm">
+```yaml
+bifrost:
+  agents:
+    - name: agentcore-research
+      agent_card_url: https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/arn%3Aaws%3Abedrock-agentcore%3Aus-east-1%3A123456789012%3Aruntime%2Fresearch-abc123/invocations/.well-known/agent-card.json?qualifier=DEFAULT
+      discovery_auth:
+        type: aws_sigv4
+        aws_sigv4:
+          region: us-east-1
+          role_arn: env.AGENTCORE_ROLE_ARN
+      runtime_auth:
+        type: aws_sigv4
+        aws_sigv4:
+          region: us-east-1
+          role_arn: env.AGENTCORE_ROLE_ARN
+```
+</Tab>
+</Tabs>
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `aws_sigv4.region` | Yes | The region of the runtime, such as `us-east-1`. |
+| `aws_sigv4.service` | No | `bedrock-agentcore` by default. Use `lambda` for an agent behind a Lambda function URL, or `execute-api` for one behind API Gateway. |
+| `aws_sigv4.role_arn` | No | An IAM role Bifrost assumes before signing, for example in another account. |
+| `aws_sigv4.external_id` | No | The external ID the role's trust policy requires. Needs `role_arn`. |
+| `aws_sigv4.session_name` | No | The role session name shown in CloudTrail. Defaults to `bifrost-session`. Needs `role_arn`. |
+
+The card fetch and requests are signed separately. To use a role for both, set it in both blocks.
+
+All fields except `service` accept `env.` and `vault.` references. Signing uses the `Authorization` and `X-Amz-*` headers, so you cannot configure those yourself, and **Use the incoming Bifrost authentication** is unavailable. Forwarding a caller's `x-bf-vk` works; a Bifrost credential the caller sent in `Authorization` cannot be forwarded.
+
+Creating or editing a signed agent requires dashboard authentication, because requests go out under Bifrost's own AWS identity. When dashboard authentication is off, declare the agent in `config.json`.
+
+<Warning>
+Upgrade every Bifrost node before adding a signed agent, and remove signed agents before rolling back. Versions without this support cannot load them.
+</Warning>
+
+### Keep a conversation together
+
+AgentCore routes requests to a runtime session by the `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` header and starts a new session when it is missing. Bifrost forwards this header and the A2A `contextId` unchanged and never creates session IDs.
+
+- **Recommended:** have the agent save its state outside the runtime, keyed by `contextId`. Any session can then continue the conversation.
+- **For an agent that keeps state in memory:** have your client send one session ID of 33 to 256 characters per conversation, on every call, including task calls.
+
+Use random session IDs, such as UUIDs, and do not share them between users. Bifrost signs every call with the same AWS identity, so AWS cannot tell callers apart. Never put a session ID in the agent's configured headers, because every caller would share that session.
 
 <span id="forward-bifrost-authentication" />
 
@@ -352,6 +469,7 @@ Agent registrations are reconciled at startup. Keep the complete registration, i
 | --- | --- |
 | Card fetch fails | Card URL, card credentials, and the card connection's TLS settings. Runtime credentials do not authenticate this fetch. |
 | Card loads but requests are unauthorized upstream | Request authentication, selected card requirement, and the same-header forwarding policy. |
+| AWS answers 403 to a signed request | The region, the runtime ARN and qualifier in the card URL, and the IAM permissions. See [agents on AgentCore](#agents-on-amazon-bedrock-agentcore). |
 | Registration reports a requirement mismatch | Refetch the card and choose a complete requirement, or deliberately configure authentication manually. |
 | LLM or MCP logs show a service key | Confirm your server reuses the forwarded caller credential instead of its shared service key. |
 | Bifrost refuses the caller | Check the client's Bifrost credential and [agent access](/features/agent-gateway/access-control). |

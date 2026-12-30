@@ -18,6 +18,7 @@ import (
 // endpoint's pricing formula, recorded here broken down.
 type RelayLog struct {
 	ID        string    `gorm:"primaryKey;type:varchar(255)" json:"id"`
+	IncNumber *int64    `gorm:"column:inc_number;default:(-);<-:create" json:"inc_number,omitempty"` // Insert-order number from the table's own sequence on PostgreSQL; NULL on rows from before the column existed
 	Timestamp time.Time `gorm:"index:idx_relay_logs_timestamp;not null" json:"timestamp"`
 	CreatedAt time.Time `gorm:"index:idx_relay_logs_created_at;not null;autoCreateTime:false;default:CURRENT_TIMESTAMP" json:"created_at"`
 
@@ -162,6 +163,9 @@ const (
 func (RelayLog) TableName() string { return "relay_logs" }
 
 func (l *RelayLog) BeforeCreate(_ *gorm.DB) error {
+	// The database assigns inc_number. A number left on the entry by an insert that rolled back would be
+	// written as is on a retry, below a usage cut that may have passed it, so it is never sent.
+	l.IncNumber = nil
 	if l.Timestamp.IsZero() {
 		l.Timestamp = time.Now().UTC()
 	}
@@ -659,7 +663,7 @@ func (s *RDBLogStore) GetRelayHistogram(ctx context.Context, filters RelayLogFil
 			COALESCE(AVG(latency), 0) as avg_latency,
 			COALESCE(SUM(billed_units), 0) as total_units,
 			COALESCE(SUM(bytes_out), 0) as total_bytes_out
-		`, unixBucketExpr(s.db.Dialector.Name(), bucketSizeSeconds))
+		`, newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).expr(s.db.Dialector.Name(), "timestamp"))
 	if err := query.Select(selectClause).Group("bucket_timestamp").Order("bucket_timestamp ASC").Find(&results).Error; err != nil {
 		return nil, fmt.Errorf("failed to get relay histogram: %w", err)
 	}
@@ -670,7 +674,7 @@ func (s *RDBLogStore) GetRelayHistogram(ctx context.Context, filters RelayLogFil
 			Cost: r.Cost, AvgLatency: r.AvgLatency, Units: r.Units, BytesOut: r.BytesOut,
 		}
 	}
-	all := generateBucketTimestamps(filters.StartTime, filters.EndTime, bucketSizeSeconds)
+	all := newBucketGrid(ctx, filters.StartTime, filters.EndTime, bucketSizeSeconds).timestamps(filters.StartTime, filters.EndTime)
 	if len(all) == 0 {
 		buckets := make([]RelayHistogramBucket, 0, len(results))
 		for _, r := range results {

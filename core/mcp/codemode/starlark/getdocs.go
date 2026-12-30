@@ -143,7 +143,7 @@ func (s *StarlarkCodeMode) handleGetToolDocs(ctx context.Context, toolCall schem
 	// Generate detailed documentation using generateTypeDefinitions
 	docContent := generateTypeDefinitions(matchedClientName, []schemas.ChatTool{*matchedTool}, toolNames.of(matchedClientName, availableToolsPerClient[matchedClientName]).names, true, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
 
-	return createToolResponseMessage(toolCall, docContent, false), nil
+	return createToolResponseMessage(toolCall, fencedText(strings.TrimRight(docContent, "\n"), "python"), false), nil
 }
 
 // normalizeDocsArgs lets getToolDocs accept the spellings readToolFile does: server as

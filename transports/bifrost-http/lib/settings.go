@@ -55,14 +55,15 @@ func (c *Config) RunsFrameworkSettings(rec *configstoreTables.TableFrameworkConf
 }
 
 // pricingSettings builds the pricing configuration rec stores, with the defaults for each source
-// and interval rec leaves unset; a nil rec gives the defaults.
+// and interval rec leaves unset; a nil rec gives the defaults, and a stored pricing sync interval below the
+// minimum is raised to it.
 func pricingSettings(rec *configstoreTables.TableFrameworkConfig) *modelcatalog.Config {
 	if rec == nil {
 		rec = &configstoreTables.TableFrameworkConfig{}
 	}
 	return &modelcatalog.Config{
 		PricingURL:             stringOr(rec.PricingURL, modelcatalog.DefaultPricingURL),
-		PricingSyncInterval:    int64Or(rec.PricingSyncInterval, int64(modelcatalog.DefaultSyncInterval.Seconds())),
+		PricingSyncInterval:    new(max(*int64Or(rec.PricingSyncInterval, int64(modelcatalog.DefaultSyncInterval.Seconds())), modelcatalog.MinimumPricingSyncIntervalSec)),
 		ModelParametersURL:     stringOr(rec.ModelParametersURL, modelcatalog.DefaultModelParametersURL),
 		MCPLibraryURL:          stringOr(rec.MCPLibraryURL, modelcatalog.DefaultMCPLibraryURL),
 		MCPLibrarySyncInterval: int64Or(rec.MCPLibrarySyncInterval, int64(modelcatalog.DefaultSyncInterval.Seconds())),

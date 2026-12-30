@@ -11,6 +11,7 @@ import {
 	useSearchWebhookDeliveriesQuery,
 } from "@/lib/store";
 import { dateUtils } from "@/lib/types/logs";
+import { readTablePageSizePreference } from "@/lib/hooks/useTablePageSizePreference";
 import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
 import type { WebhookDeliveryFilters, WebhookDeliveryOutcome, WebhookDeliveryStatusClass, WebhookEvent } from "@/lib/types/webhooks";
 import { getLiveToggleState } from "@/lib/utils/timeRange";
@@ -25,6 +26,7 @@ import { normalizeDeliveriesPagination } from "./deliveries.page.utils";
 import { createColumns, getWebhookDeliveryColumnLabels } from "./views/columns";
 import { DeliveriesTable, type DeliveriesPagination } from "./views/deliveriesTable";
 import { DeliveriesHeaderView } from "./views/deliveriesHeaderView";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const COLUMN_IDS = ["expand", "time", "webhook", "delivery_id", "request_id", "event", "status", "responses", "actions"];
 
@@ -35,6 +37,7 @@ export default function WebhookDeliveriesPage() {
 	const { copy } = useCopyToClipboard();
 
 	const defaultTimeRange = useMemo(() => dateUtils.getDefaultTimeRange(), []);
+	const initialPageSize = useMemo(() => readTablePageSizePreference("bifrost.webhookDeliveries.pageSize"), []);
 
 	const [urlState, setUrlState] = useQueryStates(
 		{
@@ -48,7 +51,7 @@ export default function WebhookDeliveriesPage() {
 			delivery_id: parseAsSafeString.withDefault(""),
 			start_time: parseAsInteger.withDefault(defaultTimeRange.startTime),
 			end_time: parseAsInteger.withDefault(defaultTimeRange.endTime),
-			limit: parseAsInteger.withDefault(25),
+			limit: parseAsInteger.withDefault(initialPageSize),
 			offset: parseAsInteger.withDefault(0),
 			polling: parseAsBoolean.withDefault(false).withOptions({ clearOnDefault: false }),
 			period: parseAsString.withDefault("24h").withOptions({ clearOnDefault: false }),
@@ -100,7 +103,7 @@ export default function WebhookDeliveriesPage() {
 
 	const { data, isLoading, isFetching, error, refetch } = useSearchWebhookDeliveriesQuery(
 		{ ...filters, limit: pagination.limit, offset: pagination.offset },
-		{ pollingInterval: polling ? 10000 : 0, skipPollingIfUnfocused: true },
+		pollWhileVisible(polling ? 10000 : 0),
 	);
 
 	// Endpoint names for the Webhook column. History outlives its endpoint, so

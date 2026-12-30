@@ -1,3 +1,4 @@
+import { awsSigV4Payload } from "@/components/awsSigV4Fields";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
@@ -34,7 +35,7 @@ import {
 	type MCPClientUpdateSchema,
 } from "@/lib/types/schemas";
 import { parseArrayFromText } from "@/lib/utils/array";
-import { perUserDiscoveryOn, supportsPerUserDiscovery, toolSubtitle } from "@/lib/utils/mcpPerUserDiscovery";
+import { perUserDiscoveryOn, supportsLastUserCredential, supportsPerUserDiscovery, toolSubtitle } from "@/lib/utils/mcpPerUserDiscovery";
 import { titleCaseFromSnakeCase } from "@/lib/utils/strings";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { useGetSCIMProvidersQuery } from "@enterprise/lib/store/apis/scimApi";
@@ -76,10 +77,11 @@ import { OAuthAdvancedFields } from "./oauthAdvancedFields";
 import { OpenAPIPreviewPanel, type OpenAPIBaseUrlChoice } from "./openApiPreviewPanel";
 import { OpenAPISpecSource } from "./openApiSpecSource";
 import { CodeModeServerLabel, ServerTypeOnSlugLabel } from "./codeModeFields";
-import { AWSSigV4Fields, awsSigV4FormValues, awsSigV4Payload } from "./awsSigV4Fields";
+import { MCPAWSSigV4Fields, awsSigV4FormValues } from "./mcpAwsSigV4Fields";
 import { ClientCredentialsFields, clientCredentialsFormValues, clientCredentialsPayload } from "./clientCredentialsFields";
 import { SectionHeader } from "./sectionHeader";
 import { ServerTypeOnSlugSelect } from "./serverTypeOnSlugSelect";
+import { LastUserCredentialSelect } from "./lastUserCredentialSelect";
 import { TLSConfigFields } from "./tlsConfigFields";
 import {
 	exchangesAsSSOApplication,
@@ -115,8 +117,9 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 
 	const { data: bifrostConfig } = useGetCoreConfigQuery({ fromDB: true });
 	const globalToolSyncInterval = mcpGlobalSettings(bifrostConfig?.client_config).toolSyncIntervalMinutes;
+	const globalLastUserCredential = mcpGlobalSettings(bifrostConfig?.client_config).lastUserCredential;
 	const globalMaxProtocolVersion = bifrostConfig?.client_config?.mcp_max_protocol_version || "auto";
-	const globalToolExecutionTimeout = bifrostConfig?.client_config?.mcp_tool_execution_timeout ?? 30;
+	const globalToolExecutionTimeout = bifrostConfig?.client_config?.mcp_tool_execution_timeout ?? 180;
 	const globalMaxInstructionsLength = bifrostConfig?.client_config?.mcp_max_instructions_per_client || 4096;
 
 	const allToolNames = useMemo(() => mcpClient.tools?.map((t) => t.name) ?? [], [mcpClient.tools]);
@@ -394,6 +397,7 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 			is_ping_available: mcpClient.config.is_ping_available === true || mcpClient.config.is_ping_available === undefined,
 			needs_session_stickiness: mcpClient.config.needs_session_stickiness === true,
 			per_user_discovery: mcpClient.config.per_user_discovery === true,
+			last_user_credential: mcpClient.config.last_user_credential ?? "inherit",
 			allow_by_default: mcpClient.config.allow_by_default || false,
 			disabled: mcpClient.config.disabled || false,
 			headers: mcpClient.config.headers,
@@ -469,6 +473,8 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 	const codeModeServer = form.watch("is_code_mode_client");
 	const perUserDiscovery = form.watch("per_user_discovery") === true;
 	const canUsePerUserDiscovery = supportsPerUserDiscovery(mcpClient.config.auth_type, mcpClient.config.connection_type);
+	// No effect with per-caller discovery on, which keeps no admin credential.
+	const canUseLastUserCredential = supportsLastUserCredential(mcpClient.config.auth_type) && !(canUsePerUserDiscovery && perUserDiscovery);
 
 	// Reset form when mcpClient changes
 	useEffect(() => {
@@ -480,6 +486,7 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 			is_ping_available: mcpClient.config.is_ping_available === true || mcpClient.config.is_ping_available === undefined,
 			needs_session_stickiness: mcpClient.config.needs_session_stickiness === true,
 			per_user_discovery: mcpClient.config.per_user_discovery === true,
+			last_user_credential: mcpClient.config.last_user_credential ?? "inherit",
 			allow_by_default: mcpClient.config.allow_by_default || false,
 			disabled: mcpClient.config.disabled || false,
 			headers: mcpClient.config.headers,
@@ -769,6 +776,9 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 					// Sent only when changed: turning it on or off deletes what the
 					// server keeps, so it is never echoed back on an unrelated edit.
 					per_user_discovery: canUsePerUserDiscovery && perUserDiscoveryDirty ? data.per_user_discovery : undefined,
+					// Sent only when changed: omitted keeps the stored value.
+					last_user_credential:
+						canUseLastUserCredential && form.formState.dirtyFields.last_user_credential ? data.last_user_credential : undefined,
 					allow_by_default: data.allow_by_default,
 					disabled: data.disabled,
 					headers: data.headers ?? {},
@@ -1263,6 +1273,37 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 														)}
 													/>
 												)}
+												{canUseLastUserCredential && (
+													<FormField
+														control={form.control}
+														name="last_user_credential"
+														render={({ field }) => (
+															<FormItem className="flex flex-row items-center justify-between gap-4 px-4 py-3">
+																<div className="flex items-center gap-2">
+																	<FormLabel>{t("registry.form.lastUserCredential")}</FormLabel>
+																	<TooltipProvider>
+																		<Tooltip>
+																			<TooltipTrigger asChild>
+																				<Info className="text-muted-foreground h-4 w-4 cursor-help" />
+																			</TooltipTrigger>
+																			<TooltipContent className="max-w-xs">
+																				<p>{t("registry.form.lastUserCredentialHelp")}</p>
+																			</TooltipContent>
+																		</Tooltip>
+																	</TooltipProvider>
+																</div>
+																<FormControl>
+																	<LastUserCredentialSelect
+																		value={field.value}
+																		onChange={field.onChange}
+																		globalOn={globalLastUserCredential}
+																		data-testid="mcpclient-last-user-credential-select"
+																	/>
+																</FormControl>
+															</FormItem>
+														)}
+													/>
+												)}
 											</div>
 											{/* Sits outside the bordered row group: it's a consequence of the
 											    toggle above, not another setting row. */}
@@ -1750,7 +1791,7 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 																	testId="aws-sigv4-advanced-heading"
 																/>
 																<div className="space-y-4 rounded-md border p-4">
-																	<AWSSigV4Fields control={form.control} disabled={!hasUpdateMCPClientAccess} />
+																	<MCPAWSSigV4Fields control={form.control} disabled={!hasUpdateMCPClientAccess} />
 																</div>
 															</div>
 														</>

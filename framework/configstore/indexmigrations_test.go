@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/postgresconn"
 	"github.com/stretchr/testify/assert"
@@ -469,6 +470,15 @@ func TestMigrationAddOAuth2AuthorizeRequestsDeviceCodeColumnsBoundsLockWait(t *t
 // TestMigrationAddObjectStorageTagsJSONColumnBoundsLockWait pins that the column migration fails fast on a
 // held config_client lock on postgres instead of waiting.
 func TestMigrationAddObjectStorageTagsJSONColumnBoundsLockWait(t *testing.T) {
+	checkColumnMigrationLockWait(t, "config_client", migrationAddObjectStorageTagsJSONColumn)
+}
+
+func TestMigrationAddOnClientDisconnectJSONColumnBoundsLockWait(t *testing.T) {
+	checkColumnMigrationLockWait(t, "config_providers", migrationAddOnClientDisconnectJSONColumn)
+}
+
+func checkColumnMigrationLockWait(t *testing.T, table string, migrate func(context.Context, *gorm.DB, schemas.Logger) error) {
+	t.Helper()
 	var db *gorm.DB
 	for _, ndb := range indexMigrationDBs(t) {
 		if ndb.name == "postgres" {
@@ -478,7 +488,7 @@ func TestMigrationAddObjectStorageTagsJSONColumnBoundsLockWait(t *testing.T) {
 	if db == nil {
 		t.Skip("local test Postgres is not reachable")
 	}
-	require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("CREATE TABLE "+table+" (id INTEGER PRIMARY KEY)").Error)
 
 	ctx := context.Background()
 	sqlDB, err := db.DB()
@@ -490,12 +500,12 @@ func TestMigrationAddObjectStorageTagsJSONColumnBoundsLockWait(t *testing.T) {
 	require.NoError(t, err)
 	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
 	// A long reader's ACCESS SHARE lock conflicts with the ACCESS EXCLUSIVE lock ALTER TABLE needs.
-	_, err = reader.ExecContext(ctx, "SELECT * FROM config_client")
+	_, err = reader.ExecContext(ctx, "SELECT * FROM "+table)
 	require.NoError(t, err)
 
 	migrateCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	err = migrationAddObjectStorageTagsJSONColumn(migrateCtx, db, testMigrationLogger)
+	err = migrate(migrateCtx, db, testMigrationLogger)
 	require.Error(t, err)
 	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
 }

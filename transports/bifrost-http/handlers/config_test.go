@@ -877,6 +877,22 @@ func TestUpdateConfig_FrameworkOpenAPIURL(t *testing.T) {
 	assert.Equal(t, fallback, cfg.GetOpenAPIURL(fallback), "cleared, the build's default is read again")
 }
 
+// The saving process uses the same minimum pricing interval as one that loads the saved row.
+func TestUpdateConfig_PricingSyncIntervalMinimum(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+
+	ctx := putConfigCtx(`{"client_config":{"log_retention_days":8},"framework_config":{"pricing_sync_interval":60}}`)
+	h.updateConfig(ctx)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	row, err := store.GetFrameworkConfig(bgCtx())
+	require.NoError(t, err)
+	assert.EqualValues(t, 60, *row.PricingSyncInterval, "the saved value is stored as sent")
+	assert.Equal(t, modelcatalog.MinimumPricingSyncIntervalSec, *cfg.FrameworkSettings().Pricing.PricingSyncInterval)
+}
+
 // extra_fields_placement is copied only when sent, so a partial save keeps the stored value,
 // and anything other than body/headers is refused before any live mutation.
 func TestUpdateConfig_ExtraFieldsPlacement(t *testing.T) {
@@ -1210,6 +1226,73 @@ func TestUpdateConfig_MCPOAuthPrivateAllowlist(t *testing.T) {
 	h.updateConfig(cleared)
 	require.Equal(t, fasthttp.StatusOK, cleared.Response.StatusCode(), string(cleared.Response.Body()))
 	assert.Empty(t, persistedAllowlist())
+}
+
+// TestUpdateConfig_MCPOAuthReturnURLAllowlist pins how PUT /api/config handles
+// mcp_oauth_return_url_allowlist: it is persisted when sent, kept when omitted,
+// refused when an entry is not an https (or localhost) origin, and cleared by [].
+// A caller admitted with auth bypassed may resend the current value but not change it.
+func TestUpdateConfig_MCPOAuthReturnURLAllowlist(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientSettings()))
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+	persisted := func() []string {
+		t.Helper()
+		stored, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		return stored.MCPOAuthReturnURLAllowlist
+	}
+
+	set := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":["https://app.example.com","http://localhost:3000"]}}`)
+	h.updateConfig(set)
+	require.Equal(t, fasthttp.StatusOK, set.Response.StatusCode(), string(set.Response.Body()))
+	want := []string{"https://app.example.com", "http://localhost:3000"}
+	assert.Equal(t, want, cfg.GetMCPOAuthReturnURLAllowlist(), "the running config allows the origins at once")
+	assert.Equal(t, want, persisted())
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	assert.Equal(t, want, persisted(), "an omitted allowlist must be kept")
+
+	for _, body := range []string{
+		`{"client_config":{"log_retention_days":8}}`,
+		`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":["https://app.example.com","http://localhost:3000"]}}`,
+	} {
+		kept := putConfigCtx(body)
+		kept.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+		h.updateConfig(kept)
+		require.Equal(t, fasthttp.StatusOK, kept.Response.StatusCode(), string(kept.Response.Body()))
+		assert.Equal(t, want, persisted())
+	}
+	for _, body := range []string{
+		`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":["https://app.example.com","https://evil.example.com"]}}`,
+		`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":[]}}`,
+	} {
+		changed := putConfigCtx(body)
+		changed.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+		h.updateConfig(changed)
+		require.Equal(t, fasthttp.StatusForbidden, changed.Response.StatusCode(), string(changed.Response.Body()))
+		assert.Contains(t, string(changed.Response.Body()), "mcp_oauth_return_url_allowlist requires an authenticated admin session")
+		assert.Equal(t, want, persisted(), "an auth-bypassed caller must not change the allowlist")
+		assert.Equal(t, want, cfg.GetMCPOAuthReturnURLAllowlist())
+	}
+
+	for _, entry := range []string{"http://app.example.com", "https://app.example.com/path", "https://*.example.com", "app.example.com", "*"} {
+		invalid := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":["` + entry + `"]}}`)
+		h.updateConfig(invalid)
+		require.Equal(t, fasthttp.StatusBadRequest, invalid.Response.StatusCode(), entry+": "+string(invalid.Response.Body()))
+		assert.Contains(t, string(invalid.Response.Body()), "mcp_oauth_return_url_allowlist")
+		assert.Equal(t, want, persisted())
+	}
+
+	cleared := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_oauth_return_url_allowlist":[]}}`)
+	h.updateConfig(cleared)
+	require.Equal(t, fasthttp.StatusOK, cleared.Response.StatusCode(), string(cleared.Response.Body()))
+	assert.Empty(t, persisted())
+	assert.Empty(t, cfg.GetMCPOAuthReturnURLAllowlist())
 }
 
 // TestUpdateConfig_EmptyDatasheetURLsResetToDefaults pins the regression where
@@ -1941,10 +2024,10 @@ type recordingToolManagerConfig struct {
 	limits *schemas.MCPCodeModeLimits
 }
 
-// ReloadClientConfigFromConfigStore re-reads the client settings record, then records the code
+// ReloadClientConfig re-reads the client settings record, then records the code
 // mode limits it holds.
-func (r *recordingToolManagerConfig) ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error {
-	if err := r.stubConfigManager.ReloadClientConfigFromConfigStore(ctx, opts...); err != nil {
+func (r *recordingToolManagerConfig) ReloadClientConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
+	if err := r.stubConfigManager.ReloadClientConfig(ctx, opts...); err != nil {
 		return err
 	}
 	r.calls++
@@ -2515,6 +2598,76 @@ func TestUpdateConfig_UnchangedObjectStorageTagsSkipEnvCheck(t *testing.T) {
 	require.Equal(t, fasthttp.StatusOK, resent.Response.StatusCode(), string(resent.Response.Body()))
 }
 
+// TestUpdateConfig_SafeguardThresholds checks that a config save stores the thresholds it sends,
+// keeps an omitted one, clears a null one, refuses one outside 1 to 100 with nothing changed, and
+// that review then uses what was stored.
+func TestUpdateConfig_SafeguardThresholds(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+	for _, tc := range []struct {
+		name                       string
+		fields                     string
+		status                     int
+		classifier, reviewer, body string
+	}{
+		{"both thresholds are saved", `,"safeguards_classifier_threshold":20,"safeguards_reviewer_threshold":70`, 200, "20", "70", ""},
+		{"an omitted threshold keeps its stored value", `,"safeguards_reviewer_threshold":80`, 200, "20", "80", ""},
+		{"a classifier threshold of 0 is refused and nothing changes", `,"safeguards_classifier_threshold":0`, 400, "20", "80", "safeguards_classifier_threshold must be a whole number from 1 to 100"},
+		{"a reviewer threshold of 101 is refused and nothing changes", `,"safeguards_reviewer_threshold":101`, 400, "20", "80", "safeguards_reviewer_threshold must be a whole number from 1 to 100"},
+		{"null clears a threshold back to the default", `,"safeguards_classifier_threshold":null`, 200, "", "80", ""},
+	} {
+		req := putConfigCtx(`{"client_config":{"log_retention_days":8` + tc.fields + `}}`)
+		h.updateConfig(req)
+		require.Equal(t, tc.status, req.Response.StatusCode(), "%s: %s", tc.name, req.Response.Body())
+		require.Contains(t, string(req.Response.Body()), tc.body, tc.name)
+		stored, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		show := func(t *int) string {
+			if t == nil {
+				return ""
+			}
+			return strconv.Itoa(*t)
+		}
+		require.Equal(t, tc.classifier, show(stored.SafeguardsClassifierThreshold), tc.name)
+		require.Equal(t, tc.reviewer, show(stored.SafeguardsReviewerThreshold), tc.name)
+		classifier, reviewer := cfg.SafeguardThresholds()
+		want := func(s string) int {
+			if s == "" {
+				return schemas.DefaultSafeguardThreshold
+			}
+			n, _ := strconv.Atoi(s)
+			return n
+		}
+		require.Equal(t, want(tc.classifier), classifier, "review uses the saved classifier threshold: %s", tc.name)
+		require.Equal(t, want(tc.reviewer), reviewer, "review uses the saved reviewer threshold: %s", tc.name)
+	}
+}
+
+// TestUpdateConfig_RefusedClassifierPairAppliesNothing checks that a save refused for its
+// classifier pair changes neither the running drop_excess_requests setting nor the stored config.
+func TestUpdateConfig_RefusedClassifierPairAppliesNothing(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	recorder := &dropExcessRecorder{stubConfigManager: stubConfigManager{config: cfg}}
+	h := &ConfigHandler{store: cfg, manager: recorder}
+	for name, pair := range map[string]string{
+		"a decisions model as reviewer": `{"classifier":{"provider":"openai","model":"gpt-6-luna"},"reviewer":{"provider":"openai","model":"gpt-6-luna"}}`,
+		"a pair missing its reviewer":   `{"classifier":{"provider":"openai","model":"only"}}`,
+	} {
+		req := putConfigCtx(`{"client_config":{"log_retention_days":8,"drop_excess_requests":true,"safeguards_classifier":` + pair + `}}`)
+		h.updateConfig(req)
+		require.Equal(t, fasthttp.StatusBadRequest, req.Response.StatusCode(), "%s: %s", name, req.Response.Body())
+		require.Empty(t, recorder.applied, "%s: drop_excess_requests was applied before the pair was refused", name)
+		stored, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		require.False(t, stored.DropExcessRequests, name)
+		require.Nil(t, stored.SafeguardsClassifier, name)
+	}
+}
+
 func TestUpdateConfig_SafeguardsClassifier(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
@@ -2524,7 +2677,11 @@ func TestUpdateConfig_SafeguardsClassifier(t *testing.T) {
 		field, want string
 		status      int
 	}{
-		{`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"reviewer"},"reviewer":{"provider":"openai","model":"deep"}}`, "openai/reviewer", 200}, {"", "openai/reviewer", 200}, {`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"only"}}`, "openai/reviewer", 400}, {`,"safeguards_classifier":null`, "", 200},
+		{`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"reviewer"},"reviewer":{"provider":"openai","model":"deep"}}`, "openai/reviewer", 200}, {"", "openai/reviewer", 200}, {`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"only"}}`, "openai/reviewer", 400},
+		// A decisions model cannot review: the reviewer reasons and names a rule, which needs a chat model.
+		{`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"gpt-6-luna"},"reviewer":{"provider":"openai","model":"gpt-6-luna"}}`, "openai/reviewer", 400},
+		// A decisions model can classify.
+		{`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"gpt-6-luna"},"reviewer":{"provider":"openai","model":"deep"}}`, "openai/gpt-6-luna", 200}, {`,"safeguards_classifier":null`, "", 200},
 	} {
 		req := putConfigCtx(`{"client_config":{"log_retention_days":8` + tc.field + `}}`)
 		h.updateConfig(req)

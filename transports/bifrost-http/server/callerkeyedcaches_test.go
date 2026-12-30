@@ -250,13 +250,13 @@ func TestCallerKeyedCachesFollowEveryRemoval(t *testing.T) {
 		{
 			name: "virtual MCP attach", mode: schemas.MCPAuthModeVK, identity: "vk-1", stores: vkStores,
 			run: func(t *testing.T, f *callerFixture) error {
-				return f.server.ReloadVirtualMCPAssignment(context.Background(), "vk-1", 4, true)
+				return f.server.ReloadVirtualMCPAssignment(context.Background(), "vk-1", 4)
 			},
 		},
 		{
 			name: "virtual MCP detach", mode: schemas.MCPAuthModeVK, identity: "vk-1", stores: vkStores,
 			run: func(t *testing.T, f *callerFixture) error {
-				return f.server.ReloadVirtualMCPAssignment(context.Background(), "vk-1", 4, false)
+				return f.server.RemoveVirtualMCPAssignment(context.Background(), "vk-1", 4)
 			},
 		},
 		{
@@ -267,7 +267,7 @@ func TestCallerKeyedCachesFollowEveryRemoval(t *testing.T) {
 				reads := &readFailures{}
 				reads.install(t, f.server.Config.ConfigStore.DB())
 				reads.left.Store(1)
-				err := f.server.ReloadVirtualMCPAssignment(shortDeadline(t), "vk-1", 4, false)
+				err := f.server.RemoveVirtualMCPAssignment(shortDeadline(t), "vk-1", 4)
 				reads.left.Store(0)
 				return err
 			},

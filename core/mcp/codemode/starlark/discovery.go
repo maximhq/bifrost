@@ -294,8 +294,8 @@ func (s *StarlarkCodeMode) handleRankedToolFiles(ctx context.Context, toolCall s
 
 	// A query that is exactly a tool reference needs no ranking.
 	if item, ok := exactDiscoveryMatch(catalogue, toolsPerClient, query); ok {
-		return createToolResponseMessage(toolCall, s.discoveryShortlist(ctx, bindingLevel, []discoveryTool{item}, limit,
-			fmt.Sprintf("# Exact match for this query: 1 of %d tools visible to this caller.", visible)), false), nil
+		return createToolResponseMessage(toolCall, fencedText(s.discoveryShortlist(ctx, bindingLevel, []discoveryTool{item}, limit,
+			fmt.Sprintf("# Exact match for this query: 1 of %d tools visible to this caller.", visible)), "text"), false), nil
 	}
 
 	matched := scoreDiscovery(catalogue, query)
@@ -305,7 +305,7 @@ func (s *StarlarkCodeMode) handleRankedToolFiles(ctx context.Context, toolCall s
 				"Try other words, or call listToolFiles without query for the complete listing.", visible), false), nil
 	}
 	header := fmt.Sprintf("# Ranked shortlist for this query (lexical match): %d of %d tools visible to this caller matched.", len(matched), visible)
-	return createToolResponseMessage(toolCall, s.discoveryShortlist(ctx, bindingLevel, matched, limit, header), false), nil
+	return createToolResponseMessage(toolCall, fencedText(s.discoveryShortlist(ctx, bindingLevel, matched, limit, header), "text"), false), nil
 }
 
 // discoveryShortlist renders up to limit tool files in rank order. At server

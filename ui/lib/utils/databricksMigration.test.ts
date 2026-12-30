@@ -23,6 +23,7 @@ import {
 const locale = createInstance();
 beforeAll(async () => {
 	await locale.init({ lng: "en", fallbackLng: false, resources, interpolation: { escapeValue: false } });
+	locale.addResourceBundle("en", "models", await loadCatalog("en", "models"));
 	locale.addResourceBundle("zh-CN", "models", await loadCatalog("zh-CN", "models"));
 });
 const render = (value: MigrationMessage, language = "en") => formatMigrationMessage(value, locale.getFixedT(language, "models"));
