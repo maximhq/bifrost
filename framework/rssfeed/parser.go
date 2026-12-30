@@ -79,43 +79,34 @@ type feedText []struct {
 	Value   string `xml:",chardata"`
 }
 
-// own returns the first value with visible text in the item's own namespace.
-func (t feedText) own(space string) string {
+// split separates the values in the item's own namespace from the extensions'.
+func (t feedText) split(space string) (own, extensions []string) {
 	for _, element := range t {
-		if element.XMLName.Space == space && hasText(element.Value) {
-			return element.Value
+		if element.XMLName.Space == space {
+			own = append(own, element.Value)
+		} else {
+			extensions = append(extensions, element.Value)
+		}
+	}
+	return own, extensions
+}
+
+// firstText returns the first value that still has text once cleaned, trying the
+// groups in order. It cleans no further than that value, since a summary can be
+// a whole HTML article.
+func firstText(clean func(string) string, groups ...[]string) string {
+	for _, group := range groups {
+		for _, value := range group {
+			if text := clean(value); text != "" {
+				return text
+			}
 		}
 	}
 	return ""
 }
 
-// value returns the item's own value, or an extension's when the item has none.
-func (t feedText) value(space string) string {
-	if own := t.own(space); own != "" {
-		return own
-	}
-	for _, element := range t {
-		if hasText(element.Value) {
-			return element.Value
-		}
-	}
-	return ""
-}
-
-// hasText reports whether anything is left of value once its markup is stripped.
-func hasText(value string) bool {
-	return cleanText(value, 1) != ""
-}
-
-// firstWithText picks the first value that hasText.
-func firstWithText(values ...string) string {
-	for _, value := range values {
-		if hasText(value) {
-			return value
-		}
-	}
-	return ""
-}
+func cleanTitle(value string) string   { return cleanText(value, maxTitleRunes) }
+func cleanSummary(value string) string { return cleanText(value, maxSummaryRunes) }
 
 type atomLink struct {
 	XMLName xml.Name
@@ -168,12 +159,15 @@ func Parse(data []byte) ([]Item, error) {
 
 func normalizeRSSItem(raw *rssItem) (Item, bool) {
 	space := raw.XMLName.Space
-	link := strings.TrimSpace(raw.Link.value(space))
-	title := cleanText(raw.Title.value(space), maxTitleRunes)
+	ownLink, extensionLink := raw.Link.split(space)
+	link := firstText(strings.TrimSpace, ownLink, extensionLink)
+	ownTitle, extensionTitle := raw.Title.split(space)
+	title := firstText(cleanTitle, ownTitle, extensionTitle)
 	if link == "" || title == "" {
 		return Item{}, false
 	}
-	summary := firstWithText(raw.Description.own(space), raw.Content, raw.Description.value(space))
+	ownDescription, extensionDescription := raw.Description.split(space)
+	summary := firstText(cleanSummary, ownDescription, []string{raw.Content}, extensionDescription)
 	guid := strings.TrimSpace(raw.GUID)
 	if guid == "" {
 		guid = link
@@ -182,7 +176,7 @@ func normalizeRSSItem(raw *rssItem) (Item, bool) {
 	if strings.TrimSpace(date) == "" {
 		date = raw.DCDate
 	}
-	return Item{GUID: guid, Title: title, Link: link, Summary: cleanText(summary, maxSummaryRunes), PublishedAt: parseDate(date)}, true
+	return Item{GUID: guid, Title: title, Link: link, Summary: summary, PublishedAt: parseDate(date)}, true
 }
 
 func normalizeAtomEntry(raw *atomEntry) (Item, bool) {
@@ -201,11 +195,14 @@ func normalizeAtomEntry(raw *atomEntry) (Item, bool) {
 			link = href
 		}
 	}
-	title := cleanText(raw.Title.value(space), maxTitleRunes)
+	ownTitle, extensionTitle := raw.Title.split(space)
+	title := firstText(cleanTitle, ownTitle, extensionTitle)
 	if link == "" || title == "" {
 		return Item{}, false
 	}
-	summary := firstWithText(raw.Summary.own(space), raw.Content.own(space), raw.Summary.value(space), raw.Content.value(space))
+	ownSummary, extensionSummary := raw.Summary.split(space)
+	ownContent, extensionContent := raw.Content.split(space)
+	summary := firstText(cleanSummary, ownSummary, ownContent, extensionSummary, extensionContent)
 	guid := strings.TrimSpace(raw.ID)
 	if guid == "" {
 		guid = link
@@ -214,7 +211,7 @@ func normalizeAtomEntry(raw *atomEntry) (Item, bool) {
 	if strings.TrimSpace(date) == "" {
 		date = raw.Updated
 	}
-	return Item{GUID: guid, Title: title, Link: link, Summary: cleanText(summary, maxSummaryRunes), PublishedAt: parseDate(date)}, true
+	return Item{GUID: guid, Title: title, Link: link, Summary: summary, PublishedAt: parseDate(date)}, true
 }
 
 var (

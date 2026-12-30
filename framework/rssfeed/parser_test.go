@@ -183,6 +183,27 @@ func TestParseIgnoresExtensionElementsWithTheSameName(t *testing.T) {
 	}
 }
 
+// BenchmarkParse covers the common feed, with only its own elements, for a short
+// summary and for one that is a whole HTML article.
+func BenchmarkParse(b *testing.B) {
+	for _, size := range []struct {
+		name       string
+		paragraphs int
+	}{{"short summary", 1}, {"article summary", 5000}} {
+		b.Run(size.name, func(b *testing.B) {
+			body := strings.Repeat("<p>Some <b>feed</b> text &amp; more.</p>", size.paragraphs)
+			feed := []byte(`<rss version="2.0"><channel><item><title>Own title</title><link>https://example.com/a</link>` +
+				`<description><![CDATA[` + body + `]]></description></item></channel></rss>`)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := Parse(feed); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestParseRejectsNonFeeds(t *testing.T) {
 	if _, err := Parse([]byte(`<!DOCTYPE html><html><body>nope</body></html>`)); !errors.Is(err, ErrNotAFeed) {
 		t.Errorf("html page: expected ErrNotAFeed, got %v", err)
