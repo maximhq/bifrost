@@ -628,10 +628,15 @@ describe("Decision emulation matrix", () => {
 		const { tokens, cost } = { tokens: r.tokens, cost: r.cost };
 		expect(Object.keys(a).length, `${modelId} did not answer every question`).toBe(QUESTION_COUNT);
 		for (const [name, q] of Object.entries(MATRIX_QUESTIONS)) {
-			// Right kind discriminator and a numeric confidence - a malformed response
-			// (missing/undefined confidence, wrong kind) must not pass.
+			// Right kind discriminator and, for choice and score, a numeric confidence -
+			// a malformed response (missing/undefined confidence, wrong kind) must not
+			// pass. A noul answer has no confidence in the map form.
 			expect(a[name].kind, `${name} kind`).toBe(q.kind);
-			expect(typeof a[name].confidence, `${name} confidence not numeric`).toBe("number");
+			if (q.kind === "noul") {
+				expect(a[name], `${name} is a noul answer with a confidence`).not.toHaveProperty("confidence");
+			} else {
+				expect(typeof a[name].confidence, `${name} confidence not numeric`).toBe("number");
+			}
 		}
 		const { matched, total, mismatches } = agreement(jevReference, a);
 		const row: MatrixRow = { modelId, status: "PASS", agree: matched, total, latencyMs, tokens, cost, detail: `${matched}/${total} vs jev` };
