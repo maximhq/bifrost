@@ -42,8 +42,8 @@ func checkLimitRefsRoundTrip(t *testing.T, store LogStore, db *gorm.DB) {
 	}
 }
 
-// checkNodeUsageChargesLimits scans a node's rows with and without the callback: it receives each row once
-// per counter the row names, with what the row used, and changes nothing else about the scan.
+// checkNodeUsageChargesLimits scans a node's rows: the callback receives each row once per counter the row names,
+// with what the row used, and a row that names none is still read.
 func checkNodeUsageChargesLimits(t *testing.T, store LogStore) {
 	t.Helper()
 	oldWindow, oldSkew := ClickHouseLateWindow, ClickHouseMaxClockSkew
@@ -53,26 +53,50 @@ func checkNodeUsageChargesLimits(t *testing.T, store LogStore) {
 	node, other := "charging-node", "other-node"
 	row := func(id, status string, node *string, refs schemas.LimitRefs) *Log {
 		return &Log{ID: id, Timestamp: now, CreatedAt: now, Object: "chat.completion", Provider: "openai", Model: "m", Status: status, ClusterNodeID: node,
-			LimitRefs: refs, BudgetIDsParsed: []string{"b"}, Cost: schemas.Ptr(0.5), TotalTokens: 100, CachedReadTokens: 30}
+			LimitRefs: refs, Cost: schemas.Ptr(0.5), TotalTokens: 100, CachedReadTokens: 30}
 	}
 	require.NoError(t, store.BatchCreateIfNotExists(ctx, []*Log{
 		row("charge-1", "success", &node, append(testLimitRefs, testLimitRefs...)), row("charge-2", "success", &node, testLimitRefs[:1]),
 		row("charge-3", "success", &node, nil), row("charge-4", "error", &node, testLimitRefs), row("charge-5", "success", &other, testLimitRefs),
 	}))
 	from := NodeUsageCursor{Timestamp: now.Add(-time.Minute)}
-	plain, err := store.GetNodeUsageAfter(ctx, node, from, NodeUsageWindows{})
-	require.NoError(t, err)
 	charged := make(map[schemas.LimitRef][]LoggedUsage)
-	withRefs, err := store.GetNodeUsageAfter(ctx, node, from, NodeUsageWindows{OnLimitUsage: func(ref schemas.LimitRef, usage LoggedUsage) {
+	_, rows, err := store.GetNodeUsageAfter(ctx, node, from, func(ref schemas.LimitRef, usage LoggedUsage) {
 		require.True(t, usage.Timestamp.Equal(now), "%s", usage.Timestamp)
 		usage.Timestamp = time.Time{}
 		charged[ref] = append(charged[ref], usage)
-	}})
+	})
 	require.NoError(t, err)
 	used := LoggedUsage{Cost: 0.5, Tokens: 100, CachedReadTokens: 30}
 	require.Equal(t, map[schemas.LimitRef][]LoggedUsage{testLimitRefs[0]: {used, used}, testLimitRefs[1]: {used}}, charged)
-	require.Equal(t, 3, plain.RowCount)
-	require.Equal(t, plain, withRefs)
+	require.Equal(t, 3, rows)
+}
+
+// nodeUsage is what one scan of a node's rows returned: the rows it charged to each limit, added up, the cursor for the
+// next scan and how many rows it read.
+type nodeUsage struct {
+	used   map[schemas.LimitRef]LoggedUsage // Timestamp is that of the latest row
+	next   NodeUsageCursor
+	rows   int
+	limits int // how many times the callback ran
+}
+
+// scanNodeUsage scans a node's rows from the cursor and adds up what each limit was charged.
+func scanNodeUsage(t *testing.T, store LogStore, nodeID string, from NodeUsageCursor) nodeUsage {
+	t.Helper()
+	got := nodeUsage{used: make(map[schemas.LimitRef]LoggedUsage)}
+	var err error
+	got.next, got.rows, err = store.GetNodeUsageAfter(context.Background(), nodeID, from, func(ref schemas.LimitRef, usage LoggedUsage) {
+		sum := got.used[ref]
+		sum.Timestamp = usage.Timestamp
+		sum.Cost += usage.Cost
+		sum.Tokens += usage.Tokens
+		sum.CachedReadTokens += usage.CachedReadTokens
+		got.used[ref] = sum
+		got.limits++
+	})
+	require.NoError(t, err)
+	return got
 }
 
 // limitRefsModels is the model of each table limitRefsStep covers.

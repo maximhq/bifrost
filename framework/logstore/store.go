@@ -176,10 +176,11 @@ type LogStore interface {
 	GetDimensionTokenHistogram(ctx context.Context, filters SearchFilters, bucketSizeSeconds int64, dimension HistogramDimension) (*DimensionTokenHistogramResult, error)
 	// GetDimensionLatencyHistogram returns time-bucketed latency percentiles grouped by the specified dimension.
 	GetDimensionLatencyHistogram(ctx context.Context, filters SearchFilters, bucketSizeSeconds int64, dimension HistogramDimension) (*DimensionLatencyHistogramResult, error)
-	// GetNodeUsageAfter filters actual-reset windows and returns cumulative usage after the stable
-	// cursor. When the cursor has both timestamp and log ID, rows with the same
-	// timestamp but greater log ID are included to avoid skipping same-timestamp rows.
-	GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor, windows NodeUsageWindows) (*NodeUsageAggregate, error)
+	// GetNodeUsageAfter calls onUsage for every limit counter each row the node logged after the stable
+	// cursor was charged to, and returns the cursor for the next read and how many rows it read. When the cursor
+	// has both timestamp and log ID, rows with the same timestamp but greater log ID are included to avoid
+	// skipping same-timestamp rows.
+	GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor, onUsage func(ref schemas.LimitRef, usage LoggedUsage)) (NodeUsageCursor, int, error)
 	Update(ctx context.Context, id string, entry any) error
 	// BatchUpdate applies the non-zero fields of each entry onto the existing row
 	// with that ID; rows that do not exist are skipped, never inserted.
