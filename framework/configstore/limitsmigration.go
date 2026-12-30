@@ -20,8 +20,8 @@ import (
 // v2LimitsPage is how many owners, places or provider jobs the conversion to limits handles at a time. Tests lower it.
 var v2LimitsPage = 2000
 
-// v2Holder is one row that held limits at a place: a model config, or a provider, key or provider config with a
-// budget or rate limit of its own.
+// v2Holder is one row that held limits at a place: a model config, or a provider, key, provider config, team or
+// customer with a budget or rate limit of its own.
 type v2Holder struct {
 	link, id, configHash string
 	aligned              bool
@@ -53,13 +53,14 @@ type limitConversion struct {
 // ConvertV2Limits turns the budgets and rate limits of one scope's owners into limits, windows, usage counters and
 // raised caps, once per migrationID. The scope's model configs become limits with their IDs. For "global" the limits
 // on provider rows join them, for "virtual_key" those on keys and their provider configs, which a key's later limits
-// left behind. ownerTable is the table whose id column a scope ID names, "" for "global".
+// left behind. For "team" and "customer" the limits are on the owners' rows alone: nothing read a model config of
+// these scopes, so one is counted and left out. ownerTable is the table whose id column a scope ID names, "" for "global".
 //
 // It reads v2's rows and changes none of them, whatever they hold, so a cap or period a save would refuse is
 // converted too and cannot stop a start. A model config whose owner or provider is gone, or that another one at its place
 // shadows, limited nobody and is left out, as is one without a cap. A rate limit several owners name goes to the first
 // by scope (tables.LimitPlace.Compare), scope ID, provider, model and ID, and a budget to its model config, else to the first
-// owner converted. Provider jobs not settled yet name the new limits instead of the rows those were made from.
+// owner converted. So the scopes are converted in the order of tables.LimitPlace.Compare. Provider jobs not settled yet name the new limits instead of the rows those were made from.
 //
 // Everything is one transaction, read and written in pages. The scopes "access_profile" and "entity_access_profile"
 // are refused: a limit there is shared by many, whom its model config does not name.
@@ -153,6 +154,11 @@ func (c *limitConversion) convertGlobal() error {
 	return c.logUnheldBudgets()
 }
 
+// onOwnersAlone reports whether a scope's limits are on the rows of its owners and none on model configs.
+func onOwnersAlone(scope string) bool {
+	return scope == tables.LimitScopeTeam || scope == tables.LimitScopeCustomer
+}
+
 // convertOwners converts the owners of a scope other than the global one, a page of them at a time.
 func (c *limitConversion) convertOwners() error {
 	var visited int64
@@ -165,16 +171,28 @@ func (c *limitConversion) convertOwners() error {
 			break
 		}
 		after = ids[len(ids)-1]
-		var configs []tables.TableModelConfig
-		if err := c.tx.Where("scope = ?", c.scope).Where(queryscope.InStrings(c.tx, "scope_id", ids)).Order("id").Find(&configs).Error; err != nil {
-			return err
-		}
-		visited += int64(len(configs))
-		places := c.placesOf(configs)
-		if c.scope == tables.ModelConfigScopeVirtualKey {
-			var err error
-			if places, err = c.addKeyHolders(places, ids); err != nil {
+		var places []*v2Placed
+		if onOwnersAlone(c.scope) {
+			owners, err := c.ownerHolders(ids)
+			if err != nil {
 				return err
+			}
+			for _, owner := range owners {
+				place := tables.LimitPlace{Scope: c.scope, ScopeID: owner.id, Model: tables.ModelConfigAllModels}
+				places = append(places, &v2Placed{LimitPlace: place, limitID: place.DerivedLimitID(), holders: []v2Holder{owner}})
+			}
+		} else {
+			var configs []tables.TableModelConfig
+			if err := c.tx.Where("scope = ?", c.scope).Where(queryscope.InStrings(c.tx, "scope_id", ids)).Order("id").Find(&configs).Error; err != nil {
+				return err
+			}
+			visited += int64(len(configs))
+			places = c.placesOf(configs)
+			if c.scope == tables.ModelConfigScopeVirtualKey {
+				var err error
+				if places, err = c.addKeyHolders(places, ids); err != nil {
+					return err
+				}
 			}
 		}
 		if err := c.convert(places); err != nil {
@@ -185,8 +203,46 @@ func (c *limitConversion) convertOwners() error {
 	if err := c.tx.Model(&tables.TableModelConfig{}).Where("scope = ?", c.scope).Count(&all).Error; err != nil {
 		return err
 	}
+	if onOwnersAlone(c.scope) {
+		if all > 0 {
+			c.logger.Warn("[configstore] %d model configs of scope %s limited nobody and are not converted", all, c.scope)
+		}
+		return nil
+	}
 	c.ownerless += int(all - visited)
 	return nil
+}
+
+// ownerHolders returns the teams or customers ids that have a budget or rate limit, in the order of their IDs. A
+// budget that names another owner too is listed here, for readBudgets to say who keeps it.
+func (c *limitConversion) ownerHolders(ids []string) ([]v2Holder, error) {
+	column, ownerOf := "team_id", func(b *tables.TableBudget) string { return derefStr(b.TeamID) }
+	if c.scope == tables.LimitScopeCustomer {
+		column, ownerOf = "customer_id", func(b *tables.TableBudget) string { return derefStr(b.CustomerID) }
+	}
+	var budgets []tables.TableBudget
+	if err := c.tx.Where(queryscope.InStrings(c.tx, column, ids)).Order("id").Find(&budgets).Error; err != nil {
+		return nil, err
+	}
+	budgetsOf := make(map[string][]tables.TableBudget)
+	for _, b := range budgets {
+		budgetsOf[ownerOf(&b)] = append(budgetsOf[ownerOf(&b)], b)
+	}
+	var owners []struct {
+		ID, RateLimitID string
+		CalendarAligned bool
+	}
+	if err := c.tx.Table(c.owners).Select("id, rate_limit_id, calendar_aligned").Where(queryscope.InStrings(c.tx, "id", ids)).Order("id").Find(&owners).Error; err != nil {
+		return nil, err
+	}
+	var holders []v2Holder
+	for _, o := range owners {
+		if o.RateLimitID != "" || len(budgetsOf[o.ID]) > 0 {
+			// Each scope's link has the scope's name.
+			holders = append(holders, v2Holder{link: c.scope, id: o.ID, aligned: o.CalendarAligned, rateLimitID: o.RateLimitID, budgets: budgetsOf[o.ID]})
+		}
+	}
+	return holders, nil
 }
 
 // placesOf returns the places of model configs given in ID order. A config on a provider that is not configured is
@@ -441,8 +497,8 @@ func (c *limitConversion) rateLimitOwners(ids []string) (map[string][]tables.Lim
 		{&tables.TableProvider{}, "'" + tables.ModelConfigScopeGlobal + "' AS scope, name AS provider" + everyModel},
 		{&tables.TableVirtualKey{}, "'" + tables.ModelConfigScopeVirtualKey + "' AS scope, id AS scope_id" + everyModel},
 		{&tables.TableVirtualKeyProviderConfig{}, "'" + tables.ModelConfigScopeVirtualKey + "' AS scope, virtual_key_id AS scope_id, provider" + everyModel},
-		{&tables.TableTeam{}, "'team' AS scope, id AS scope_id" + everyModel},
-		{&tables.TableCustomer{}, "'customer' AS scope, id AS scope_id" + everyModel},
+		{&tables.TableTeam{}, "'" + tables.LimitScopeTeam + "' AS scope, id AS scope_id" + everyModel},
+		{&tables.TableCustomer{}, "'" + tables.LimitScopeCustomer + "' AS scope, id AS scope_id" + everyModel},
 	} {
 		var rows []rateLimitClaim
 		if err := c.tx.Model(source.model).Select("rate_limit_id, " + source.columns).Where(queryscope.InStrings(c.tx, "rate_limit_id", ids)).Find(&rows).Error; err != nil {
@@ -451,6 +507,9 @@ func (c *limitConversion) rateLimitOwners(ids []string) (map[string][]tables.Lim
 		for _, r := range rows {
 			if r.Scope == tables.ModelConfigScopeAccessProfile || r.Scope == tables.ModelConfigScopeEntityAccessProfile {
 				continue
+			}
+			if r.ID != "" && onOwnersAlone(r.Scope) {
+				continue // a model config that is not converted
 			}
 			if r.Scope == "" {
 				r.Scope = tables.ModelConfigScopeGlobal
@@ -899,6 +958,10 @@ var v2LimitKeys = []struct {
 	{tables.ModelConfigScopeVirtualKey, "governance_budgets", []string{"virtual_key_id", "provider_config_id"}},
 	{tables.ModelConfigScopeVirtualKey, "governance_virtual_keys", []string{"budget_id", "rate_limit_id"}},
 	{tables.ModelConfigScopeVirtualKey, "governance_virtual_key_provider_configs", []string{"budget_id", "rate_limit_id"}},
+	{tables.LimitScopeTeam, "governance_budgets", []string{"team_id"}},
+	{tables.LimitScopeTeam, "governance_teams", []string{"budget_id", "rate_limit_id"}},
+	{tables.LimitScopeCustomer, "governance_budgets", []string{"customer_id"}},
+	{tables.LimitScopeCustomer, "governance_customers", []string{"budget_id", "rate_limit_id"}},
 }
 
 // dropV2LimitKeys takes the foreign keys off the columns through which a converted scope's owners held budgets and

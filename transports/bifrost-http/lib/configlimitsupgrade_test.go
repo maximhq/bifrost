@@ -14,9 +14,8 @@ import (
 )
 
 // TestLimitsAFileDeclaresAreTheOnesTheUpgradeMakes starts a gateway on every file of limitsInFiles, converts the
-// budgets and rate limits it stored, and checks that the limits are those the file declares. Teams and customers
-// are left out, as the upgrade does not convert them. A limit no model config names has the ID of the model config
-// the start gave it.
+// budgets and rate limits it stored, and checks that the limits are those the file declares. A key's limit no model
+// config names has the ID of the model config the start gave it.
 func TestLimitsAFileDeclaresAreTheOnesTheUpgradeMakes(t *testing.T) {
 	sorted := func(l fileLimit) string { // windows in ID order, each with the ID it is stored under
 		for i := range l.Config.Windows {
@@ -37,8 +36,10 @@ func TestLimitsAFileDeclaresAreTheOnesTheUpgradeMakes(t *testing.T) {
 					require.Empty(t, log.fatals)
 					set, err := declaredLimits(fileAgainst(t, mode, c.file, stored), stored, nil, nil, nil, t.Logf, t.Logf)
 					require.NoError(t, err)
-					require.NoError(t, configstore.ConvertV2Limits(ctx, db, logger, "convert_global", tables.ModelConfigScopeGlobal, ""))
-					require.NoError(t, configstore.ConvertV2Limits(ctx, db, logger, "convert_keys", tables.ModelConfigScopeVirtualKey, tables.TableVirtualKey{}.TableName()))
+					for _, of := range [][2]string{{tables.ModelConfigScopeGlobal, ""}, {tables.ModelConfigScopeVirtualKey, tables.TableVirtualKey{}.TableName()},
+						{tables.LimitScopeTeam, tables.TableTeam{}.TableName()}, {tables.LimitScopeCustomer, tables.TableCustomer{}.TableName()}} {
+						require.NoError(t, configstore.ConvertV2Limits(ctx, db, logger, "convert_"+of[0], of[0], of[1]))
+					}
 
 					var converted []tables.TableLimit
 					require.NoError(t, db.Find(&converted).Error)
@@ -62,9 +63,6 @@ func TestLimitsAFileDeclaresAreTheOnesTheUpgradeMakes(t *testing.T) {
 					}
 					want := map[tables.LimitPlace]string{}
 					for _, l := range set.Limits {
-						if l.Scope != tables.ModelConfigScopeGlobal && l.Scope != tables.ModelConfigScopeVirtualKey {
-							continue
-						}
 						if l.ID == l.DerivedLimitID() && l.Scope == tables.ModelConfigScopeVirtualKey {
 							l.ID = ids[l.LimitPlace]
 						}

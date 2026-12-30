@@ -219,6 +219,11 @@ var limitsInFiles = []struct {
 			"teams": [{"id": "ml", "name": "ml", "calendar_aligned": true, "rate_limit_id": "tr", "budgets": [{"id": "t1", "max_limit": 3, "reset_duration": "1d"}]}],
 			"customers": [{"id": "cu", "name": "cu", "budget_id": "c1", "rate_limit_id": "cr"}]}`,
 		want: []string{"team ml = derived calendar | t1 1d cost 3 tokens 9 | t2 1M cost 4", "customer cu = derived | c1 1d cost 5 requests 8 | c2 1M cost 6"}},
+	{name: "a rate limit of two teams and a customer, which has a budget too",
+		file: `{"rate_limits": [{"id": "r", "token_max_limit": 9, "token_reset_duration": "1h"}], "budgets": [{"id": "c1", "max_limit": 5, "reset_duration": "1d", "customer_id": "cu"}],
+			"customers": [{"id": "cu", "name": "cu", "rate_limit_id": "r"}], "teams": [{"id": "zz", "name": "zz", "rate_limit_id": "r"}, {"id": "ml", "name": "ml", "rate_limit_id": "r"}]}`,
+		want:  []string{"team ml = derived |  1h tokens 9", "customer cu = derived | c1 1d cost 5"},
+		warns: []string{"team ml has it, and team zz has no", "team ml has it, and customer cu has no"}},
 }
 
 // TestLimitsAFileDeclares checks the limit each file shape declares at each place, in both modes.
