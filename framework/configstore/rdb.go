@@ -5452,15 +5452,6 @@ func (s *RDBConfigStore) DeleteVirtualKeyMCPConfig(ctx context.Context, id uint,
 
 const teamSelectWithVKCount = "governance_teams.*, (SELECT COUNT(*) FROM governance_virtual_keys WHERE team_id = governance_teams.id) AS virtual_key_count"
 
-// LoadedRateLimitID is the ID of the rate limit read with an owner of one. One the owner names and the read left out
-// was kept by a limit with windows, so it is not the owner's: shown, or saved with the owner, it would seem to hold.
-func LoadedRateLimitID(loaded *tables.TableRateLimit) *string {
-	if loaded == nil {
-		return nil
-	}
-	return &loaded.ID
-}
-
 // shownTeam returns team with the budgets and the rate limit that show its limit.
 func shownTeam(ctx context.Context, db *gorm.DB, team tables.TableTeam) (*tables.TableTeam, error) {
 	teams := []tables.TableTeam{team}
@@ -5896,8 +5887,8 @@ func (s *RDBConfigStore) DeleteCustomer(ctx context.Context, id string, tx ...*g
 	return nil
 }
 
-// GetRateLimits retrieves all rate limits from the database, those of teams, customers and of model configs that are
-// stored as limits included.
+// GetRateLimits retrieves all rate limits from the database, those of model configs and of owners that are stored as
+// limits included.
 func (s *RDBConfigStore) GetRateLimits(ctx context.Context) ([]tables.TableRateLimit, error) {
 	var rateLimits []tables.TableRateLimit
 	if err := WithoutKeptRateLimits(s.DB().WithContext(ctx)).Find(&rateLimits).Error; err != nil {
@@ -5908,8 +5899,8 @@ func (s *RDBConfigStore) GetRateLimits(ctx context.Context) ([]tables.TableRateL
 		return nil, err
 	}
 	rateLimits = append(rateLimits, ofLimits...)
-	for _, scope := range []string{tables.LimitScopeTeam, tables.LimitScopeCustomer} {
-		ofOwners, err := RateLimitsOfOwners(ctx, s.DB(), scope, nil)
+	for _, owner := range limitOwners {
+		ofOwners, err := RateLimitsOfOwners(ctx, s.DB(), owner.scope, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -6036,8 +6027,8 @@ func (s *RDBConfigStore) DeleteRateLimit(ctx context.Context, id string, tx ...*
 	return nil
 }
 
-// GetBudgets retrieves all budgets from the database, those of teams, customers and of model configs that are stored
-// as limits included.
+// GetBudgets retrieves all budgets from the database, those of model configs and of owners that are stored as limits
+// included.
 func (s *RDBConfigStore) GetBudgets(ctx context.Context) ([]tables.TableBudget, error) {
 	var budgets []tables.TableBudget
 	if err := WithoutKeptBudgets(s.DB().WithContext(ctx)).Find(&budgets).Error; err != nil {
@@ -6048,8 +6039,8 @@ func (s *RDBConfigStore) GetBudgets(ctx context.Context) ([]tables.TableBudget, 
 		return nil, err
 	}
 	budgets = append(budgets, ofLimits...)
-	for _, scope := range []string{tables.LimitScopeTeam, tables.LimitScopeCustomer} {
-		ofOwners, err := BudgetsOfOwners(ctx, s.DB(), scope, nil)
+	for _, owner := range limitOwners {
+		ofOwners, err := BudgetsOfOwners(ctx, s.DB(), owner.scope, nil)
 		if err != nil {
 			return nil, err
 		}

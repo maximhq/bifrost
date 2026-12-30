@@ -3,8 +3,6 @@ package registry
 import (
 	"context"
 
-	"github.com/maximhq/bifrost/framework/configstore"
-	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"gorm.io/gorm"
 )
@@ -25,23 +23,6 @@ type Team struct {
 // Customer is one customer as request handling reads it: its name. What it may use is its limit, a record of its own
 // (LimitByScope).
 type Customer struct{ ID, Name string }
-
-// HeldRateLimits returns which of the rate limits named, nil for none, belong to who names them: one an owner whose
-// limits are windows now kept is left out.
-func HeldRateLimits(ctx context.Context, db *gorm.DB, named []*string) ([]string, error) {
-	var ids, held []string
-	for _, id := range named {
-		if id != nil {
-			ids = append(ids, *id)
-		}
-	}
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	q := configstore.WithoutKeptRateLimits(db.WithContext(ctx).Model(&tables.TableRateLimit{}))
-	err := q.Where(queryscope.InStrings(q, "id", ids)).Pluck("id", &held).Error
-	return held, err
-}
 
 // TeamID is a team record's primary key.
 func TeamID(t *Team) string { return t.ID }

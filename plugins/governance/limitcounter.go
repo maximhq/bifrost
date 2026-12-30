@@ -660,9 +660,9 @@ func (gs *LocalGovernanceStore) LimitUse(ref schemas.LimitRef, remote RemoteUsag
 	return limit, out
 }
 
-// OverlayLimitUsage gives the budgets and rate limits that show a limit of the deployment's own, or one a team or a customer
-// has, to a caller that knows limits as those (tables.V2FromLimit) what is used of it now, with what remote returns for each counter added. Those that
-// show no such limit are left alone.
+// OverlayLimitUsage gives the budgets and rate limits that show a limit to callers that know limits as those
+// (configstore.ShownAsBudgets) what is used of it now, with what remote returns for each counter added. Those that show
+// no such limit are left alone.
 func (gs *LocalGovernanceStore) OverlayLimitUsage(budgets [][]configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit, remote RemoteUsage) {
 	shown := func(limitID string) (out configstoreTables.V2LimitSource) {
 		limit, windows := gs.LimitUse(schemas.LimitRef{ID: limitID}, remote)

@@ -1032,6 +1032,12 @@ func limitsOfOwners(scope string, ids ...string) func(context.Context, *gorm.DB)
 	}
 }
 
+// LoadScopeUsage gives the windows of the limits the owner (scope, scopeID) has the usage a save gave them, as
+// loadLimitUsage says. A build's reload of an owner of its own calls it before its refresh.
+func (s *BifrostHTTPServer) LoadScopeUsage(ctx context.Context, store governance.GovernanceStore, scope, scopeID string, opts ...livestore.RefreshOption) error {
+	return s.loadLimitUsage(ctx, store, limitsOfOwners(scope, scopeID), opts...)
+}
+
 // loadLimitUsage gives the windows of the limits read returns the usage a save gave them, before the refresh that brings
 // the save in, or a request would be counted from zero first: a window that memory does not hold yet its saved usage,
 // and one a token or request cap moved to what memory counted for the cap (MoveLimitUsage). A window that memory holds

@@ -125,13 +125,6 @@ type GovernanceSnapshot struct {
 	RateLimits   map[string]*configstoreTables.TableRateLimit
 }
 
-// BusinessUnitGovernance names the budgets and rate limit a business unit holds itself, as the
-// in-memory store publishes them. BudgetIDs carries one id per reset window, like a team's.
-type BusinessUnitGovernance struct {
-	BudgetIDs   []string
-	RateLimitID *string
-}
-
 // UserGovernance holds governance data for a user (enterprise-only)
 type UserGovernance struct {
 	BudgetID    *string `json:"budget_id,omitempty"`

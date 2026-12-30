@@ -1024,15 +1024,18 @@ func LimitScopeIDsOf(ctx context.Context, tx *gorm.DB, scope string, ids []strin
 func ReleaseKeptLimits(ctx context.Context, tx *gorm.DB, budgetIDs, rateLimitIDs []string) error {
 	db, now := tx.WithContext(ctx), time.Now().UTC()
 	if len(budgetIDs) > 0 {
+		released := map[string]any{"model_config_id": nil, "virtual_key_id": nil, "provider_config_id": nil, "current_usage": 0, "last_reset": now, "usage_reset_epoch": 0,
+			"override_amount": 0, "override_mode": "", "override_cycles_remaining": 0, "override_cycles_total": 0, "override_anchor_reset": nil}
 		config, provider := keptBudgetHolders(db)
 		held := db.Session(&gorm.Session{NewDB: true}).Where("EXISTS (?)", config).
-			Or("virtual_key_id IS NOT NULL OR provider_config_id IS NOT NULL OR team_id IS NOT NULL OR customer_id IS NOT NULL").Or("EXISTS (?)", provider)
+			Or("virtual_key_id IS NOT NULL OR provider_config_id IS NOT NULL").Or("EXISTS (?)", provider)
 		if row := keptRowOfBudget(db); row != nil {
 			held = held.Or("EXISTS (?)", row)
 		}
-		if err := db.Model(&tables.TableBudget{}).Where(queryscope.InStrings(db, "id", budgetIDs)).Where(held).
-			UpdateColumns(map[string]any{"model_config_id": nil, "virtual_key_id": nil, "provider_config_id": nil, "team_id": nil, "customer_id": nil, "current_usage": 0, "last_reset": now, "usage_reset_epoch": 0,
-				"override_amount": 0, "override_mode": "", "override_cycles_remaining": 0, "override_cycles_total": 0, "override_anchor_reset": nil}).Error; err != nil {
+		for _, owner := range limitOwners {
+			released[owner.budgetColumn], held = nil, held.Or(owner.budgetColumn+" IS NOT NULL")
+		}
+		if err := db.Model(&tables.TableBudget{}).Where(queryscope.InStrings(db, "id", budgetIDs)).Where(held).UpdateColumns(released).Error; err != nil {
 			return err
 		}
 		if err := db.Model(&tables.TableProvider{}).Where(queryscope.InStrings(db, "budget_id", budgetIDs)).UpdateColumn("budget_id", nil).Error; err != nil {
@@ -1387,11 +1390,16 @@ func windowConfig(w *tables.TableLimitWindow) tables.LimitWindowConfig {
 }
 
 // WithoutKeptBudgets narrows a query of budgets to those that hold somebody: a budget a limit with windows was made from
-// stays in its table, under the ID its window has too, and is left out. One that names a model config is that config's,
-// whatever else it names. One without an owner is not left out.
+// stays in its table, under the ID its window has too, and is left out, as every budget is that names a key, a key's
+// provider config or an owner whose limit is stored as one (OwnerLimitIsStored). One that names a model config is that
+// config's, whatever else it names. One without an owner is not left out.
 func WithoutKeptBudgets(q *gorm.DB) *gorm.DB {
 	config, provider := keptBudgetHolders(q)
-	q = q.Where("(governance_budgets.model_config_id IS NOT NULL OR (governance_budgets.virtual_key_id IS NULL AND governance_budgets.provider_config_id IS NULL AND governance_budgets.team_id IS NULL AND governance_budgets.customer_id IS NULL))").
+	noOwner := "governance_budgets.virtual_key_id IS NULL AND governance_budgets.provider_config_id IS NULL"
+	for _, owner := range limitOwners {
+		noOwner += " AND governance_budgets." + owner.budgetColumn + " IS NULL"
+	}
+	q = q.Where("(governance_budgets.model_config_id IS NOT NULL OR ("+noOwner+"))").
 		Where("NOT EXISTS (?)", config).Where("NOT EXISTS (?)", provider.Where("governance_budgets.model_config_id IS NULL"))
 	if row := keptRowOfBudget(q); row != nil {
 		q = q.Where("NOT EXISTS (?)", row)
@@ -1479,11 +1487,37 @@ func keptModelConfigs(q *gorm.DB) *gorm.DB {
 	return db.Model(&tables.TableModelConfig{}).Where(converted)
 }
 
+// limitOwner is a kind of owner whose budgets and rate limit are stored as one limit with windows, of its scope. The
+// budgets that limit was made from still name the owner in budgetColumn.
+type limitOwner struct{ scope, budgetColumn string }
+
+// limitOwners are the owners OwnerLimitIsStored names.
+var limitOwners = []limitOwner{{tables.LimitScopeTeam, "team_id"}, {tables.LimitScopeCustomer, "customer_id"}}
+
+// RegisterLimitOwner adds an owner to those whose limit is stored as one (OwnerLimitIsStored), for a build with an owner
+// of its own whose limits its upgrade converts (ConvertV2LimitsOf). budgetColumn is the column of governance_budgets that
+// names one. It is called while the process starts, before anything reads the store: from then on the budgets that name
+// such an owner are kept rows. The rate limits its rows name are once the build has named their table with
+// RegisterKeptLimits, too.
+func RegisterLimitOwner(scope, budgetColumn string) {
+	if !OwnerLimitIsStored(scope) {
+		limitOwners = append(limitOwners, limitOwner{scope, budgetColumn})
+	}
+}
+
 // OwnerLimitIsStored reports whether the budgets and the rate limit an owner of scope has of its own are stored as one
 // limit with windows, on every provider and model. The owner's row keeps its calendar switch, which it has without a
 // limit too, and which a save of the limit copies to it (SaveOwnerV2Limit).
-func OwnerLimitIsStored(scope string) bool {
-	return scope == tables.LimitScopeTeam || scope == tables.LimitScopeCustomer
+func OwnerLimitIsStored(scope string) bool { return limitOwnerOf(scope).scope != "" }
+
+// limitOwnerOf returns the owner of limitOwners whose limits have scope, a zero one when there is none.
+func limitOwnerOf(scope string) limitOwner {
+	for _, owner := range limitOwners {
+		if owner.scope == scope {
+			return owner
+		}
+	}
+	return limitOwner{}
 }
 
 // ShownAsBudgets reports whether the limits of scope are shown to callers as budgets and a rate limit
@@ -1500,7 +1534,7 @@ func ShowTeamLimits(ctx context.Context, db *gorm.DB, teams []tables.TableTeam) 
 		ids[i] = teams[i].ID
 		teams[i].Budgets, teams[i].RateLimit, teams[i].RateLimitID = nil, nil, nil
 	}
-	limits, err := shownOwnerLimits(ctx, db, tables.LimitScopeTeam, ids)
+	limits, err := ShownOwnerLimits(ctx, db, tables.LimitScopeTeam, ids)
 	for i := range teams {
 		if limit := limits[teams[i].ID]; limit != nil {
 			teams[i].Budgets, teams[i].RateLimit, teams[i].RateLimitID = limit.Budgets, limit.RateLimit, limit.RateLimitID
@@ -1516,7 +1550,7 @@ func ShowCustomerLimits(ctx context.Context, db *gorm.DB, customers []tables.Tab
 		ids[i] = customers[i].ID
 		customers[i].Budgets, customers[i].RateLimit, customers[i].RateLimitID = nil, nil, nil
 	}
-	limits, err := shownOwnerLimits(ctx, db, tables.LimitScopeCustomer, ids)
+	limits, err := ShownOwnerLimits(ctx, db, tables.LimitScopeCustomer, ids)
 	for i := range customers {
 		if limit := limits[customers[i].ID]; limit != nil {
 			customers[i].Budgets, customers[i].RateLimit, customers[i].RateLimitID = limit.Budgets, limit.RateLimit, limit.RateLimitID
@@ -1525,10 +1559,11 @@ func ShowCustomerLimits(ctx context.Context, db *gorm.DB, customers []tables.Tab
 	return err
 }
 
-// shownOwnerLimits reads the limits of these owners of scope as shownLimits does, by owner, their budgets the owner's own.
-// An owner can be named more than once. The scope ID is written as the index of a limit's place has it: by the bare column
-// Postgres would read every limit there is.
-func shownOwnerLimits(ctx context.Context, db *gorm.DB, scope string, ids []string) (map[string]*tables.TableModelConfig, error) {
+// ShownOwnerLimits reads the limits of these owners of scope (OwnerLimitIsStored) as the budgets and rate limit that show
+// them, by owner, with the usage last saved. Their budgets name the owner, as its own did. An owner can be named more than
+// once, and one without a limit is left out. The scope ID is written as the index of a limit's place has it: by the bare
+// column Postgres would read every limit there is.
+func ShownOwnerLimits(ctx context.Context, db *gorm.DB, scope string, ids []string) (map[string]*tables.TableModelConfig, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -1544,19 +1579,23 @@ func shownOwnerLimits(ctx context.Context, db *gorm.DB, scope string, ids []stri
 
 // nameBudgetOwner makes the budgets of shown, an owner's limit read by shownLimits, name that owner.
 func nameBudgetOwner(shown *tables.TableModelConfig) {
+	column := limitOwnerOf(shown.Scope).budgetColumn
 	for i := range shown.Budgets {
 		b := &shown.Budgets[i]
 		b.ModelConfigID = nil
-		if shown.Scope == tables.LimitScopeCustomer {
-			b.CustomerID = shown.ScopeID
-		} else {
+		switch column {
+		case "team_id":
 			b.TeamID = shown.ScopeID
+		case "customer_id":
+			b.CustomerID = shown.ScopeID
+		case "business_unit_id":
+			b.BusinessUnitID = shown.ScopeID
 		}
 	}
 }
 
-// BudgetsOfOwners reads the budgets that show the limits of the owners of scope, a team's or a customer's, as BudgetsOfLimits
-// does: of those visible selects by ID, or of every one when it is nil.
+// BudgetsOfOwners reads the budgets that show the limits of the owners of scope (OwnerLimitIsStored), as BudgetsOfLimits does:
+// of those visible selects by ID, or of every one when it is nil.
 func BudgetsOfOwners(ctx context.Context, db *gorm.DB, scope string, visible *gorm.DB) ([]tables.TableBudget, error) {
 	db = db.WithContext(ctx)
 	return listedBudgets(db, ownerLimits(db, scope, visible))
