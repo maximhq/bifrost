@@ -415,7 +415,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = 'catwiring-rt-vk-allows-model-' + pm.variables.get('run_id');",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -920,7 +920,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = 'catwiring-rt-vk-key-restriction-' + pm.variables.get('run_id');",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -3461,7 +3461,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var allowedProviders = ['catwiring-rt-weightless-vk-a-4e0f355e-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -4175,7 +4175,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var allowedProviders = ['catwiring-rt-governance-lb-d-24ea5378-' + pm.variables.get('run_id'), 'catwiring-rt-governance-lb-d-c6d33130-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -4666,7 +4666,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = 'catwiring-rt-reverse-alias-gate-' + pm.variables.get('run_id');",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -5081,7 +5081,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"gnani\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -5300,7 +5300,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"gnani\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -5413,7 +5413,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"gnani\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -5567,7 +5567,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"gnani\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -5889,7 +5889,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"gnani\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -5996,7 +5996,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"gnani\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -6592,7 +6592,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"gnani\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -6811,7 +6811,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"gnani\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -7134,7 +7134,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"gnani\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -7371,7 +7371,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var allowedProviders = ['catwiring-rt-gnani-bare-alias-peer-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -7555,7 +7555,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var allowedProviders = ['catwiring-rt-gnani-bare-alias-peer-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -8003,7 +8003,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"openai\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -8061,7 +8061,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"openai\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -8559,7 +8559,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = 'catwiring-rt-alias-case-inse-de062fd5-' + pm.variables.get('run_id');",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -8847,7 +8847,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = 'catwiring-rt-alias-routing-no-vk-' + pm.variables.get('run_id');",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -9617,7 +9617,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"azure\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -9904,7 +9904,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"bedrock\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -11109,7 +11109,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var allowedProviders = ['catwiring-rt-cross-provider--99fad673-' + pm.variables.get('run_id'), \"azure\"];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -11600,7 +11600,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"anthropic\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -11887,7 +11887,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"gemini\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -18997,7 +18997,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = 'catwiring-rt-cross-provider-allowlist-' + pm.variables.get('run_id');",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -19803,7 +19803,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var allowedProviders = ['catwiring-rt-cross-provider--6dfb8b6b-' + pm.variables.get('run_id'), \"vertex\", \"bedrock\"];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -20498,7 +20498,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var allowedProviders = ['catwiring-rt-fallback-cross--daeaedb9-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -21163,7 +21163,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var allowedProviders = ['catwiring-rt-fallback-chain--3d678723-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -22152,7 +22152,7 @@
     },
     {
       "name": "An exhausted chain returns the primary's error and headers, on /v1 and /openai",
-      "description": "The primary is an OpenAI-backed provider asked for a model that does not exist; its fallback is an Anthropic-backed provider asked for another missing model. Both fail, so the caller gets OpenAI's 404, the routing-info provider header names the primary, and no anthropic-* header from the fallback leaks into the response. The fallback's own log row, under the request as its parent, shows it was tried. Run on /v1/chat/completions and on the /openai drop-in route.",
+      "description": "The primary is an OpenAI-backed provider asked for a model that does not exist; its fallback is an Anthropic-backed provider asked for another missing model. Both fail, so the caller gets OpenAI's 404, the routing-info provider header names the primary, and no anthropic-* header from the fallback leaks into the response. The fallback's own log row, under the request as its parent, shows it was tried. Run chat and Responses on both the native and OpenAI routes.",
       "item": [
         {
           "id": "rt-exhausted-fallback-headers-01-add-provider",
@@ -22500,7 +22500,7 @@
         },
         {
           "id": "rt-exhausted-fallback-headers-07-route",
-          "name": "07. /v1: both fail; OpenAI's 404 with the primary's headers and no anthropic-* header [exhausted-fallback-headers]",
+          "name": "07. both fail with OpenAI's 404 and only the primary's headers [exhausted-fallback-headers]",
           "event": [
             {
               "listen": "prerequest",
@@ -22532,7 +22532,7 @@
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"07. /v1: both fail; OpenAI's 404 with the primary's headers and no anthropic-* header [exhausted-fallback-headers]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"07. both fail with OpenAI's 404 and only the primary's headers [exhausted-fallback-headers]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -22565,7 +22565,7 @@
         },
         {
           "id": "rt-exhausted-fallback-headers-08-assert-fallback-row",
-          "name": "08. /v1: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]",
+          "name": "08. v1 chat: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]",
           "event": [
             {
               "listen": "prerequest",
@@ -22602,7 +22602,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"08. /v1: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"08. v1 chat: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -22610,7 +22610,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"08. /v1: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"08. v1 chat: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -22644,7 +22644,7 @@
         },
         {
           "id": "rt-exhausted-fallback-headers-09-route",
-          "name": "09. /openai: both fail; OpenAI's 404 with the primary's headers and no anthropic-* header [exhausted-fallback-headers]",
+          "name": "09. both fail with OpenAI's 404 and only the primary's headers (Responses) [exhausted-fallback-headers]",
           "event": [
             {
               "listen": "prerequest",
@@ -22676,7 +22676,7 @@
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"09. /openai: both fail; OpenAI's 404 with the primary's headers and no anthropic-* header [exhausted-fallback-headers]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"09. both fail with OpenAI's 404 and only the primary's headers (Responses) [exhausted-fallback-headers]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -22691,26 +22691,24 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/openai/v1/chat/completions",
+              "raw": "{{base_url}}/v1/responses",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
-                "openai",
                 "v1",
-                "chat",
-                "completions"
+                "responses"
               ]
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-exhausted-fallb-2faab706-{{run_id}}/gpt-harness-missing-model\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"fallbacks\":[\"catwiring-rt-exhausted-fallb-5467025d-{{run_id}}/claude-harness-missing-model\"]}"
+              "raw": "{\"model\":\"catwiring-rt-exhausted-fallb-2faab706-{{run_id}}/gpt-harness-missing-model\",\"input\":\"Reply with the single word: ok.\",\"max_output_tokens\":16,\"fallbacks\":[\"catwiring-rt-exhausted-fallb-5467025d-{{run_id}}/claude-harness-missing-model\"]}"
             }
           }
         },
         {
           "id": "rt-exhausted-fallback-headers-10-assert-fallback-row",
-          "name": "10. /openai: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]",
+          "name": "10. v1 Responses: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]",
           "event": [
             {
               "listen": "prerequest",
@@ -22747,7 +22745,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"10. /openai: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"10. v1 Responses: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -22755,7 +22753,296 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"10. /openai: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"10. v1 Responses: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs?parent_request_id={{reqid_exhausted-fallback-headers}}&limit=10",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs"
+              ],
+              "query": [
+                {
+                  "key": "parent_request_id",
+                  "value": "{{reqid_exhausted-fallback-headers}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "10"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-exhausted-fallback-headers-11-route",
+          "name": "11. both fail with OpenAI's 404 and only the primary's headers (OpenAI chat) [exhausted-fallback-headers]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-exhausted-fallback-headers-11-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_exhausted-fallback-headers', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [exhausted-fallback-headers]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 404) { throw new Error('expected status 404 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"gpt-harness-missing-model\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var headerProvider = 'catwiring-rt-exhausted-fallb-2faab706-' + pm.variables.get('run_id');",
+                  "  if (pm.response.headers.get('x-bifrost-routing-info-provider') !== headerProvider) { throw new Error('x-bifrost-routing-info-provider=' + pm.response.headers.get('x-bifrost-routing-info-provider') + ' expected ' + headerProvider); }",
+                  "  var bannedPrefix = \"anthropic-\";",
+                  "  pm.response.headers.each(function (h) { if (String(h.key).toLowerCase().indexOf(bannedPrefix) === 0) { throw new Error('response carries header ' + h.key + ': ' + h.value); } });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"11. both fail with OpenAI's 404 and only the primary's headers (OpenAI chat) [exhausted-fallback-headers]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-rt-exhausted-fallb-2faab706-{{run_id}}/gpt-harness-missing-model\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"fallbacks\":[\"catwiring-rt-exhausted-fallb-5467025d-{{run_id}}/claude-harness-missing-model\"]}"
+            }
+          }
+        },
+        {
+          "id": "rt-exhausted-fallback-headers-12-assert-fallback-row",
+          "name": "12. openai chat: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [exhausted-fallback-headers]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
+                  "  var logs = (pm.response.json() || {}).logs || [];",
+                  "  var providerName = 'catwiring-rt-exhausted-fallb-5467025d-' + pm.variables.get('run_id');",
+                  "  var row = logs.filter(function (l) { return l.provider === providerName && l.fallback_index === 1; })[0];",
+                  "  if (!row) { throw new Error('no fallback attempt on ' + providerName + ' at index 1 among ' + JSON.stringify(logs.map(function (l) { return [l.provider, l.fallback_index, l.status]; }))); }",
+                  "  if (row.status !== \"error\") { throw new Error('fallback attempt status=' + row.status); }",
+                  "  if (row.model !== \"claude-harness-missing-model\") { throw new Error('fallback attempt model=' + row.model); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"12. openai chat: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"12. openai chat: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs?parent_request_id={{reqid_exhausted-fallback-headers}}&limit=10",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs"
+              ],
+              "query": [
+                {
+                  "key": "parent_request_id",
+                  "value": "{{reqid_exhausted-fallback-headers}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "10"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-exhausted-fallback-headers-13-route",
+          "name": "13. both fail with OpenAI's 404 and only the primary's headers (OpenAI Responses) [exhausted-fallback-headers]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-exhausted-fallback-headers-13-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_exhausted-fallback-headers', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [exhausted-fallback-headers]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 404) { throw new Error('expected status 404 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"gpt-harness-missing-model\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var headerProvider = 'catwiring-rt-exhausted-fallb-2faab706-' + pm.variables.get('run_id');",
+                  "  if (pm.response.headers.get('x-bifrost-routing-info-provider') !== headerProvider) { throw new Error('x-bifrost-routing-info-provider=' + pm.response.headers.get('x-bifrost-routing-info-provider') + ' expected ' + headerProvider); }",
+                  "  var bannedPrefix = \"anthropic-\";",
+                  "  pm.response.headers.each(function (h) { if (String(h.key).toLowerCase().indexOf(bannedPrefix) === 0) { throw new Error('response carries header ' + h.key + ': ' + h.value); } });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"13. both fail with OpenAI's 404 and only the primary's headers (OpenAI Responses) [exhausted-fallback-headers]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/v1/responses",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-rt-exhausted-fallb-2faab706-{{run_id}}/gpt-harness-missing-model\",\"input\":\"Reply with the single word: ok.\",\"max_output_tokens\":16,\"fallbacks\":[\"catwiring-rt-exhausted-fallb-5467025d-{{run_id}}/claude-harness-missing-model\"]}"
+            }
+          }
+        },
+        {
+          "id": "rt-exhausted-fallback-headers-14-assert-fallback-row",
+          "name": "14. openai Responses: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [exhausted-fallback-headers]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
+                  "  var logs = (pm.response.json() || {}).logs || [];",
+                  "  var providerName = 'catwiring-rt-exhausted-fallb-5467025d-' + pm.variables.get('run_id');",
+                  "  var row = logs.filter(function (l) { return l.provider === providerName && l.fallback_index === 1; })[0];",
+                  "  if (!row) { throw new Error('no fallback attempt on ' + providerName + ' at index 1 among ' + JSON.stringify(logs.map(function (l) { return [l.provider, l.fallback_index, l.status]; }))); }",
+                  "  if (row.status !== \"error\") { throw new Error('fallback attempt status=' + row.status); }",
+                  "  if (row.model !== \"claude-harness-missing-model\") { throw new Error('fallback attempt model=' + row.model); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"14. openai Responses: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"14. openai Responses: the Anthropic fallback was tried and failed (fallback_index 1) [exhausted-fallback-headers]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -24524,7 +24811,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"openai\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -24862,7 +25149,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"openai\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -26793,7 +27080,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var allowedProviders = ['catwiring-rt-named-provider--3d6de299-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -26934,7 +27221,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var allowedProviders = ['catwiring-rt-named-provider--3d6de299-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
@@ -30317,7 +30604,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = 'catwiring-rt-alias-whitelist-1c4aab5d-' + pm.variables.get('run_id');",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -30691,7 +30978,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = 'catwiring-rt-alias-of-allowed-model-' + pm.variables.get('run_id');",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -31811,7 +32098,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"openai\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -32184,7 +32471,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"openai\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -32557,7 +32844,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"openai\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
@@ -32658,7 +32945,7 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
-                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  var providerName = \"openai\";",
                   "  if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }",
