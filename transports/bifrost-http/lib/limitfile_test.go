@@ -1548,6 +1548,59 @@ func TestALimitAppliesOnceItsProviderIsConfigured(t *testing.T) {
 	}
 }
 
+// A model config of the file that takes the place of another one goes on with its own usage of tokens, whether the other is
+// dropped or takes its place in turn, and whether the model, the provider or the key it names changed.
+func TestAModelConfigThatTakesAnothersPlaceKeepsItsOwnTokens(t *testing.T) {
+	config := func(id, place string) string {
+		return fmt.Sprintf(`{"id": "m%[1]s", %[2]s, "rate_limit_id": "r%[1]s"}`, id, place)
+	}
+	file := func(configs string) string {
+		return `{"rate_limits": [{"id": "r1", "token_max_limit": 30, "token_reset_duration": "1d"}, {"id": "r2", "token_max_limit": 200, "token_reset_duration": "1d"}],
+			"virtual_keys": [{"id": "ci", "name": "ci", "value": "sk-bf-ci"}], "model_configs": [` + configs + `]}`
+	}
+	for name, places := range map[string][2]string{
+		"model":          {`"model_name": "gpt-4o"`, `"model_name": "gpt-5"`},
+		"provider":       {`"model_name": "gpt-4o"`, `"model_name": "gpt-4o", "provider": "openai"`},
+		"key":            {`"model_name": "gpt-4o"`, `"model_name": "gpt-4o", "scope": "virtual_key", "scope_id": "ci"`},
+		"model of a key": {`"model_name": "gpt-4o", "scope": "virtual_key", "scope_id": "ci"`, `"model_name": "gpt-5", "scope": "virtual_key", "scope_id": "ci"`},
+	} {
+		for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+			for change, after := range map[string]string{"dropped": config("1", places[1]), "swapped": config("1", places[1]) + ", " + config("2", places[0])} {
+				t.Run(name+"/"+change+"/"+mode, func(t *testing.T) {
+					initTestLogger()
+					f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+					tokens := func(config *Config) map[int64]int64 {
+						var windows []tables.TableLimitWindow
+						require.NoError(t, config.ConfigStore.DB().Find(&windows).Error)
+						used := map[int64]int64{}
+						for _, w := range windows {
+							var c tables.TableLimitCounter
+							require.NoError(t, config.ConfigStore.DB().Where("window_id = ?", w.ID).Limit(1).Find(&c).Error)
+							used[*w.MaxTokens] = c.Tokens
+						}
+						return used
+					}
+					f.start(file(config("1", places[0])+", "+config("2", places[1])), func(config *Config) {
+						var windows []tables.TableLimitWindow
+						require.NoError(t, config.ConfigStore.DB().Find(&windows).Error)
+						for _, w := range windows {
+							require.NoError(t, config.ConfigStore.DB().Create(&tables.TableLimitCounter{WindowID: w.ID, WindowStart: &w.CreatedAt, Tokens: map[int64]int64{30: 4, 200: 50}[*w.MaxTokens]}).Error)
+						}
+						require.Equal(t, map[int64]int64{30: 4, 200: 50}, tokens(config))
+					})
+					want := map[int64]int64{30: 4}
+					if change == "swapped" {
+						want[200] = 50
+					}
+					for range 2 {
+						f.start(file(after), func(config *Config) { require.Equal(t, want, tokens(config), "tokens used, by cap") })
+					}
+				})
+			}
+		}
+	}
+}
+
 // Without a database, what config.json says was already used of a model's or provider's limit counts.
 func TestUsageAFileStatesCountsWithoutADatabase(t *testing.T) {
 	log, dir, ctx := initTestLogger(), createTempDir(t), context.Background()

@@ -1150,9 +1150,8 @@ func TestTheRowsOfAPageOfKeysAreLookedUp(t *testing.T) {
 		require.NoError(t, db.CreateInBatches(all, 1000).Error)
 	}
 	for _, plan := range postgresPlans(t, s.DB(), func(db *gorm.DB) error {
-		c := &limitConversion{tx: db, logger: testMigrationLogger, scope: tables.ModelConfigScopeVirtualKey, providers: []string{"openai"}}
-		places, err := c.addKeyHolders(nil, []string{"key-1", "key-2", "none"})
-		require.Len(t, places, 2)
+		holders, err := keyHolders(db, []string{"key-1", "key-2", "none"})
+		require.Len(t, holders, 2)
 		owners, ownersErr := LimitScopeIDsOf(context.Background(), db, tables.ModelConfigScopeVirtualKey, []string{"l-1", "w-2", "b-3", "none"})
 		require.ElementsMatch(t, []string{"key-1", "key-2", "key-3"}, owners)
 		return errors.Join(err, ownersErr)
