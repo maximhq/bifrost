@@ -247,10 +247,9 @@ func (p *timbrePlayback) receive(frame []byte) error {
 		if !fresh && *idx != p.lastChunk+1 {
 			return fmt.Errorf("unexpected Timbre %s index %d after %d", msg.Type, *idx, p.lastChunk)
 		}
-		p.firstChunk = false
 		p.lastChunk = *idx
 		if msg.Type == "complete" {
-			if !msg.Data.Final || msg.Data.Audio != "" {
+			if p.firstChunk || !msg.Data.Final || msg.Data.Audio != "" {
 				return errors.New("invalid Timbre completion frame")
 			}
 			p.event = &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventSegmentDone, Segment: p.active}
@@ -264,6 +263,7 @@ func (p *timbrePlayback) receive(frame []byte) error {
 		if !validTimbreBase64(msg.Data.Audio) {
 			return errors.New("invalid Timbre base64 audio")
 		}
+		p.firstChunk = false
 		p.event = &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventAudioDelta, Segment: p.active, Audio: msg.Data.Audio}
 	default:
 		return fmt.Errorf("unknown Timbre frame type %q", msg.Type)
