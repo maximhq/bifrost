@@ -171,8 +171,9 @@ func (TableLimitOverride) TableName() string { return "governance_limit_override
 // share an ID), the limit and consumer it became, the window a budget became and the windows
 // a rate limit's token and request caps became, a rate limit's creation time, which v2 column or
 // table held it (Link) and the config hash of a row config.json declared. The upgrade writes it and
-// sets CreatedAt itself, so a row written with none keeps none. Nothing loads it into memory; it goes
-// with its limit, or with the window a budget became.
+// sets CreatedAt itself, so a row written with none keeps none. MaxCost is the cap of a budget made in the dashboard
+// that an entry of config.json shares its window with, whose own cap may be the window's. Nothing loads it into memory;
+// it goes with its limit, or with the window a budget became.
 type TableLimitV2Row struct {
 	Kind            string     `gorm:"primaryKey;type:varchar(20);not null"`
 	V2ID            string     `gorm:"column:v2_id;primaryKey;type:varchar(255);not null"`
@@ -185,6 +186,7 @@ type TableLimitV2Row struct {
 	CreatedAt       *time.Time `gorm:"autoCreateTime:false"`
 	Link            string     `gorm:"type:varchar(30);not null"`
 	ConfigHash      *string    `gorm:"type:varchar(255)"`
+	MaxCost         *float64
 
 	// Limit and Window exist to declare the cascade constraints and are never read.
 	Limit  *TableLimit       `gorm:"foreignKey:LimitID;constraint:OnDelete:CASCADE"`

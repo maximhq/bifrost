@@ -20,6 +20,8 @@ type fileLimit struct {
 	ID     string
 	Config configstoreTables.LimitConfig
 	Rows   []configstoreTables.TableLimitV2Row
+	// Sources are what Config was merged from, the model config's first, for a save that adds caps the file does not state.
+	Sources []configstoreTables.V2LimitSource
 }
 
 // fileLimitSet is what config.json says about the limits of virtual keys, model configs, providers, teams and
@@ -39,6 +41,9 @@ type fileLimitSet struct {
 	storedKeys  map[string]*configstoreTables.TableVirtualKey
 	teams       map[string]bool // the teams there are, by ID, true for one in the file
 	customers   map[string]bool // the same for customers
+
+	// budgetPlaces and rateLimitPlaces are the place that has each budget and rate limit an entry names.
+	budgetPlaces, rateLimitPlaces map[string]configstoreTables.LimitPlace
 }
 
 // fileLimitSourceKey names an entry that holds limits: its place, and the v2 link it holds them through.
@@ -470,12 +475,15 @@ func (r *fileLimitReader) build() error {
 	keys := slices.SortedFunc(maps.Keys(r.sources), func(a, b fileLimitSourceKey) int {
 		return cmp.Or(a.Compare(b.LimitPlace), -cmp.Compare(a.link, b.link))
 	})
+	r.budgetPlaces = make(map[string]configstoreTables.LimitPlace, len(r.budgetOwner))
+	for id, key := range r.budgetOwner {
+		r.budgetPlaces[id] = key.LimitPlace
+	}
 	keptBy := map[string]configstoreTables.LimitPlace{}
-	merging := make([]configstoreTables.V2LimitSource, 0, 2)
+	r.rateLimitPlaces = keptBy
 	for i, key := range keys {
 		s := r.sources[key]
 		if i == 0 || keys[i-1].LimitPlace != key.LimitPlace {
-			merging = merging[:0]
 			r.Limits = append(r.Limits, fileLimit{LimitPlace: key.LimitPlace, ID: key.DerivedLimitID()})
 		}
 		limit := &r.Limits[len(r.Limits)-1]
@@ -503,18 +511,21 @@ func (r *fileLimitReader) build() error {
 				r.warn("config.json names rate limit %q for more than one owner: %s has it, and %s has no rate limit from it", id, held, key.LimitPlace)
 			}
 		}
-		merging = append(merging, source)
-		limit.Config = configstoreTables.LimitFromV2(merging...)
+		limit.Sources = append(limit.Sources, source)
+		limit.Config = configstoreTables.LimitFromV2(limit.Sources...)
 	}
 	r.Limits = slices.DeleteFunc(r.Limits, func(l fileLimit) bool {
-		if len(l.Config.Windows) == 0 {
-			return true
-		}
 		if l.Provider != "" && !r.providers[l.Provider] {
-			r.warn("config.json limits %s, whose provider is not configured, so it limits nothing", l.LimitPlace)
+			stated := func(link string) bool {
+				s := r.sources[fileLimitSourceKey{l.LimitPlace, link}]
+				return s != nil && s.rateLimitID != ""
+			}
+			if len(l.Config.Windows) > 0 || stated(configstoreTables.V2LinkModelConfig) || stated(configstoreTables.V2LinkConfigProvider) {
+				r.warn("config.json: limit %q (%s) is not applied, because provider %q is not configured. Requests to it are not limited until the gateway starts with the provider configured", l.ID, l.LimitPlace, l.Provider)
+			}
 			return true
 		}
-		return false
+		return len(l.Config.Windows) == 0
 	})
 	return nil
 }
@@ -627,15 +638,7 @@ func (f *fileLimitSet) movedWindows(limits []configstoreTables.TableLimit, windo
 	}
 	placeOf := make(map[string]configstoreTables.LimitPlace, len(limits))
 	for i := range limits {
-		l := &limits[i]
-		place := configstoreTables.LimitPlace{Scope: l.Scope, Model: l.Model}
-		if l.ScopeID != nil {
-			place.ScopeID = *l.ScopeID
-		}
-		if l.Provider != nil {
-			place.Provider = *l.Provider
-		}
-		placeOf[l.ID] = place
+		placeOf[limits[i].ID] = storedPlace(&limits[i])
 	}
 	var moved []movedWindow
 	for i := range f.Limits {
