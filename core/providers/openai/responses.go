@@ -1368,15 +1368,11 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			}
 
 			// Subq always reasons and rejects effort "none" with 400 unsupported_value.
-			// Drop the effort so the request uses Subq's default (high) rather than failing,
-			// and the whole object when nothing is left in it.
+			// Drop it so the request uses Subq's default (high) rather than failing. Effort is
+			// the only reasoning field Subq documents, so without one the object goes too.
 			if bifrostReq.Provider == schemas.Subq {
-				reasoning := req.ResponsesParameters.Reasoning
-				if e := reasoning.Effort; e != nil && *e == schemas.ReasoningEffortNone {
-					reasoning.Effort = nil
-					if *reasoning == (schemas.ResponsesParametersReasoning{}) {
-						req.ResponsesParameters.Reasoning = nil
-					}
+				if e := req.ResponsesParameters.Reasoning.Effort; e == nil || *e == schemas.ReasoningEffortNone {
+					req.ResponsesParameters.Reasoning = nil
 				}
 			}
 

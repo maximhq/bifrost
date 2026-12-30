@@ -363,7 +363,16 @@ func TestSubqResponsesSendsImagesNatively(t *testing.T) {
 				if bifrostErr != nil {
 					t.Errorf("%s stream: %v", tc.name, bifrostErr.Error.Message)
 				} else {
-					for range chunks {
+					completed := false
+					for chunk := range chunks {
+						if chunk.BifrostError != nil {
+							t.Errorf("%s stream: %v", tc.name, chunk.BifrostError.Error.Message)
+						} else if chunk.BifrostResponsesStreamResponse != nil && chunk.BifrostResponsesStreamResponse.Type == schemas.ResponsesStreamResponseTypeCompleted {
+							completed = true
+						}
+					}
+					if !completed {
+						t.Errorf("%s stream: no response.completed event", tc.name)
 					}
 				}
 			} else if _, bifrostErr := provider.Responses(ctx, key, request); bifrostErr != nil {

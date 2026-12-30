@@ -6163,10 +6163,15 @@ func TestToOpenAIResponsesRequest_SubqDropsEffortNone(t *testing.T) {
 			Params: &schemas.ResponsesParameters{Reasoning: reasoning},
 		})
 	}
-	withSummary := convert(&schemas.ResponsesParametersReasoning{Effort: schemas.Ptr(schemas.ReasoningEffortNone), Summary: schemas.Ptr("auto")})
-	require.NotNil(t, withSummary.Reasoning)
-	require.Nil(t, withSummary.Reasoning.Effort)
-	require.Equal(t, "auto", *withSummary.Reasoning.Summary)
+	// Subq reads only reasoning.effort, so without one the object is dropped whatever else it held.
+	for _, unset := range []*schemas.ResponsesParametersReasoning{
+		{Effort: schemas.Ptr(schemas.ReasoningEffortNone), Summary: schemas.Ptr("auto")},
+		{Summary: schemas.Ptr("auto")},
+	} {
+		wire, err := convert(unset).MarshalJSON()
+		require.NoError(t, err)
+		require.False(t, gjson.GetBytes(wire, "reasoning").Exists(), string(wire))
+	}
 	for _, effort := range []string{schemas.ReasoningEffortMinimal, schemas.ReasoningEffortMax} {
 		native := convert(&schemas.ResponsesParametersReasoning{Effort: schemas.Ptr(effort)})
 		require.NotNil(t, native.Reasoning)

@@ -44,7 +44,7 @@ Configure Subq with a bearer API key.
 2. Click **Add Key** or edit an existing key.
 3. Paste your API key or use an environment variable (for example, `env.SUBQ_API_KEY`).
 4. Set **Allowed Models** to **All Models** or the models this key should serve (`subq-savant-1.4`, `subq-snap-1.3`).
-5. To use the Files API, enable **Use for Batch APIs** on the key (this flag also gates file operations).
+5. To use the Files API, enable **Use for Files API** on the key.
 6. Save the provider configuration.
 
 </Tab>
@@ -122,7 +122,7 @@ Send images as base64 `data:` URIs. Subq rejects `http(s)` image URLs.
 
 # 2. Responses API
 
-`POST /v1/responses` is native on Subq. Bifrost applies the same effort and tool-choice rules as Chat Completions: `reasoning.effort: "none"` is dropped (along with the `reasoning` object when nothing else is set in it), forced and `"required"` `tool_choice` values are downgraded to `"auto"`, and `allowed_tools` narrows `tools`. Temperature on Responses is accepted and ignored by Subq, so Bifrost leaves it alone.
+`POST /v1/responses` is native on Subq. Bifrost applies the same effort and tool-choice rules as Chat Completions: `reasoning` is dropped when its `effort` is `"none"` or unset, forced and `"required"` `tool_choice` values are downgraded to `"auto"`, and `allowed_tools` narrows `tools`. Temperature on Responses is accepted and ignored by Subq, so Bifrost leaves it alone.
 
 Subq's Responses API reads images itself, either inline as a base64 `data:` URI in `input_image.image_url` or uploaded as `input_image.file_id`. Images work together with `previous_response_id` and `conversation`. Add a `{ "type": "web_search_preview" }` tool to let Subq search the web.
 

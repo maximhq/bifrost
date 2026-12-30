@@ -49,8 +49,8 @@ interface Props {
 	form: UseFormReturn<any>;
 }
 
-// Batch API form field for all providers
-function BatchAPIFormField({ control }: { control: Control<any>; form: UseFormReturn<any> }) {
+// Batch API form field for all providers. filesOnly relabels it for providers that have files but no batch API.
+function BatchAPIFormField({ control, filesOnly = false }: { control: Control<any>; form: UseFormReturn<any>; filesOnly?: boolean }) {
 	const { t } = useTranslation("models");
 	return (
 		<FormField
@@ -59,8 +59,8 @@ function BatchAPIFormField({ control }: { control: Control<any>; form: UseFormRe
 			render={({ field }) => (
 				<FormItem className="flex flex-row items-center justify-between rounded-sm border p-2">
 					<div className="space-y-1.5">
-						<FormLabel>{t("providers.keys.useForBatch")}</FormLabel>
-						<FormDescription>{t("providers.keys.useForBatchHelp")}</FormDescription>
+						<FormLabel>{filesOnly ? t("providers.keys.useForFiles") : t("providers.keys.useForBatch")}</FormLabel>
+						<FormDescription>{filesOnly ? t("providers.keys.useForFilesHelp") : t("providers.keys.useForBatchHelp")}</FormDescription>
 					</div>
 					<FormControl>
 						<Switch data-testid="apikey-use-for-batch-switch" checked={field.value ?? false} onCheckedChange={field.onChange} />
@@ -635,7 +635,9 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 					)}
 				/>
 			</>
-			{supportsBatchAPI && !isBedrock && !isAzure && !isVertex && <BatchAPIFormField control={control} form={form} />}
+			{supportsBatchAPI && !isBedrock && !isAzure && !isVertex && (
+				<BatchAPIFormField control={control} form={form} filesOnly={effectiveProvider === "subq"} />
+			)}
 			{!isAzure && !isVertex && <ServiceTierFormField control={control} tiers={serviceTiers} />}
 			{isAzure && (
 				<div className="space-y-4 px-0.5">

@@ -582,6 +582,8 @@
 		"keys": {
 			"useForBatch": "Utiliser pour les API Batch",
 			"useForBatchHelp": "Activez cette clé pour les opérations d’API Batch. Seules les clés pour lesquelles cette option est activée seront utilisées pour les requêtes batch.",
+			"useForFiles": "Utiliser pour l’API Files",
+			"useForFilesHelp": "Activez cette clé pour les opérations sur les fichiers. Seules les clés pour lesquelles cette option est activée seront utilisées pour les requêtes de fichiers.",
 			"serviceTier": "Niveau de service",
 			"serviceTierHelp": "Envoyé avec les requêtes chat et responses à la place de tout niveau de service indiqué par la requête. Chaque fournisseur ne transmet que les niveaux pris en charge par son modèle.",
 			"serviceTierNotSet": "Non défini",
