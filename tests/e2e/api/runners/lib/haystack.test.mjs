@@ -143,6 +143,8 @@ test("a [PROVIDER:x] tag on the row or the nearest tagged folder names the provi
 
 test("only lifecycle requests use the provider query on model-routed APIs", () => {
   const provider = (method, path) => declaredProviderOf({ request: { method, url: "{{baseUrl}}" + path + "?provider=azure" } });
+  assert.strictEqual(provider("GET", "/v1/models"), "azure");
+  assert.strictEqual(provider("POST", "/genai/v1beta/models/gemini-2.5-flash:generateContent"), undefined);
   assert.strictEqual(provider("GET", "/genai/v1beta/interactions/{{id}}"), "azure");
   assert.strictEqual(provider("POST", "/v1/responses/{{id}}/cancel"), "azure");
   assert.strictEqual(provider("POST", "/v1/responses/compact"), undefined);
