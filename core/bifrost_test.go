@@ -23,6 +23,7 @@ import (
 	"github.com/maximhq/bifrost/core/keyselectors"
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/providers/anthropic"
+	"github.com/maximhq/bifrost/core/providers/bedrock"
 	mistralprovider "github.com/maximhq/bifrost/core/providers/mistral"
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -4648,7 +4649,7 @@ func TestClearAnthropicPassthroughForNonNativeProvider(t *testing.T) {
 			// x-api-key on the Anthropic provider. Clearing it here would make an Anthropic
 			// fallback after a non-native attempt send the account key alongside the caller's
 			// OAuth token. The flag is gated at the key-selection read site instead —
-			// see isKeySkippingAllowed.
+			// see IsKeySkippingAllowed.
 			if skip, _ := ctx.Value(schemas.BifrostContextKeySkipKeySelection).(bool); !skip {
 				t.Error("SkipKeySelection was cleared; it must be gated at the read site, not mutated per attempt")
 			}
@@ -5849,7 +5850,7 @@ func TestPrepareResponsesRequest_NormalizesToolSchemasForKimi(t *testing.T) {
 			ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: params},
 		}}},
 	}
-	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Bedrock}, schemas.Key{}, req)
+	prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Bedrock}, schemas.Key{}, req, schemas.ResponsesRequest)
 	if bifrostErr != nil {
 		t.Fatalf("prepare failed: %v", bifrostErr.Error)
 	}
@@ -5901,7 +5902,7 @@ func TestPrepareResponsesRequest_NormalizesEmbeddedToolSchemasForKimi(t *testing
 			params := kimiRejectedToolParams(t)
 			req := tc.build(t, params)
 			req.Provider, req.Model = tc.provider, tc.model
-			prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: tc.provider}, schemas.Key{}, req)
+			prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: tc.provider}, schemas.Key{}, req, schemas.ResponsesRequest)
 			if bifrostErr != nil {
 				t.Fatalf("prepare failed: %v", bifrostErr.Error)
 			}
@@ -5938,7 +5939,7 @@ func TestPrepareResponsesRequest_AdditionalToolsRedeclaration(t *testing.T) {
 				{Type: new(schemas.ResponsesMessageTypeAdditionalTools), AdditionalTools: []byte(first)},
 				{Type: new(schemas.ResponsesMessageTypeAdditionalTools), AdditionalTools: []byte(second)},
 			}}
-			prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: tc.provider}, schemas.Key{}, req)
+			prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: tc.provider}, schemas.Key{}, req, schemas.ResponsesRequest)
 			if bifrostErr != nil {
 				t.Fatalf("prepare failed: %v", bifrostErr.Error.Message)
 			}
@@ -6023,7 +6024,7 @@ func TestToolSchemaPolicy_DatasheetRowWins(t *testing.T) {
 			Function: &schemas.ChatToolFunction{Name: "send_message", Parameters: kimiRejectedToolParams(t)},
 		}}},
 	}
-	if out := prepareChatRequest(ctx, nil, schemas.Bedrock, req); out != req {
+	if out := prepareChatRequest(ctx, nil, stubProvider{key: schemas.Bedrock}, &schemas.Key{}, req); out != req {
 		t.Fatal("a chat request for an unrestricted model must be returned as-is")
 	}
 }
@@ -6082,7 +6083,7 @@ func TestToolSchemaPolicy_DropsPatternsOnlyWhenTheRowSaysSo(t *testing.T) {
 				ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: &params},
 			}}},
 		}
-		prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Bedrock}, schemas.Key{}, req)
+		prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.Bedrock}, schemas.Key{}, req, schemas.ResponsesRequest)
 		if bifrostErr != nil {
 			t.Fatalf("prepare failed: %v", bifrostErr.Error)
 		}
@@ -6097,7 +6098,7 @@ func TestToolSchemaPolicy_DropsPatternsOnlyWhenTheRowSaysSo(t *testing.T) {
 				Function: &schemas.ChatToolFunction{Name: "ArtifactData", Parameters: &params},
 			}}},
 		}
-		assertDropped(t, prepareChatRequest(ctx, nil, schemas.Bedrock, req).Params.Tools[0].Function.Parameters)
+		assertDropped(t, prepareChatRequest(ctx, nil, stubProvider{key: schemas.Bedrock}, &schemas.Key{}, req).Params.Tools[0].Function.Parameters)
 	})
 
 	unrestricted := &schemas.BifrostChatRequest{
@@ -6108,7 +6109,7 @@ func TestToolSchemaPolicy_DropsPatternsOnlyWhenTheRowSaysSo(t *testing.T) {
 			Function: &schemas.ChatToolFunction{Name: "ArtifactData", Parameters: &params},
 		}}},
 	}
-	if out := prepareChatRequest(ctx, nil, schemas.Bedrock, unrestricted); out != unrestricted {
+	if out := prepareChatRequest(ctx, nil, stubProvider{key: schemas.Bedrock}, &schemas.Key{}, unrestricted); out != unrestricted {
 		t.Fatal("a model without the row must be returned as-is")
 	}
 }
@@ -10912,7 +10913,7 @@ func TestDispatchResponses_CustomToolsAsFunctionsByDefault(t *testing.T) {
 // A stored response created with a rewritten custom tool is restored on GET /v1/responses/{id},
 // plain and streamed, with no prepared request to carry the names.
 func TestResponsesRetrieve_RestoresCustomToolCalls(t *testing.T) {
-	rewritten := providerUtils.RewriteResponsesCustomTools(nil, schemas.OpenAI, applyPatchResponsesRequest(schemas.OpenAI, "gpt-4.1"))
+	rewritten := providerUtils.RewriteResponsesCustomTools(nil, schemas.OpenAI, applyPatchResponsesRequest(schemas.OpenAI, "gpt-4.1"), nil)
 	tools, err := providerUtils.MarshalSorted(rewritten.Params.Tools)
 	if err != nil {
 		t.Fatal(err)
@@ -11014,10 +11015,13 @@ func TestDispatchResponsesStream_RestoresCustomToolCallEvents(t *testing.T) {
 		t.Fatalf("dispatch failed: %v", bifrostErr.Error.Message)
 	}
 	var types []schemas.ResponsesStreamResponseType
-	input := ""
+	input, streamed := "", ""
 	for chunk := range stream {
 		event := chunk.BifrostResponsesStreamResponse
 		types = append(types, event.Type)
+		if event.Type == schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta {
+			streamed += *event.Delta
+		}
 		if event.Type == schemas.ResponsesStreamResponseTypeCustomToolCallInputDone {
 			input = *event.Input
 		}
@@ -11027,11 +11031,16 @@ func TestDispatchResponsesStream_RestoresCustomToolCallEvents(t *testing.T) {
 	}
 	want := []schemas.ResponsesStreamResponseType{
 		schemas.ResponsesStreamResponseTypeOutputItemAdded,
+		schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta,
+		schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta,
 		schemas.ResponsesStreamResponseTypeCustomToolCallInputDone,
 		schemas.ResponsesStreamResponseTypeCompleted,
 	}
 	if !slices.Equal(types, want) {
 		t.Fatalf("event types:\n got  %v\n want %v", types, want)
+	}
+	if streamed != input {
+		t.Fatalf("streamed %q, done %q", streamed, input)
 	}
 	if input != "*** Begin Patch" {
 		t.Fatalf("the done event must carry the raw input, got %q", input)
@@ -11053,7 +11062,7 @@ func TestPrepareResponsesRequest_CodexCustomToolInAdditionalTools(t *testing.T) 
 			req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: tc.model, Input: []schemas.ResponsesMessage{
 				{Type: schemas.Ptr(schemas.ResponsesMessageTypeAdditionalTools), AdditionalTools: []byte(tools)},
 			}}
-			prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.OpenAI}, schemas.Key{}, req)
+			prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: schemas.OpenAI}, schemas.Key{}, req, schemas.ResponsesRequest)
 			if bifrostErr != nil {
 				t.Fatalf("prepare failed: %v", bifrostErr.Error.Message)
 			}
@@ -11088,14 +11097,14 @@ func TestPrepareChatRequest_CustomToolsAsFunctionsByDefault(t *testing.T) {
 		}}}}
 	}
 	for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Groq, schemas.Gemini, schemas.Bedrock} {
-		prepared := prepareChatRequest(ctx, nil, provider, chat(provider, "some-model"))
+		prepared := prepareChatRequest(ctx, nil, stubProvider{key: provider}, &schemas.Key{}, chat(provider, "some-model"))
 		tool := prepared.Params.Tools[0]
 		if tool.Type != schemas.ChatToolTypeFunction || tool.Function == nil || tool.Function.Name != "ApplyPatch" {
 			t.Fatalf("%s: want function ApplyPatch, got %+v", provider, tool)
 		}
 	}
 	supported := chat(schemas.OpenAI, "gpt-5")
-	if got := prepareChatRequest(ctx, nil, schemas.OpenAI, supported).Params.Tools[0].Type; got != schemas.ChatToolTypeCustom {
+	if got := prepareChatRequest(ctx, nil, stubProvider{key: schemas.OpenAI}, &schemas.Key{}, supported).Params.Tools[0].Type; got != schemas.ChatToolTypeCustom {
 		t.Fatalf("a model with a true row keeps the custom tool, got %s", got)
 	}
 }
@@ -13241,5 +13250,74 @@ func TestExecuteRequestWithRetries_StreamErrorEventRetryNamesTheUpstreamRequest(
 	const want = "(upstream request-id=req_011stream apim-request-id=4f1c-stream)"
 	if len(logger.warns) != 1 || !strings.HasSuffix(logger.warns[0], want) {
 		t.Errorf("warnings = %q, want one drop_block warning ending in %q", logger.warns, want)
+	}
+}
+
+func TestBedrockConverseCustomTools(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	p := &bedrock.BedrockProvider{}
+	model := "global.openai.gpt-6.2-sol"
+	schemas.SetCapabilityResolver(func(provider schemas.ModelProvider, name string) *schemas.ModelCapabilities {
+		if provider == schemas.Bedrock && name == model {
+			return &schemas.ModelCapabilities{SupportsCustomTools: schemas.Ptr(true)}
+		}
+		return nil
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+	req := applyPatchResponsesRequest(schemas.Bedrock, model)
+	prepared, err := prepareResponsesRequest(ctx, nil, p, schemas.Key{}, req, schemas.ResponsesRequest)
+	require.Nil(t, err)
+	require.Equal(t, schemas.ResponsesToolTypeFunction, prepared.Params.Tools[0].Type)
+	wire, e := bedrock.ToBedrockResponsesRequest(ctx, prepared)
+	require.NoError(t, e)
+	require.NotNil(t, wire.ToolConfig)
+	require.Equal(t, "apply_patch", wire.ToolConfig.Tools[0].ToolSpec.Name)
+	require.Equal(t, schemas.ResponsesToolTypeCustom, req.Params.Tools[0].Type)
+	chat := &schemas.BifrostChatRequest{
+		Provider: schemas.Bedrock, Model: model, Input: req.ToChatRequest().Input,
+		Params: &schemas.ChatParameters{Tools: []schemas.ChatTool{{
+			Type: schemas.ChatToolTypeCustom, Custom: &schemas.ChatToolCustom{Name: "apply_patch"},
+		}}},
+	}
+	converted := prepareChatRequest(ctx, nil, p, &schemas.Key{}, chat)
+	require.Equal(t, schemas.ChatToolTypeFunction, converted.Params.Tools[0].Type)
+	chatWire, e := bedrock.ToBedrockChatCompletionRequest(ctx, converted)
+	require.NoError(t, e)
+	require.NotNil(t, chatWire.ToolConfig)
+	require.Equal(t, "apply_patch", chatWire.ToolConfig.Tools[0].ToolSpec.Name)
+	// A second attempt on another key must still see the original freeform tool.
+	key := schemas.Key{UseOpenAIEndpoints: schemas.Ptr(true)}
+	native, err := prepareResponsesRequest(ctx, nil, p, key, req, schemas.ResponsesRequest)
+	require.Nil(t, err)
+	require.Equal(t, schemas.ResponsesToolTypeCustom, native.Params.Tools[0].Type)
+	require.Equal(t, schemas.ChatToolTypeCustom, prepareChatRequest(ctx, nil, p, &key, chat).Params.Tools[0].Type)
+	count, err := prepareResponsesRequest(ctx, nil, p, key, req, schemas.CountTokensRequest)
+	require.Nil(t, err)
+	require.Equal(t, schemas.ResponsesToolTypeFunction, count.Params.Tools[0].Type)
+	ctx.SetValue(schemas.BifrostContextKeyChangeRequestType, schemas.ChatCompletionRequest)
+	fallback, err := prepareResponsesRequest(ctx, nil, p, key, req, schemas.ResponsesRequest)
+	require.Nil(t, err)
+	require.Equal(t, schemas.ChatToolTypeFunction, fallback.ToChatRequest().Params.Tools[0].Type)
+}
+
+func BenchmarkBedrockCustomToolPreparation(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	p := &bedrock.BedrockProvider{}
+	model := "global.openai.gpt-6.2-sol"
+	caps := &schemas.ModelCapabilities{SupportsCustomTools: schemas.Ptr(true)}
+	schemas.SetCapabilityResolver(func(schemas.ModelProvider, string) *schemas.ModelCapabilities { return caps })
+	b.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+	for _, name := range []string{"ordinary", "converse", "runtime"} {
+		b.Run(name, func(b *testing.B) {
+			req := applyPatchResponsesRequest(schemas.Bedrock, model)
+			if name == "ordinary" {
+				req.Params.Tools = nil
+			}
+			key := schemas.Key{UseOpenAIEndpoints: schemas.Ptr(name == "runtime")}
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _ = prepareResponsesRequest(ctx, nil, p, key, req, schemas.ResponsesRequest)
+			}
+		})
 	}
 }

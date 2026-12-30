@@ -10,36 +10,42 @@ import (
 	"time"
 )
 
-// CacheLoader produces the value for a cache key on a miss: the value, the secondary-index key to
-// register for it (empty for none), and an error. Errors are shared with concurrent callers but
-// never cached.
-type CacheLoader[V any] func() (value V, indexKey string, err error)
-
-// Cache holds only the values someone asked for, fetched by a loader on a miss from wherever they
+// Cache holds only the values someone asked for, fetched by its loader on a miss from wherever they
 // live (the config store, another service), and dropped by expiry or eviction. A miss means "go
 // fetch", never "does not exist": data whose every row memory must hold is a Collection, and data
 // the process writes itself is a Table.
 //
-//   - Fill never hands a caller a load that started before its call, so a caller whose own write
-//     and eviction committed while a load was running gets a fresh load, not that one. Callers that
-//     arrive while a load runs share one follow-up load, so a burst costs at most two loads. A failed
-//     load is not cached, so the next caller retries it. A panicking loader releases its waiters with
-//     an error and re-raises on the stack of the caller that ran it.
-//   - A generation counter increments on every eviction and flush. A fill records it before its
-//     loader runs and drops its result if it moved, so a fill racing an eviction never re-installs
+// A cache is read through Get with a request of type Req. The key function the cache was created
+// with names the entry a request reads, and on a miss the cache's loader produces the value from the
+// request. A request carries what a load needs beyond its key, such as a live subject token whose
+// fingerprint is in the key; callers that share a load all get the answer to one caller's request,
+// so a key names everything the answer depends on.
+//
+//   - Get never hands a caller that misses a load that started before its call, so a caller whose
+//     own write and eviction committed while a load was running gets a fresh load, not that one.
+//     Callers that miss while a load runs share one follow-up load, so a burst costs at most two
+//     loads. A failed load is not cached, so the next caller retries it. A panicking loader releases
+//     its waiters with an error and re-raises on the stack of the caller that ran it.
+//   - A generation counter increments on every eviction and flush. A load records it before the
+//     loader runs and drops its result if it moved, so a load racing an eviction never re-installs
 //     what the eviction removed.
-//   - An optional secondary index maps a caller-chosen string (typically a row's primary key) to the
+//   - An optional secondary index maps a loader-chosen string (typically a row's primary key) to the
 //     cache key holding it, so a write path that knows only the row can evict it.
-//   - An optional validator runs on every hit; an entry it rejects is removed and reported as a
-//     miss, so callers fall through to their full load path.
+//   - An optional validator runs on every hit; an entry it rejects is removed and read as a miss, so
+//     Get loads it again.
 //   - Optional labels (WithCacheLabels) file each entry under strings its key and value name, so
 //     EvictByLabel, and Store.DeleteByLabel, drop every entry filed under one label without a sweep.
 //
-// The cache holds no lock across a loader call, so loaders may do database reads or network I/O.
+// The cache holds no lock across a loader call, so a loader may do database reads or network I/O.
 // Unlike an LRU, a Cache has no capacity: entries stay until evicted or expired.
-type Cache[V any] struct {
-	store   *Store
-	name    string
+type Cache[Req, V any] struct {
+	cacheSettings[V]
+	store *Store
+	name  string
+	// key names the entry a request reads; load produces it on a miss, with the secondary-index key
+	// to register for it (empty for none).
+	key     func(Req) string
+	load    func(ctx context.Context, req Req) (V, string, error)
 	entries *Table[string, cacheEntry[V]]
 	// byIndex maps a secondary-index key to the cache key holding it; a binding expires with its
 	// entry.
@@ -50,7 +56,17 @@ type Cache[V any] struct {
 	mu         sync.Mutex
 	generation uint64
 	// versions numbers every install, so each entry's version is unique for the cache's life.
-	versions    uint64
+	versions uint64
+
+	// fills runs loads, one per key at a time, never sharing a load that started before a caller.
+	fills readGroup
+}
+
+// cacheSettings is what a cache's options set. It names only the value type, so an option that does
+// not know a cache's request type, such as Interns, can set it.
+type cacheSettings[V any] struct {
+	// sharedFills is the WithSharedFills setting, which NewCache hands the cache's fills.
+	sharedFills bool
 	validator   func(V) bool
 	ttl         func(V) time.Duration
 	negative    func(V) bool
@@ -59,9 +75,6 @@ type Cache[V any] struct {
 	interns []tableIntern[cacheEntry[V]]
 	// labels is the WithCacheLabels function, which the entries table applies; nil for none.
 	labels func(key string, value V) []string
-
-	// fills runs loads, one per key at a time, never sharing a load that started before a caller.
-	fills readGroup
 }
 
 // cacheEntry is one cached value, its secondary-index key, and the version it was installed at,
@@ -75,39 +88,39 @@ type cacheEntry[V any] struct {
 
 // CacheOption configures a Cache: WithSharedFills, WithValidator, WithCacheTTL,
 // WithCacheNegativeTTL, WithCacheLabels and Interns make one.
-type CacheOption[V any] interface{ applyCache(*Cache[V]) }
+type CacheOption[V any] interface{ applyCache(*cacheSettings[V]) }
 
-// cacheOptionFunc is a CacheOption that sets fields of a cache.
-type cacheOptionFunc[V any] func(*Cache[V])
+// cacheOptionFunc is a CacheOption that sets fields of a cache's settings.
+type cacheOptionFunc[V any] func(*cacheSettings[V])
 
-// applyCache sets the option on c.
-func (f cacheOptionFunc[V]) applyCache(c *Cache[V]) { f(c) }
+// applyCache sets the option on s.
+func (f cacheOptionFunc[V]) applyCache(s *cacheSettings[V]) { f(s) }
 
-// WithSharedFills makes callers of Fill that arrive while a load for the key is running share that
-// load's result or error, instead of waiting for a load that starts after their call. It is for
-// loads whose answer does not depend on when they started, such as a call to an upstream service,
-// where concurrent callers should cause one call. Errors are still never cached.
+// WithSharedFills makes a caller of Get that misses while a load for the key is running share that
+// load's result or error, instead of waiting for a load that starts after its call. It is for loads
+// whose answer does not depend on when they started, such as a call to an upstream service, where
+// concurrent callers should cause one call. Errors are still never cached.
 func WithSharedFills[V any]() CacheOption[V] {
-	return cacheOptionFunc[V](func(c *Cache[V]) { c.fills.shareInFlight = true })
+	return cacheOptionFunc[V](func(s *cacheSettings[V]) { s.sharedFills = true })
 }
 
 // WithValidator installs a hit-time validity check: entries for which valid returns false are
-// removed and reported as misses.
+// removed and read as misses.
 func WithValidator[V any](valid func(V) bool) CacheOption[V] {
-	return cacheOptionFunc[V](func(c *Cache[V]) { c.validator = valid })
+	return cacheOptionFunc[V](func(s *cacheSettings[V]) { s.validator = valid })
 }
 
 // WithCacheTTL gives each entry the TTL ttl reports for its value, so entries nobody reads again do
 // not stay. Zero keeps the entry until it is evicted; a negative TTL means the value has already
 // run out, and it is not installed.
 func WithCacheTTL[V any](ttl func(V) time.Duration) CacheOption[V] {
-	return cacheOptionFunc[V](func(c *Cache[V]) { c.ttl = ttl })
+	return cacheOptionFunc[V](func(s *cacheSettings[V]) { s.ttl = ttl })
 }
 
 // WithCacheNegativeTTL keeps negative results, the ones negative matches, for ttl only. Zero keeps
 // them until they are evicted, as for any entry, and a negative ttl keeps no negative result.
 func WithCacheNegativeTTL[V any](negative func(V) bool, ttl time.Duration) CacheOption[V] {
-	return cacheOptionFunc[V](func(c *Cache[V]) { c.negative, c.negativeTTL = negative, ttl })
+	return cacheOptionFunc[V](func(s *cacheSettings[V]) { s.negative, s.negativeTTL = negative, ttl })
 }
 
 // WithCacheLabels files each entry under the labels labels returns for its key and value, as
@@ -115,24 +128,30 @@ func WithCacheNegativeTTL[V any](negative func(V) bool, ttl time.Duration) Cache
 // and Store.DeleteByLabel reaches the cache through it, so the same naming rules apply. labels runs
 // on every install and removal, under the cache's lock, so it must be fast and pure.
 func WithCacheLabels[V any](labels func(key string, value V) []string) CacheOption[V] {
-	return cacheOptionFunc[V](func(c *Cache[V]) { c.labels = labels })
+	return cacheOptionFunc[V](func(s *cacheSettings[V]) { s.labels = labels })
 }
 
-// NewCache creates a cache under name. Its two tables are the store's own, internal:<name> and
-// internal:<name>_index, so no component can drop them from under it. It fails
-// when the name is empty or a cache of that name exists, and with ErrInSubscriber when ctx is a
-// subscriber's.
-func (s *Store) NewCache[V any](ctx context.Context, name string, opts ...CacheOption[V]) (*Cache[V], error) {
+// NewCache creates a cache under name. key names the entry a request reads, and load produces it on
+// a miss: the value for the request, the secondary-index key to register for it (empty for none),
+// and an error, which is returned to the callers the load serves and never cached. Its two tables
+// are the store's own, internal:<name> and internal:<name>_index, so no component can drop them
+// from under it. It fails when the name is empty, key or load is nil, or a cache of that name
+// exists, and with ErrInSubscriber when ctx is a subscriber's.
+func (s *Store) NewCache[Req, V any](ctx context.Context, name string, key func(Req) string, load func(ctx context.Context, req Req) (value V, indexKey string, err error), opts ...CacheOption[V]) (*Cache[Req, V], error) {
 	if err := inSubscriber(ctx); err != nil {
 		return nil, err
 	}
 	if name == "" {
 		return nil, errors.New("livestore: empty cache name")
 	}
-	c := &Cache[V]{store: s, name: name}
-	for _, opt := range opts {
-		opt.applyCache(c)
+	if key == nil || load == nil {
+		return nil, fmt.Errorf("livestore: cache %s needs a key function and a loader", name)
 	}
+	c := &Cache[Req, V]{store: s, name: name, key: key, load: load}
+	for _, opt := range opts {
+		opt.applyCache(&c.cacheSettings)
+	}
+	c.fills.shareInFlight = c.sharedFills
 	// The options are applied first, so the entries table has its Interns before it is shared.
 	entries := newTable[string, cacheEntry[V]](internalPrefix+name, tableOptions{})
 	entries.interns = c.interns
@@ -154,9 +173,25 @@ func (s *Store) NewCache[V any](ctx context.Context, name string, opts ...CacheO
 	return c, nil
 }
 
-// Get returns the cached value for key. An entry the validator rejects is removed and reported as a
-// miss.
-func (c *Cache[V]) Get(key string) (V, bool) {
+// Get returns the value for req: the entry held under req's key when the validator accepts it, or
+// else what the cache's loader returns for req, run with ctx. A loaded value is installed unless an
+// eviction or flush landed while the load ran; a loader error is returned with the value the loader
+// gave and never cached. A caller that misses never receives a load that started before its call:
+// one that arrives while a load runs waits for it, then shares one follow-up load with every other
+// caller that arrived meanwhile, run with one of their requests, unless the cache was built
+// WithSharedFills. A waiting caller whose ctx ends returns ctx.Err() without waiting further.
+func (c *Cache[Req, V]) Get(ctx context.Context, req Req) (V, error) {
+	key := c.key(req)
+	if value, ok := c.Peek(key); ok {
+		return value, nil
+	}
+	return c.fill(ctx, key, req)
+}
+
+// Peek returns the entry held for key without loading it, for a caller that must know whether a
+// value is held before it gathers what a load needs. An entry the validator rejects is removed and
+// read as a miss.
+func (c *Cache[Req, V]) Peek(key string) (V, bool) {
 	var zero V
 	ent, ok := c.entries.Get(key)
 	if !ok {
@@ -177,22 +212,19 @@ func (c *Cache[V]) Get(key string) (V, bool) {
 
 // Expiry returns when key's entry expires, and false when key holds no live entry or its entry
 // never expires.
-func (c *Cache[V]) Expiry(key string) (time.Time, bool) {
+func (c *Cache[Req, V]) Expiry(key string) (time.Time, bool) {
 	return c.entries.Expiry(key)
 }
 
-// Fill runs load for key and installs its result, unless an eviction or flush landed while the
-// load ran; errors are returned but never cached. A caller never receives a load that started
-// before its call: one that arrives while a load runs waits for it and shares one follow-up load
-// with every other caller that arrived meanwhile, unless the cache was built WithSharedFills. A waiting caller whose ctx ends returns ctx.Err()
-// without waiting further.
-func (c *Cache[V]) Fill(ctx context.Context, key string, load CacheLoader[V]) (V, error) {
+// fill is Get's miss path: it runs the loader for req and installs its result under key, whether or
+// not key holds an entry, as Get describes.
+func (c *Cache[Req, V]) fill(ctx context.Context, key string, req Req) (V, error) {
 	var panicked any
 	out, err := c.fills.DoValue(ctx, key, func() (any, error) {
 		c.mu.Lock()
 		gen := c.generation
 		c.mu.Unlock()
-		value, indexKey, err := c.runLoader(load, &panicked)
+		value, indexKey, err := c.runLoader(ctx, req, &panicked)
 		if err == nil {
 			c.setIfGeneration(key, indexKey, value, gen)
 		}
@@ -205,16 +237,17 @@ func (c *Cache[V]) Fill(ctx context.Context, key string, load CacheLoader[V]) (V
 	return value, err
 }
 
-// runLoader calls load, turning a panic into an error for the callers the load serves and
-// recording it in panicked, so Fill re-raises it on the stack of the caller that ran the load.
-func (c *Cache[V]) runLoader(load CacheLoader[V], panicked *any) (value V, indexKey string, err error) {
+// runLoader calls the cache's loader for req, turning a panic into an error for the callers the load
+// serves and recording it in panicked, so fill re-raises it on the stack of the caller that ran the
+// load.
+func (c *Cache[Req, V]) runLoader(ctx context.Context, req Req, panicked *any) (value V, indexKey string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			*panicked = r
 			err = fmt.Errorf("livestore: cache loader panicked: %v", r)
 		}
 	}()
-	return load()
+	return c.load(ctx, req)
 }
 
 // setIfGeneration installs value under key unless an eviction or flush moved the generation since
@@ -222,7 +255,7 @@ func (c *Cache[V]) runLoader(load CacheLoader[V], panicked *any) (value V, index
 // replaced keeps its index binding, so an eviction by that index key still reaches it. The TTL is
 // worked out before c.mu is taken: the TTL functions are caller code and may call back into the
 // cache, and they read only the value.
-func (c *Cache[V]) setIfGeneration(key, indexKey string, value V, gen uint64) {
+func (c *Cache[Req, V]) setIfGeneration(key, indexKey string, value V, gen uint64) {
 	ttl, keep := c.entryTTL(value)
 	if !keep {
 		return
@@ -248,7 +281,7 @@ func (c *Cache[V]) setIfGeneration(key, indexKey string, value V, gen uint64) {
 
 // entryTTL is the TTL an entry for value is stored with, zero for none, and false when the value has
 // already run out, which a negative TTL means for negative results as for any other.
-func (c *Cache[V]) entryTTL(value V) (time.Duration, bool) {
+func (c *Cache[Req, V]) entryTTL(value V) (time.Duration, bool) {
 	if c.negative != nil && c.negative(value) {
 		return c.negativeTTL, c.negativeTTL >= 0
 	}
@@ -262,7 +295,7 @@ func (c *Cache[V]) entryTTL(value V) (time.Duration, bool) {
 // evictIndexOwnerLocked removes the entry bound to indexKey when it is not newKey, an invalidation
 // of that key: the generation moves so a fill for the former owner cannot re-install it. Caller
 // holds c.mu.
-func (c *Cache[V]) evictIndexOwnerLocked(indexKey, newKey string) {
+func (c *Cache[Req, V]) evictIndexOwnerLocked(indexKey, newKey string) {
 	owner, ok := c.byIndex.Get(indexKey)
 	if !ok || owner == newKey {
 		return
@@ -274,7 +307,7 @@ func (c *Cache[V]) evictIndexOwnerLocked(indexKey, newKey string) {
 }
 
 // removeLocked drops key's entry and its index binding. Caller holds c.mu.
-func (c *Cache[V]) removeLocked(key string, ent cacheEntry[V]) {
+func (c *Cache[Req, V]) removeLocked(key string, ent cacheEntry[V]) {
 	c.entries.Delete(key)
 	if ent.indexKey != "" {
 		if owner, _ := c.byIndex.Get(ent.indexKey); owner == key {
@@ -284,7 +317,7 @@ func (c *Cache[V]) removeLocked(key string, ent cacheEntry[V]) {
 }
 
 // Evict removes the entry for key, if any.
-func (c *Cache[V]) Evict(key string) {
+func (c *Cache[Req, V]) Evict(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.generation++
@@ -294,7 +327,7 @@ func (c *Cache[V]) Evict(key string) {
 }
 
 // EvictByIndex removes the entry registered under indexKey, if any.
-func (c *Cache[V]) EvictByIndex(indexKey string) {
+func (c *Cache[Req, V]) EvictByIndex(indexKey string) {
 	if indexKey == "" {
 		return
 	}
@@ -311,14 +344,14 @@ func (c *Cache[V]) EvictByIndex(indexKey string) {
 // EvictWhere removes every entry whose key matches pred: a linear sweep for rare bulk
 // invalidations. The generation moves before pred runs, so a fill that completes during the sweep
 // sees the invalidation even for a key not cached when the sweep started.
-func (c *Cache[V]) EvictWhere(pred func(key string) bool) {
+func (c *Cache[Req, V]) EvictWhere(pred func(key string) bool) {
 	if pred == nil {
 		return
 	}
 	c.mu.Lock()
 	c.generation++
 	c.mu.Unlock()
-	// pred is caller code and runs without c.mu, as Get's validator does.
+	// pred is caller code and runs without c.mu, as Peek's validator does.
 	var keys []string
 	c.entries.Range(func(key string, _ cacheEntry[V]) bool {
 		if pred(key) {
@@ -339,7 +372,7 @@ func (c *Cache[V]) EvictWhere(pred func(key string) bool) {
 // index binding, and reports how many it removed. The generation moves, as for every eviction, so a
 // fill that started before it cannot re-install what it removed. A cache created without
 // WithCacheLabels files no labels, removes nothing and leaves its running fills alone.
-func (c *Cache[V]) EvictByLabel(label string) int {
+func (c *Cache[Req, V]) EvictByLabel(label string) int {
 	if c.labels == nil {
 		return 0
 	}
@@ -357,10 +390,10 @@ func (c *Cache[V]) EvictByLabel(label string) int {
 }
 
 // cacheName is the name the cache was created under.
-func (c *Cache[V]) cacheName() string { return c.name }
+func (c *Cache[Req, V]) cacheName() string { return c.name }
 
 // Flush drops every entry.
-func (c *Cache[V]) Flush() {
+func (c *Cache[Req, V]) Flush() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.generation++
@@ -369,7 +402,7 @@ func (c *Cache[V]) Flush() {
 }
 
 // Len reports the number of entries.
-func (c *Cache[V]) Len() int {
+func (c *Cache[Req, V]) Len() int {
 	n := 0
 	c.entries.Range(func(string, cacheEntry[V]) bool { n++; return true })
 	return n

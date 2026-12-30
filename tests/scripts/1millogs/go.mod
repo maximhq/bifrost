@@ -1,6 +1,6 @@
 module github.com/maximhq/bifrost/tests/scripts/1millogs
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/maximhq/bifrost/core v1.19.0
@@ -142,4 +142,4 @@ replace github.com/maximhq/bifrost/core => ../../../core
 
 replace github.com/maximhq/bifrost/framework => ../../../framework
 
-replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261215100820-0ed7e16d8336
+replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261227145542-f1c2d6327ed4

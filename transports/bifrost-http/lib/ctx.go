@@ -7,6 +7,7 @@
 package lib
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -84,7 +85,7 @@ func DirectKeyFromHeaders(store HandlerStore, directKey, authorization, xAPIKey,
 		ID:     "header-provided",
 		Name:   "header-provided",
 		Value:  schemas.SecretVar{Val: apiKey},
-		Models: []string{},
+		Models: schemas.WhiteList{"*"}, // the caller's key carries no model restriction; an empty list would list no models
 		Weight: 1.0,
 	}, true
 }
@@ -320,6 +321,11 @@ func ExtraFieldsInHeaders(ctx *fasthttp.RequestCtx) bool {
 //   - x-bf-prompt-cache-auto-inject: override prompt_cache.auto_inject for this request
 //   - x-bf-send-back-raw-response: include raw provider response in the BifrostResponse returned to the caller
 //   - x-bf-store-raw-request-response: capture raw request/response for logging only (stripped from client response)
+//
+// 10. File Store Header:
+//   - x-bf-file-store: anthropic or openai, the file store a file operation addresses on a provider
+//     that keeps more than one. On Azure, anthropic picks Microsoft Foundry's Claude files; the
+//     default is the Azure OpenAI files. Any other value is ignored.
 
 // Parameters:
 //   - ctx: The FastHTTP request context containing the original headers
@@ -701,6 +707,22 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		// Session affinity: whether this request lets its session decide where it goes.
 		if keyStr == "x-bf-session-affinity" {
 			ApplySessionAffinityHeader(bifrostCtx, string(value))
+			return true
+		}
+		// File store: which of a provider's file stores a file operation addresses. Azure keeps
+		// Claude files apart from Azure OpenAI files; any other value leaves the default store.
+		if keyStr == "x-bf-file-store" {
+			// Compared in place and stored as the constants, so the header adds no allocation.
+			switch store := bytes.TrimSpace(value); {
+			case bytes.EqualFold(store, []byte(schemas.FileStoreAnthropic)):
+				bifrostCtx.SetValue(schemas.BifrostContextKeyFileStore, schemas.FileStoreAnthropic)
+			case bytes.EqualFold(store, []byte(schemas.FileStoreOpenAI)):
+				bifrostCtx.SetValue(schemas.BifrostContextKeyFileStore, schemas.FileStoreOpenAI)
+			default:
+				if logger != nil {
+					logger.Warn("x-bf-file-store is not anthropic or openai, ignoring")
+				}
+			}
 			return true
 		}
 		if labelName, ok := strings.CutPrefix(keyStr, "x-bf-eh-"); ok {

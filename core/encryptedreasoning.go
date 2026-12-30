@@ -588,8 +588,11 @@ func dropsWholeReasoningBlocks(ctx *schemas.BifrostContext, model string) bool {
 	return schemas.IsAnthropicModelFamily(ctx, model)
 }
 
-// dropReasoningContentBlocks removes every reasoning content block that carries an
-// unverifiable payload, reporting whether any were removed.
+// dropReasoningContentBlocks removes every thinking block, signed or not, and every block
+// carrying an unverifiable payload, reporting whether any were removed. It serves upstreams
+// that refuse a thinking block they cannot verify (dropsWholeReasoningBlocks): an unsigned
+// block is refused as readily as a blanked one, and the text of an item whose signature rode
+// in its encrypted_content (a Claude item's label) is unsigned once that is cleared.
 func dropReasoningContentBlocks(content *schemas.ResponsesMessageContent) ([]schemas.ResponsesMessageContentBlock, bool) {
 	if content == nil || len(content.ContentBlocks) == 0 {
 		return nil, false
@@ -597,7 +600,7 @@ func dropReasoningContentBlocks(content *schemas.ResponsesMessageContent) ([]sch
 	kept := make([]schemas.ResponsesMessageContentBlock, 0, len(content.ContentBlocks))
 	changed := false
 	for _, block := range content.ContentBlocks {
-		if block.Signature != nil || block.EncryptedContent != nil {
+		if block.Type == schemas.ResponsesOutputMessageContentTypeReasoning || block.Signature != nil || block.EncryptedContent != nil {
 			changed = true
 			continue
 		}

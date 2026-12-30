@@ -40,6 +40,7 @@ packages = ["src/revops_copilot"]
 [tool.uv]
 # Every dependency must be at least 7 days old when locked.
 exclude-newer = "2026-11-03T00:00:00Z"
+constraint-dependencies = ["orjson<3.12"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
