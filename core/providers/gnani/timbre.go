@@ -154,11 +154,13 @@ func timbreOptions(req *schemas.BifrostSpeechRequest) (*timbreRequest, error) {
 	if !isTimbreVoice(req.Model, v) {
 		return nil, fmt.Errorf("voice %q is not available for %s", v, req.Model)
 	}
+	var speedParam *float64
 	if p.Speed != nil {
 		speed := *p.Speed
 		if req.Model == "timbre-v3.0" && speed != 0.8 && speed != 1 && speed != 1.2 || req.Model == "timbre-v2.5" && (speed < 0.85 || speed > 1.15) {
 			return nil, fmt.Errorf("unsupported speed for %s", req.Model)
 		}
+		speedParam = &speed
 	}
 	language := "auto"
 	if p.LanguageCode != nil {
@@ -176,5 +178,5 @@ func timbreOptions(req *schemas.BifrostSpeechRequest) (*timbreRequest, error) {
 	default:
 		return nil, fmt.Errorf("unsupported Timbre language %q", language)
 	}
-	return &timbreRequest{Model: req.Model, Voice: v, Language: language, Speed: p.Speed, AudioConfig: audio}, nil
+	return &timbreRequest{Model: req.Model, Voice: v, Language: language, Speed: speedParam, AudioConfig: audio}, nil
 }

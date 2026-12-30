@@ -8,6 +8,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTimbreSnapshotsSpeed(t *testing.T) {
+	params := &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: new("Avinash")}, Speed: new(1.0)}
+	req := &schemas.BifrostSpeechRequest{Model: "timbre-v3.0", Params: params}
+	options, err := timbreOptions(req)
+	require.NoError(t, err)
+	*params.Speed = 1.1
+	require.Equal(t, 1.0, *options.Speed)
+
+	params.Speed = nil
+	options, err = timbreOptions(req)
+	require.NoError(t, err)
+	require.Nil(t, options.Speed)
+}
+
 func TestTimbreAudioConfiguration(t *testing.T) {
 	for _, tc := range []struct {
 		container, encoding, format, want string
