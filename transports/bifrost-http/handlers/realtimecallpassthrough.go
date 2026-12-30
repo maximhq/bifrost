@@ -70,7 +70,7 @@ func (p *realtimeCallPassthrough) target(ctx *fasthttp.RequestCtx) (realtimeCall
 	}
 	raw := bytes.TrimSpace(ctx.QueryArgs().Peek("model"))
 	slash := bytes.IndexByte(raw, '/')
-	if slash <= 0 || !p.config.IsRealtimeCallPassthrough(raw[:slash]) {
+	if slash <= 0 || !p.config.IsRealtimeCallPassthrough(string(raw[:slash])) {
 		return realtimeCallTarget{}, false
 	}
 	model := strings.TrimSpace(string(raw[slash+1:]))
@@ -270,7 +270,7 @@ func (p *realtimeCallPassthrough) handleSignaling(ctx *fasthttp.RequestCtx, targ
 	if callID := realtimeCallIDFromLocation(realtimeCallAnswerHeader(answer.Headers, "Location")); callID != "" {
 		p.handlerStore.GetSharedTables().RealtimeCallOwners.PutWithTTL(
 			buildRealtimeCallOwnerKey(target.providerKey, callID),
-			lib.RealtimeCallOwner{Caller: realtimeCallCaller(ctx, bifrostCtx), KeyID: key.ID},
+			lib.RealtimeCallOwner{Caller: realtimeCallCaller(ctx, bifrostCtx), KeyID: key.ID, Model: target.model},
 			realtimeCallOwnerTTL,
 		)
 	}
@@ -307,7 +307,7 @@ func (p *realtimeCallPassthrough) upstreamURL(bifrostCtx *schemas.BifrostContext
 
 // handleSideband relays a passthrough call's sideband WebSocket to the provider's realtime socket
 // for the same call, frame for frame. Only the caller that signaled the call may attach, on the key
-// the call was opened with. A refused upstream handshake reaches the caller unchanged. The sideband
+// and model the call was opened with. A refused upstream handshake reaches the caller unchanged. The sideband
 // is a session of sessions, so the connection limit and shutdown cover it, and each response.done
 // it relays runs the realtime turn pipeline with that response's usage.
 func (p *realtimeCallPassthrough) handleSideband(ctx *fasthttp.RequestCtx, target realtimeCallTarget, upgrader ws.FastHTTPUpgrader, sessions *bfws.SessionManager) {
@@ -329,6 +329,13 @@ func (p *realtimeCallPassthrough) handleSideband(ctx *fasthttp.RequestCtx, targe
 	owner, known := p.handlerStore.GetSharedTables().RealtimeCallOwners.Get(buildRealtimeCallOwnerKey(target.providerKey, callID))
 	if !known || owner.Caller != realtimeCallCaller(ctx, bifrostCtx) {
 		SendBifrostError(ctx, newRealtimeWireBifrostError(fasthttp.StatusForbidden, "invalid_request_error", "this realtime call was not opened by this caller"))
+		return
+	}
+	// The provider serves a call's sideband on the model the call was opened with, whatever the query
+	// names, so a turn metered under another model would be priced wrong.
+	if owner.Model != target.model {
+		SendBifrostError(ctx, newRealtimeWireBifrostError(fasthttp.StatusBadRequest, "invalid_request_error",
+			fmt.Sprintf("this realtime call was opened with model %q, not %q", owner.Model, target.model)))
 		return
 	}
 	if owner.KeyID != "" {
@@ -395,7 +402,8 @@ func (p *realtimeCallPassthrough) handleSideband(ctx *fasthttp.RequestCtx, targe
 // pipeRealtimeCall copies frames both ways until either side ends, then closes both, forwarding the
 // ending side's close code. Both sides are pinged and every write is bounded, so a peer that stops
 // reading or goes silent ends the call instead of holding it. inspect sees each text frame from the
-// upstream after it reached the client; a refusal it returns is sent to the client as an error event
+// upstream after it was written to the client, a failed write included, since the upstream already
+// produced it; a refusal it returns is sent to the client as an error event
 // and ends the call.
 func pipeRealtimeCall(client, upstream *realtimeClientConn, inspect func([]byte) *schemas.BifrostError) {
 	client.startHeartbeat()
@@ -413,19 +421,21 @@ func pipeRealtimeCall(client, upstream *realtimeClientConn, inspect func([]byte)
 					_ = dst.conn.WriteControl(ws.CloseMessage, realtimeCallClose(err), time.Now().Add(realtimeWSPingWriteTimeout))
 					return nil
 				}
-				if err := dst.WriteMessage(messageType, data); err != nil {
+				writeErr := dst.WriteMessage(messageType, data)
+				var refusal *schemas.BifrostError
+				if inspect != nil && messageType == ws.TextMessage {
+					refusal = inspect(data)
+				}
+				if writeErr != nil {
 					return nil
 				}
-				if inspect == nil || messageType != ws.TextMessage {
-					continue
-				}
-				if refusal := inspect(data); refusal != nil {
+				if refusal != nil {
 					dst.writeRealtimeError(refusal)
 					reason := "realtime call refused"
 					if refusal.Error != nil && refusal.Error.Message != "" {
 						reason = refusal.Error.Message
 					}
-					_ = dst.conn.WriteControl(ws.CloseMessage, ws.FormatCloseMessage(ws.ClosePolicyViolation, truncateRealtimeCloseReason(reason)), time.Now().Add(realtimeWSPingWriteTimeout))
+					_ = dst.conn.WriteControl(ws.CloseMessage, ws.FormatCloseMessage(ws.ClosePolicyViolation, closeReason(reason)), time.Now().Add(realtimeWSPingWriteTimeout))
 					return nil
 				}
 			}
@@ -453,14 +463,6 @@ func realtimeCallClose(err error) []byte {
 		}
 	}
 	return ws.FormatCloseMessage(ws.CloseInternalServerErr, "realtime call connection failed")
-}
-
-// truncateRealtimeCloseReason keeps a close reason within the 123 bytes a close frame allows.
-func truncateRealtimeCloseReason(reason string) string {
-	if len(reason) <= 123 {
-		return reason
-	}
-	return reason[:123]
 }
 
 // sendableRealtimeCloseCode reports whether a received close code may be sent on: 1005, 1006 and

@@ -3,20 +3,25 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"errors"
 	"mime/multipart"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fasthttp/router"
 	ws "github.com/fasthttp/websocket"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
@@ -82,7 +87,9 @@ func newFarGateway(t *testing.T) *farGateway {
 	})
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	srv := &fasthttp.Server{Handler: r.Handler, KeepHijackedConns: true}
+	// Bodies are kept as received, as the gateway's own server keeps them: a pre-parsed multipart form is
+	// written back with its fields in random order.
+	srv := &fasthttp.Server{Handler: r.Handler, KeepHijackedConns: true, DisablePreParseMultipartForm: true}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Shutdown() })
 	g.url = "http://" + ln.Addr().String()
@@ -100,6 +107,7 @@ func (g *farGateway) seen() (offers, sidebands, frames int) {
 // sk-bf- key resolves to nothing. It records every realtime turn the pipeline runs.
 type callerPlugin struct {
 	*liveTurnRecorder
+	revoked *atomic.Bool // sk-bf-a resolves to nothing once set
 }
 
 func (p callerPlugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
@@ -107,6 +115,9 @@ func (p callerPlugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.B
 	var permit schemas.Permit
 	switch vk {
 	case "sk-bf-a", "sk-bf-b":
+		if vk == "sk-bf-a" && p.revoked.Load() {
+			break
+		}
 		permit = modelLimitedTestPermit{provider: callGateway, model: "gpt-realtime"}
 	case "sk-bf-all":
 		permit = usableTestPermit{}
@@ -127,6 +138,7 @@ type passthroughGateway struct {
 	webrtc   *WebRTCRealtimeHandler
 	ws       *WSRealtimeHandler
 	recorder *liveTurnRecorder
+	revoked  *atomic.Bool
 	far      *farGateway
 	url      string // ws://host of the gateway's realtime routes
 }
@@ -135,6 +147,18 @@ type passthroughGateway struct {
 // in to call passthrough and points at a far gateway; call_gateway_off is the same provider without
 // the flag, and call_gateway_azure sets the flag on another base type.
 func newPassthroughGateway(t *testing.T, enforceAuth bool, maxConns int) *passthroughGateway {
+	t.Helper()
+	recorder, revoked := &liveTurnRecorder{}, &atomic.Bool{}
+	g := newPassthroughGatewayWith(t, enforceAuth, maxConns, nil, func(*lib.Config) schemas.LLMPlugin {
+		return callerPlugin{recorder, revoked}
+	})
+	g.recorder, g.revoked = recorder, revoked
+	return g
+}
+
+// newPassthroughGatewayWith is newPassthroughGateway with the virtual keys of gov and the plugin
+// newPlugin builds over the config.
+func newPassthroughGatewayWith(t *testing.T, enforceAuth bool, maxConns int, gov *configstore.GovernanceConfig, newPlugin func(*lib.Config) schemas.LLMPlugin) *passthroughGateway {
 	t.Helper()
 	SetLogger(&mockLogger{})
 	far := newFarGateway(t)
@@ -145,17 +169,16 @@ func newPassthroughGateway(t *testing.T, enforceAuth bool, maxConns int) *passth
 	key := func(id string) []schemas.Key {
 		return []schemas.Key{{ID: id, Name: id, Value: *schemas.NewSecretVar("operator-" + id), Weight: 1, Models: []string{"*"}}}
 	}
-	config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{WebSocketConfig: &schemas.WebSocketConfig{MaxConnections: maxConns}}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuth}}),
+	config := libtest.FileOnlyGovernance(t, libtest.WithSettings(t, &lib.Config{WebSocketConfig: &schemas.WebSocketConfig{MaxConnections: maxConns}}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuth}}),
 		map[schemas.ModelProvider]configstore.ProviderConfig{
 			callGateway:      custom(schemas.OpenAI, true),
 			callGatewayOff:   custom(schemas.OpenAI, false),
 			callGatewayAzure: custom(schemas.Azure, true),
 		},
-		map[schemas.ModelProvider][]schemas.Key{callGateway: key("gw-key"), callGatewayOff: key("off-key"), callGatewayAzure: key("az-key")})
-	recorder := &liveTurnRecorder{}
+		map[schemas.ModelProvider][]schemas.Key{callGateway: key("gw-key"), callGatewayOff: key("off-key"), callGatewayAzure: key("az-key")}, gov)
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
 		Account:    lib.NewBaseAccount(config),
-		LLMPlugins: []schemas.LLMPlugin{callerPlugin{recorder}},
+		LLMPlugins: []schemas.LLMPlugin{newPlugin(config)},
 		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
 	})
 	require.NoError(t, err)
@@ -176,7 +199,7 @@ func newPassthroughGateway(t *testing.T, enforceAuth bool, maxConns int) *passth
 	srv := &fasthttp.Server{Handler: r.Handler, KeepHijackedConns: true}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Shutdown() })
-	return &passthroughGateway{webrtc: webrtcHandler, ws: wsHandler, recorder: recorder, far: far, url: "ws://" + ln.Addr().String()}
+	return &passthroughGateway{webrtc: webrtcHandler, ws: wsHandler, far: far, url: "ws://" + ln.Addr().String()}
 }
 
 // signal sends POST /v1/realtime/calls?model=<model> through handleCallsRequest with the given
@@ -300,6 +323,7 @@ func TestRealtimeCallSidebandThroughHandleUpgrade(t *testing.T) {
 		{"client secret", "", bearer("ek_secret"), http.StatusUnauthorized},
 		{"call never signaled", g.url + "/v1/realtime?model=" + string(callGateway) + "/gpt-realtime&call_id=rtc_other", bearer("sk-bf-a"), http.StatusForbidden},
 		{"model not granted", g.url + "/v1/realtime?model=" + string(callGateway) + "/gpt-realtime-pro&call_id=" + callID, bearer("sk-bf-a"), http.StatusForbidden},
+		{"another model than the call's", g.url + "/v1/realtime?model=" + string(callGateway) + "/gpt-realtime-mini&call_id=" + g.openCall(t, "sk-bf-all"), bearer("sk-bf-all"), http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			url := tc.url
@@ -343,6 +367,112 @@ func TestRealtimeCallSidebandThroughHandleUpgrade(t *testing.T) {
 	require.Equal(t, 20, usage.OutputTokens)
 }
 
+// TestRealtimeCallSidebandRefusesARevokedKey pins that the owner record outlives the key but never
+// admits it: a key that resolves to nothing after it opened a call cannot attach, with auth enforced
+// or not.
+func TestRealtimeCallSidebandRefusesARevokedKey(t *testing.T) {
+	for enforceAuth, status := range map[bool]int{true: http.StatusUnauthorized, false: http.StatusForbidden} {
+		g := newPassthroughGateway(t, enforceAuth, 10)
+		callID := g.openCall(t, "sk-bf-a")
+		g.revoked.Store(true)
+		_, resp, err := g.dialSideband(callID, bearer("sk-bf-a"))
+		require.ErrorIs(t, err, ws.ErrBadHandshake)
+		require.Equal(t, status, resp.StatusCode, "enforceAuth=%v", enforceAuth)
+		_, sidebands, _ := g.far.seen()
+		require.Zero(t, sidebands)
+	}
+}
+
+// TestRealtimeCallSidebandChargesAResponseOverTheLimit runs the real governance plugin with a key
+// whose token limit the first response exhausts: the second response.done is refused and ends the
+// sideband, and its tokens are charged all the same, since the provider already produced it.
+func TestRealtimeCallSidebandChargesAResponseOverTheLimit(t *testing.T) {
+	limit, window := int64(30), "1h"
+	limitID := "call-limit"
+	rateLimit := configtables.TableRateLimit{ID: limitID, TokenMaxLimit: &limit, TokenResetDuration: &window, TokenLastReset: time.Now()}
+	gov := &configstore.GovernanceConfig{
+		RateLimits: []configtables.TableRateLimit{rateLimit},
+		VirtualKeys: []configtables.TableVirtualKey{{
+			ID: "vk-limited", Name: "limited", Value: *schemas.NewSecretVar("sk-bf-limited"), IsActive: new(true), RateLimitID: &limitID, RateLimit: &rateLimit,
+			ProviderConfigs: []configtables.TableVirtualKeyProviderConfig{{Provider: string(callGateway), AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true}},
+		}},
+	}
+	var plugin *governance.GovernancePlugin
+	g := newPassthroughGatewayWith(t, true, 10, gov, func(config *lib.Config) schemas.LLMPlugin {
+		var err error
+		plugin, err = governance.Init(t.Context(), nil, bifrost.NewNoOpLogger(), nil, config.LiveStore, nil, nil)
+		require.NoError(t, err)
+		return plugin
+	})
+	charged := func() int64 {
+		return plugin.GetGovernanceStore().GetGovernanceData(t.Context()).RateLimits[limitID].TokenCurrentUsage
+	}
+
+	callID := g.openCall(t, "sk-bf-limited")
+	conn, _, err := g.dialSideband(callID, bearer("sk-bf-limited"))
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+	respond := func() {
+		require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(`{"type":"response.create"}`)))
+		_, frame, err := conn.ReadMessage()
+		require.NoError(t, err)
+		require.Contains(t, string(frame), `"response.done"`)
+	}
+	respond()
+	require.Eventually(t, func() bool { return charged() == 30 }, 5*time.Second, 10*time.Millisecond, "the first response is charged")
+
+	respond()
+	_, frame, err := conn.ReadMessage()
+	require.NoError(t, err)
+	require.Contains(t, string(frame), `"error"`, "the refusal reaches the client")
+	_, _, err = conn.ReadMessage()
+	require.True(t, ws.IsCloseError(err, ws.ClosePolicyViolation), "the refusal ends the sideband: %v", err)
+	require.Eventually(t, func() bool { return charged() == 60 }, 5*time.Second, 10*time.Millisecond, "the refused response's tokens are charged")
+}
+
+// TestPipeRealtimeCallInspectsAFrameTheClientDidNotTake pins that an upstream frame is inspected once
+// whether or not the write to the client succeeded, so a completed response is metered when the
+// client is gone.
+func TestPipeRealtimeCallInspectsAFrameTheClientDidNotTake(t *testing.T) {
+	pair := func() (server, peer *ws.Conn) {
+		conns := make(chan *ws.Conn, 1)
+		release := make(chan struct{})
+		upgrader := ws.FastHTTPUpgrader{CheckOrigin: func(*fasthttp.RequestCtx) bool { return true }}
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		srv := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+			_ = upgrader.Upgrade(ctx, func(conn *ws.Conn) { conns <- conn; <-release })
+		}, KeepHijackedConns: true}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() { close(release); _ = srv.Shutdown() })
+		peer, _, err = ws.DefaultDialer.Dial("ws://"+ln.Addr().String(), nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = peer.Close() })
+		return <-conns, peer
+	}
+	client, _ := pair()
+	upstream, provider := pair()
+	// A sent close frame makes every later write to the client fail while its read side stays open.
+	require.NoError(t, client.WriteControl(ws.CloseMessage, nil, time.Now().Add(time.Second)))
+	require.NoError(t, provider.WriteMessage(ws.TextMessage, []byte(`{"type":"response.done"}`)))
+	var inspected []string
+	pipeRealtimeCall(newRealtimeClientConn(client), newRealtimeClientConn(upstream), func(frame []byte) *schemas.BifrostError {
+		inspected = append(inspected, string(frame))
+		return nil
+	})
+	require.Equal(t, []string{`{"type":"response.done"}`}, inspected)
+}
+
+// TestCloseReasonKeepsWholeRunes pins that a reason over the close frame's limit is cut between
+// characters: a peer refuses a close frame whose reason is not valid UTF-8.
+func TestCloseReasonKeepsWholeRunes(t *testing.T) {
+	ascii := strings.Repeat("a", maxCloseReasonBytes-1)
+	require.Equal(t, ascii, closeReason(ascii+"é"))
+	require.Equal(t, ascii+"b", closeReason(ascii+"bc"))
+	require.True(t, utf8.ValidString(closeReason("bad \xff byte")))
+}
+
 // TestRealtimeCallSidebandSubprotocolCredential pins that a browser's subprotocol credential admits
 // a sideband when auth is enforced, as it admits the regular realtime socket.
 func TestRealtimeCallSidebandSubprotocolCredential(t *testing.T) {
@@ -381,7 +511,8 @@ func TestRealtimeCallSidebandHonorsTheConnectionLimit(t *testing.T) {
 			break
 		}
 	}
-	require.Error(t, err, "closing the handler ends the sideband")
+	var netErr net.Error
+	require.False(t, errors.As(err, &netErr) && netErr.Timeout(), "closing the handler ends the sideband, not the read deadline: %v", err)
 }
 
 // TestRealtimeCallCloseReportsTransportFailure pins that an upstream that drops without a close frame

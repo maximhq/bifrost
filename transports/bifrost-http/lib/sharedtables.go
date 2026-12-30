@@ -59,11 +59,15 @@ type RealtimeKeyMapping struct {
 }
 
 // RealtimeCallOwner is who signaled a passthrough realtime call: the caller (a user, a virtual key,
-// or the peer address when neither is known) and the provider key the call was opened with, which
-// the call's sideband must use, since the upstream accepts it only from the call's own project.
+// the caller's own provider key, or the peer address when none is known), the provider key the call
+// was opened with, which the call's sideband must use, since the upstream accepts it only from the
+// call's own project, and the model it was opened with, which its usage is metered under. Like a client
+// secret's mapping it only names the caller, who is admitted again on every attach, so it carries no
+// caller label: a change to the caller's key must not cut the caller off a call still running.
 type RealtimeCallOwner struct {
 	Caller string `json:"caller"`
 	KeyID  string `json:"key_id,omitempty"`
+	Model  string `json:"model"`
 }
 
 // The names of the shared tables this package owns. A process has one set, so the names are fixed.
