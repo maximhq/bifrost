@@ -2,14 +2,73 @@ package lib
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"time"
 
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"gorm.io/gorm"
 )
 
-// limitOwner describes a kind of owner whose entries in config.json set limits of their own, as limitOwners lists them.
+// LimitOwnerKind is a kind of owner that a build adds to those config.json gives limits of their own
+// (RegisterLimitOwnerKinds). The sync saves the limit its entries state and asks the build to save the rest of each. What
+// an entry states can be wrong without stopping the start: the owner stays as it is stored, or is not made, a warning
+// names it and what is wrong, and the next start tries again.
+type LimitOwnerKind struct {
+	Scope string // of its limits, and the kind of holder the guard of access profiles is asked about
+	Noun  string // what a message calls it
+	Table string // its rows, with the columns id, name, calendar_aligned and config_hash
+	// Entries are the owners config.json has, in its order. Of two that state one budget the first has it. An owner without
+	// an entry keeps its limits, which then only follow the budgets and rate limits config.json lists: the build removes it
+	// when the file decides, and gives no entries in a start that does not apply them.
+	Entries []configstore.RegisteredOwner
+	// Budget is the field by which a budget names an owner of the kind.
+	Budget func(*configstoreTables.TableBudget) **string
+	// Write saves the row of the entry id in tx, without its limits. An error that is the entry's fault, as a name another
+	// row has, leaves the owner as it was (configstore.IsRefusedRow), any other fails the sync, which runs again from the start.
+	Write func(ctx context.Context, tx *gorm.DB, id string, how LimitOwnerWrite) error
+}
+
+// LimitOwnerWrite is how a LimitOwnerKind saves an entry.
+type LimitOwnerWrite struct {
+	New         bool   // there is no row yet
+	ConfigHash  string // what the row keeps as its hash: the entry's, or none when the next start has to apply it again
+	KeepsLimits bool   // an access profile governs the owner, so its calendar switch stays as it is stored
+}
+
+// RegisterLimitOwnerKinds sets the kinds of owner a build adds to config.json, in place of those set before. A build
+// calls it from its config store ready hook and takes them out again once LoadConfig returned.
+func RegisterLimitOwnerKinds(kinds ...LimitOwnerKind) {
+	limitOwners = nil
+	for _, k := range kinds {
+		limitOwners = append(limitOwners, registeredLimitOwner(k))
+	}
+	limitOwners = append(limitOwners, ownLimitOwners...)
+}
+
+// registeredLimitOwner describes the kind k. Its entries are read in reverse, since a later one takes a budget from an
+// earlier one.
+func registeredLimitOwner(k LimitOwnerKind) *limitOwner {
+	return &limitOwner{
+		scope: k.Scope, noun: k.Noun, table: k.Table, link: k.Scope, allBudgets: true,
+		fileEntries: k.Entries, budget: k.Budget, write: k.Write,
+		entries: func(g *configstore.GovernanceConfig) []ownerEntry {
+			var out []ownerEntry
+			for i := range slices.Backward(g.RegisteredOwners) {
+				if e := &g.RegisteredOwners[i]; e.Scope == k.Scope {
+					out = append(out, ownerEntry{id: e.ID, name: e.Name, wrong: e.Wrong, aligned: &e.CalendarAligned, limits: []ownerLimits{{
+						budgets: &e.Budgets, budgetID: &e.BudgetID, rateLimitID: &e.RateLimitID, rateLimit: new(*configstoreTables.TableRateLimit),
+					}}})
+				}
+			}
+			return out
+		},
+		detach: func(g *configstore.GovernanceConfig) { g.RegisteredOwners = slices.Clone(g.RegisteredOwners) },
+	}
+}
+
+// limitOwner describes a kind of owner whose entries in config.json set limits of their own, as limitOwners has them.
 // Everything the file's reader (declaredLimits) and the sync (limitSync) know of a kind is here, so a new kind is
 // one more description. Models and providers are not described: their entries are model configs and
 // governance.providers.
@@ -41,11 +100,18 @@ type limitOwner struct {
 	detach func(*configstore.GovernanceConfig)
 	// budget is the field by which a row of governance.budgets names its owner.
 	budget func(*configstoreTables.TableBudget) **string
+	// write saves the row of an owner of a kind a build adds, nil for the others, whose rows the sync saves itself. Such an
+	// owner keeps a limit that no entry of the file speaks for.
+	write func(ctx context.Context, tx *gorm.DB, id string, how LimitOwnerWrite) error
+	// fileEntries are the entries of such a kind in the file, which no other part of the load reads.
+	fileEntries []configstore.RegisteredOwner
 }
 
-// ownerEntry is one owner in a config. An entry without an ID is the stored owner of that name.
+// ownerEntry is one owner in a config. An entry without an ID is the stored owner of that name. A wrong one says nothing
+// of the owner's limits (RegisteredOwner.Wrong).
 type ownerEntry struct {
 	id, name string
+	wrong    bool
 	aligned  *bool
 	limits   []ownerLimits
 	savedAt  time.Time // when its row was last saved, zero for a kind that states no limits on providers
@@ -85,9 +151,13 @@ func (l *ownerLimits) clear() {
 // ownerID names one owner: LimitPlace's Scope and ScopeID.
 type ownerID struct{ scope, id string }
 
-// limitOwners are the kinds of owner there are, in the order their entries are read: a budget that the entries of two kinds
-// have goes to the later kind, as a rate limit does (LimitPlace.Compare), and of one kind to the later entry.
-var limitOwners = []limitOwner{
+// limitOwners are the kinds of owner there are, those a build adds before the others, in the order their entries are read:
+// a budget that the entries of two kinds have goes to the later kind, as a rate limit does (LimitPlace.Compare), and of one
+// kind to the later entry.
+var limitOwners = ownLimitOwners
+
+// ownLimitOwners are the kinds every build has.
+var ownLimitOwners = []*limitOwner{
 	{
 		scope: configstoreTables.LimitScopeCustomer, noun: "customer", section: "customers", lockedAt: 1,
 		table: configstoreTables.TableCustomer{}.TableName(), link: configstoreTables.V2LinkCustomer, allBudgets: true, keepsRateLimit: true, keepsListed: true,
@@ -157,8 +227,8 @@ func entriesOf[T any](rows []T, entry func(*T) ownerEntry) []ownerEntry {
 
 // limitOwnerOf describes the owners of scope, nil for a scope that is none of limitOwners.
 func limitOwnerOf(scope string) *limitOwner {
-	if i := slices.IndexFunc(limitOwners, func(o limitOwner) bool { return o.scope == scope }); i >= 0 {
-		return &limitOwners[i]
+	if i := slices.IndexFunc(limitOwners, func(o *limitOwner) bool { return o.scope == scope }); i >= 0 {
+		return limitOwners[i]
 	}
 	return nil
 }

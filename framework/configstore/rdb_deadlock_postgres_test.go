@@ -971,3 +971,19 @@ func TestCalendarAdoptionNilTxNoOps(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, moved)
 }
+
+// TestIsRefusedRow covers what the row is to blame for, typed and as text, and errors that say nothing of it.
+func TestIsRefusedRow(t *testing.T) {
+	for _, err := range []error{
+		ErrAlreadyExists,
+		fmt.Errorf("wrapped: %w", &pgconn.PgError{Code: "23505"}), // a unique index
+		&pgconn.PgError{Code: "23503"},                            // a foreign key
+		&pgconn.PgError{Code: "22001"},                            // too long for its column
+		errors.New("UNIQUE constraint failed: teams.name"),
+	} {
+		require.True(t, IsRefusedRow(err), err)
+	}
+	for _, err := range []error{nil, ErrNotFound, &pgconn.PgError{Code: "40P01"}, &pgconn.PgError{Code: "42P01"}, errors.New("disk full")} {
+		require.False(t, IsRefusedRow(err), "%v", err)
+	}
+}
