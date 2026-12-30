@@ -17080,61 +17080,6 @@ func TestSQLite_SourceOfTruthConfigJSON_KeepsModelConfigsOfScopesTheFileCannotDe
 	assert.True(t, inMemory["profile-model"], "what survives in the store survives in memory")
 }
 
-// TestSQLite_SourceOfTruthConfigJSON_LimitPruneGuardKeepsWhatItProtects: the budgets and rate limits
-// the registered guard claims - rows the enterprise build owns, such as an access profile's - survive
-// the prune, while every other row the file dropped goes. The guard is asked only about the rows the
-// prune would delete.
-func TestSQLite_SourceOfTruthConfigJSON_LimitPruneGuardKeepsWhatItProtects(t *testing.T) {
-	initTestLogger()
-	tempDir := createTempDir(t)
-	tokenMax := int64(1000)
-	tokenDur := "1h"
-	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
-	configData.Governance = &configstore.GovernanceConfig{
-		Budgets:    []tables.TableBudget{{ID: "file-budget", MaxLimit: 100.0, ResetDuration: "1d"}},
-		RateLimits: []tables.TableRateLimit{{ID: "file-rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}},
-	}
-	createConfigFile(t, tempDir, configData)
-
-	ctx := context.Background()
-	config1, err := LoadConfig(ctx, tempDir)
-	require.NoError(t, err)
-	for _, id := range []string{"guarded-budget", "stale-budget"} {
-		require.NoError(t, config1.ConfigStore.CreateBudget(ctx, &tables.TableBudget{ID: id, MaxLimit: 5, ResetDuration: "1M"}))
-	}
-	for _, id := range []string{"guarded-rl", "stale-rl"} {
-		require.NoError(t, config1.ConfigStore.CreateRateLimit(ctx, &tables.TableRateLimit{ID: id, TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}))
-	}
-	config1.Close(ctx)
-
-	var askedBudgets, askedRateLimits []string
-	RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, _ *gorm.DB, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
-		askedBudgets, askedRateLimits = budgetIDs, rateLimitIDs
-		return map[string]bool{"guarded-budget": true}, map[string]bool{"guarded-rl": true}, nil
-	})
-	defer RegisterGovernanceLimitPruneGuard(nil)
-
-	configData.SourceOfTruth = SourceOfTruthConfigJSON
-	createConfigFile(t, tempDir, configData)
-	config2, err := LoadConfig(ctx, tempDir)
-	require.NoError(t, err)
-	defer config2.Close(ctx)
-
-	assert.ElementsMatch(t, []string{"guarded-budget", "stale-budget"}, askedBudgets)
-	assert.ElementsMatch(t, []string{"guarded-rl", "stale-rl"}, askedRateLimits)
-	gov, err := config2.ConfigStore.GetGovernanceConfig(ctx)
-	require.NoError(t, err)
-	var budgets, rateLimits []string
-	for _, b := range gov.Budgets {
-		budgets = append(budgets, b.ID)
-	}
-	for _, rl := range gov.RateLimits {
-		rateLimits = append(rateLimits, rl.ID)
-	}
-	assert.ElementsMatch(t, []string{"file-budget", "guarded-budget"}, budgets)
-	assert.ElementsMatch(t, []string{"file-rl", "guarded-rl"}, rateLimits)
-}
-
 // bootGovernance writes config.json with this governance section and loads it, returning the config and
 // the boot's logger, which records the Fatal a failed sync reports.
 func bootGovernance(t *testing.T, dir, sourceOfTruth string, gov configstore.GovernanceConfig, edit func(*ConfigData), rewrite ...func([]byte) []byte) (*Config, *testLogger) {
@@ -18126,11 +18071,10 @@ func usePostgresConfigStore(t *testing.T) func(*ConfigData) {
 	}
 }
 
-// TestPostgres_SourceOfTruthConfigJSON_PruneGuardsRunInsideTheSync: the prune guards read through the sync's
-// transaction. The limit guard sees rows the sync wrote earlier in it, and the key guard, asked once at the
-// start of the sync, sees the stored keys but none the sync writes yet. A guard whose query fails does not
-// abort the transaction: startup succeeds and what the guard would have decided is kept this boot.
-func TestPostgres_SourceOfTruthConfigJSON_PruneGuardsRunInsideTheSync(t *testing.T) {
+// TestPostgres_SourceOfTruthConfigJSON_PruneGuardRunsInsideTheSync: the prune guard reads through the sync's
+// transaction. Asked once at the start of the sync, it sees the stored keys but none the sync writes yet. A
+// guard whose query fails does not abort the transaction: startup succeeds and the keys are kept this boot.
+func TestPostgres_SourceOfTruthConfigJSON_PruneGuardRunsInsideTheSync(t *testing.T) {
 	key := func(id string) tables.TableVirtualKey {
 		return tables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}
 	}
@@ -18150,8 +18094,7 @@ func TestPostgres_SourceOfTruthConfigJSON_PruneGuardsRunInsideTheSync(t *testing
 			require.Empty(t, log.Fatals())
 			config.Close(ctx)
 
-			// Each guard reports whether the row this sync adds is visible to it.
-			var keyGuardSaw, limitGuardSaw bool
+			var keyGuardSaw bool
 			countThrough := func(tx *gorm.DB, table, id string) (bool, error) {
 				if failing {
 					table = "no_such_table"
@@ -18160,8 +18103,8 @@ func TestPostgres_SourceOfTruthConfigJSON_PruneGuardsRunInsideTheSync(t *testing
 				err := tx.WithContext(ctx).Table(table).Where("id = ?", id).Count(&n).Error
 				return n == 1, err
 			}
-			// The transaction each guard and the sync's first key write ran in.
-			var keyGuardTx, limitGuardTx, syncTx gorm.ConnPool
+			// The transaction the guard and the sync's first key write ran in.
+			var keyGuardTx, syncTx gorm.ConnPool
 			RegisterConfigStoreReadyHook(func(_ context.Context, config *Config) error {
 				require.NoError(t, config.ConfigStore.DB().Callback().Create().Before("gorm:create").Register("test:sync_txid", func(tx *gorm.DB) {
 					if tx.Statement.Table == "governance_virtual_keys" && syncTx == nil {
@@ -18183,13 +18126,6 @@ func TestPostgres_SourceOfTruthConfigJSON_PruneGuardsRunInsideTheSync(t *testing
 				return nil, err
 			})
 			defer RegisterVirtualKeyPruneGuard(nil)
-			RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, tx *gorm.DB, _, _ []string) (map[string]bool, map[string]bool, error) {
-				limitGuardTx = tx.Statement.ConnPool
-				saw, err := countThrough(tx, "governance_budgets", "new-budget")
-				limitGuardSaw = saw
-				return nil, nil, err
-			})
-			defer RegisterGovernanceLimitPruneGuard(nil)
 
 			config, log = bootGovernance(t, tempDir, SourceOfTruthConfigJSON, configstore.GovernanceConfig{
 				VirtualKeys: []tables.TableVirtualKey{key("vk-new")},
@@ -18200,19 +18136,16 @@ func TestPostgres_SourceOfTruthConfigJSON_PruneGuardsRunInsideTheSync(t *testing
 			var keys, budgets []string
 			require.NoError(t, config.ConfigStore.DB().Model(&tables.TableVirtualKey{}).Order("id").Pluck("id", &keys).Error)
 			require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Order("id").Pluck("id", &budgets).Error)
+			assert.Equal(t, []string{"new-budget"}, budgets)
 			if failing {
 				assert.Equal(t, []string{"vk-new", "vk-old"}, keys, "a failed key guard must skip key pruning")
-				assert.Equal(t, []string{"new-budget", "old-budget"}, budgets, "a failed limit guard must skip limit pruning")
 				return
 			}
 			assert.True(t, keyGuardSaw, "the key guard did not read through the sync's transaction")
 			assert.False(t, keyGuardSawNew, "the key guard ran after the sync wrote keys, not at its start")
-			assert.True(t, limitGuardSaw, "the limit guard did not read through the sync's transaction")
 			require.NotNil(t, syncTx, "the sync's key write was not seen")
 			assert.Same(t, syncTx, keyGuardTx, "the key guard ran in another transaction than the sync")
-			assert.Same(t, syncTx, limitGuardTx, "the limit guard ran in another transaction than the sync")
 			assert.Equal(t, []string{"vk-new"}, keys)
-			assert.Equal(t, []string{"new-budget"}, budgets)
 		})
 	}
 }
@@ -19494,58 +19427,6 @@ func TestSQLite_ProviderConfigBudgetFromConfigLandsOnTheProviderTier(t *testing.
 	require.NotNil(t, budget.ModelConfigID, "the budget is still owned by the provider config")
 	assert.Equal(t, tier.ID, *budget.ModelConfigID)
 	assert.Nil(t, budget.ProviderConfigID)
-}
-
-// TestSQLite_SourceOfTruthConfigJSON_LimitPruneGuardFailureKeepsEveryCandidate: when the guard cannot
-// say which rows it owns, no budget or rate limit is pruned this boot rather than deleting one the
-// enterprise build still uses; the next boot prunes them once the guard answers.
-func TestSQLite_SourceOfTruthConfigJSON_LimitPruneGuardFailureKeepsEveryCandidate(t *testing.T) {
-	initTestLogger()
-	tempDir := createTempDir(t)
-	tokenMax := int64(1000)
-	tokenDur := "1h"
-	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
-	configData.Governance = &configstore.GovernanceConfig{
-		Budgets:    []tables.TableBudget{{ID: "file-budget", MaxLimit: 100.0, ResetDuration: "1d"}},
-		RateLimits: []tables.TableRateLimit{{ID: "file-rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}},
-	}
-	createConfigFile(t, tempDir, configData)
-
-	ctx := context.Background()
-	config1, err := LoadConfig(ctx, tempDir)
-	require.NoError(t, err)
-	require.NoError(t, config1.ConfigStore.CreateBudget(ctx, &tables.TableBudget{ID: "stale-budget", MaxLimit: 5, ResetDuration: "1M"}))
-	require.NoError(t, config1.ConfigStore.CreateRateLimit(ctx, &tables.TableRateLimit{ID: "stale-rl", TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur}))
-	config1.Close(ctx)
-
-	RegisterGovernanceLimitPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string, []string) (map[string]bool, map[string]bool, error) {
-		return nil, nil, errors.New("connection reset")
-	})
-	defer RegisterGovernanceLimitPruneGuard(nil)
-
-	configData.SourceOfTruth = SourceOfTruthConfigJSON
-	createConfigFile(t, tempDir, configData)
-	config2, err := LoadConfig(ctx, tempDir)
-	require.NoError(t, err)
-	countRows := func(config *Config) (int, int) {
-		gov, err := config.ConfigStore.GetGovernanceConfig(ctx)
-		require.NoError(t, err)
-		return len(gov.Budgets), len(gov.RateLimits)
-	}
-	budgets, rateLimits := countRows(config2)
-	assert.Equal(t, 2, budgets, "nothing is pruned while the guard cannot answer")
-	assert.Equal(t, 2, rateLimits)
-	config2.Close(ctx)
-
-	RegisterGovernanceLimitPruneGuard(func(context.Context, configstore.ConfigStore, *gorm.DB, []string, []string) (map[string]bool, map[string]bool, error) {
-		return nil, nil, nil
-	})
-	config3, err := LoadConfig(ctx, tempDir)
-	require.NoError(t, err)
-	defer config3.Close(ctx)
-	budgets, rateLimits = countRows(config3)
-	assert.Equal(t, 1, budgets, "the next boot prunes them once the guard answers")
-	assert.Equal(t, 1, rateLimits)
 }
 
 // TestSQLite_SourceOfTruthConfigJSON_BulkEntityPruning verifies config.json SOT prunes DB-only rows across sections.
@@ -28179,14 +28060,6 @@ func TestSQLite_SourceOfTruthConfigJSON_KeepsTiersOfGuardedVirtualKeys(t *testin
 		return map[string]bool{"vk-guarded": true}, nil
 	})
 	defer RegisterVirtualKeyPruneGuard(nil)
-	RegisterGovernanceLimitPruneGuard(func(_ context.Context, _ configstore.ConfigStore, _ *gorm.DB, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
-		keep := map[string]bool{}
-		for _, id := range budgetIDs {
-			keep[id] = true
-		}
-		return keep, map[string]bool{}, nil
-	})
-	defer RegisterGovernanceLimitPruneGuard(nil)
 
 	createConfigFile(t, tempDir, declare(nil, nil))
 	second, err := LoadConfig(ctx, tempDir)

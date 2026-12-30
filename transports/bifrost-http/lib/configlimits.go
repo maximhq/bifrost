@@ -655,12 +655,12 @@ func (f *fileLimitSet) keeps(place configstoreTables.LimitPlace, row configstore
 		}
 		return !ownerEdited || cost && left && !owner.allBudgets
 	}
-	if !fileManagedModelConfigScope(place.Scope) && (source == nil || source.modelConfig == nil) {
-		return true // whoever has the scope removes its limits
-	}
 	var mc *configstoreTables.TableModelConfig
 	if source != nil {
 		mc = source.modelConfig
+	}
+	if !fileManagedModelConfigScope(place.Scope) && (mc == nil || cost && len(budgetIDsOf(mc)) == 0) {
+		return true // whoever has the scope removes its limits
 	}
 	if mc != nil && modelConfigEdited && (!cost || len(budgetIDsOf(mc)) > 0) {
 		return false
