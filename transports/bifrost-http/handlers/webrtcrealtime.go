@@ -789,22 +789,15 @@ func resolveRealtimeSDPTarget(ctx *fasthttp.RequestCtx, config *lib.Config, path
 		return "", "", nil, false, err
 	}
 
-	modelJSON, hasRootModel := root["model"]
-	transcriptionSession := false
-	if !hasRootModel {
-		modelJSON = nestedRealtimeTranscriptionModel(root)
-		transcriptionSession = len(modelJSON) > 0
+	rawModel, named, transcriptionSession, err := realtimeSessionModel(root)
+	if err != nil {
+		return "", "", nil, false, err
 	}
-	if len(modelJSON) == 0 {
+	if !named {
 		return "", "", nil, false, newRealtimeWebRTCError(fasthttp.StatusBadRequest, "invalid_request_error", "session.model or session.audio.input.transcription.model is required", nil)
 	}
 
-	var rawModel string
-	if err := json.Unmarshal(modelJSON, &rawModel); err != nil {
-		return "", "", nil, false, newRealtimeWebRTCError(fasthttp.StatusBadRequest, "invalid_request_error", "session.model must be a string", err)
-	}
-
-	providerKey, model := schemas.ParseModelString(strings.TrimSpace(rawModel), realtimeDefaultProviderForPath(path))
+	providerKey, model := schemas.ParseModelString(rawModel, realtimeDefaultProviderForPath(path))
 	// Model catalog auto-resolution for bare model names in session body
 	if providerKey == "" && strings.TrimSpace(model) != "" {
 		selected, candidates := modelcatalogresolver.ResolveProviderFromCatalog(nil, config.ModelCatalog, model)
@@ -840,6 +833,24 @@ func resolveRealtimeSDPTarget(ctx *fasthttp.RequestCtx, config *lib.Config, path
 	}
 
 	return providerKey, strings.TrimSpace(model), normalizedSession, transcriptionSession, nil
+}
+
+// realtimeSessionModel is the model a call's session is routed on: its root model, else, for a
+// transcription session, its input transcription model. named is false when it has neither. The call
+// passthrough check reads a session through this too, so it compares the model a receiving gateway
+// would route on.
+func realtimeSessionModel(root map[string]json.RawMessage) (model string, named, transcription bool, bifrostErr *schemas.BifrostError) {
+	modelJSON, hasRootModel := root["model"]
+	if !hasRootModel {
+		modelJSON = nestedRealtimeTranscriptionModel(root)
+	}
+	if len(modelJSON) == 0 {
+		return "", false, false, nil
+	}
+	if err := json.Unmarshal(modelJSON, &model); err != nil {
+		return "", false, false, newRealtimeWebRTCError(fasthttp.StatusBadRequest, "invalid_request_error", "session.model must be a string", err)
+	}
+	return strings.TrimSpace(model), true, !hasRootModel, nil
 }
 
 func nestedRealtimeTranscriptionModel(root map[string]json.RawMessage) json.RawMessage {

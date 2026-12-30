@@ -168,11 +168,12 @@ func realtimeCallIDFromLocation(location string) string {
 	return id
 }
 
-// checkRealtimeCallBodyModel refuses a signaling body that names another model than the query.
-// Admission authorizes the query's model, and the body goes to the provider as it is, so a body
-// naming a model the caller was not granted would otherwise select it at the far end.
-func checkRealtimeCallBodyModel(ctx *fasthttp.RequestCtx, target realtimeCallTarget) *schemas.BifrostError {
-	var bodyModel string
+// checkRealtimeCallBodyModel refuses a signaling body that names another model than the one the
+// provider is asked for: model, which the key's aliases resolved the query's model to. Admission
+// authorizes the query's model, and the body goes to the provider as it is, so a body naming a model
+// the caller was not granted would otherwise select it at the far end. The body is read with the
+// receiving route's own decoder and rule (realtimeSessionModel).
+func checkRealtimeCallBodyModel(ctx *fasthttp.RequestCtx, target realtimeCallTarget, model string) *schemas.BifrostError {
 	contentType := strings.ToLower(string(ctx.Request.Header.ContentType()))
 	switch {
 	case strings.HasPrefix(contentType, "multipart/form-data"):
@@ -180,16 +181,96 @@ func checkRealtimeCallBodyModel(ctx *fasthttp.RequestCtx, target realtimeCallTar
 		if err != nil {
 			return newRealtimeWireBifrostError(fasthttp.StatusBadRequest, "invalid_request_error", "failed to parse multipart form")
 		}
-		bodyModel = gjson.Get(firstMultipartValue(form.Value, "session"), "model").String()
+		if len(form.Value["session"]) > 1 || len(form.File["session"]) > 0 {
+			return newRealtimeWireBifrostError(fasthttp.StatusBadRequest, "invalid_request_error", "session must be sent once, as a form field")
+		}
+		session := firstMultipartValue(form.Value, "session")
+		if strings.TrimSpace(session) == "" {
+			return nil
+		}
+		return checkRealtimeCallSessionModel([]byte(session), target, model)
 	case strings.HasPrefix(contentType, "application/json"):
-		bodyModel = gjson.GetBytes(ctx.Request.Body(), "session.model").String()
+		body := ctx.Request.Body()
+		root, bodyErr := schemas.ParseRealtimeClientSecretBody(body)
+		if bodyErr != nil {
+			return bodyErr
+		}
+		if !plainRealtimeRoutingKeys(gjson.ParseBytes(body)) {
+			return errAmbiguousRealtimeModel()
+		}
+		if _, ok := root["model"]; ok {
+			named, _, _, modelErr := realtimeSessionModel(root)
+			if modelErr != nil {
+				return modelErr
+			}
+			if mismatch := refuseOtherRealtimeCallModel(named, target, model); mismatch != nil {
+				return mismatch
+			}
+		}
+		if session, ok := root["session"]; ok {
+			return checkRealtimeCallSessionModel(session, target, model)
+		}
 	}
-	bodyModel = strings.TrimSpace(bodyModel)
-	if bodyModel == "" || bodyModel == target.model || bodyModel == target.queryModel {
+	return nil
+}
+
+// checkRealtimeCallSessionModel is checkRealtimeCallBodyModel for the session a body carries. A session
+// that names no model leaves the choice to the query.
+func checkRealtimeCallSessionModel(session []byte, target realtimeCallTarget, model string) *schemas.BifrostError {
+	root, sessionErr := schemas.ParseRealtimeClientSecretBody(session)
+	if sessionErr != nil {
+		return sessionErr
+	}
+	if !plainRealtimeRoutingKeys(gjson.ParseBytes(session)) {
+		return errAmbiguousRealtimeModel()
+	}
+	named, ok, _, modelErr := realtimeSessionModel(root)
+	if modelErr != nil || !ok {
+		return modelErr
+	}
+	return refuseOtherRealtimeCallModel(named, target, model)
+}
+
+// refuseOtherRealtimeCallModel refuses named unless it is model, or the query's own provider/model when
+// no alias changed it.
+func refuseOtherRealtimeCallModel(named string, target realtimeCallTarget, model string) *schemas.BifrostError {
+	if named == model || (model == target.model && named == target.queryModel) {
 		return nil
 	}
-	return newRealtimeWireBifrostError(fasthttp.StatusBadRequest, "invalid_request_error",
-		fmt.Sprintf("session.model %q does not match the model query parameter %q", bodyModel, target.queryModel))
+	message := fmt.Sprintf("session.model %q does not match the model query parameter %q", named, target.queryModel)
+	if model != target.model {
+		message += fmt.Sprintf(", which stands for %q", model)
+	}
+	return newRealtimeWireBifrostError(fasthttp.StatusBadRequest, "invalid_request_error", message)
+}
+
+func errAmbiguousRealtimeModel() *schemas.BifrostError {
+	return newRealtimeWireBifrostError(fasthttp.StatusBadRequest, "invalid_request_error", "the keys that name the session's model must be lowercase and appear once")
+}
+
+// realtimeRoutingKeys are the keys on the way to a session's model.
+var realtimeRoutingKeys = [...]string{"session", "model", "audio", "input", "transcription"}
+
+// plainRealtimeRoutingKeys reports whether each routing key of object, and of the objects under them,
+// is spelled as it is and appears once. Decoders disagree on the rest: some keep the first of a
+// repeated key and some the last, and some match keys in any case.
+func plainRealtimeRoutingKeys(object gjson.Result) bool {
+	if !object.IsObject() {
+		return true
+	}
+	plain := true
+	var seen [len(realtimeRoutingKeys)]bool
+	object.ForEach(func(key, value gjson.Result) bool {
+		for i, name := range realtimeRoutingKeys {
+			if strings.EqualFold(key.Str, name) {
+				plain = key.Str == name && !seen[i] && plainRealtimeRoutingKeys(value)
+				seen[i] = true
+				break
+			}
+		}
+		return plain
+	})
+	return plain
 }
 
 // realtimeCallAnswerHeader finds a header of the provider's answer whatever its case.
@@ -217,10 +298,6 @@ func (p *realtimeCallPassthrough) handleSignaling(ctx *fasthttp.RequestCtx, targ
 		SendBifrostError(ctx, newRealtimeWireBifrostError(fasthttp.StatusRequestEntityTooLarge, "invalid_request_error", "realtime call body is too large"))
 		return
 	}
-	if bodyErr := checkRealtimeCallBodyModel(ctx, target); bodyErr != nil {
-		SendBifrostError(ctx, bodyErr)
-		return
-	}
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, p.handlerStore)
 	defer cancel()
 	applyRealtimeMiddlewareValues(bifrostCtx, snapshotRealtimeMiddlewareValues(ctx))
@@ -232,6 +309,10 @@ func (p *realtimeCallPassthrough) handleSignaling(ctx *fasthttp.RequestCtx, targ
 	key, model, keyErr := p.selectKey(bifrostCtx, target)
 	if keyErr != nil {
 		SendBifrostError(ctx, keyErr)
+		return
+	}
+	if bodyErr := checkRealtimeCallBodyModel(ctx, target, model); bodyErr != nil {
+		SendBifrostError(ctx, bodyErr)
 		return
 	}
 
@@ -270,7 +351,7 @@ func (p *realtimeCallPassthrough) handleSignaling(ctx *fasthttp.RequestCtx, targ
 	if callID := realtimeCallIDFromLocation(realtimeCallAnswerHeader(answer.Headers, "Location")); callID != "" {
 		p.handlerStore.GetSharedTables().RealtimeCallOwners.PutWithTTL(
 			buildRealtimeCallOwnerKey(target.providerKey, callID),
-			lib.RealtimeCallOwner{Caller: realtimeCallCaller(ctx, bifrostCtx), KeyID: key.ID, Model: target.model},
+			lib.RealtimeCallOwner{Caller: realtimeCallCaller(ctx, bifrostCtx), KeyID: key.ID, Model: target.model, UpstreamModel: model},
 			realtimeCallOwnerTTL,
 		)
 	}
@@ -307,9 +388,9 @@ func (p *realtimeCallPassthrough) upstreamURL(bifrostCtx *schemas.BifrostContext
 
 // handleSideband relays a passthrough call's sideband WebSocket to the provider's realtime socket
 // for the same call, frame for frame. Only the caller that signaled the call may attach, on the key
-// and model the call was opened with. A refused upstream handshake reaches the caller unchanged. The sideband
-// is a session of sessions, so the connection limit and shutdown cover it, and each response.done
-// it relays runs the realtime turn pipeline with that response's usage.
+// and model the call was opened with. A refused upstream handshake reaches the caller unchanged. The
+// sideband is a session of sessions, so the connection limit and shutdown cover it, and each response.done
+// it relays runs the realtime turn pipeline with that response's usage, once per call.
 func (p *realtimeCallPassthrough) handleSideband(ctx *fasthttp.RequestCtx, target realtimeCallTarget, upgrader ws.FastHTTPUpgrader, sessions *bfws.SessionManager) {
 	callID := strings.TrimSpace(string(ctx.QueryArgs().Peek("call_id")))
 	setupHeaders, headerErr := realtimeUpgradeHeaders(ctx, string(ctx.Path()))
@@ -326,7 +407,8 @@ func (p *realtimeCallPassthrough) handleSideband(ctx *fasthttp.RequestCtx, targe
 		SendBifrostError(ctx, admitErr)
 		return
 	}
-	owner, known := p.handlerStore.GetSharedTables().RealtimeCallOwners.Get(buildRealtimeCallOwnerKey(target.providerKey, callID))
+	ownerKey := buildRealtimeCallOwnerKey(target.providerKey, callID)
+	owner, known := p.handlerStore.GetSharedTables().RealtimeCallOwners.Get(ownerKey)
 	if !known || owner.Caller != realtimeCallCaller(ctx, bifrostCtx) {
 		SendBifrostError(ctx, newRealtimeWireBifrostError(fasthttp.StatusForbidden, "invalid_request_error", "this realtime call was not opened by this caller"))
 		return
@@ -345,6 +427,11 @@ func (p *realtimeCallPassthrough) handleSideband(ctx *fasthttp.RequestCtx, targe
 	if keyErr != nil {
 		SendBifrostError(ctx, keyErr)
 		return
+	}
+	if model != owner.UpstreamModel {
+		// The alias was changed since the call opened; the call still runs on what it stood for then.
+		bifrostCtx.ClearValue(schemas.BifrostContextKeyResolvedAlias)
+		model = owner.UpstreamModel
 	}
 	applyRealtimeRawStorageContext(bifrostCtx, p.client.ComputeRawStorageForProvider(bifrostCtx, target.providerKey))
 	upstreamURL, urlErr := p.upstreamURL(bifrostCtx, target.provider, key, model, callID)
@@ -388,6 +475,10 @@ func (p *realtimeCallPassthrough) handleSideband(ctx *fasthttp.RequestCtx, targe
 		defer session.ClearRealtimeTurnHooks()
 		meter := func(frame []byte) *schemas.BifrostError {
 			if !bytes.Contains(frame, []byte(schemas.RTEventResponseDone)) || gjson.GetBytes(frame, "type").String() != string(schemas.RTEventResponseDone) {
+				return nil
+			}
+			// Every sideband of the call receives the response; the first to claim it meters it.
+			if id := gjson.GetBytes(frame, "response.id").String(); id != "" && !p.handlerStore.GetSharedTables().RealtimeCallResponses.PutIfAbsent(ownerKey+"/"+id, true, realtimeCallOwnerTTL) {
 				return nil
 			}
 			return finalizeRealtimeTurnHooks(p.client, relayCtx, session, target.provider, target.providerKey, model, &key, frame, "", schemas.RTEventResponseDone, false)

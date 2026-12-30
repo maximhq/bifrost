@@ -48,6 +48,9 @@ type SharedTables struct {
 	// RealtimeCallOwners maps a passthrough realtime call to the caller that signaled it, so only
 	// that caller may attach the call's sideband, on the provider key the call was opened with.
 	RealtimeCallOwners *livestore.Table[string, RealtimeCallOwner]
+	// RealtimeCallResponses holds the responses of passthrough realtime calls that were metered, keyed by
+	// the call's owner key, "/" and the response ID, so a call's sidebands meter each response once.
+	RealtimeCallResponses *livestore.Table[string, bool]
 }
 
 // RealtimeKeyMapping is what a realtime client secret Bifrost minted stands for: the key it was
@@ -58,16 +61,19 @@ type RealtimeKeyMapping struct {
 	ProviderToken string `json:"provider_token,omitempty"`
 }
 
-// RealtimeCallOwner is who signaled a passthrough realtime call: the caller (a user, a virtual key,
-// the caller's own provider key, or the peer address when none is known), the provider key the call
-// was opened with, which the call's sideband must use, since the upstream accepts it only from the
-// call's own project, and the model it was opened with, which its usage is metered under. Like a client
-// secret's mapping it only names the caller, who is admitted again on every attach, so it carries no
-// caller label: a change to the caller's key must not cut the caller off a call still running.
+// RealtimeCallOwner is who signaled a passthrough realtime call and what it was opened with. Caller is
+// a virtual key, a user, the caller's own provider key, or the peer address when none is known. KeyID
+// is the provider key, which the call's sideband must use, since the upstream accepts it only from the
+// call's own project. Model is the model the caller named, which an attach must name too, and
+// UpstreamModel what it stood for on that key: the call's sideband is dialed and metered on it even
+// when an alias was changed since. Like a client secret's mapping it only names the caller, who is
+// admitted again on every attach, so it carries no caller label: a change to the caller's key must not
+// cut the caller off a call still running.
 type RealtimeCallOwner struct {
-	Caller string `json:"caller"`
-	KeyID  string `json:"key_id,omitempty"`
-	Model  string `json:"model"`
+	Caller        string `json:"caller"`
+	KeyID         string `json:"key_id,omitempty"`
+	Model         string `json:"model"`
+	UpstreamModel string `json:"upstream_model"`
 }
 
 // The names of the shared tables this package owns. A process has one set, so the names are fixed.
@@ -76,6 +82,7 @@ const (
 	genaiUploadSessionsTable   = "genai_upload_sessions"
 	realtimeEphemeralKeysTable = "realtime_ephemeral_keys"
 	realtimeCallOwnersTable    = "realtime_call_owners"
+	realtimeCallResponsesTable = "realtime_call_responses"
 )
 
 // UnmarshalJSON reads a mapping from JSON: the object this version writes, each field trimmed, or
@@ -128,6 +135,9 @@ func newSharedTables(ctx context.Context, live *livestore.Store) (*SharedTables,
 		return nil, err
 	}
 	if t.RealtimeCallOwners, err = live.NewTable[string, RealtimeCallOwner](ctx, realtimeCallOwnersTable, livestore.WithWriteTimes()); err != nil {
+		return nil, err
+	}
+	if t.RealtimeCallResponses, err = live.NewTable[string, bool](ctx, realtimeCallResponsesTable, livestore.WithWriteTimes()); err != nil {
 		return nil, err
 	}
 	if t.RealtimeKeys, err = live.NewTable[string, RealtimeKeyMapping](ctx, realtimeEphemeralKeysTable, livestore.WithWriteTimes()); err != nil {

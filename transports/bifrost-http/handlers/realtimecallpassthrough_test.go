@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,8 @@ type farGateway struct {
 	offers   []string
 	auths    []string
 	sideband []string // call_id of each sideband handshake
+	models   []string // model of each signaling request and sideband handshake, in order
+	conns    []*ws.Conn
 	frames   []string
 }
 
@@ -57,6 +60,7 @@ func newFarGateway(t *testing.T) *farGateway {
 		g.mu.Lock()
 		g.offers = append(g.offers, string(ctx.Request.Body()))
 		g.auths = append(g.auths, string(ctx.Request.Header.Peek("Authorization")))
+		g.models = append(g.models, string(ctx.QueryArgs().Peek("model")))
 		id := "rtc_" + string(rune('a'+len(g.offers)-1))
 		g.mu.Unlock()
 		ctx.Response.Header.Set("Location", "/v1/realtime/calls/"+id)
@@ -65,11 +69,13 @@ func newFarGateway(t *testing.T) *farGateway {
 		ctx.SetBodyString("v=0 answer")
 	})
 	r.GET("/v1/realtime", func(ctx *fasthttp.RequestCtx) {
-		callID := string(ctx.QueryArgs().Peek("call_id"))
+		callID, model := string(ctx.QueryArgs().Peek("call_id")), string(ctx.QueryArgs().Peek("model"))
 		_ = upgrader.Upgrade(ctx, func(conn *ws.Conn) {
 			defer conn.Close()
 			g.mu.Lock()
 			g.sideband = append(g.sideband, callID)
+			g.models = append(g.models, model)
+			g.conns = append(g.conns, conn)
 			g.mu.Unlock()
 			for {
 				_, frame, err := conn.ReadMessage()
@@ -80,7 +86,7 @@ func newFarGateway(t *testing.T) *farGateway {
 				g.frames = append(g.frames, string(frame))
 				g.mu.Unlock()
 				if string(frame) == `{"type":"response.create"}` {
-					_ = conn.WriteMessage(ws.TextMessage, []byte(`{"type":"response.done","response":{"id":"resp_1","status":"completed","output":[],"usage":{"total_tokens":30,"input_tokens":10,"output_tokens":20}}}`))
+					_ = conn.WriteMessage(ws.TextMessage, []byte(`{"type":"response.done","response":{"id":"resp_`+strconv.Itoa(len(g.frames))+`","status":"completed","output":[],"usage":{"total_tokens":30,"input_tokens":10,"output_tokens":20}}}`))
 				}
 			}
 		})
@@ -94,6 +100,16 @@ func newFarGateway(t *testing.T) *farGateway {
 	t.Cleanup(func() { _ = srv.Shutdown() })
 	g.url = "http://" + ln.Addr().String()
 	return g
+}
+
+// respond sends one completed response of 30 tokens to every attached sideband, as a provider does.
+func (g *farGateway) respond(t *testing.T, id string) {
+	t.Helper()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, conn := range g.conns {
+		require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(`{"type":"response.done","response":{"id":"`+id+`","status":"completed","output":[],"usage":{"total_tokens":30,"input_tokens":10,"output_tokens":20}}}`)))
+	}
 }
 
 func (g *farGateway) seen() (offers, sidebands, frames int) {
@@ -140,6 +156,7 @@ type passthroughGateway struct {
 	recorder *liveTurnRecorder
 	revoked  *atomic.Bool
 	far      *farGateway
+	config   *lib.Config
 	url      string // ws://host of the gateway's realtime routes
 }
 
@@ -199,7 +216,7 @@ func newPassthroughGatewayWith(t *testing.T, enforceAuth bool, maxConns int, gov
 	srv := &fasthttp.Server{Handler: r.Handler, KeepHijackedConns: true}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Shutdown() })
-	return &passthroughGateway{webrtc: webrtcHandler, ws: wsHandler, far: far, url: "ws://" + ln.Addr().String()}
+	return &passthroughGateway{webrtc: webrtcHandler, ws: wsHandler, far: far, config: config, url: "ws://" + ln.Addr().String()}
 }
 
 // signal sends POST /v1/realtime/calls?model=<model> through handleCallsRequest with the given
@@ -383,30 +400,220 @@ func TestRealtimeCallSidebandRefusesARevokedKey(t *testing.T) {
 	}
 }
 
-// TestRealtimeCallSidebandChargesAResponseOverTheLimit runs the real governance plugin with a key
-// whose token limit the first response exhausts: the second response.done is refused and ends the
-// sideband, and its tokens are charged all the same, since the provider already produced it.
-func TestRealtimeCallSidebandChargesAResponseOverTheLimit(t *testing.T) {
-	limit, window := int64(30), "1h"
-	limitID := "call-limit"
-	rateLimit := configtables.TableRateLimit{ID: limitID, TokenMaxLimit: &limit, TokenResetDuration: &window, TokenLastReset: time.Now()}
+// realtimeCallForm is a multipart call body whose session field holds each of sessions in turn.
+func realtimeCallForm(t *testing.T, sessions ...string) (string, []byte) {
+	t.Helper()
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	require.NoError(t, w.WriteField("sdp", "v=0 offer"))
+	for _, session := range sessions {
+		require.NoError(t, w.WriteField("session", session))
+	}
+	require.NoError(t, w.Close())
+	return w.FormDataContentType(), buf.Bytes()
+}
+
+// TestRealtimeCallBodyModel pins that a signaling body is held to the model a receiving gateway would
+// route it on: every spelling that would select another model is refused before the provider is
+// reached, and an accepted body reaches the provider as it was sent.
+func TestRealtimeCallBodyModel(t *testing.T) {
+	g := newPassthroughGateway(t, true, 10)
+	const nested = `"audio":{"input":{"transcription":{"model":"openai/other"}}}`
+	for _, tc := range []struct {
+		name    string
+		session string
+		ok      bool
+	}{
+		{"root model", `{"model":"gpt-realtime"}`, true},
+		{"root model with the provider", `{"model":"call_gateway/gpt-realtime"}`, true},
+		{"no model", `{"type":"realtime"}`, true},
+		{"root model beside a transcription model", `{"model":"gpt-realtime",` + nested + `}`, true},
+		{"other root model", `{"model":"openai/other"}`, false},
+		{"transcription model alone", `{` + nested + `}`, false},
+		{"transcription model under keys of another case", `{"audio":{"INPUT":{"Transcription":{"model":"openai/other"}}}}`, false},
+		{"repeated model", `{"model":"gpt-realtime","model":"openai/other"}`, false},
+		{"repeated audio", `{"audio":{},` + nested + `}`, false},
+		{"escaped model key", `{"model":"gpt-realtime","\u006dodel":"openai/other"}`, false},
+		{"empty root model over a transcription model", `{"model":"",` + nested + `}`, false},
+		{"model that is not a string", `{"model":["openai/other"]}`, false},
+		{"session that is not an object", `["openai/other"]`, false},
+	} {
+		formType, form := realtimeCallForm(t, tc.session)
+		for contentType, body := range map[string][]byte{
+			formType:                          form,
+			"Application/JSON; charset=utf-8": []byte(`{"sdp":"v=0 offer","session":` + tc.session + `}`),
+		} {
+			t.Run(tc.name+"/"+strings.ToLower(contentType[:strings.IndexByte(contentType, ';')]), func(t *testing.T) {
+				before, _, _ := g.far.seen()
+				ctx := g.signal(string(callGateway)+"/gpt-realtime", "Bearer sk-bf-a", contentType, body)
+				after, _, _ := g.far.seen()
+				if !tc.ok {
+					require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+					require.Equal(t, before, after, "a refused body never reaches the provider")
+					return
+				}
+				require.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+				g.far.mu.Lock()
+				defer g.far.mu.Unlock()
+				require.Equal(t, string(body), g.far.offers[len(g.far.offers)-1], "an accepted body is forwarded as it was sent")
+			})
+		}
+	}
+
+	twiceType, twice := realtimeCallForm(t, `{"model":"gpt-realtime"}`, `{"model":"openai/other"}`)
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	file, err := w.CreateFormFile("session", "session.json")
+	require.NoError(t, err)
+	_, err = file.Write([]byte(`{"model":"openai/other"}`))
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	for _, tc := range []struct {
+		name, contentType string
+		body              []byte
+	}{
+		{"session field sent twice", twiceType, twice},
+		{"session field sent as a file", w.FormDataContentType(), buf.Bytes()},
+		{"repeated session key", "application/json", []byte(`{"session":{"model":"gpt-realtime"},"session":{"model":"openai/other"}}`)},
+		{"model outside the session", "application/json", []byte(`{"model":"openai/other","session":{"model":"gpt-realtime"}}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before, _, _ := g.far.seen()
+			ctx := g.signal(string(callGateway)+"/gpt-realtime", "Bearer sk-bf-a", tc.contentType, tc.body)
+			require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			after, _, _ := g.far.seen()
+			require.Equal(t, before, after)
+		})
+	}
+}
+
+// setAlias maps alias to model on call_gateway's key, as a saved key edit does.
+func (g *passthroughGateway) setAlias(alias, model string) {
+	keys := []schemas.Key{{ID: "gw-key", Name: "gw-key", Value: *schemas.NewSecretVar("operator-gw-key"), Weight: 1, Models: []string{"*"}, Aliases: schemas.KeyAliases{alias: {ModelID: model}}}}
+	g.config.LiveStore.Views.ProviderKeyLists.Put(string(callGateway), &keys)
+}
+
+// TestRealtimeCallBodyModelFollowsTheKeyAlias pins that a body under an aliased query names the model
+// the alias stands for, which is what the provider is asked for, and nothing else.
+func TestRealtimeCallBodyModelFollowsTheKeyAlias(t *testing.T) {
+	g := newPassthroughGateway(t, true, 10)
+	g.setAlias("voice", "openai/gpt-realtime")
+	for model, status := range map[string]int{
+		"openai/gpt-realtime": fasthttp.StatusCreated,
+		"openai/other":        fasthttp.StatusBadRequest,
+		"voice":               fasthttp.StatusBadRequest, // the provider would read it as a model of its own
+	} {
+		contentType, body := realtimeCallForm(t, `{"model":"`+model+`"}`)
+		before, _, _ := g.far.seen()
+		ctx := g.signal(string(callGateway)+"/voice", "Bearer sk-bf-all", contentType, body)
+		require.Equal(t, status, ctx.Response.StatusCode(), "%s: %s", model, ctx.Response.Body())
+		after, _, _ := g.far.seen()
+		if status != fasthttp.StatusCreated {
+			require.Equal(t, before, after, "%s: a refused body never reaches the provider", model)
+			continue
+		}
+		g.far.mu.Lock()
+		require.Equal(t, string(body), g.far.offers[len(g.far.offers)-1])
+		g.far.mu.Unlock()
+	}
+
+	// The alias does not stand in for a grant: sk-bf-a was given gpt-realtime only.
+	contentType, body := realtimeCallForm(t, `{"model":"openai/gpt-realtime"}`)
+	before, _, _ := g.far.seen()
+	ctx := g.signal(string(callGateway)+"/voice", "Bearer sk-bf-a", contentType, body)
+	require.Equal(t, fasthttp.StatusForbidden, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	after, _, _ := g.far.seen()
+	require.Equal(t, before, after)
+}
+
+// newGovernedPassthroughGateway is newPassthroughGateway behind the real governance plugin, with the
+// key sk-bf-limited, whose rate limit is "vk-limit", and a rate limit per model of models named after
+// the model. tokens reads what a rate limit was charged.
+func newGovernedPassthroughGateway(t *testing.T, vkLimit int64, models ...string) (g *passthroughGateway, tokens func(limitID string) int64) {
+	t.Helper()
+	window, provider := "1h", string(callGateway)
+	limit := func(id string, tokens int64) configtables.TableRateLimit {
+		return configtables.TableRateLimit{ID: id, TokenMaxLimit: &tokens, TokenResetDuration: &window, TokenLastReset: time.Now()}
+	}
+	onKey := limit("vk-limit", vkLimit)
 	gov := &configstore.GovernanceConfig{
-		RateLimits: []configtables.TableRateLimit{rateLimit},
+		RateLimits: []configtables.TableRateLimit{onKey},
 		VirtualKeys: []configtables.TableVirtualKey{{
-			ID: "vk-limited", Name: "limited", Value: *schemas.NewSecretVar("sk-bf-limited"), IsActive: new(true), RateLimitID: &limitID, RateLimit: &rateLimit,
-			ProviderConfigs: []configtables.TableVirtualKeyProviderConfig{{Provider: string(callGateway), AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true}},
+			ID: "vk-limited", Name: "limited", Value: *schemas.NewSecretVar("sk-bf-limited"), IsActive: new(true), RateLimitID: &onKey.ID, RateLimit: &onKey,
+			ProviderConfigs: []configtables.TableVirtualKeyProviderConfig{{Provider: provider, AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true}},
 		}},
 	}
+	for _, model := range models {
+		onModel := limit(model, 1000)
+		gov.RateLimits = append(gov.RateLimits, onModel)
+		gov.ModelConfigs = append(gov.ModelConfigs, configtables.TableModelConfig{ID: "config-" + model, ModelName: model, Provider: &provider, Scope: configtables.ModelConfigScopeGlobal, RateLimitID: &onModel.ID, RateLimit: &onModel})
+	}
 	var plugin *governance.GovernancePlugin
-	g := newPassthroughGatewayWith(t, true, 10, gov, func(config *lib.Config) schemas.LLMPlugin {
+	g = newPassthroughGatewayWith(t, true, 10, gov, func(config *lib.Config) schemas.LLMPlugin {
 		var err error
 		plugin, err = governance.Init(t.Context(), nil, bifrost.NewNoOpLogger(), nil, config.LiveStore, nil, nil)
 		require.NoError(t, err)
 		return plugin
 	})
-	charged := func() int64 {
+	return g, func(limitID string) int64 {
 		return plugin.GetGovernanceStore().GetGovernanceData(t.Context()).RateLimits[limitID].TokenCurrentUsage
 	}
+}
+
+// TestRealtimeCallSidebandKeepsTheModelTheCallOpenedWith pins that an alias repointed while a call is
+// open changes neither the model its sideband is dialed on nor the model its usage is charged to.
+func TestRealtimeCallSidebandKeepsTheModelTheCallOpenedWith(t *testing.T) {
+	g, tokens := newGovernedPassthroughGateway(t, 1000, "model-a", "model-b")
+	g.setAlias("voice", "model-a")
+	ctx := g.signal(string(callGateway)+"/voice", "Bearer sk-bf-limited", "application/sdp", []byte("v=0 offer"))
+	require.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	g.setAlias("voice", "model-b")
+
+	conn, _, err := ws.DefaultDialer.Dial(g.url+"/v1/realtime?model="+string(callGateway)+"/voice&call_id=rtc_a", bearer("sk-bf-limited"))
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(`{"type":"response.create"}`)))
+	require.Eventually(t, func() bool { return tokens("vk-limit") == 30 }, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, int64(30), tokens("model-a"), "charged to the model the call was opened with")
+	require.Zero(t, tokens("model-b"), "charged to the alias's new model")
+	g.far.mu.Lock()
+	require.Equal(t, []string{"model-a", "model-a"}, g.far.models)
+	g.far.mu.Unlock()
+}
+
+// TestRealtimeCallResponseIsChargedOncePerCall pins that a response relayed to two sidebands of one
+// call is charged once, and the next response is charged again.
+func TestRealtimeCallResponseIsChargedOncePerCall(t *testing.T) {
+	g, tokens := newGovernedPassthroughGateway(t, 1000)
+	callID := g.openCall(t, "sk-bf-limited")
+	var conns []*ws.Conn
+	for range 2 {
+		conn, _, err := g.dialSideband(callID, bearer("sk-bf-limited"))
+		require.NoError(t, err)
+		defer conn.Close()
+		conns = append(conns, conn)
+	}
+	require.Eventually(t, func() bool { _, sidebands, _ := g.far.seen(); return sidebands == 2 }, 5*time.Second, 10*time.Millisecond)
+	for i, id := range []string{"resp_a", "resp_b"} {
+		g.far.respond(t, id)
+		for _, conn := range conns {
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+			_, frame, err := conn.ReadMessage()
+			require.NoError(t, err)
+			require.Contains(t, string(frame), id, "every sideband receives the response")
+		}
+		want := int64(30 * (i + 1))
+		require.Eventually(t, func() bool { return tokens("vk-limit") >= want }, 5*time.Second, 10*time.Millisecond)
+		require.Never(t, func() bool { return tokens("vk-limit") != want }, 300*time.Millisecond, 10*time.Millisecond, "%s is charged once", id)
+	}
+}
+
+// TestRealtimeCallSidebandChargesAResponseOverTheLimit runs the real governance plugin with a key
+// whose token limit the first response exhausts: the second response.done is refused and ends the
+// sideband, and its tokens are charged all the same, since the provider already produced it.
+func TestRealtimeCallSidebandChargesAResponseOverTheLimit(t *testing.T) {
+	g, tokens := newGovernedPassthroughGateway(t, 30)
+	charged := func() int64 { return tokens("vk-limit") }
 
 	callID := g.openCall(t, "sk-bf-limited")
 	conn, _, err := g.dialSideband(callID, bearer("sk-bf-limited"))
