@@ -45,7 +45,7 @@ func TestGovernanceDataFromRowsServesFullRowsWithLiveUsage(t *testing.T) {
 			buildBudget("everyones-budget", 50, "1d"), buildRateLimit("everyones-rate-limit", 1000, 10))},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
-	require.NoError(t, store.BumpBudgetUsage(ctx, budget.ID, 12.5))
+	store.ChargeLimits(ctx, []schemas.Limit{{ID: configstoreTables.LimitPlace{Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: "vk-1"}.DerivedLimitID()}}, CounterUsage{Cost: 12.5})
 	chargeDeploymentBudgets(store, ctx, "gpt-4o", schemas.OpenAI, 7.5)
 	chargeDeploymentRateLimits(store, ctx, "gpt-4o", schemas.OpenAI, 70, true, true)
 	require.NoError(t, os.Unsetenv("GOVERNANCE_TEST_KEY_VALUE"))
@@ -67,14 +67,13 @@ func TestGovernanceDataFromRowsServesFullRowsWithLiveUsage(t *testing.T) {
 	assert.Len(t, data.VirtualKeys, 2, "each key is listed once, a rotating key too")
 	assert.Equal(t, "kept in the row only", current.Description, "the row's columns are served")
 	assert.False(t, current.CreatedAt.IsZero(), "the row's creation time is served")
-	require.Len(t, current.Budgets, 1)
-	assert.Equal(t, 12.5, current.Budgets[0].CurrentUsage, "budgets carry live usage")
 	require.NotNil(t, current.Team)
 	assert.Equal(t, "Platform", current.Team.Name)
 	require.Contains(t, data.Teams, "team-1")
 	assert.Equal(t, int64(1), data.Teams["team-1"].VirtualKeyCount, "a team counts each of its keys once")
 	require.NotNil(t, data.Teams["team-1"].Customer)
 	assert.Equal(t, "Acme", data.Teams["team-1"].Customer.Name)
+	require.Contains(t, data.Budgets, budget.ID, "a key's limit is listed as the budget it shows")
 	assert.Equal(t, 12.5, data.Budgets[budget.ID].CurrentUsage)
 }
 
@@ -84,8 +83,8 @@ func TestGovernanceDataFromRowsServesFullRowsWithLiveUsage(t *testing.T) {
 // changes leaves its old key.
 func TestModelConfigIndexShadowsAsBefore(t *testing.T) {
 	ctx := context.Background()
-	lower := buildVKScopedModelConfig("mc-a", "gpt-4o", nil, "vk-1", nil, nil)
-	higher := buildVKScopedModelConfig("mc-b", "openai/gpt-4o", nil, "vk-1", nil, nil)
+	lower := buildUserModelConfig("mc-a", "gpt-4o", nil, "user-1", nil, nil)
+	higher := buildUserModelConfig("mc-b", "openai/gpt-4o", nil, "user-1", nil, nil)
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		ModelConfigs: []configstoreTables.TableModelConfig{*lower, *higher},
 	}, nil)
@@ -93,7 +92,7 @@ func TestModelConfigIndexShadowsAsBefore(t *testing.T) {
 
 	ids := func(model string) []string {
 		var out []string
-		for _, mc := range store.collectModelConfigsFor(ctx, configstoreTables.ModelConfigScopeVirtualKey, "vk-1", model, nil, nil) {
+		for _, mc := range store.collectModelConfigsFor(ctx, userScope, "user-1", model, nil, nil) {
 			out = append(out, mc.ID)
 		}
 		return out
@@ -103,12 +102,12 @@ func TestModelConfigIndexShadowsAsBefore(t *testing.T) {
 	h.deleteModelConfig("mc-b")
 	require.Empty(t, ids("gpt-4o"), "deleting the answering config empties the key; the shadowed one does not answer")
 
-	h.putModelConfig(buildVKScopedModelConfig("mc-a", "gpt-4.1", nil, "vk-1", nil, nil))
+	h.putModelConfig(buildUserModelConfig("mc-a", "gpt-4.1", nil, "user-1", nil, nil))
 	require.Equal(t, []string{"mc-a"}, ids("gpt-4.1"))
 	require.Empty(t, ids("gpt-4o"))
 
 	// Renamed again from a key it answers for, so the old key was occupied.
-	h.putModelConfig(buildVKScopedModelConfig("mc-a", "gpt-4.5", nil, "vk-1", nil, nil))
+	h.putModelConfig(buildUserModelConfig("mc-a", "gpt-4.5", nil, "user-1", nil, nil))
 	require.Equal(t, []string{"mc-a"}, ids("gpt-4.5"))
 	require.Empty(t, ids("gpt-4.1"), "a renamed config leaves its old key")
 }
@@ -119,7 +118,7 @@ func TestModelConfigIndexShadowsAsBefore(t *testing.T) {
 func TestModelConfigSettingsChangeKeepsItsKeyAnswering(t *testing.T) {
 	ctx := context.Background()
 	config := func(calendarAligned bool) *configstoreTables.TableModelConfig {
-		mc := buildVKScopedModelConfig("mc-1", "gpt-4o", nil, "vk-1", buildBudget("mc-1-budget", 100, "1d"), nil)
+		mc := buildUserModelConfig("mc-1", "gpt-4o", nil, "user-1", buildBudget("mc-1-budget", 100, "1d"), nil)
 		mc.CalendarAligned = calendarAligned
 		return mc
 	}
@@ -128,7 +127,7 @@ func TestModelConfigSettingsChangeKeepsItsKeyAnswering(t *testing.T) {
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 	answering := func() bool {
-		return len(store.collectModelConfigsFor(ctx, configstoreTables.ModelConfigScopeVirtualKey, "vk-1", "gpt-4o", nil, nil)) == 1
+		return len(store.collectModelConfigsFor(ctx, userScope, "user-1", "gpt-4o", nil, nil)) == 1
 	}
 	require.True(t, answering(), "fixture check")
 
@@ -167,15 +166,15 @@ func TestModelConfigSettingsChangeKeepsItsKeyAnswering(t *testing.T) {
 // it, and leaves the answering config's limits in place and its key still answering with it.
 func TestDeletingShadowedModelConfigDropsItsLimits(t *testing.T) {
 	ctx := context.Background()
-	shadowed := buildVKScopedModelConfig("mc-a", "gpt-4o", nil, "vk-1", buildBudget("mc-a-budget", 10, "1d"), buildRateLimit("mc-a-rate-limit", 100, 100))
-	answering := buildVKScopedModelConfig("mc-b", "openai/gpt-4o", nil, "vk-1", buildBudget("mc-b-budget", 10, "1d"), nil)
+	shadowed := buildUserModelConfig("mc-a", "gpt-4o", nil, "user-1", buildBudget("mc-a-budget", 10, "1d"), buildRateLimit("mc-a-rate-limit", 100, 100))
+	answering := buildUserModelConfig("mc-b", "openai/gpt-4o", nil, "user-1", buildBudget("mc-b-budget", 10, "1d"), nil)
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		ModelConfigs: []configstoreTables.TableModelConfig{*shadowed, *answering},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 	ids := func() []string {
 		var out []string
-		for _, mc := range store.collectModelConfigsFor(ctx, configstoreTables.ModelConfigScopeVirtualKey, "vk-1", "gpt-4o", nil, nil) {
+		for _, mc := range store.collectModelConfigsFor(ctx, userScope, "user-1", "gpt-4o", nil, nil) {
 			out = append(out, mc.ID)
 		}
 		return out
@@ -215,7 +214,7 @@ func (l *recordingLocker) Unlock() {
 // live store under the hooks' lock, and reports the limits it removed while still holding it.
 func TestLimitHooksWrapLimitChanges(t *testing.T) {
 	ctx := context.Background()
-	mc := buildVKScopedModelConfig("mc-1", "gpt-4o", nil, "vk-1", buildBudget("mc-budget", 10, "1d"), buildRateLimit("mc-rate-limit", 100, 100))
+	mc := buildUserModelConfig("mc-1", "gpt-4o", nil, "user-1", buildBudget("mc-budget", 10, "1d"), buildRateLimit("mc-rate-limit", 100, 100))
 	h := newLiveHarness(t, &configstore.GovernanceConfig{ModelConfigs: []configstoreTables.TableModelConfig{*mc}}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 	lock := &recordingLocker{}
@@ -229,7 +228,7 @@ func TestLimitHooksWrapLimitChanges(t *testing.T) {
 		},
 	})
 
-	h.putModelConfig(buildVKScopedModelConfig("mc-1", "gpt-4o", nil, "vk-1", buildBudget("mc-budget", 20, "1d"), buildRateLimit("mc-rate-limit", 100, 100)))
+	h.putModelConfig(buildUserModelConfig("mc-1", "gpt-4o", nil, "user-1", buildBudget("mc-budget", 20, "1d"), buildRateLimit("mc-rate-limit", 100, 100)))
 	require.Equal(t, 20.0, store.LoadBudget(ctx, "mc-budget").MaxLimit)
 	require.Positive(t, lock.taken, "installs take the lock")
 	require.Empty(t, removedBudgets, "an install removes nothing")
@@ -248,16 +247,16 @@ func TestGetGovernanceDataHoldsTheRecords(t *testing.T) {
 	const valueEnv = "BIFROST_GOVERNANCE_SNAPSHOT_TEST_KEY_VALUE"
 	t.Setenv(valueEnv, "sk-bf-from-env")
 	ctx := context.Background()
-	budget := buildBudget("vk-budget", 100, "1d")
+	budget := buildBudget("team-budget", 100, "1d")
 	rateLimit := buildRateLimit("mc-rate-limit", 1000, 10)
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		Customers: []configstoreTables.TableCustomer{*buildCustomer("cust-2", "Second", nil), *buildCustomer("cust-1", "First", nil)},
-		Teams:     []configstoreTables.TableTeam{*buildTeam("team-2", "Second", nil), *buildTeam("team-1", "First", nil)},
+		Teams:     []configstoreTables.TableTeam{*buildTeam("team-2", "Second", nil), *buildTeam("team-1", "First", budget)},
 		VirtualKeys: []configstoreTables.TableVirtualKey{
-			*buildVirtualKeyWithBudget("vk-2", "sk-bf-resolved", "resolved", budget),
+			*buildVirtualKey("vk-2", "sk-bf-resolved", "resolved", true),
 			*buildVirtualKey("vk-1", "env."+valueEnv, "from env", true),
 		},
-		ModelConfigs: []configstoreTables.TableModelConfig{*buildVKScopedModelConfig("mc-1", "gpt-4o", nil, "vk-1", nil, rateLimit)},
+		ModelConfigs: []configstoreTables.TableModelConfig{*buildUserModelConfig("mc-1", "gpt-4o", nil, "user-1", nil, rateLimit)},
 		Budgets:      []configstoreTables.TableBudget{*budget},
 		RateLimits:   []configstoreTables.TableRateLimit{*rateLimit},
 	}, nil)

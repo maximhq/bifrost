@@ -197,7 +197,7 @@ var limitsInFiles = []struct {
 			"virtual_keys": [{"id": "ci", "name": "ci", "value": "sk-bf-ci", "budgets": [{"id": "b0", "max_limit": 12, "reset_duration": "never"}]}]}`,
 		want: []string{"global model gpt-4o = m | b1 1d cost 0", "virtual_key ci = derived | b0 never cost 12"}},
 	{name: "a rate limit of several keys and a team",
-		file: `{"rate_limits": [{"id": "r", "token_max_limit": 9, "token_reset_duration": "1h"}], "teams": [{"id": "ml", "name": "ml", "rate_limit_id": "r"}],
+		file: `{"rate_limits": [{"id": "r", "token_max_limit": 9, "token_reset_duration": "1h"}], "teams": [{"id": "ml", "name": "ml %[1]d", "rate_limit_id": "r"}],
 			"virtual_keys": [{"id": "zz", "name": "zz", "value": "sk-bf-zz", "rate_limit_id": "r"},
 				{"id": "ci", "name": "ci", "value": "sk-bf-ci", "rate_limit_id": "r", "provider_configs": [{"provider": "openai", "allowed_models": ["*"], "rate_limit_id": "r"}]}]}`,
 		want:  []string{"virtual_key ci = derived |  1h tokens 9"},
@@ -348,7 +348,7 @@ const startWithEveryCap = `{
 		{"id": "key-r", "token_max_limit": 9, "token_reset_duration": "1h"}, {"id": "key-openai-r", "token_max_limit": 9, "token_reset_duration": "1h"}, {"id": "team-r", "token_max_limit": 9, "token_reset_duration": "1h"}, {"id": "customer-r", "token_max_limit": 9, "token_reset_duration": "1h"}],
 	"providers": [{"name": "openai", "budget_id": "provider-b", "rate_limit_id": "provider-r"}],
 	"model_configs": [{"id": "model", "model_name": "gpt-4o", "provider": "openai", "budget_ids": ["model-b"], "rate_limit_id": "model-r"}, {"id": "tier", "model_name": "*", "scope": "virtual_key", "scope_id": "cc", "budget_ids": ["tier-b"], "rate_limit_id": "tier-r"}],
-	"teams": [{"id": "ml", "name": "ml", "rate_limit_id": "team-r", "budgets": [{"id": "team-own", "max_limit": 10, "reset_duration": "1M"}]}],
+	"teams": [{"id": "ml", "name": "ml %[1]d", "rate_limit_id": "team-r", "budgets": [{"id": "team-own", "max_limit": 10, "reset_duration": "1M"}]}],
 	"customers": [{"id": "cu", "name": "cu", "budget_id": "customer-b", "rate_limit_id": "customer-r"}],
 	"virtual_keys": [{"id": "ci", "name": "ci", "value": "sk-bf-ci", "rate_limit_id": "key-r", "budgets": [{"id": "key-own", "max_limit": 10, "reset_duration": "1d"}],
 			"provider_configs": [{"provider": "openai", "allowed_models": ["*"], "weight": 1, "rate_limit_id": "key-openai-r", "budgets": [{"id": "key-openai-own", "max_limit": 10, "reset_duration": "1d"}]}]},
@@ -359,17 +359,15 @@ const startWithEveryCap = `{
 // model config of its own with a budget.
 func addLimitsBesideTheFile(t *testing.T, config *Config) {
 	t.Helper()
-	ctx, db := context.Background(), config.ConfigStore.DB()
+	db := config.ConfigStore.DB()
 	require.NoError(t, db.Create(&tables.TableLimit{ID: "added", Scope: tables.ModelConfigScopeGlobal, Model: "gpt-4o-mini"}).Error)
 	for _, mc := range governanceOf(t, config).ModelConfigs {
 		place := modelConfigPlace(&mc)
 		id := strings.Join(strings.Fields("added "+place.ScopeID+" "+place.Provider+" "+strings.Trim(place.Model, "*")), "-")
-		switch {
-		case place.Scope != tables.ModelConfigScopeGlobal:
-			require.NoError(t, config.ConfigStore.CreateBudget(ctx, &tables.TableBudget{ID: id, MaxLimit: 7, ResetDuration: "1w", ModelConfigID: &mc.ID}))
-		case place.Model != tables.ModelConfigAllModels:
-			require.NoError(t, db.Omit("Limit").Create(&tables.TableLimitWindow{ID: id, LimitID: mc.ID, ResetPeriod: "1w", MaxCost: bifrost.Ptr(7.0)}).Error)
+		if place.Scope == tables.ModelConfigScopeGlobal && place.Model == tables.ModelConfigAllModels {
+			continue
 		}
+		require.NoError(t, db.Omit("Limit").Create(&tables.TableLimitWindow{ID: id, LimitID: mc.ID, ResetPeriod: "1w", MaxCost: bifrost.Ptr(7.0)}).Error)
 	}
 }
 
@@ -448,15 +446,11 @@ func TestCapsAFileLeavesOut(t *testing.T) {
 		name, file string
 		// split and law are the caps gone after a start in each mode.
 		split, law []string
-		// startAlso is a cap a start loses when the file decides though the file states it: it reads a key's own entry,
-		// which has no budget, over the key's model config, which names one.
-		startAlso string
 	}{
 		{name: "nothing left out", file: startWithEveryCap, law: added},
 		{name: "every section left out", file: `{}`},
 		{name: "no budgets section", file: without("budgets"),
-			law:       append([]string{"virtual_key ci: key-b"}, added...),
-			startAlso: "virtual_key cc: tier-b"},
+			law: append([]string{"virtual_key ci: key-b"}, added...)},
 		{name: "no rate_limits section", file: without("rate_limits"), law: added},
 		{name: "no virtual_keys section", file: without("virtual_keys"),
 			law: []string{"global model gpt-4o-mini: added-gpt-4o-mini", "global provider openai model gpt-4o: added-openai-gpt-4o", "virtual_key cc: added-cc"}},
@@ -525,12 +519,51 @@ func TestCapsAFileLeavesOut(t *testing.T) {
 					}
 				}
 				assert.ElementsMatch(t, gone, removes, "what the file says")
-				if c.startAlso != "" && mode == SourceOfTruthConfigJSON {
-					gone = append([]string{c.startAlso}, gone...)
-				}
 				assert.ElementsMatch(t, gone, removed, "what the start does")
 			})
 		}
+	}
+}
+
+// A key's switch reaches a limit of the key on a model only when the switch changes. Otherwise the limit has the calendar
+// setting of its own model config, also when that states no cap any more, or keeps the one it has when the file no longer
+// lists model configs. Where the key's own entry sets limits, a model config in the file still decides first.
+func TestAKeysCalendarSwitchLeavesItsModelConfigsSettingAlone(t *testing.T) {
+	initTestLogger()
+	model := func(aligned bool, more string) string {
+		return fmt.Sprintf(`"model_configs": [{"id": "m", "scope": "virtual_key", "scope_id": "ci", "model_name": "gpt-4o", "calendar_aligned": %v%s}]`, aligned, more)
+	}
+	key := func(aligned bool) string {
+		return fmt.Sprintf(`"virtual_keys": [{"id": "ci", "name": "ci %[1]v", "value": "sk-bf-ci", "calendar_aligned": %[1]v, "provider_configs": [{"provider": "openai", "allowed_models": ["*"], "budgets": [{"id": "p", "max_limit": 10, "reset_duration": "1d"}]}]}]`, aligned)
+	}
+	provider := `"model_configs": [{"id": "m", "scope": "virtual_key", "scope_id": "ci", "model_name": "*", "provider": "openai"}]`
+	budget := `"budgets": [{"id": "b", "max_limit": 10, "reset_duration": "1d"}]`
+	onModel, onProvider := ownerPlace(tables.ModelConfigScopeVirtualKey, "ci"), ownerPlace(tables.ModelConfigScopeVirtualKey, "ci")
+	onModel.Model, onProvider.Provider = "gpt-4o", "openai"
+	for _, tc := range []struct {
+		name, mode string
+		files      []string
+		place      tables.LimitPlace
+		want       []bool // after each start
+	}{
+		{"the file stops listing model configs", SourceOfTruthConfigJSON, []string{
+			budget + "," + key(false) + "," + model(true, `, "budget_ids": ["b"]`), budget + "," + key(false), budget + "," + key(true), budget + "," + key(false)}, onModel, []bool{true, true, true, false}},
+		{"the model config states no cap any more", SourceOfTruthSplit, []string{
+			budget + "," + key(false) + "," + model(true, `, "budget_ids": ["b"]`), budget + "," + key(false) + "," + model(true, "")}, onModel, []bool{true, true}},
+		{"the file stops listing keys", SourceOfTruthConfigJSON, []string{key(true) + "," + provider, provider}, onProvider, []bool{false, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: tc.mode}
+			for i, sections := range tc.files {
+				f.start("{"+sections+"}", func(config *Config) {
+					var limits []tables.TableLimit
+					require.NoError(t, config.ConfigStore.DB().Where("scope = ?", tables.ModelConfigScopeVirtualKey).Find(&limits).Error)
+					at := slices.IndexFunc(limits, func(l tables.TableLimit) bool { return storedPlace(&l) == tc.place })
+					require.NotEqual(t, -1, at, "start %d: no limit at %s", i+1, tc.place)
+					require.Equal(t, tc.want[i], limits[at].CalendarAligned, "start %d", i+1)
+				})
+			}
+		})
 	}
 }
 

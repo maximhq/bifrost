@@ -24,11 +24,11 @@ func TestGetModelConfigsPaginatedScopesFilter(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&tables.TableModelConfig{}, &tables.TableBudget{}, &tables.TableRateLimit{}, &tables.TableLimit{}, &tables.TableLimitWindow{}, &tables.TableLimitCounter{}, &tables.TableLimitOverride{}, &tables.TableLimitV2Row{}))
 
 	sid := func(v string) *string { return &v }
-	seed := []tables.TableModelConfig{
-		{ID: "mc-1", Scope: "virtual_key", ScopeID: sid("vk1"), ModelName: "gpt-4o"},
-		{ID: "mc-2", Scope: "virtual_key", ScopeID: sid("vk2"), ModelName: "claude"},
+	seed := []tables.TableLimit{
+		{ID: "mc-1", Scope: "virtual_key", ScopeID: sid("vk1"), Model: "gpt-4o"},
+		{ID: "mc-2", Scope: "virtual_key", ScopeID: sid("vk2"), Model: "claude"},
+		{ID: "mc-3", Scope: "global", Model: "gemini"},
 	}
-	require.NoError(t, db.Create(&tables.TableLimit{ID: "mc-3", Scope: "global", Model: "gemini"}).Error)
 	for i := range seed {
 		require.NoError(t, db.Create(&seed[i]).Error)
 	}
@@ -77,8 +77,8 @@ func TestGetModelConfigsPaginatedScopesFilter(t *testing.T) {
 	})
 
 	// A query scope on the context (the enterprise DAC filter) narrows both the
-	// page and its total, so the list never pages over rows the caller cannot see. A
-	// global config is stored as a limit, which belongs to nobody and is not narrowed.
+	// page and its total, so the list never pages over rows the caller cannot see. It
+	// asks for columns of the model configs' table, and holds for limits too.
 	t.Run("context query scope narrows page and total", func(t *testing.T) {
 		scoped := queryscope.WithQueryScope(ctx, func(db *gorm.DB) *gorm.DB {
 			return db.Where("scope = ? OR scope_id = ?", "global", "vk1")

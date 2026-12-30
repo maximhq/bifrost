@@ -40,10 +40,9 @@ func rateLimitRow(id string, requests int64) *tables.TableRateLimit {
 	return &tables.TableRateLimit{ID: id, RequestMaxLimit: ptr(requests), RequestResetDuration: ptr("1m")}
 }
 
-// limitHolders writes one holder of every kind, each holding a budget and a rate limit: a
-// calendar-aligned key (directly and through a provider config), a key that is not aligned, a
-// team, a customer and a project's model config, and the ones limits with windows were made from, a provider and a
-// global model config. It also writes limits no holder here names: a
+// limitHolders writes one holder of every kind, each holding a budget and a rate limit: a calendar-aligned
+// team, a customer and a project's model config, a team that is not aligned, and the ones limits with windows were made
+// from: a provider, a global model config, a key (directly and through a provider config) and another key. It also writes limits no holder here names: a
 // budget held only by a business unit, a holderless budget and a rate limit nothing references.
 // It returns the provider config's row ID.
 func limitHolders(t *testing.T, db *gorm.DB) uint {
@@ -54,6 +53,7 @@ func limitHolders(t *testing.T, db *gorm.DB) uint {
 		budgetRow("b-prov", 6), budgetRow("b-orphan", 7),
 		&tables.TableCustomer{ID: "cust-a", Name: "Acme", RateLimitID: ptr("rl-cust"), CalendarAligned: true},
 		&tables.TableTeam{ID: "team-a", Name: "Platform", RateLimitID: ptr("rl-team"), CalendarAligned: true},
+		&tables.TableTeam{ID: "team-rolling", Name: "Rolling"},
 		&tables.TableVirtualKey{ID: "vk-a", Name: "aligned", Value: *schemas.NewSecretVar("sk-a"), RateLimitID: ptr("rl-key"), CalendarAligned: true},
 		&tables.TableVirtualKey{ID: "vk-b", Name: "rolling", Value: *schemas.NewSecretVar("sk-b")},
 		&tables.TableModelConfig{ID: "mc-a", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeProject, ScopeID: ptr("project-a"), RateLimitID: ptr("rl-mc"), CalendarAligned: true},
@@ -63,6 +63,8 @@ func limitHolders(t *testing.T, db *gorm.DB) uint {
 	pc := &tables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-a", Provider: "openai", AllowedModels: schemas.WhiteList{"*"}, RateLimitID: ptr("rl-pc")}
 	insert(t, db, pc)
 	key, pcHeld, team, cust, mc, other, bu := budgetRow("b-key", 1), budgetRow("b-pc", 2), budgetRow("b-team", 3), budgetRow("b-cust", 4), budgetRow("b-mc", 5), budgetRow("b-key-b", 8), budgetRow("b-bu", 9)
+	rolling := budgetRow("b-rolling", 11)
+	rolling.TeamID = ptr("team-rolling")
 	global := budgetRow("b-global", 10)
 	global.ModelConfigID = ptr("mc-global")
 	key.VirtualKeyID = ptr("vk-a")
@@ -72,7 +74,7 @@ func limitHolders(t *testing.T, db *gorm.DB) uint {
 	mc.ModelConfigID = ptr("mc-a")
 	other.VirtualKeyID = ptr("vk-b")
 	bu.BusinessUnitID = ptr("bu-1")
-	insert(t, db, key, pcHeld, team, cust, mc, other, bu, global)
+	insert(t, db, key, pcHeld, team, cust, mc, other, bu, global, rolling)
 	return pc.ID
 }
 
@@ -101,7 +103,7 @@ func rateLimitIDsOf(rows []*RateLimit) []string {
 func TestBudgetsFindHolderAndCalendarFlag(t *testing.T) {
 	ctx := context.Background()
 	db := newProviderDB(t, nil).DB()
-	pcID := limitHolders(t, db)
+	limitHolders(t, db)
 
 	var walked []*Budget
 	after := ""
@@ -114,42 +116,35 @@ func TestBudgetsFindHolderAndCalendarFlag(t *testing.T) {
 		}
 		after = next
 	}
-	require.Equal(t, []string{"b-bu", "b-cust", "b-key", "b-key-b", "b-mc", "b-orphan", "b-pc", "b-team"}, budgetIDsOf(walked),
-		"in ID order, the business unit's and the holderless one included, without the ones on a global model config and a provider")
+	require.Equal(t, []string{"b-bu", "b-cust", "b-mc", "b-orphan", "b-rolling", "b-team"}, budgetIDsOf(walked),
+		"in ID order, the business unit's and the holderless one included, without the ones on a global model config, a provider and the keys")
 
 	byID := make(map[string]*Budget, len(walked))
 	for _, b := range walked {
 		byID[b.ID] = b
 	}
 	type holderOf struct {
-		key, team, customer, modelConfig string
-		calendar                         bool
+		team, customer, modelConfig string
+		calendar                    bool
 	}
 	want := map[string]holderOf{
-		"b-key":    {key: "vk-a", calendar: true},
-		"b-pc":     {key: "vk-a", calendar: true},
-		"b-key-b":  {key: "vk-b", calendar: false},
-		"b-team":   {team: "team-a", calendar: true},
-		"b-cust":   {customer: "cust-a", calendar: true},
-		"b-mc":     {modelConfig: "mc-a", calendar: true},
-		"b-bu":     {},
-		"b-orphan": {},
+		"b-team":    {team: "team-a", calendar: true},
+		"b-rolling": {team: "team-rolling"},
+		"b-cust":    {customer: "cust-a", calendar: true},
+		"b-mc":      {modelConfig: "mc-a", calendar: true},
+		"b-bu":      {},
+		"b-orphan":  {},
 	}
 	for id, w := range want {
 		b := byID[id]
 		require.NotNil(t, b, id)
-		got := holderOf{BudgetKeyID(b), BudgetTeamID(b), BudgetCustomerID(b), BudgetModelConfigID(b), b.IsCalendarAligned}
+		got := holderOf{BudgetTeamID(b), BudgetCustomerID(b), BudgetModelConfigID(b), b.IsCalendarAligned}
 		require.Equal(t, w, got, id)
 	}
-	require.Equal(t, pcID, *byID["b-pc"].ProviderConfigID, "a provider config's budget keeps its config row")
-
-	rows, err := LimitReads{}.BudgetsByID(ctx, db, []string{"b-key", "b-bu", "b-orphan", "missing"})
+	rows, err := LimitReads{}.BudgetsByID(ctx, db, []string{"b-key", "b-team", "b-bu", "b-orphan", "missing"})
 	require.NoError(t, err)
-	require.ElementsMatch(t, []string{"b-bu", "b-key", "b-orphan"}, budgetIDsOf(rows), "a missing budget is left out; unheld ones are read")
+	require.ElementsMatch(t, []string{"b-bu", "b-team", "b-orphan"}, budgetIDsOf(rows), "a missing budget and a key's are left out; unheld ones are read")
 
-	rows, err = LimitReads{}.BudgetsByKeys(ctx, db, []string{"vk-a"})
-	require.NoError(t, err)
-	require.ElementsMatch(t, []string{"b-key", "b-pc"}, budgetIDsOf(rows), "a key's budgets include its provider configs'")
 	rows, err = LimitReads{}.BudgetsByTeams(ctx, db, []string{"team-a"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"b-team"}, budgetIDsOf(rows))
@@ -159,7 +154,7 @@ func TestBudgetsFindHolderAndCalendarFlag(t *testing.T) {
 	rows, err = LimitReads{}.BudgetsByModelConfigs(ctx, db, []string{"mc-a"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"b-mc"}, budgetIDsOf(rows))
-	rows, err = LimitReads{}.BudgetsByKeys(ctx, db, []string{"missing"})
+	rows, err = LimitReads{}.BudgetsByTeams(ctx, db, []string{"missing"})
 	require.NoError(t, err)
 	require.Empty(t, rows)
 }
@@ -184,16 +179,14 @@ func TestRateLimitsFindHolderAndCalendarFlag(t *testing.T) {
 		}
 		after = next
 	}
-	require.Equal(t, []string{"rl-cust", "rl-key", "rl-mc", "rl-orphan", "rl-pc", "rl-team"}, rateLimitIDsOf(walked),
-		"in ID order, the unreferenced one included, without the ones on a global model config and a provider")
+	require.Equal(t, []string{"rl-cust", "rl-mc", "rl-orphan", "rl-team"}, rateLimitIDsOf(walked),
+		"in ID order, the unreferenced one included, without the ones on a global model config, a provider and a key")
 
 	type holderOf struct {
-		key, team, customer, modelConfig string
-		calendar                         bool
+		team, customer, modelConfig string
+		calendar                    bool
 	}
 	want := map[string]holderOf{
-		"rl-key":    {key: "vk-a", calendar: true},
-		"rl-pc":     {key: "vk-a", calendar: true},
 		"rl-team":   {team: "team-a", calendar: true},
 		"rl-cust":   {customer: "cust-a", calendar: true},
 		"rl-mc":     {modelConfig: "mc-a", calendar: true},
@@ -201,17 +194,14 @@ func TestRateLimitsFindHolderAndCalendarFlag(t *testing.T) {
 	}
 	for _, r := range walked {
 		w := want[r.ID]
-		got := holderOf{RateLimitKeyID(r), RateLimitTeamID(r), RateLimitCustomerID(r), RateLimitModelConfigID(r), r.IsCalendarAligned}
+		got := holderOf{RateLimitTeamID(r), RateLimitCustomerID(r), RateLimitModelConfigID(r), r.IsCalendarAligned}
 		require.Equal(t, w, got, r.ID)
 	}
 
-	rows, err := LimitReads{}.RateLimitsByID(ctx, db, []string{"rl-team", "rl-orphan", "missing"})
+	rows, err := LimitReads{}.RateLimitsByID(ctx, db, []string{"rl-team", "rl-key", "rl-pc", "rl-orphan", "missing"})
 	require.NoError(t, err)
-	require.ElementsMatch(t, []string{"rl-orphan", "rl-team"}, rateLimitIDsOf(rows), "a missing rate limit is left out; an unreferenced one is read")
+	require.ElementsMatch(t, []string{"rl-orphan", "rl-team"}, rateLimitIDsOf(rows), "a missing rate limit and a key's are left out; an unreferenced one is read")
 
-	rows, err = LimitReads{}.RateLimitsByKeys(ctx, db, []string{"vk-a"})
-	require.NoError(t, err)
-	require.ElementsMatch(t, []string{"rl-key", "rl-pc"}, rateLimitIDsOf(rows), "a key's rate limits include its provider configs'")
 	rows, err = LimitReads{}.RateLimitsByTeams(ctx, db, []string{"team-a"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"rl-team"}, rateLimitIDsOf(rows))
@@ -221,9 +211,9 @@ func TestRateLimitsFindHolderAndCalendarFlag(t *testing.T) {
 	rows, err = LimitReads{}.RateLimitsByModelConfigs(ctx, db, []string{"mc-a"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"rl-mc"}, rateLimitIDsOf(rows))
-	rows, err = LimitReads{}.RateLimitsByKeys(ctx, db, []string{"vk-b"})
+	rows, err = LimitReads{}.RateLimitsByTeams(ctx, db, []string{"team-rolling"})
 	require.NoError(t, err)
-	require.Empty(t, rows, "a key with no rate limit has none")
+	require.Empty(t, rows, "a team with no rate limit has none")
 }
 
 // limitWindowIDs maps each limit record's ID to its windows' IDs, in the order the record holds them.
@@ -405,73 +395,63 @@ func (r *sqlRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, i
 	r.mu.Unlock()
 }
 
-// TestKeyLimitReadsUseIndexesOnPostgres checks that reading a key's budgets and rate limits uses
-// the indexes on Postgres. Every key write re-reads them, so a query that scans the limit tables
-// costs time in proportion to every budget and rate limit stored. The key's limits and its
-// provider config's are both found among 20,000 that belong to nobody.
+// TestKeyLimitReadsUseIndexesOnPostgres checks that reading a key's limits uses the indexes on Postgres. Every key write
+// re-reads them, so a query that scans the limit tables costs time in proportion to every limit stored. The key's own
+// limit and the one on a provider are found among 20,000 of other keys, and a team's budget and rate limit among as many
+// that keys left behind.
 func TestKeyLimitReadsUseIndexesOnPostgres(t *testing.T) {
 	ctx := context.Background()
 	db := newPostgresConfigStore(t).DB()
-
-	budgets := make([]*tables.TableBudget, 0, 20000)
-	rateLimits := make([]*tables.TableRateLimit, 0, 20000)
-	for i := range 20000 {
-		budgets = append(budgets, budgetRow(fmt.Sprintf("b-free-%05d", i), 1))
-		rateLimits = append(rateLimits, rateLimitRow(fmt.Sprintf("rl-free-%05d", i), 1))
+	const others = 20000
+	limits, windows := make([]*tables.TableLimit, 0, others), make([]*tables.TableLimitWindow, 0, others)
+	budgets, rateLimits := make([]*tables.TableBudget, 0, others), make([]*tables.TableRateLimit, 0, others)
+	for i := range others {
+		id := fmt.Sprintf("free-%05d", i)
+		limits = append(limits, &tables.TableLimit{ID: id, Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ptr("vk-" + id)})
+		windows = append(windows, &tables.TableLimitWindow{ID: "w-" + id, LimitID: id, ResetPeriod: "1d", MaxCost: ptr(1.0)})
+		kept := budgetRow(id, 1)
+		kept.VirtualKeyID = ptr("vk-" + id)
+		budgets, rateLimits = append(budgets, kept), append(rateLimits, rateLimitRow(id, 1))
 	}
+	require.NoError(t, db.Omit(clause.Associations).CreateInBatches(limits, 1000).Error)
+	require.NoError(t, db.Omit(clause.Associations).CreateInBatches(windows, 1000).Error)
 	require.NoError(t, db.Omit(clause.Associations).CreateInBatches(budgets, 1000).Error)
 	require.NoError(t, db.Omit(clause.Associations).CreateInBatches(rateLimits, 1000).Error)
+	teamBudget := budgetRow("b-team", 1)
+	teamBudget.TeamID = ptr("team-a")
 	insert(t, db,
-		rateLimitRow("rl-key", 1), rateLimitRow("rl-pc", 2),
-		&tables.TableProvider{Name: "openai"},
-		&tables.TableVirtualKey{ID: "vk-a", Name: "a", Value: *schemas.NewSecretVar("sk-a"), RateLimitID: ptr("rl-key")},
+		&tables.TableLimit{ID: "l-key", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ptr("vk-a")},
+		&tables.TableLimit{ID: "l-pc", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ptr("vk-a"), Provider: ptr("openai")},
+		&tables.TableLimitWindow{ID: "w-key", LimitID: "l-key", ResetPeriod: "1d", MaxCost: ptr(1.0)},
+		&tables.TableLimitWindow{ID: "w-pc", LimitID: "l-pc", ResetPeriod: "1d", MaxCost: ptr(1.0)},
+		rateLimitRow("rl-team", 1), &tables.TableTeam{ID: "team-a", Name: "a", RateLimitID: ptr("rl-team")}, teamBudget,
 	)
-	pc := &tables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-a", Provider: "openai", AllowedModels: schemas.WhiteList{"*"}, RateLimitID: ptr("rl-pc")}
-	insert(t, db, pc)
-	key, pcHeld := budgetRow("b-key", 1), budgetRow("b-pc", 2)
-	key.VirtualKeyID = ptr("vk-a")
-	pcHeld.ProviderConfigID = ptr(pc.ID)
-	insert(t, db, key, pcHeld)
 	require.NoError(t, db.Exec("ANALYZE").Error)
 
 	rec := &sqlRecorder{Interface: logger.Default.LogMode(logger.Silent)}
 	traced := db.Session(&gorm.Session{Logger: rec})
-	gotBudgets, err := LimitReads{}.BudgetsByKeys(ctx, traced, []string{"vk-a"})
+	gotLimits, err := LimitsByScope(ctx, traced, tables.ModelConfigScopeVirtualKey, []string{"vk-a"})
 	require.NoError(t, err)
-	require.ElementsMatch(t, []string{"b-key", "b-pc"}, budgetIDsOf(gotBudgets))
-	gotRateLimits, err := LimitReads{}.RateLimitsByKeys(ctx, traced, []string{"vk-a"})
+	require.Equal(t, map[string][]string{"l-key": {"w-key"}, "l-pc": {"w-pc"}}, limitWindowIDs(gotLimits))
+	gotBudgets, err := LimitReads{}.BudgetsByTeams(ctx, traced, []string{"team-a"})
 	require.NoError(t, err)
-	require.ElementsMatch(t, []string{"rl-key", "rl-pc"}, rateLimitIDsOf(gotRateLimits))
+	require.Equal(t, []string{"b-team"}, budgetIDsOf(gotBudgets))
+	gotRateLimits, err := LimitReads{}.RateLimitsByTeams(ctx, traced, []string{"team-a"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"rl-team"}, rateLimitIDsOf(gotRateLimits))
 
-	checked := 0
+	require.NotEmpty(t, rec.sqls, "no read was traced")
 	for _, sql := range rec.sqls {
-		if !strings.Contains(sql, `FROM "governance_budgets"`) && !strings.Contains(sql, `FROM "governance_rate_limits"`) {
-			continue
-		}
 		var plan []string
 		require.NoError(t, db.Raw("EXPLAIN "+sql).Scan(&plan).Error)
 		joined := strings.Join(plan, "\n")
-		require.NotContains(t, joined, "Seq Scan on governance_budgets", "%s\n%s", sql, joined)
-		require.NotContains(t, joined, "Seq Scan on governance_rate_limits", "%s\n%s", sql, joined)
-		checked++
-	}
-	require.NotZero(t, checked, "no read of the limit tables was traced")
-
-	// The owners of the limits read are found in one query; its budget branches start from the
-	// budgets read, so they too must use the primary key rather than scan every budget.
-	owners := 0
-	for _, sql := range rec.sqls {
-		if !strings.Contains(sql, "UNION ALL") {
-			continue
+		for _, table := range []string{"governance_limits", "governance_limit_windows", "governance_budgets", "governance_rate_limits"} {
+			require.NotRegexp(t, "Seq Scan on "+table+"\\b", joined, sql)
 		}
-		var plan []string
-		require.NoError(t, db.Raw("EXPLAIN "+sql).Scan(&plan).Error)
-		joined := strings.Join(plan, "\n")
-		require.NotContains(t, joined, "Seq Scan on governance_budgets", "%s\n%s", sql, joined)
-		require.NotContains(t, joined, "Seq Scan on governance_rate_limits", "%s\n%s", sql, joined)
-		owners++
+		if strings.Contains(sql, "governance_limits") {
+			require.Regexp(t, "Index Cond: .*COALESCE\\(scope_id", joined, sql)
+		}
 	}
-	require.NotZero(t, owners, "no owners read was traced")
 }
 
 // TestNumericIDIsTheNumberZeroPaddedTo20Digits pins NumericID to the zero-padded decimal record IDs

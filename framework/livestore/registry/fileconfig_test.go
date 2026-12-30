@@ -84,16 +84,15 @@ func TestFromConfigJoins(t *testing.T) {
 		schemas.OpenAI: {}, schemas.Anthropic: {}, schemas.Gemini: {},
 	}, ProviderKeys: map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: {{ID: "k1"}}}, Governance: cfg})
 	budgets, rateLimits := budgetsByID(g.Budgets), rateLimitsByID(g.RateLimits)
-	require.ElementsMatch(t, []string{"b-cust", "b-team", "b-team-listed", "b-mc1", "b-mc-listed", "b-mc-ignored", "b-vk", "b-pc", "b-unheld"}, keysOf(budgets),
-		"every listed budget is loaded, with the ones each holder holds, but those of a provider's limit")
-	require.ElementsMatch(t, []string{"rl-cust", "rl-team", "rl-vk", "rl-pc", "rl-unheld"}, keysOfRateLimits(rateLimits),
-		"every listed rate limit is loaded, with the ones each holder names, but those of a provider's limit")
+	require.ElementsMatch(t, []string{"b-cust", "b-team", "b-team-listed", "b-mc1", "b-mc-listed", "b-mc-ignored", "b-unheld"}, keysOf(budgets),
+		"every listed budget is loaded, with the ones each holder holds, but those of a provider's and a key's limits")
+	require.ElementsMatch(t, []string{"rl-cust", "rl-team", "rl-unheld"}, keysOfRateLimits(rateLimits),
+		"every listed rate limit is loaded, with the ones each holder names, but those of a provider's and a key's limits")
 	for _, id := range []string{"b-unheld", "b-mc-ignored"} {
 		require.False(t, budgets[id].IsCalendarAligned, "%s, which no holder takes, has the flag off", id)
-		require.Empty(t, budgets[id].KeyID, "%s names no key", id)
 	}
 	require.False(t, rateLimits["rl-unheld"].IsCalendarAligned)
-	require.Empty(t, rateLimits["rl-unheld"].KeyID+rateLimits["rl-unheld"].TeamID+rateLimits["rl-unheld"].CustomerID+rateLimits["rl-unheld"].ModelConfigID)
+	require.Empty(t, rateLimits["rl-unheld"].TeamID+rateLimits["rl-unheld"].CustomerID+rateLimits["rl-unheld"].ModelConfigID)
 	require.NotContains(t, g.ModelConfigs[0].BudgetIDs, "b-mc-ignored", "a config nesting budgets does not take listed ones naming it")
 
 	require.Len(t, g.Customers, 1)
@@ -125,27 +124,34 @@ func TestFromConfigJoins(t *testing.T) {
 		{Name: schemas.OpenAI},
 	}, g.Providers, "each configured provider, in name order, with its settings only")
 	require.Equal(t, []*ProviderKey{{Provider: schemas.OpenAI, Key: schemas.Key{ID: "k1"}}}, g.ProviderKeys, "a provider's keys are records of their own")
-	require.Len(t, g.Limits, 2)
+	require.Len(t, g.Limits, 4)
 	require.Equal(t, []any{"anthropic", "b-anth", 12.0}, []any{*g.Limits[0].Provider, g.Limits[0].Windows[0].ID, *g.Limits[0].Windows[0].MaxCost}, "a provider's nested budget is used when none is listed")
 	require.Equal(t, []any{"openai", "b-prov", 10.0, false}, []any{*g.Limits[1].Provider, g.Limits[1].Windows[0].ID, *g.Limits[1].Windows[0].MaxCost, g.Limits[1].CalendarAligned})
 
 	require.Len(t, g.VirtualKeys, 1)
 	vk := g.VirtualKeys[0]
 	require.Equal(t, "sk-file", vk.Value)
-	require.Equal(t, []string{"b-vk"}, vk.BudgetIDs)
-	require.Equal(t, "rl-vk", vk.RateLimitID)
-	require.Equal(t, "vk-1", BudgetKeyID(budgets["b-vk"]))
-	require.True(t, budgets["b-vk"].IsCalendarAligned)
-	require.Equal(t, "vk-1", rateLimits["rl-vk"].KeyID)
-	require.Equal(t, []ProviderLimit{{ConfigID: 7, Provider: "openai", BudgetIDs: []string{"b-pc"}, RateLimitID: "rl-pc"}}, vk.ProviderLimits,
-		"a provider config's limits are carried by ID")
+	for i, want := range []struct {
+		provider *string
+		window   string
+		cost     float64
+		requests int64
+	}{{nil, "b-vk", 4, 4}, {ptr("openai"), "b-pc", 5, 5}} {
+		l := g.Limits[2+i]
+		require.Equal(t, []any{tables.ModelConfigScopeVirtualKey, ptr("vk-1"), want.provider, tables.ModelConfigAllModels}, []any{l.Scope, l.ScopeID, l.Provider, l.Model})
+		require.True(t, l.CalendarAligned, "what a key and its provider configs hold follows the key's flag")
+		require.Equal(t, want.window, l.Windows[0].ID)
+		require.Equal(t, want.cost, *l.Windows[0].MaxCost)
+		var requests int64
+		for _, w := range l.Windows {
+			if w.MaxRequests != nil {
+				requests = *w.MaxRequests
+			}
+		}
+		require.Equal(t, want.requests, requests)
+	}
 	require.NotNil(t, vk.Grants, "the key carries its grant set, which the store shares as it loads")
 	require.Len(t, vk.Grants.Providers, 1)
-	require.Equal(t, "vk-1", BudgetKeyID(budgets["b-pc"]), "a provider config's budget is the key's")
-	require.Equal(t, uint(7), *budgets["b-pc"].ProviderConfigID)
-	require.True(t, budgets["b-pc"].IsCalendarAligned, "a provider config's limits follow the key's flag")
-	require.Equal(t, "vk-1", rateLimits["rl-pc"].KeyID)
-	require.True(t, rateLimits["rl-pc"].IsCalendarAligned)
 
 	require.Equal(t, 5.0, cfg.VirtualKeys[0].ProviderConfigs[0].Budgets[0].MaxLimit, "the caller's config is not rewritten")
 }

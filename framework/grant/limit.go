@@ -26,10 +26,8 @@ type LimitOwnerKind string
 // these is checked and charged by the same path, and a deployment that resolves an owner of its own
 // declares its kind here and is enforced by construction.
 const (
-	// Owned by a virtual key.
-	LimitOwnerVirtualKey               LimitOwnerKind = "vk"
-	LimitOwnerVirtualKeyProviderConfig LimitOwnerKind = "vk_provider_config"
-	LimitOwnerVirtualKeyModelConfig    LimitOwnerKind = "vk_model_config"
+	// Owned by a virtual key, on a (model, provider) pattern: its own are the ones on every model.
+	LimitOwnerVirtualKeyModelConfig LimitOwnerKind = "vk_model_config"
 
 	// Owned by an access profile attached to a user. Named for the user rather than generically,
 	// because a profile attached to something else is a different owner: see the team, business
@@ -57,7 +55,7 @@ const (
 	// Owned by the user a request is attributed to, directly: a per-model limit assigned straight
 	// to the user rather than derived from an access profile they hold. Kept distinct from the
 	// LimitOwnerUserAccessProfile* kinds because a refusal has to say which one ran out, and from
-	// LimitOwnerVirtualKey because a caller can be told to stop counting a request against the key
+	// LimitOwnerVirtualKeyModelConfig because a caller can be told to stop counting a request against the key
 	// that granted it while still counting it against the user who made it.
 	LimitOwnerUserModelConfig LimitOwnerKind = "user_model_config"
 

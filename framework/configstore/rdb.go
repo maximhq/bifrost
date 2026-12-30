@@ -122,22 +122,6 @@ func budgetNamesNoOwner(budget *tables.TableBudget) bool {
 // lockBudgetOwner locks the owning governance parent before mutating a budget row.
 func lockBudgetOwner(ctx context.Context, txDB *gorm.DB, budget tables.TableBudget) error {
 	switch {
-	case budget.VirtualKeyID != nil && *budget.VirtualKeyID != "":
-		var vk tables.TableVirtualKey
-		if err := dbForUpdate(txDB.WithContext(ctx)).First(&vk, "id = ?", *budget.VirtualKeyID).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrNotFound
-			}
-			return err
-		}
-	case budget.ProviderConfigID != nil:
-		var providerConfig tables.TableVirtualKeyProviderConfig
-		if err := dbForUpdate(txDB.WithContext(ctx)).First(&providerConfig, "id = ?", *budget.ProviderConfigID).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrNotFound
-			}
-			return err
-		}
 	case budget.TeamID != nil && *budget.TeamID != "":
 		var team tables.TableTeam
 		if err := dbForUpdate(txDB.WithContext(ctx)).First(&team, "id = ?", *budget.TeamID).Error; err != nil {
@@ -3734,7 +3718,7 @@ func preloadCustomerRelations(db *gorm.DB, prefix string) *gorm.DB {
 		return prefix + name
 	}
 	return preloadCustomerRelationsWithoutVirtualKeys(db, prefix).
-		Preload(relation("VirtualKeys"))
+		Preload(relation("VirtualKeys"), withoutKeptRateLimitID)
 }
 
 // preloadCustomerRelationsWithoutVirtualKeys preloads every customer relation
@@ -3821,17 +3805,18 @@ func (s *RDBConfigStore) attachCustomerTeamCounts(ctx context.Context, customers
 	return nil
 }
 
-// preloadVirtualKeyBaseRelations preloads the base relationships for a virtual key.
+// withoutKeptRateLimitID leaves rate_limit_id out of a read of virtual keys or of their provider configs. What a key may
+// use is stored as limits; the column names the rate limit one of them was made from, which holds nobody.
+func withoutKeptRateLimitID(db *gorm.DB) *gorm.DB { return db.Omit("RateLimitID") }
+
+// preloadVirtualKeyBaseRelations preloads the base relationships for a virtual key. A key read from the store carries no
+// budget or rate limit: GetModelConfigsByScopeAndScopeIDs reads those of keys.
 func preloadVirtualKeyBaseRelations(db *gorm.DB) *gorm.DB {
-	return db.
+	return withoutKeptRateLimitID(db).
 		Preload("Team").
 		Preload("Team.Customer").
 		Preload("Customer").
-		Preload("Budgets").
-		Preload("RateLimit").
-		Preload("ProviderConfigs").
-		Preload("ProviderConfigs.Budgets").
-		Preload("ProviderConfigs.RateLimit").
+		Preload("ProviderConfigs", withoutKeptRateLimitID).
 		Preload("ProviderConfigs.Keys", func(db *gorm.DB) *gorm.DB {
 			return db.Select("id, name, key_id, models_json, provider")
 		}).
@@ -3997,8 +3982,8 @@ func (s *RDBConfigStore) getGovernanceConfigVirtualKeys(ctx context.Context, tx 
 
 	for {
 		var page []tables.TableVirtualKey
-		query := db.WithContext(ctx).
-			Preload("ProviderConfigs").
+		query := withoutKeptRateLimitID(db.WithContext(ctx)).
+			Preload("ProviderConfigs", withoutKeptRateLimitID).
 			Preload("ProviderConfigs.Keys", func(db *gorm.DB) *gorm.DB {
 				return db.Select("id, name, key_id, models_json, provider")
 			})
@@ -4350,19 +4335,18 @@ func (s *RDBConfigStore) GetVirtualKeyByValue(ctx context.Context, value string)
 	return s.findVirtualKeyByValue(preloadVirtualKeyBaseRelations(s.DB().WithContext(ctx)), value)
 }
 
-// GetVirtualKeyQuotaByValue retrieves budget, rate limit, and provider-level limit data for a virtual key.
+// GetVirtualKeyQuotaByValue retrieves a virtual key and its provider configs, for the quota built from them.
 // This is a lean query that avoids loading Team, Customer, MCPConfigs, and provider Keys.
 func (s *RDBConfigStore) GetVirtualKeyQuotaByValue(ctx context.Context, value string) (*tables.TableVirtualKey, error) {
-	baseQuery := s.DB().WithContext(ctx).
-		Preload("Budgets").
-		Preload("RateLimit").
-		Preload("ProviderConfigs").
-		Preload("ProviderConfigs.Budgets").
-		Preload("ProviderConfigs.RateLimit")
+	baseQuery := withoutKeptRateLimitID(s.DB().WithContext(ctx)).Preload("ProviderConfigs", withoutKeptRateLimitID)
 	return s.findVirtualKeyByValue(baseQuery, value)
 }
 
-// CreateVirtualKey creates a new virtual key in the database.
+// virtualKeyLimitFields are the fields of a virtual key that show its limits. They are stored as limits (SaveModelConfigLimit),
+// so a write of the key leaves them out.
+var virtualKeyLimitFields = []string{"RateLimitID", "RateLimit", "Budgets", "ProviderConfigs.RateLimitID", "ProviderConfigs.RateLimit", "ProviderConfigs.Budgets"}
+
+// CreateVirtualKey creates a new virtual key in the database, without the limits virtualKey shows.
 func (s *RDBConfigStore) CreateVirtualKey(ctx context.Context, virtualKey *tables.TableVirtualKey, tx ...*gorm.DB) error {
 	var txDB *gorm.DB
 	if len(tx) > 0 {
@@ -4370,13 +4354,13 @@ func (s *RDBConfigStore) CreateVirtualKey(ctx context.Context, virtualKey *table
 	} else {
 		txDB = s.DB()
 	}
-	if err := txDB.WithContext(ctx).Create(virtualKey).Error; err != nil {
+	if err := txDB.WithContext(ctx).Omit(virtualKeyLimitFields...).Create(virtualKey).Error; err != nil {
 		return s.parseGormError(err)
 	}
 	return nil
 }
 
-// UpdateVirtualKey updates an existing virtual key in the database.
+// UpdateVirtualKey updates an existing virtual key in the database, and none of its limits.
 func (s *RDBConfigStore) UpdateVirtualKey(ctx context.Context, virtualKey *tables.TableVirtualKey, tx ...*gorm.DB) error {
 	if len(tx) == 0 {
 		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
@@ -4397,7 +4381,7 @@ func (s *RDBConfigStore) UpdateVirtualKey(ctx context.Context, virtualKey *table
 	}
 
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		if err := txDB.WithContext(ctx).Create(virtualKey).Error; err != nil {
+		if err := txDB.WithContext(ctx).Omit(virtualKeyLimitFields...).Create(virtualKey).Error; err != nil {
 			return s.parseGormError(err)
 		}
 	} else {
@@ -4416,19 +4400,7 @@ func (s *RDBConfigStore) UpdateVirtualKey(ctx context.Context, virtualKey *table
 			virtualKey.PreviousValueExpiresAt = existing.PreviousValueExpiresAt
 			virtualKey.RotatedAt = existing.RotatedAt
 		}
-		// Preserve NULL when a VK-scoped MC already owns the rate limit; prevents config sync from reverting migration.
-		if existing.RateLimitID == nil && virtualKey.RateLimitID != nil {
-			var mcCount int64
-			if err := txDB.WithContext(ctx).Model(&tables.TableModelConfig{}).
-				Where("scope = 'virtual_key' AND scope_id = ? AND model_name = '*' AND provider IS NULL AND rate_limit_id IS NOT NULL", virtualKey.ID).
-				Count(&mcCount).Error; err != nil {
-				return s.parseGormError(err)
-			}
-			if mcCount > 0 {
-				virtualKey.RateLimitID = nil
-			}
-		}
-		columns := []string{"name", "description", "value", "is_active", "expires_at", "delete_after_expire", "team_id", "customer_id", "business_unit_id", "rate_limit_id", "calendar_aligned", "allow_all_providers", "disable_content_logging", "config_hash", "updated_at", "encryption_status", "value_hash", "previous_value", "previous_value_hash", "previous_value_expires_at", "rotated_at"}
+		columns := []string{"name", "description", "value", "is_active", "expires_at", "delete_after_expire", "team_id", "customer_id", "business_unit_id", "calendar_aligned", "allow_all_providers", "disable_content_logging", "config_hash", "updated_at", "encryption_status", "value_hash", "previous_value", "previous_value_hash", "previous_value_expires_at", "rotated_at"}
 		// Nil metadata means the caller did not set it (a config.json entry without a metadata
 		// field, or an update of other fields), so the stored metadata is kept. An empty map is an
 		// explicit clear and is written (as NULL, see BeforeSave). Decided here, before BeforeSave
@@ -4472,7 +4444,7 @@ func (s *RDBConfigStore) RotateVirtualKeyValue(ctx context.Context, id string, n
 	txDB := tx[0]
 
 	var vk tables.TableVirtualKey
-	if err := dbForUpdate(txDB.WithContext(ctx)).First(&vk, "id = ?", id).Error; err != nil {
+	if err := withoutKeptRateLimitID(dbForUpdate(txDB.WithContext(ctx))).First(&vk, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
@@ -4668,9 +4640,8 @@ func (s *RDBConfigStore) DeleteVirtualKey(ctx context.Context, id string, tx ...
 		if err := txDB.WithContext(ctx).Where("virtual_key_id = ?", id).Delete(&tables.TableBudget{}).Error; err != nil {
 			return err
 		}
-		// Delete model configs scoped to this virtual key, along with their owned
-		// budgets/rate-limits. scope_id has no FK constraint, so this cleanup must be
-		// explicit; otherwise per-VK model limits would orphan and leak budget/rate-limit rows.
+		// Delete the key's limits, and the model configs they were made from. scope_id has no
+		// foreign key, so nothing else would.
 		if err := s.DeleteModelConfigsForScope(ctx, txDB, tables.ModelConfigScopeVirtualKey, id); err != nil {
 			return err
 		}
@@ -4720,13 +4691,17 @@ func (s *RDBConfigStore) GetVirtualKeyProviderConfigs(ctx context.Context, virtu
 		return nil, nil
 	}
 	var providerConfigs []tables.TableVirtualKeyProviderConfig
-	if err := db.WithContext(ctx).Where("virtual_key_id = ?", virtualKey.ID).Find(&providerConfigs).Error; err != nil {
+	if err := withoutKeptRateLimitID(db.WithContext(ctx)).Where("virtual_key_id = ?", virtualKey.ID).Find(&providerConfigs).Error; err != nil {
 		return nil, err
 	}
 	return providerConfigs, nil
 }
 
-// CreateVirtualKeyProviderConfig creates a new virtual key provider config in the database.
+// providerConfigLimitFields are the fields of a virtual key's provider config that show its limits, as virtualKeyLimitFields
+// are for the key.
+var providerConfigLimitFields = []string{"RateLimitID", "RateLimit", "Budgets"}
+
+// CreateVirtualKeyProviderConfig creates a new virtual key provider config in the database, without the limits it shows.
 func (s *RDBConfigStore) CreateVirtualKeyProviderConfig(ctx context.Context, virtualKeyProviderConfig *tables.TableVirtualKeyProviderConfig, tx ...*gorm.DB) error {
 	var txDB *gorm.DB
 	if len(tx) > 0 {
@@ -4785,7 +4760,7 @@ func (s *RDBConfigStore) CreateVirtualKeyProviderConfig(ctx context.Context, vir
 	// We'll manually associate the resolved keys after Create
 	virtualKeyProviderConfig.Keys = nil
 
-	if err := txDB.WithContext(ctx).Create(virtualKeyProviderConfig).Error; err != nil {
+	if err := txDB.WithContext(ctx).Omit(providerConfigLimitFields...).Create(virtualKeyProviderConfig).Error; err != nil {
 		return s.parseGormError(err)
 	}
 
@@ -4989,7 +4964,7 @@ func (s *RDBConfigStore) ReplaceVirtualKeyProviderConfigs(ctx context.Context, v
 	// CreateInBatches already splits the slice into batchSize-sized INSERTs, so the
 	// bound is enforced here without an extra chunking loop. Keys is omitted because
 	// the join rows are written explicitly below.
-	if err := txDB.Omit("Keys").CreateInBatches(providerConfigs, virtualKeyProviderConfigInsertBatchSize).Error; err != nil {
+	if err := txDB.Omit(append([]string{"Keys"}, providerConfigLimitFields...)...).CreateInBatches(providerConfigs, virtualKeyProviderConfigInsertBatchSize).Error; err != nil {
 		return s.parseGormError(err)
 	}
 	joinRows := make([]tables.TableVirtualKeyProviderConfigKey, 0)
@@ -5081,7 +5056,7 @@ func (s *RDBConfigStore) UpdateVirtualKeyProviderConfig(ctx context.Context, vir
 	// We'll manually manage the association after Save
 	virtualKeyProviderConfig.Keys = nil
 
-	if err := txDB.WithContext(ctx).Save(virtualKeyProviderConfig).Error; err != nil {
+	if err := txDB.WithContext(ctx).Omit(providerConfigLimitFields...).Save(virtualKeyProviderConfig).Error; err != nil {
 		return s.parseGormError(err)
 	}
 
@@ -6036,38 +6011,6 @@ func (s *RDBConfigStore) GetBudget(ctx context.Context, id string, tx ...*gorm.D
 	return &budget, nil
 }
 
-// GetVirtualKeyBudgets returns the budgets a virtual key holds through virtual_key_id, leaving out
-// any a model config has taken over.
-func (s *RDBConfigStore) GetVirtualKeyBudgets(ctx context.Context, virtualKeyID string, tx ...*gorm.DB) ([]tables.TableBudget, error) {
-	var txDB *gorm.DB
-	if len(tx) > 0 {
-		txDB = tx[0]
-	} else {
-		txDB = s.DB()
-	}
-	var budgets []tables.TableBudget
-	if err := txDB.WithContext(ctx).Where("virtual_key_id = ? AND model_config_id IS NULL", virtualKeyID).Find(&budgets).Error; err != nil {
-		return nil, err
-	}
-	return budgets, nil
-}
-
-// GetVirtualKeyProviderConfigBudgets returns the budgets a virtual key provider config holds through
-// provider_config_id, leaving out any a model config has taken over.
-func (s *RDBConfigStore) GetVirtualKeyProviderConfigBudgets(ctx context.Context, providerConfigID uint, tx ...*gorm.DB) ([]tables.TableBudget, error) {
-	var txDB *gorm.DB
-	if len(tx) > 0 {
-		txDB = tx[0]
-	} else {
-		txDB = s.DB()
-	}
-	var budgets []tables.TableBudget
-	if err := txDB.WithContext(ctx).Where("provider_config_id = ? AND model_config_id IS NULL", providerConfigID).Find(&budgets).Error; err != nil {
-		return nil, err
-	}
-	return budgets, nil
-}
-
 // CreateBudget creates a new budget in the database.
 func (s *RDBConfigStore) CreateBudget(ctx context.Context, budget *tables.TableBudget, tx ...*gorm.DB) error {
 	var txDB *gorm.DB
@@ -6119,12 +6062,6 @@ func (s *RDBConfigStore) UpdateBudget(ctx context.Context, budget *tables.TableB
 			return err
 		}
 		ownerBudget := *budget
-		if ownerBudget.VirtualKeyID == nil {
-			ownerBudget.VirtualKeyID = existing.VirtualKeyID
-		}
-		if ownerBudget.ProviderConfigID == nil {
-			ownerBudget.ProviderConfigID = existing.ProviderConfigID
-		}
 		if ownerBudget.TeamID == nil {
 			ownerBudget.TeamID = existing.TeamID
 		}
@@ -6180,55 +6117,6 @@ func (s *RDBConfigStore) UpdateBudget(ctx context.Context, budget *tables.TableB
 		return s.parseGormError(err)
 	}
 	return nil
-}
-
-// UpdateBudgetOverride atomically updates only override columns so concurrent usage changes are preserved.
-//
-// The grant is anchored at the budget's current window boundary rather than at
-// the persisted last_reset. Those differ by up to one reset-ticker interval,
-// because a node advances last_reset in memory before the next dump flushes it,
-// and anchoring one window behind would silently grant an extra window.
-func (s *RDBConfigStore) UpdateBudgetOverride(ctx context.Context, id string, amount float64, mode tables.BudgetOverrideMode, cyclesTotal int, calendarAligned bool, tx ...*gorm.DB) (*tables.TableBudget, error) {
-	if len(tx) == 0 {
-		var updated *tables.TableBudget
-		err := s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
-			var err error
-			updated, err = s.UpdateBudgetOverride(ctx, id, amount, mode, cyclesTotal, calendarAligned, transaction)
-			return err
-		})
-		return updated, err
-	}
-
-	txDB := tx[0].WithContext(ctx)
-	var budget tables.TableBudget
-	if err := dbForUpdate(txDB).First(&budget, "id = ?", id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-	// IsCalendarAligned is not persisted on the budget row and a bare First does
-	// not fire the owner's AfterFind, so the caller has to supply it.
-	budget.IsCalendarAligned = calendarAligned
-	if err := budget.SetOverrideAt(amount, mode, cyclesTotal, budget.WindowStart(time.Now())); err != nil {
-		return nil, err
-	}
-	if err := txDB.Session(&gorm.Session{SkipHooks: true}).Model(&tables.TableBudget{}).
-		Where("id = ?", id).
-		Updates(map[string]any{
-			"override_amount":           budget.OverrideAmount,
-			"override_mode":             budget.OverrideMode,
-			"override_cycles_remaining": budget.OverrideCyclesRemaining,
-			"override_cycles_total":     budget.OverrideCyclesTotal,
-			"override_anchor_reset":     budget.OverrideAnchorReset,
-			"updated_at":                time.Now(),
-		}).Error; err != nil {
-		return nil, s.parseGormError(err)
-	}
-	if err := txDB.First(&budget, "id = ?", id).Error; err != nil {
-		return nil, err
-	}
-	return &budget, nil
 }
 
 // DeleteBudget deletes a budget from the database.
@@ -6354,8 +6242,8 @@ func ownerAlignment(db *gorm.DB, model any, ids []string) (map[string]bool, erro
 }
 
 // GetLimitCalendarAlignment reports, for each existing budget and rate limit, whether it follows an
-// aligned owner: a budget its owner's calendar_aligned (a provider config's budget its key's), a rate
-// limit whether any owner linking it is aligned. Rows that don't exist are left out of the maps. A nil
+// aligned owner: a budget its owner's calendar_aligned, a rate limit whether any owner linking it is
+// aligned. The limits of virtual keys have windows and are not among them. Rows that don't exist are left out of the maps. A nil
 // tx (the mock store's transactions) reads nothing.
 func GetLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs, rateLimitIDs []string) (map[string]bool, map[string]bool, error) {
 	if tx == nil {
@@ -6365,23 +6253,20 @@ func GetLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs, rate
 	budgets, rateLimits := map[string]bool{}, map[string]bool{}
 
 	type budgetOwners struct {
-		ID               string
-		TeamID           *string
-		CustomerID       *string
-		VirtualKeyID     *string
-		ProviderConfigID *uint
-		ModelConfigID    *string
+		ID            string
+		TeamID        *string
+		CustomerID    *string
+		ModelConfigID *string
 	}
 	var budgetRows []budgetOwners
 	for chunk := range slices.Chunk(budgetIDs, calendarAlignmentChunk) {
 		var rows []budgetOwners
-		if err := db.Model(&tables.TableBudget{}).Select("id", "team_id", "customer_id", "virtual_key_id", "provider_config_id", "model_config_id").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+		if err := db.Model(&tables.TableBudget{}).Select("id", "team_id", "customer_id", "model_config_id").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
 			return nil, nil, fmt.Errorf("failed to read budget owners: %w", err)
 		}
 		budgetRows = append(budgetRows, rows...)
 	}
-	var teamIDs, customerIDs, keyIDs, modelConfigIDs []string
-	var providerConfigIDs []uint
+	var teamIDs, customerIDs, modelConfigIDs []string
 	for _, b := range budgetRows {
 		if b.TeamID != nil {
 			teamIDs = append(teamIDs, *b.TeamID)
@@ -6389,28 +6274,8 @@ func GetLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs, rate
 		if b.CustomerID != nil {
 			customerIDs = append(customerIDs, *b.CustomerID)
 		}
-		if b.VirtualKeyID != nil {
-			keyIDs = append(keyIDs, *b.VirtualKeyID)
-		}
 		if b.ModelConfigID != nil {
 			modelConfigIDs = append(modelConfigIDs, *b.ModelConfigID)
-		}
-		if b.ProviderConfigID != nil {
-			providerConfigIDs = append(providerConfigIDs, *b.ProviderConfigID)
-		}
-	}
-	keyOfProviderConfig := map[uint]string{}
-	for chunk := range slices.Chunk(providerConfigIDs, calendarAlignmentChunk) {
-		var rows []struct {
-			ID           uint
-			VirtualKeyID string
-		}
-		if err := db.Model(&tables.TableVirtualKeyProviderConfig{}).Select("id", "virtual_key_id").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
-			return nil, nil, fmt.Errorf("failed to read provider configs of budgets: %w", err)
-		}
-		for _, row := range rows {
-			keyOfProviderConfig[row.ID] = row.VirtualKeyID
-			keyIDs = append(keyIDs, row.VirtualKeyID)
 		}
 	}
 	teams, err := ownerAlignment(db, &tables.TableTeam{}, teamIDs)
@@ -6421,10 +6286,6 @@ func GetLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs, rate
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to read customer alignment: %w", err)
 	}
-	keys, err := ownerAlignment(db, &tables.TableVirtualKey{}, keyIDs)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to read virtual key alignment: %w", err)
-	}
 	modelConfigs, err := ownerAlignment(db, &tables.TableModelConfig{}, modelConfigIDs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to read model config alignment: %w", err)
@@ -6432,9 +6293,7 @@ func GetLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs, rate
 	for _, b := range budgetRows {
 		budgets[b.ID] = (b.TeamID != nil && teams[*b.TeamID]) ||
 			(b.CustomerID != nil && customers[*b.CustomerID]) ||
-			(b.VirtualKeyID != nil && keys[*b.VirtualKeyID]) ||
-			(b.ModelConfigID != nil && modelConfigs[*b.ModelConfigID]) ||
-			(b.ProviderConfigID != nil && keys[keyOfProviderConfig[*b.ProviderConfigID]])
+			(b.ModelConfigID != nil && modelConfigs[*b.ModelConfigID])
 	}
 
 	for chunk := range slices.Chunk(rateLimitIDs, calendarAlignmentChunk) {
@@ -6446,7 +6305,7 @@ func GetLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs, rate
 }
 
 // rateLimitChunkAlignment records in aligned whether each existing rate limit of chunk is linked by an
-// aligned owner. A provider config's rate limit follows its key.
+// aligned owner.
 func rateLimitChunkAlignment(db *gorm.DB, chunk []string, aligned map[string]bool) error {
 	var existing []string
 	if err := db.Model(&tables.TableRateLimit{}).Where("id IN ?", chunk).Pluck("id", &existing).Error; err != nil {
@@ -6462,21 +6321,13 @@ func rateLimitChunkAlignment(db *gorm.DB, chunk []string, aligned map[string]boo
 			}
 		}
 	}
-	for _, model := range []any{&tables.TableTeam{}, &tables.TableCustomer{}, &tables.TableVirtualKey{}, &tables.TableModelConfig{}} {
+	for _, model := range []any{&tables.TableTeam{}, &tables.TableCustomer{}, &tables.TableModelConfig{}} {
 		var linked []string
 		if err := db.Model(model).Where("rate_limit_id IN ? AND calendar_aligned = ?", chunk, true).Pluck("rate_limit_id", &linked).Error; err != nil {
 			return err
 		}
 		markLinked(linked)
 	}
-	var linked []string
-	if err := db.Model(&tables.TableVirtualKeyProviderConfig{}).
-		Joins("JOIN governance_virtual_keys ON governance_virtual_keys.id = governance_virtual_key_provider_configs.virtual_key_id").
-		Where("governance_virtual_key_provider_configs.rate_limit_id IN ? AND governance_virtual_keys.calendar_aligned = ?", chunk, true).
-		Pluck("governance_virtual_key_provider_configs.rate_limit_id", &linked).Error; err != nil {
-		return err
-	}
-	markLinked(linked)
 	return nil
 }
 
@@ -6740,6 +6591,16 @@ func (s *RDBConfigStore) GetModelConfigsByScopeAndScopeIDs(ctx context.Context, 
 	}
 	db := txDB.WithContext(ctx)
 	var modelConfigs []tables.TableModelConfig
+	if ModelConfigsAreLimits(scope) {
+		for chunk := range slices.Chunk(scopeIDs, modelConfigScopeIDChunkSize) {
+			ofLimits, err := ModelConfigsFromLimits(ctx, txDB, limitsOfOwners(scope, chunk))
+			if err != nil {
+				return nil, err
+			}
+			modelConfigs = append(modelConfigs, ofLimits...)
+		}
+		return modelConfigs, nil
+	}
 	// scope_id binds as one parameter per chunk, and the relations load below in
 	// batches, so neither the id list nor a large result can push a statement past
 	// the dialect's bind-parameter limit. Rows keep the per-chunk read order.
@@ -6759,6 +6620,13 @@ func (s *RDBConfigStore) GetModelConfigsByScopeAndScopeIDs(ctx context.Context, 
 		modelConfigs = append(modelConfigs, chunk...)
 	}
 	return modelConfigs, nil
+}
+
+// limitsOfOwners narrows a query of limits to those of the owners of scope with these IDs.
+func limitsOfOwners(scope string, scopeIDs []string) func(*gorm.DB) *gorm.DB {
+	return func(q *gorm.DB) *gorm.DB {
+		return q.Where("scope = ?", scope).Where(queryscope.InStrings(q, "COALESCE(scope_id, '')", scopeIDs))
+	}
 }
 
 // loadModelConfigRelations attaches Budgets, the legacy Budget and RateLimit to
@@ -7056,6 +6924,11 @@ func (s *RDBConfigStore) DeleteModelConfigsForScope(ctx context.Context, txDB *g
 	if txDB == nil {
 		return fmt.Errorf("DeleteModelConfigsForScope requires the owner-delete transaction, got nil tx")
 	}
+	if ModelConfigsAreLimits(scope) {
+		if err := s.DeleteOwnerLimits(ctx, txDB, scope, scopeID); err != nil {
+			return err
+		}
+	}
 	return s.deleteModelConfigsWhere(ctx, txDB, "scope = ? AND scope_id = ?", scope, scopeID)
 }
 
@@ -7068,6 +6941,9 @@ func (s *RDBConfigStore) GetModelConfigsForScope(ctx context.Context, txDB *gorm
 	if txDB == nil {
 		return nil, fmt.Errorf("GetModelConfigsForScope requires the caller's transaction, got nil tx")
 	}
+	if ModelConfigsAreLimits(scope) {
+		return ModelConfigsFromLimits(ctx, txDB, limitsOfOwners(scope, []string{scopeID}))
+	}
 	var modelConfigs []tables.TableModelConfig
 	if err := txDB.WithContext(ctx).Preload("Budgets").Preload("RateLimit").
 		Where("scope = ? AND scope_id = ?", scope, scopeID).
@@ -7077,67 +6953,24 @@ func (s *RDBConfigStore) GetModelConfigsForScope(ctx context.Context, txDB *gorm
 	return modelConfigs, nil
 }
 
-// CreateModelConfig creates a new model config in the database.
+// CreateModelConfig creates a new model config in the database, for a scope whose model configs are not stored as limits
+// (ModelConfigsAreLimits). A provider it names is held until it is saved, as DeleteProvider takes every config of its
+// provider along; one set up through the environment has no row. The owner of its scope is the caller's to hold.
 func (s *RDBConfigStore) CreateModelConfig(ctx context.Context, modelConfig *tables.TableModelConfig, tx ...*gorm.DB) error {
-	// Locking the scope owner and inserting the config must be atomic, so wrap in a
-	// transaction when the caller didn't supply one.
 	if len(tx) == 0 || tx[0] == nil {
 		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
 			return s.CreateModelConfig(ctx, modelConfig, transaction)
 		})
 	}
 	txDB := tx[0]
-
-	// Serialize against deletion of the scope owner. A scoped config's scope_id carries
-	// no FK, so without this a CreateModelConfig for scope=virtual_key could commit just
-	// after a concurrent DeleteVirtualKey, leaving the config (and its owned budgets/
-	// rate-limits) pointing at a virtual key that no longer exists. Locking the owner row
-	// makes the two transactions mutually exclusive and surfaces an already-deleted owner
-	// as ErrNotFound. Callers that create owner-scoped configs must create the owner first.
-	if err := s.lockModelConfigScopeOwner(ctx, txDB, modelConfig); err != nil {
-		return err
+	if modelConfig.Provider != nil && *modelConfig.Provider != "" {
+		var provider tables.TableProvider
+		if err := dbForUpdate(txDB.WithContext(ctx)).First(&provider, "name = ?", *modelConfig.Provider).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
 	}
-
 	if err := txDB.WithContext(ctx).Create(modelConfig).Error; err != nil {
 		return s.parseGormError(err)
-	}
-	return nil
-}
-
-// lockModelConfigScopeOwner takes a FOR UPDATE lock on the row a scoped model config
-// targets and confirms it still exists, returning ErrNotFound when the owner is gone.
-// Global configs (no scope owner) are a no-op. Only scopes whose owner table lives in
-// this store are locked; other scopes (e.g. the enterprise "user" scope, whose owner
-// table is out of package) are the responsibility of their own create path. The lock is
-// FOR UPDATE on Postgres and a plain existence check on SQLite (whose writer
-// serialization already prevents the interleave), mirroring lockBudgetOwner.
-//
-// Provider-bound configs (any scope) are additionally serialized against
-// DeleteProvider, which tears down every config matching the provider column. The
-// provider row is optional — providers may be env-configured with no DB row — so
-// absence is tolerated rather than treated as a missing owner.
-func (s *RDBConfigStore) lockModelConfigScopeOwner(ctx context.Context, txDB *gorm.DB, mc *tables.TableModelConfig) error {
-	if mc == nil {
-		return nil
-	}
-	if mc.Provider != nil && *mc.Provider != "" {
-		var provider tables.TableProvider
-		if err := dbForUpdate(txDB.WithContext(ctx)).First(&provider, "name = ?", *mc.Provider).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-	}
-	if mc.ScopeID == nil || *mc.ScopeID == "" {
-		return nil
-	}
-	switch mc.Scope {
-	case tables.ModelConfigScopeVirtualKey:
-		var vk tables.TableVirtualKey
-		if err := dbForUpdate(txDB.WithContext(ctx)).First(&vk, "id = ?", *mc.ScopeID).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrNotFound
-			}
-			return err
-		}
 	}
 	return nil
 }

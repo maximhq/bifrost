@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -55,9 +56,10 @@ func TestUsageSyncMatchesGovernanceChargingForToolsAndRelays(t *testing.T) {
 
 			budgetIDs, _ := reqCtx.Value(schemas.BifrostContextKeyGovernanceBudgetIDs).([]string)
 			rateLimitIDs, _ := reqCtx.Value(schemas.BifrostContextKeyGovernanceRateLimitIDs).([]string)
+			limitRefs, _ := reqCtx.Value(schemas.BifrostContextKeyGovernanceLimitRefs).(schemas.LimitRefs)
 			require.NoError(t, logs.CreateMCPToolLog(ctx, &logstore.MCPToolLog{
 				ID: fmt.Sprintf("tool-%d", i), Timestamp: rowTime, ToolName: "tool", Status: status,
-				BudgetIDsParsed: budgetIDs, RateLimitIDsParsed: rateLimitIDs,
+				BudgetIDsParsed: budgetIDs, RateLimitIDsParsed: rateLimitIDs, LimitRefs: limitRefs,
 			}))
 		}
 		requireLogsMatchCounter(t, logs, store, "tool-rl", rowTime)
@@ -78,13 +80,14 @@ func TestUsageSyncMatchesGovernanceChargingForToolsAndRelays(t *testing.T) {
 
 			budgetIDs, _ := reqCtx.Value(schemas.BifrostContextKeyGovernanceBudgetIDs).([]string)
 			rateLimitIDs, _ := reqCtx.Value(schemas.BifrostContextKeyGovernanceRateLimitIDs).([]string)
+			limitRefs, _ := reqCtx.Value(schemas.BifrostContextKeyGovernanceLimitRefs).(schemas.LimitRefs)
 			status := "success"
 			if statusCode >= 400 {
 				status = "error"
 			}
 			inserted, err := logs.BatchCreateRelayLogsIfNotExists(ctx, []*logstore.RelayLog{{
 				ID: fmt.Sprintf("relay-%d", i), Timestamp: rowTime, RelayName: "tavily", Kind: "call", Status: status, StatusCode: statusCode,
-				BudgetIDsParsed: budgetIDs, RateLimitIDsParsed: rateLimitIDs,
+				BudgetIDsParsed: budgetIDs, RateLimitIDsParsed: rateLimitIDs, LimitRefs: limitRefs,
 			}})
 			require.NoError(t, err)
 			require.Len(t, inserted, 1)
@@ -97,8 +100,8 @@ func TestUsageSyncMatchesGovernanceChargingForToolsAndRelays(t *testing.T) {
 // what the hooks charged it. The logs hold only this subtest's rows for the counter, since each uses its own limit.
 func requireLogsMatchCounter(t *testing.T, logs logstore.LogStore, store *LocalGovernanceStore, id string, rowTime time.Time) {
 	t.Helper()
-	tokens, requests := totalRateLimitFromLogs(t, logs, id, rowTime.Add(-time.Hour))
-	charged := store.LoadRateLimit(context.Background(), id)
+	tokens, requests := totalRateLimitFromLogs(t, logs, id, refsTo(t, store, id), rowTime.Add(-time.Hour))
+	charged := loadRateLimit(t, store, id)
 	require.NotNil(t, charged)
 	require.Positive(t, charged.RequestCurrentUsage, "the hooks charged requests to compare")
 	require.Equal(t, charged.RequestCurrentUsage, requests, "requests: the logs say what the hooks charged")
@@ -106,8 +109,8 @@ func requireLogsMatchCounter(t *testing.T, logs logstore.LogStore, store *LocalG
 }
 
 // totalRateLimitFromLogs reads every row of the usage tables through the cursor reader and adds up the tokens
-// and requests the usage rules give a rate limit, for rows not older than since.
-func totalRateLimitFromLogs(t *testing.T, logs logstore.LogStore, id string, since time.Time) (tokens, requests int64) {
+// and requests the usage rules give a rate limit, or the limits with windows that show it (refs), for rows not older than since.
+func totalRateLimitFromLogs(t *testing.T, logs logstore.LogStore, id string, refs schemas.LimitRefs, since time.Time) (tokens, requests int64) {
 	t.Helper()
 	ctx := context.Background()
 	reader, ok := logs.(logstore.UsageCutReader)
@@ -124,11 +127,9 @@ func totalRateLimitFromLogs(t *testing.T, logs logstore.LogStore, id string, sin
 				if row.Timestamp.Before(since) {
 					continue
 				}
-				for _, rateLimitID := range row.RateLimitIDs {
-					if rateLimitID == id {
-						tokens += row.Tokens
-						requests += row.Requests
-					}
+				if slices.Contains(row.RateLimitIDs, id) || slices.ContainsFunc(row.LimitRefs, func(ref schemas.LimitRef) bool { return slices.Contains(refs, ref) }) {
+					tokens += row.Tokens
+					requests += row.Requests
 				}
 			}
 		}

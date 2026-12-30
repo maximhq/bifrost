@@ -164,7 +164,7 @@ func TestWindowStartCalendarAlignedDayUsesCalendarBoundary(t *testing.T) {
 // periods, using the calendar counter rather than rolling arithmetic.
 func TestCalendarAlignedOverrideSpansExactlyGrantedPeriods(t *testing.T) {
 	// Granted mid-afternoon; the anchor is the calendar period start, as
-	// UpdateBudgetOverride computes it via WindowStart.
+	// UpdateOwnerOverride computes it via WindowStart.
 	grantDay := utcDate(2026, time.March, 10, 0)
 	budget := &TableBudget{
 		MaxLimit:          100,

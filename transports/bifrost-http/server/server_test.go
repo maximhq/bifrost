@@ -154,15 +154,15 @@ func (reloadVirtualKeyToolManager) ExecuteResponsesMCPTool(context.Context, *sch
 }
 
 // TestVirtualKeyReloadAndRemoveFollowTheDatabase checks the key wrappers against a real config
-// store: ReloadVirtualKey brings the key into memory, a later reload picks up a budget and a
-// key-scoped model config written after it, a reload after that model config is deleted drops it,
-// and RemoveVirtualKey drops the key and its budget once its row is deleted.
+// store: ReloadVirtualKey brings the key into memory, a later reload picks up the limits written
+// after it with the usage saved for them, a reload after one is deleted drops it, and
+// RemoveVirtualKey drops the key and its limits once its row is deleted.
 func TestVirtualKeyReloadAndRemoveFollowTheDatabase(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
 	store := server.Config.ConfigStore
-	vkScope := configstoreTables.ModelConfigScopeVirtualKey
-	keyID := "vk-1"
+	vkScope, keyID, cost := configstoreTables.ModelConfigScopeVirtualKey, "vk-1", 10.0
+	limits := server.Config.LiveStore.Collections.Limits
 
 	storeTestVirtualKey(t, server, keyID, "app", "sk-bf-app")
 	err := server.ReloadVirtualKey(ctx, keyID)
@@ -170,27 +170,27 @@ func TestVirtualKeyReloadAndRemoveFollowTheDatabase(t *testing.T) {
 	vk, ok := gs.GetVirtualKey(ctx, "sk-bf-app")
 	require.True(t, ok, "the reloaded key is served by its value")
 	require.Equal(t, "app", vk.Name, "memory holds the key's row")
-	require.Empty(t, vk.BudgetIDs)
 
-	require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "budget-1", MaxLimit: 10, ResetDuration: "1d", LastReset: time.Now(), VirtualKeyID: &keyID}))
-	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: vkScope, ScopeID: &keyID}))
-	_, ok = gs.GetVirtualKeyByID(ctx, keyID)
-	require.True(t, ok)
-	require.Nil(t, gs.LoadBudget(ctx, "budget-1"), "memory changes only when the key is reloaded")
-	err = server.ReloadVirtualKey(ctx, keyID)
-	require.NoError(t, err)
-	vk, ok = gs.GetVirtualKeyByID(ctx, keyID)
-	require.True(t, ok)
-	require.Equal(t, []string{"budget-1"}, vk.BudgetIDs, "the key holds the new budget")
-	budget := gs.LoadBudget(ctx, "budget-1")
-	require.NotNil(t, budget, "governance enforces the new budget")
-	require.Equal(t, 10.0, budget.MaxLimit)
-	require.Equal(t, []string{"mc-1"}, scopedModelConfigIDs(gs, vkScope, keyID), "the key-scoped model config came with the key")
+	for _, l := range []configstoreTables.TableLimit{{ID: "own", Model: configstoreTables.ModelConfigAllModels}, {ID: "model", Model: "gpt-4o"}} {
+		l.Scope, l.ScopeID = vkScope, &keyID
+		require.NoError(t, store.DB().Create(&l).Error)
+		require.NoError(t, store.DB().Create(&configstoreTables.TableLimitWindow{ID: l.ID + "-day", LimitID: l.ID, ResetPeriod: "1d", MaxCost: &cost}).Error)
+		require.NoError(t, store.DB().Create(&configstoreTables.TableLimitCounter{WindowID: l.ID + "-day", Cost: 4}).Error)
+	}
+	_, ok = limits.Get("own")
+	require.False(t, ok, "memory changes only when the key is reloaded")
+	require.NoError(t, server.ReloadVirtualKey(ctx, keyID))
+	for _, id := range []string{"own", "model"} {
+		_, ok = limits.Get(id)
+		require.True(t, ok, "the %s limit came with the key", id)
+		counter, _ := gs.LimitCounter(governance.CounterKey{WindowID: id + "-day"})
+		require.Equal(t, 4.0, counter.TotalUsage.Cost, "with its saved usage")
+	}
 
-	require.NoError(t, store.DeleteModelConfig(ctx, "mc-1"))
-	err = server.ReloadVirtualKey(ctx, keyID)
-	require.NoError(t, err)
-	require.Empty(t, scopedModelConfigIDs(gs, vkScope, keyID), "a key-scoped model config the write deleted stops enforcing")
+	require.NoError(t, store.DB().Where("id = ?", "model").Delete(&configstoreTables.TableLimit{}).Error)
+	require.NoError(t, server.ReloadVirtualKey(ctx, keyID))
+	_, ok = limits.Get("model")
+	require.False(t, ok, "a limit the write deleted stops enforcing")
 
 	require.NoError(t, store.DeleteVirtualKey(ctx, keyID))
 	require.NoError(t, server.RemoveVirtualKey(ctx, keyID))
@@ -198,7 +198,8 @@ func TestVirtualKeyReloadAndRemoveFollowTheDatabase(t *testing.T) {
 	require.False(t, ok, "the removed key is gone")
 	_, ok = gs.GetVirtualKey(ctx, "sk-bf-app")
 	require.False(t, ok, "and no longer served by its value")
-	require.Nil(t, gs.LoadBudget(ctx, "budget-1"), "and its budget went with it")
+	_, ok = limits.Get("own")
+	require.False(t, ok, "and its limits went with it")
 }
 
 // TestVirtualKeyIDAnswersAsyncJobKeyLookups checks the async job executor's key lookup: a key's
@@ -339,10 +340,15 @@ func (s *failingGovernanceReadStore) GetProviders(ctx context.Context) ([]config
 // storeModelConfigLimit saves a global model config with a $5 daily budget, as the model limits API does.
 func storeModelConfigLimit(t *testing.T, store configstore.ConfigStore, mc configstoreTables.TableModelConfig) {
 	t.Helper()
-	mc.Scope = configstoreTables.ModelConfigScopeGlobal
+	saveDailyLimit(t, store, configstoreTables.ModelConfigScopeGlobal, "", configstore.PlacedLimit{Provider: mc.Provider, Model: mc.ModelName, NewID: mc.ID})
+}
+
+// saveDailyLimit saves limit for its owner with a $5 daily budget.
+func saveDailyLimit(t *testing.T, store configstore.ConfigStore, scope, scopeID string, limit configstore.PlacedLimit) {
+	t.Helper()
+	limit.Config = configstoreTables.LimitConfig{Windows: []configstoreTables.LimitWindowConfig{{Reset: "1d", Cost: schemas.Ptr(5.0)}}}
 	require.NoError(t, store.ExecuteTransaction(context.Background(), func(tx *gorm.DB) error {
-		_, err := store.SaveLimit(context.Background(), tx, mc.Scope, "", "", configstore.PlacedLimit{Provider: mc.Provider, Model: mc.ModelName, NewID: mc.ID,
-			Config: configstoreTables.LimitConfig{Windows: []configstoreTables.LimitWindowConfig{{Reset: "1d", Cost: schemas.Ptr(5.0)}}}})
+		_, err := store.SaveLimit(context.Background(), tx, scope, scopeID, "", limit)
 		return err
 	}))
 }
@@ -522,29 +528,29 @@ func TestFromMemoryGovernanceRoutesMatchTheDatabaseOrRefuse(t *testing.T) {
 }
 
 // TestReloadVirtualKeysMatchesPerKeyReload checks that a batched reload leaves every key as
-// ReloadVirtualKey would: each key's row replaces its record, with its key-scoped model configs,
+// ReloadVirtualKey would: each key's row replaces its record, with its limits,
 // duplicates are read once, and an id with no row is read again as the options say, then skipped
 // without an error.
 func TestReloadVirtualKeysMatchesPerKeyReload(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
 	store := server.Config.ConfigStore
-	vkScope := configstoreTables.ModelConfigScopeVirtualKey
 
 	storeTestVirtualKey(t, server, "vk-a", "old-a", "sk-bf-a")
 	storeTestVirtualKey(t, server, "vk-b", "old-b", "sk-bf-b")
 	require.NoError(t, server.ReloadVirtualKeys(ctx, []string{"vk-a", "vk-b"}))
 
 	require.NoError(t, store.DB().Model(&configstoreTables.TableVirtualKey{}).Where("id = ?", "vk-a").Update("name", "new-a").Error)
-	scopeB := "vk-b"
-	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-b", ModelName: "gpt-4o", Scope: vkScope, ScopeID: &scopeB}))
+	saveDailyLimit(t, store, configstoreTables.ModelConfigScopeVirtualKey, "vk-b", configstore.PlacedLimit{Model: "gpt-4o", NewID: "mc-b"})
 
 	require.NoError(t, server.ReloadVirtualKeys(ctx, []string{"vk-a", "vk-b", "vk-missing", "vk-a"}, livestore.RetryMissing(1, time.Millisecond)))
 
 	vk, ok := gs.GetVirtualKeyByID(ctx, "vk-a")
 	require.True(t, ok)
 	require.Equal(t, "new-a", vk.Name)
-	require.Equal(t, []string{"mc-b"}, scopedModelConfigIDs(gs, vkScope, "vk-b"))
+	limit, held := server.Config.LiveStore.Collections.Limits.Get("mc-b")
+	require.True(t, held, "a limit the key got is in memory")
+	require.Equal(t, schemas.Ptr("vk-b"), limit.ScopeID)
 	_, ok = gs.GetVirtualKeyByID(ctx, "vk-missing")
 	require.False(t, ok)
 }
@@ -4175,15 +4181,6 @@ func TestGovernanceWritesWithoutPluginReportItAndKeepLiveStore(t *testing.T) {
 
 // liveStoreForTest returns a new, empty live store closed when the test ends.
 var liveStoreForTest = livestoretest.New
-
-// scopedModelConfigIDs returns the IDs of the model configs memory holds for one scope and scope ID.
-func scopedModelConfigIDs(gs *governance.LocalGovernanceStore, scope, scopeID string) []string {
-	var ids []string
-	for _, mc := range gs.ScopedModelConfigs(scope, scopeID) {
-		ids = append(ids, mc.ID)
-	}
-	return ids
-}
 
 // TestRemovingADeletedTeamOrCustomerClearsItsReferences checks that removing a team or customer
 // whose row the database has deleted leaves no key or team naming it: the records naming it are

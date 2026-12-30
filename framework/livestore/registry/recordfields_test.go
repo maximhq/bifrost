@@ -191,7 +191,7 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 		return &tables.TableVirtualKey{
 			ID: id, Name: id, Value: *schemas.NewSecretVar("sk-" + id), PreviousValue: *schemas.NewSecretVar("sk-" + id + "-old"),
 			PreviousValueExpiresAt: &future, ExpiresAt: &future, CalendarAligned: true, AllowAllProviders: true,
-			DisableContentLogging: ptr(true), Metadata: map[string]string{"env": "prod"}, CreatedByUserID: ptr("user-1"), RateLimitID: ptr("rl-vk"),
+			DisableContentLogging: ptr(true), Metadata: map[string]string{"env": "prod"}, CreatedByUserID: ptr("user-1"),
 		}
 	}
 	inTeam, inCustomer, inBusinessUnit := full("vk-team"), full("vk-customer"), full("vk-business-unit")
@@ -199,7 +199,7 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 	insert(t, db, inTeam, inCustomer, inBusinessUnit)
 	pc := &tables.TableVirtualKeyProviderConfig{
 		VirtualKeyID: "vk-team", Provider: "openai", Weight: ptr(1.0), AllowedModels: schemas.WhiteList{"gpt-4o"},
-		BlacklistedModels: schemas.BlackList{"gpt-3.5"}, AllowAllKeys: true, RateLimitID: ptr("rl-pc"),
+		BlacklistedModels: schemas.BlackList{"gpt-3.5"}, AllowAllKeys: true,
 	}
 	insert(t, db, pc)
 	insert(t, db,
@@ -208,14 +208,13 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 		&tables.TableVirtualKeyRelayGrant{VirtualKeyID: "vk-team", RelayName: "stripe"},
 		&tables.TableVirtualKeyVirtualMCP{VirtualKeyID: "vk-team", VirtualMCPID: virtualMCP.ID},
 		&tables.TableModelConfig{
-			ID: "mc-1", ModelName: "gpt-4o", Provider: ptr("openai"), Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ptr("vk-team"),
+			ID: "mc-1", ModelName: "gpt-4o", Provider: ptr("openai"), Scope: tables.ModelConfigScopeProject, ScopeID: ptr("p-1"),
 			RateLimitID: ptr("rl-mc"), BudgetID: ptr("b-mc-legacy"), CalendarAligned: true,
 		},
 	)
-	keyBudget, pcBudget, teamBudget, custBudget, mcBudget := budgetRow("b-vk", 1), budgetRow("b-pc", 2), budgetRow("b-team", 3), budgetRow("b-cust", 4), budgetRow("b-mc", 5)
-	keyBudget.VirtualKeyID, pcBudget.ProviderConfigID = ptr("vk-team"), ptr(pc.ID)
+	teamBudget, custBudget, mcBudget := budgetRow("b-team", 3), budgetRow("b-cust", 4), budgetRow("b-mc", 5)
 	teamBudget.TeamID, custBudget.CustomerID, mcBudget.ModelConfigID = ptr("team-1"), ptr("cust-1"), ptr("mc-1")
-	insert(t, db, keyBudget, pcBudget, teamBudget, custBudget, mcBudget)
+	insert(t, db, teamBudget, custBudget, mcBudget)
 
 	keys, err := VirtualKeysByID(ctx, db, []string{"vk-team", "vk-customer", "vk-business-unit"})
 	require.NoError(t, err)
@@ -384,7 +383,7 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	}
 	requireLoaderFillsEveryField(t, "provider key config", schemaKeys, nil)
 
-	// A budget and a rate limit name one holder each: a key, its provider config, a team, a customer or a
+	// A budget and a rate limit name one holder each: a team, a customer or a
 	// model config, so one of each holder between them fills every holder field.
 	fullRateLimit := func(id string) *tables.TableRateLimit {
 		r := rateLimitRow(id, 5)
@@ -394,14 +393,13 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 		return r
 	}
 	insert(t, db,
-		fullRateLimit("rl-vk"), fullRateLimit("rl-pc"), fullRateLimit("rl-team"), fullRateLimit("rl-cust"), fullRateLimit("rl-mc"),
+		fullRateLimit("rl-team"), fullRateLimit("rl-cust"), fullRateLimit("rl-mc"),
 		&tables.TableCustomer{ID: "cust-1", Name: "Acme", RateLimitID: ptr("rl-cust"), CalendarAligned: true},
 		&tables.TableTeam{ID: "team-1", Name: "Platform", CustomerID: ptr("cust-1"), RateLimitID: ptr("rl-team"), CalendarAligned: true},
-		&tables.TableVirtualKey{ID: "vk-1", Name: "vk-1", Value: *secret("sk-vk-1"), TeamID: ptr("team-1"), RateLimitID: ptr("rl-vk"), CalendarAligned: true},
+		&tables.TableVirtualKey{ID: "vk-1", Name: "vk-1", Value: *secret("sk-vk-1"), TeamID: ptr("team-1"), CalendarAligned: true},
 	)
-	pc := &tables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-1", Provider: "openai", RateLimitID: ptr("rl-pc")}
-	insert(t, db, pc,
-		&tables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ptr("vk-1"), RateLimitID: ptr("rl-mc"), CalendarAligned: true},
+	insert(t, db,
+		&tables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeProject, ScopeID: ptr("p-1"), RateLimitID: ptr("rl-mc"), CalendarAligned: true},
 	)
 	full := func(id string) *tables.TableBudget {
 		b := budgetRow(id, 10)
@@ -410,20 +408,23 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 		b.ConfigHash = "budget-hash"
 		return b
 	}
-	vkBudget, pcBudget, teamBudget, custBudget, mcBudget, unitBudget := full("b-vk"), full("b-pc"), full("b-team"), full("b-cust"), full("b-mc"), full("b-unit")
-	vkBudget.VirtualKeyID, pcBudget.ProviderConfigID = ptr("vk-1"), ptr(pc.ID)
+	teamBudget, custBudget, mcBudget, unitBudget := full("b-team"), full("b-cust"), full("b-mc"), full("b-unit")
 	teamBudget.TeamID, custBudget.CustomerID, mcBudget.ModelConfigID, unitBudget.BusinessUnitID = ptr("team-1"), ptr("cust-1"), ptr("mc-1"), ptr("unit-1")
-	insert(t, db, vkBudget, pcBudget, teamBudget, custBudget, mcBudget, unitBudget)
+	insert(t, db, teamBudget, custBudget, mcBudget, unitBudget)
 
-	limitInput := map[string]string{"CalendarAlignedInput": "a request's calendar setting, which the write moves onto its holder; no column holds it"}
+	limitInput := map[string]string{
+		"CalendarAlignedInput": "a request's calendar setting, which the write moves onto its holder; no column holds it",
+		"VirtualKeyID":         "names the key a limit with windows was made from; such a budget is no record",
+		"ProviderConfigID":     "names the key's provider config a limit with windows was made from; such a budget is no record",
+	}
 	rateLimitInput := map[string]string{
 		"CalendarAlignedInput":              limitInput["CalendarAlignedInput"],
 		"KeepStoredExcludeCachedReadTokens": "an update's ask to keep the stored flag under its row lock; no column holds it",
 	}
-	budgets, err := LimitReads{}.BudgetsByID(ctx, db, []string{"b-vk", "b-pc", "b-team", "b-cust", "b-mc", "b-unit"})
+	budgets, err := LimitReads{}.BudgetsByID(ctx, db, []string{"b-team", "b-cust", "b-mc", "b-unit"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "budget", budgets, limitInput)
-	rateLimits, err := LimitReads{}.RateLimitsByID(ctx, db, []string{"rl-vk", "rl-pc", "rl-team", "rl-cust", "rl-mc"})
+	rateLimits, err := LimitReads{}.RateLimitsByID(ctx, db, []string{"rl-team", "rl-cust", "rl-mc"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "rate limit", rateLimits, rateLimitInput)
 

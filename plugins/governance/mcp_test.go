@@ -303,8 +303,7 @@ func TestPostMCPHook_RecordsAccountedLimitIDs(t *testing.T) {
 	require.NoError(t, err)
 	plugin.wg.Wait()
 
-	rateLimitIDs, _ := ctx.Value(schemas.BifrostContextKeyGovernanceRateLimitIDs).([]string)
-	assert.Contains(t, rateLimitIDs, "vk-rl")
+	assert.Equal(t, refsTo(t, store, "vk-rl"), ctx.Value(schemas.BifrostContextKeyGovernanceLimitRefs))
 }
 
 // A prompt or resource read is accounted against the caller's limits like a tool call.
@@ -332,8 +331,7 @@ func TestPostMCPHook_AccountsPromptAndResourceReads(t *testing.T) {
 			require.NoError(t, err)
 			plugin.wg.Wait()
 
-			rateLimitIDs, _ := ctx.Value(schemas.BifrostContextKeyGovernanceRateLimitIDs).([]string)
-			assert.Contains(t, rateLimitIDs, "vk-rl")
+			assert.Equal(t, refsTo(t, store, "vk-rl"), ctx.Value(schemas.BifrostContextKeyGovernanceLimitRefs))
 		})
 	}
 }

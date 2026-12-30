@@ -18,7 +18,7 @@ import (
 )
 
 // TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive checks that a write switching an owner's
-// calendar alignment on, a virtual key's tier included, has its limits' open windows moved before
+// calendar alignment on has its limits' open windows moved before
 // the refresh brings the limits in aligned: a subscriber that sees the aligned budget and rate limit
 // ahead of governance already finds their windows on this month's boundary, so no sweep or charge
 // in between reads them as overdue, and the usage is kept.
@@ -60,33 +60,6 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 				return err
 			},
 			holds: func(budget *configstoreTables.TableBudget, id string) { budget.CustomerID = &id },
-		},
-		"virtual key": {
-			table: &configstoreTables.TableVirtualKey{},
-			create: func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error {
-				return store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true), RateLimitID: rateLimitID})
-			},
-			reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
-				err := server.ReloadVirtualKey(ctx, id)
-				return err
-			},
-			holds: func(budget *configstoreTables.TableBudget, id string) { budget.VirtualKeyID = &id },
-		},
-		// A virtual key's tier is a key-scoped model config, here under the key's own ID, holding the
-		// limits with its own flag; the key's reload brings it in.
-		"virtual key tier": {
-			table: &configstoreTables.TableModelConfig{},
-			create: func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error {
-				if err := store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true)}); err != nil {
-					return err
-				}
-				return store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: id, ModelName: configstoreTables.ModelConfigAllModels, Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: &id, RateLimitID: rateLimitID})
-			},
-			reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
-				err := server.ReloadVirtualKey(ctx, id)
-				return err
-			},
-			holds: func(budget *configstoreTables.TableBudget, id string) { budget.ModelConfigID = &id },
 		},
 	}
 	for name, o := range owners {

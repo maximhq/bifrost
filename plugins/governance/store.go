@@ -10,7 +10,6 @@ import (
 	"maps"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -215,7 +214,7 @@ type GovernanceStore interface {
 	// included. A provider's own limits are the tier of that provider on every model.
 	GlobalModelLimits(ctx context.Context, provider schemas.ModelProvider, model string) (budgets, rateLimits, limits []schemas.Limit)
 	// OwnerLimits reports what funds a permit's owner whichever provider serves the request: for a
-	// virtual key, its own limits plus its team's and customer's. Not on the permit because these
+	// virtual key, its team's and customer's. Not on the permit because these
 	// cannot tell one provider from another, so load balancing has no use for them and asking once
 	// per candidate answers the same question N times.
 	//
@@ -254,6 +253,10 @@ type GovernanceStore interface {
 	// empty, on the given windows and keeps what memory holds none for. A caller runs it before it brings in windows
 	// that can begin with usage, or a request would be counted from zero first.
 	LoadLimitCounters(ctx context.Context, consumerType, consumerID string, windowIDs []string) error
+	// MoveLimitUsage makes the counters of a limit's owner follow a save that moved a token or request cap to another
+	// window, before the refresh brings next, the limit as it is stored now, in. A store that keeps the counters of other
+	// nodes makes them follow too, whatever follow is.
+	MoveLimitUsage(next *registry.Limit, follow func(from, to CounterKey, move UsageMove))
 	// CheckProviderCandidateExclusion reports whether a load-balancing candidate can serve this
 	// request right now, answering with a Decision like the checks above. What to tell the caller
 	// about a refusal is the caller's to word: it is the one writing a routing log. Only spending
@@ -1235,66 +1238,14 @@ func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigS
 	if err != nil {
 		return nil, err
 	}
-	refreshVKAssociations := func(vk *configstoreTables.TableVirtualKey) {
-		if vk == nil {
-			return
-		}
-		// Replace the row's budgets and rate limit with the live ones, which carry the usage
-		// counted since the row was written.
-		if len(vk.Budgets) > 0 {
-			liveBudgets := make([]configstoreTables.TableBudget, 0, len(vk.Budgets))
-			for _, b := range vk.Budgets {
-				if lb, exists := src.budgets.Load(b.ID); exists && lb != nil {
-					if budget, ok := lb.(*configstoreTables.TableBudget); ok {
-						liveBudgets = append(liveBudgets, *budget)
-					}
-				}
-			}
-			vk.Budgets = liveBudgets
-		}
-		if vk.RateLimitID != nil {
-			if liveRL, exists := src.rateLimits.Load(*vk.RateLimitID); exists && liveRL != nil {
-				if rl, ok := liveRL.(*configstoreTables.TableRateLimit); ok {
-					vk.RateLimit = rl
-				}
-			}
-		}
-		if len(vk.ProviderConfigs) > 0 {
-			configs := make([]configstoreTables.TableVirtualKeyProviderConfig, len(vk.ProviderConfigs))
-			copy(configs, vk.ProviderConfigs)
-			for i := range configs {
-				// Hydrate provider config multi-budgets
-				if len(configs[i].Budgets) > 0 {
-					liveBudgets := make([]configstoreTables.TableBudget, 0, len(configs[i].Budgets))
-					for _, b := range configs[i].Budgets {
-						if lb, exists := src.budgets.Load(b.ID); exists && lb != nil {
-							if budget, ok := lb.(*configstoreTables.TableBudget); ok {
-								liveBudgets = append(liveBudgets, *budget)
-							}
-						}
-					}
-					configs[i].Budgets = liveBudgets
-				}
-				if configs[i].RateLimitID != nil {
-					if liveRL, exists := src.rateLimits.Load(*configs[i].RateLimitID); exists && liveRL != nil {
-						if rl, ok := liveRL.(*configstoreTables.TableRateLimit); ok {
-							configs[i].RateLimit = rl
-						}
-					}
-				}
-			}
-			vk.ProviderConfigs = configs
-		}
-	}
 
 	refreshTeamAssociations := func(team *configstoreTables.TableTeam) {
 		if team == nil {
 			return
 		}
 		// Allocate a fresh slice: shallow-copying `team` (via `clone := *team` at the caller)
-		// reuses the backing array, so in-place writes would change the source row. Mirrors the
-		// VK pattern above. Budgets missing from the live budgets are dropped rather than kept
-		// stale.
+		// reuses the backing array, so in-place writes would change the source row. Budgets missing
+		// from the live budgets are dropped rather than kept stale.
 		if len(team.Budgets) > 0 {
 			liveBudgets := make([]configstoreTables.TableBudget, 0, len(team.Budgets))
 			for _, b := range team.Budgets {
@@ -1321,7 +1272,6 @@ func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigS
 			return true // continue
 		}
 		clone := *vk
-		refreshVKAssociations(&clone)
 		virtualKeys[key.(string)] = &clone
 		return true // continue iteration
 	})
@@ -2012,30 +1962,14 @@ func (gs *LocalGovernanceStore) virtualKeyOf(ctx context.Context, permit schemas
 	return vk
 }
 
-// PermitProviderLimits reports what funds a key's use of one provider: the limits of every provider config
-// the key holds for it. Every config, not the first: two configs for one provider are funded
-// separately, and a request served by that provider draws on both. A config keeps its own row
-// identity as owner, because nothing makes a provider unique within a key. A key's limit with windows on a
-// provider is one of its model limits, on every model, which PermitModelLimits returns.
-func (gs *LocalGovernanceStore) PermitProviderLimits(ctx context.Context, permit schemas.Permit, provider schemas.ModelProvider) (budgets, rateLimits, limits []schemas.Limit) {
-	vk := gs.virtualKeyOf(ctx, permit)
-	if vk == nil || provider == "" {
-		return nil, nil, nil
-	}
-	for i := range vk.ProviderLimits {
-		limit := &vk.ProviderLimits[i]
-		if limit.Provider != string(provider) {
-			continue
-		}
-		ownerID := strconv.FormatUint(uint64(limit.ConfigID), 10)
-		budgets = append(budgets, grant.LimitsOwnedBy(grant.LimitOwnerVirtualKeyProviderConfig, ownerID, vk.Name, limit.Provider, "", limit.BudgetIDs...)...)
-		rateLimits = append(rateLimits, grant.LimitsOwnedBy(grant.LimitOwnerVirtualKeyProviderConfig, ownerID, vk.Name, limit.Provider, "", idList(limit.RateLimitID)...)...)
-	}
-	return budgets, rateLimits, nil
+// PermitProviderLimits returns nothing: a key's limit on a provider is its limit on every model of it, which
+// PermitModelLimits returns. A store whose owners keep budgets on a provider config of their own answers with those.
+func (gs *LocalGovernanceStore) PermitProviderLimits(context.Context, schemas.Permit, schemas.ModelProvider) (budgets, rateLimits, limits []schemas.Limit) {
+	return nil, nil, nil
 }
 
 // OwnerLimits reports what funds a permit's owner whichever provider serves the request: for a
-// virtual key, its own limits plus those of the team and customer it sits under.
+// virtual key, those of the team and customer it sits under.
 //
 // Separate from the permit, and resolved when a request's provider and model are settled rather than
 // when its permit is built, because these limits cannot tell one provider from another. Load
@@ -2047,19 +1981,15 @@ func (gs *LocalGovernanceStore) PermitProviderLimits(ctx context.Context, permit
 // Nothing downstream asks what kind of owner came back, so answering with a project's limits, or a
 // user's, or both according to how that deployment is configured, needs no other path to change.
 //
-// A key's own limits with windows are model limits on everything, which PermitModelLimits returns, and
-// teams and customers hold none.
+// A key's own limits are limits on every model, which PermitModelLimits returns.
 func (gs *LocalGovernanceStore) OwnerLimits(ctx context.Context, permit schemas.Permit) (budgets, rateLimits, limits []schemas.Limit) {
 	vk := gs.virtualKeyOf(ctx, permit)
 	if vk == nil {
 		return nil, nil, nil
 	}
 
-	budgets = grant.LimitsOwnedBy(grant.LimitOwnerVirtualKey, vk.ID, vk.Name, "", "", vk.BudgetIDs...)
-	rateLimits = grant.LimitsOwnedBy(grant.LimitOwnerVirtualKey, vk.ID, vk.Name, "", "", idList(vk.RateLimitID)...)
-
-	orgBudgets, orgRateLimits := gs.organizationLimitsForVirtualKey(ctx, vk)
-	return append(budgets, orgBudgets...), append(rateLimits, orgRateLimits...), nil
+	budgets, rateLimits = gs.organizationLimitsForVirtualKey(ctx, vk)
+	return budgets, rateLimits, nil
 }
 
 // The team and customer rows an owner sits under, read straight from the in-memory maps.
@@ -4278,18 +4208,6 @@ func (gs *LocalGovernanceStore) CollectModelScopedGovernanceIDs(ctx context.Cont
 	}
 
 	targets := gs.aliasTargets(ctx, providerStr, model)
-	scopes := []struct{ name, id string }{
-		{configstoreTables.ModelConfigScopeGlobal, ""},
-		{configstoreTables.ModelConfigScopeVirtualKey, virtualKeyID},
-	}
-	for _, scope := range scopes {
-		if scope.name != configstoreTables.ModelConfigScopeGlobal && scope.id == "" {
-			continue
-		}
-		for _, mc := range gs.collectModelConfigsFor(ctx, scope.name, scope.id, model, providerStr, targets) {
-			addModelConfigIDs(mc)
-		}
-	}
 	// Downstream-registered scopes (e.g. enterprise's per-access-profile per-model
 	// budgets, keyed by a user-access-profile association ID rather than the raw
 	// user/VK ID) — see RegisterExtraScopedIDsResolver.

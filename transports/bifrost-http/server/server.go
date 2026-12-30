@@ -57,6 +57,7 @@ import (
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
 	"github.com/valyala/fasthttp"
+	"gorm.io/gorm"
 )
 
 // Constants
@@ -636,9 +637,6 @@ func (s *BifrostHTTPServer) heldUnaligned(kind livestore.Kind, id string) bool {
 		return false
 	}
 	switch kind {
-	case livestore.KindVirtualKey:
-		rec, ok := live.Collections.VirtualKeys.Get(id)
-		return ok && !rec.CalendarAligned
 	case livestore.KindTeam:
 		rec, ok := live.Collections.Teams.Get(id)
 		return ok && !rec.CalendarAligned
@@ -693,50 +691,31 @@ func (s *BifrostHTTPServer) refreshRows(ctx context.Context, refs []livestore.Re
 }
 
 // ReloadVirtualKey brings a written virtual key into memory. A handler that answers with the key
-// reads its row itself after the reload. The row is read first, for the calendar adoption below,
-// through lib.ReadDBRowWithRetries with opts (lib.RefreshRetry when none are given), which waits
-// while the row is not visible yet, since the read can run before the write it follows is visible
-// to it. With the governance plugin so are the key's
-// tiers, its key-scoped model configs; the key is then refreshed in the live store, which re-reads
-// its budgets, rate limit and key-scoped model configs with it, so a model config the write
-// removed stops enforcing too. The caches bound to the key are dropped on every exit, a failed
-// read or refresh included, since the write it follows committed (see evictCallerLabeledCaches), and its
-// per-user discoveries, which are records, are read again once the key was. The live store is
-// refreshed even without the governance plugin, whose absence is still the error returned.
-// A write switching calendar alignment on, for the key or for any of its tiers, has their limits'
-// open windows moved first; see adoptCalendarBeforeRefresh.
+// reads its row itself after the reload. The row is read first, through lib.ReadDBRowWithRetries with
+// opts (lib.RefreshRetry when none are given), which waits while the row is not visible yet, since the
+// read can run before the write it follows is visible to it, and so is the saved usage of the key's new
+// limits (see loadLimitUsage). The key is then refreshed in the live store, which re-reads its limits
+// with it, so a limit the write removed stops enforcing too. The caches bound to the key are dropped on
+// every exit, a failed read or refresh included, since the write it follows committed (see
+// evictCallerLabeledCaches), and its per-user discoveries, which are records, are read again once the
+// key was. The live store is refreshed even without the governance plugin, whose absence is still the
+// error returned.
 func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	defer s.evictCallerLabeledCaches(schemas.MCPAuthModeVK, id)
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return fmt.Errorf("config store not found")
 	}
-	virtualKey, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableVirtualKey, error) {
+	if _, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableVirtualKey, error) {
 		return s.Config.ConfigStore.GetVirtualKey(ctx, id)
-	}, opts...)
-	if err != nil {
+	}, opts...); err != nil {
 		logger.Error("failed to load virtual key: %v", err)
 		return err
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
 	if pluginErr == nil {
-		tiers, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) ([]tables.TableModelConfig, error) {
-			return s.Config.ConfigStore.GetModelConfigsByScopeAndScopeIDs(ctx, tables.ModelConfigScopeVirtualKey, []string{id})
-		}, opts...)
-		if err != nil {
-			logger.Error("failed to load the model configs of virtual key %s: %v", id, err)
-			return err
-		}
-		store := governancePlugin.GetGovernanceStore()
-		switchedOn := virtualKey.CalendarAligned && s.heldUnaligned(livestore.KindVirtualKey, id)
-		adoptCalendarBeforeRefresh(ctx, store, switchedOn, virtualKey.Budgets, virtualKey.RateLimitID)
-		for i := range virtualKey.ProviderConfigs {
-			pc := &virtualKey.ProviderConfigs[i]
-			adoptCalendarBeforeRefresh(ctx, store, switchedOn, pc.Budgets, pc.RateLimitID)
-		}
-		// Each tier holds its limits with its own flag.
-		for i := range tiers {
-			tier := &tiers[i]
-			adoptCalendarBeforeRefresh(ctx, store, tier.CalendarAligned && s.heldUnaligned(livestore.KindModelConfig, tier.ID), tier.Budgets, tier.RateLimitID)
+		if err := s.loadLimitUsage(ctx, governancePlugin.GetGovernanceStore(), limitsOfKeys(id), opts...); err != nil {
+			logger.Error("failed to load the limit usage of virtual key %s: %v", id, err)
+			return &lib.SavedNotAppliedError{Err: err}
 		}
 	}
 	refreshErr := s.refreshRow(ctx, livestore.KindVirtualKey, id, opts...)
@@ -778,7 +757,12 @@ func (s *BifrostHTTPServer) ReloadVirtualKeys(ctx context.Context, ids []string,
 			s.evictCallerLabeledCaches(schemas.MCPAuthModeVK, ref.ID)
 		}
 	}()
-	_, pluginErr := s.getGovernancePlugin()
+	governancePlugin, pluginErr := s.getGovernancePlugin()
+	if pluginErr == nil {
+		if err := s.loadLimitUsage(ctx, governancePlugin.GetGovernanceStore(), limitsOfKeys(slices.Collect(maps.Keys(seen))...), opts...); err != nil {
+			return fmt.Errorf("failed to reload virtual keys: %w", err)
+		}
+	}
 	err := s.refreshRows(ctx, refs, opts...)
 	if err == nil {
 		for _, ref := range refs {
@@ -1033,7 +1017,9 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 	if modelConfig != nil && configstore.ModelConfigsAreLimits(modelConfig.Scope) {
 		kind = livestore.KindLimit
 		if pluginErr == nil {
-			if err := s.loadLimitUsage(readCtx, governancePlugin.GetGovernanceStore(), id, opts...); err != nil {
+			if err := s.loadLimitUsage(readCtx, governancePlugin.GetGovernanceStore(), func(ctx context.Context, db *gorm.DB) ([]*registry.Limit, error) {
+				return registry.LimitsByID(ctx, db, []string{id})
+			}, opts...); err != nil {
 				logger.Error("failed to load the usage of model config %s: %v", id, err)
 				return &lib.SavedNotAppliedError{Err: err}
 			}
@@ -1052,25 +1038,40 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 	return nil
 }
 
-// loadLimitUsage loads the saved usage of the windows of limit id that memory does not hold yet. A window that a save
-// made can begin with usage, so it runs before the refresh that brings the window in, or a request would be counted from
-// zero first. One that memory holds is left out also when this node counts nothing on it: its saved usage is then what
-// other nodes counted, which their messages bring too.
-func (s *BifrostHTTPServer) loadLimitUsage(ctx context.Context, store governance.GovernanceStore, id string, opts ...livestore.RefreshOption) error {
+// limitsOfKeys reads the limits of the virtual keys with these IDs, for loadLimitUsage.
+func limitsOfKeys(ids ...string) func(context.Context, *gorm.DB) ([]*registry.Limit, error) {
+	return func(ctx context.Context, db *gorm.DB) ([]*registry.Limit, error) {
+		return registry.LimitsByScope(ctx, db, tables.ModelConfigScopeVirtualKey, ids)
+	}
+}
+
+// loadLimitUsage gives the windows of the limits read returns the usage a save gave them, before the refresh that brings
+// the save in, or a request would be counted from zero first: a window that memory does not hold yet its saved usage,
+// and one a token or request cap moved to what memory counted for the cap (MoveLimitUsage). A window that memory holds
+// is not read from its saved row, also when this node counts nothing on it: what is saved is then what other nodes
+// counted, which their messages bring too.
+func (s *BifrostHTTPServer) loadLimitUsage(ctx context.Context, store governance.GovernanceStore, read func(context.Context, *gorm.DB) ([]*registry.Limit, error), opts ...livestore.RefreshOption) error {
 	_, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*struct{}, error) {
-		var windows []tables.TableLimitWindow
-		db := s.Config.ConfigStore.DB().WithContext(ctx)
-		if err := db.Select("id", "limit_id").Where("limit_id = ?", id).Find(&windows).Error; err != nil {
+		limits, err := read(ctx, s.Config.ConfigStore.DB())
+		if err != nil {
 			return nil, err
 		}
 		var added []string
-		for _, w := range windows {
-			held, ok := s.Config.LiveStore.Collections.Limits.Get(w.LimitID)
-			if !ok || !slices.ContainsFunc(held.Windows, func(h registry.LimitWindow) bool { return h.ID == w.ID }) {
-				added = append(added, w.ID)
+		for _, l := range limits {
+			held, ok := s.Config.LiveStore.Collections.Limits.Get(l.ID)
+			for _, id := range registry.LimitWindowIDs(l) {
+				if !ok || !slices.Contains(registry.LimitWindowIDs(held), id) {
+					added = append(added, id)
+				}
 			}
 		}
-		return &struct{}{}, store.LoadLimitCounters(ctx, "", "", added)
+		if err := store.LoadLimitCounters(ctx, "", "", added); err != nil {
+			return nil, err
+		}
+		for _, l := range limits {
+			store.MoveLimitUsage(l, nil)
+		}
+		return &struct{}{}, nil
 	}, opts...)
 	return err
 }

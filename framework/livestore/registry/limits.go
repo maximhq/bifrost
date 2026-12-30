@@ -15,9 +15,8 @@ import (
 )
 
 // Budget is the record of one budget: the row's columns, embedded, and the holder the loader found
-// for it. A budget a limit with windows was made from is no record. When a virtual key (directly or
-// through one of its provider configs), a team, a customer or a model config holds it, the record names that holder and its
-// IsCalendarAligned is the holder's flag, since a budget's reset window follows its holder's flag.
+// for it. A budget a limit with windows was made from is no record. When a team, a customer or a
+// model config holds it, the record names that holder and its IsCalendarAligned is the holder's flag, since a budget's reset window follows its holder's flag.
 // A budget no holder here names is loaded too, with no holder, as every budget row always has been;
 // its flag is on when an owner a build adds (LimitReads) holds it with its own flag on. Its usage
 // columns (CurrentUsage, LastReset, UsageResetEpoch) are what the row held when it was read and
@@ -29,14 +28,12 @@ import (
 // names that holder (LimitLink), whatever other holder it has.
 type Budget struct {
 	tables.TableBudget
-	KeyID  string // the virtual key holding it, directly or through one of its provider configs
 	parent limitParent
 }
 
 // RateLimit is the record of one rate limit: the row's columns, embedded, and its holder. Its holder
 // names it by ID, so the loader finds the holder by
-// looking for that ID: a virtual key (directly or through one of its provider configs), a team, a
-// customer or a model config, whose flag becomes its IsCalendarAligned. A rate limit
+// looking for that ID: a team, a customer or a model config, whose flag becomes its IsCalendarAligned. A rate limit
 // no holder here names is loaded too, with no holder, and its flag set as Budget's is. Its usage
 // columns (TokenCurrentUsage, TokenLastReset, RequestCurrentUsage, RequestLastReset,
 // TokenUsageResetEpoch, RequestUsageResetEpoch) are what the row held when it was read: the
@@ -45,8 +42,8 @@ type Budget struct {
 // with a Parent is named as Budget's is.
 type RateLimit struct {
 	tables.TableRateLimit
-	KeyID, TeamID, CustomerID, ModelConfigID string
-	parent                                   limitParent
+	TeamID, CustomerID, ModelConfigID string
+	parent                            limitParent
 }
 
 // limitParent is the holder of a limit among the build's own records: owner is one more than the
@@ -60,11 +57,10 @@ type limitParent struct {
 // BudgetID is a budget record's primary key.
 func BudgetID(b *Budget) string { return b.ID }
 
-// BudgetHeld reports whether a holder the registry knows holds b: a virtual key or one of its
-// provider configs, a team, a customer or a model config.
+// BudgetHeld reports whether a holder the registry knows holds b: a team, a customer or a
+// model config.
 func BudgetHeld(b *Budget) bool {
-	return b.VirtualKeyID != nil || b.ProviderConfigID != nil || b.TeamID != nil ||
-		b.CustomerID != nil || b.ModelConfigID != nil
+	return b.TeamID != nil || b.CustomerID != nil || b.ModelConfigID != nil
 }
 
 // SameBudgetHolder reports whether old and cur, two records of one budget, name a holder and the
@@ -76,9 +72,8 @@ func SameBudgetHolder(old, cur *Budget) bool {
 	if old == nil || cur == nil || (!BudgetHeld(old) && old.parent.owner == 0) {
 		return false
 	}
-	return samePtr(old.VirtualKeyID, cur.VirtualKeyID) && samePtr(old.ProviderConfigID, cur.ProviderConfigID) &&
-		samePtr(old.TeamID, cur.TeamID) && samePtr(old.CustomerID, cur.CustomerID) &&
-		samePtr(old.ModelConfigID, cur.ModelConfigID) && old.KeyID == cur.KeyID && old.parent == cur.parent
+	return samePtr(old.TeamID, cur.TeamID) && samePtr(old.CustomerID, cur.CustomerID) &&
+		samePtr(old.ModelConfigID, cur.ModelConfigID) && old.parent == cur.parent
 }
 
 // samePtr reports whether a and b are both nil or point to equal values.
@@ -88,9 +83,6 @@ func samePtr[T comparable](a, b *T) bool {
 	}
 	return *a == *b
 }
-
-// BudgetKeyID is the virtual key holding a budget, "" for another holder.
-func BudgetKeyID(b *Budget) string { return b.KeyID }
 
 // BudgetTeamID is the team holding a budget, "" for another holder.
 func BudgetTeamID(b *Budget) string { return deref(b.TeamID) }
@@ -118,24 +110,6 @@ func (lr LimitReads) BudgetsByID(ctx context.Context, db *gorm.DB, ids []string)
 	return readBudgets(ctx, db, lr.BudgetOwners, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "id", ids)) })
 }
 
-// BudgetsByKeys reads the budgets of these virtual keys, their provider configs' included. The keys'
-// own budgets and their provider configs' are read in two queries: one query with OR across the
-// two columns leaves Postgres no index to use, so it scanned every budget on each key write.
-func (lr LimitReads) BudgetsByKeys(ctx context.Context, db *gorm.DB, keyIDs []string) ([]*Budget, error) {
-	own, err := readBudgets(ctx, db, lr.BudgetOwners, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "virtual_key_id", keyIDs)) })
-	if err != nil {
-		return nil, err
-	}
-	viaConfigs, err := readBudgets(ctx, db, lr.BudgetOwners, func(q *gorm.DB) *gorm.DB {
-		cond, arg := queryscope.InStrings(q, "virtual_key_id", keyIDs)
-		return q.Where("provider_config_id IN (SELECT id FROM governance_virtual_key_provider_configs WHERE "+cond+")", arg)
-	})
-	if err != nil {
-		return nil, err
-	}
-	return appendNew(own, viaConfigs, BudgetID), nil
-}
-
 // BudgetsByTeams reads the budgets of these teams.
 func (lr LimitReads) BudgetsByTeams(ctx context.Context, db *gorm.DB, teamIDs []string) ([]*Budget, error) {
 	return readBudgets(ctx, db, lr.BudgetOwners, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "team_id", teamIDs)) })
@@ -152,8 +126,7 @@ func (lr LimitReads) BudgetsByModelConfigs(ctx context.Context, db *gorm.DB, mod
 }
 
 // readBudgets loads the budget rows where selects and finds each one's holder and its calendar
-// flag. A budget names its holder on its own row; the owners read gives the holder's flag and a
-// provider config's key. A budget a limit with windows was made from is left out. A budget none of
+// flag. A budget names its holder on its own row; the owners read gives the holder's flag. A budget a limit with windows was made from is left out. A budget none of
 // them holds is calendar aligned when one of extra holds it with its flag on.
 func readBudgets(ctx context.Context, db *gorm.DB, extra []LimitOwner, where func(*gorm.DB) *gorm.DB) ([]*Budget, error) {
 	var rows []tables.TableBudget
@@ -176,12 +149,6 @@ func readBudgets(ctx context.Context, db *gorm.DB, extra []LimitOwner, where fun
 	for i := range rows {
 		b := &Budget{TableBudget: rows[i]}
 		switch {
-		case b.VirtualKeyID != nil:
-			b.KeyID = *b.VirtualKeyID
-			b.IsCalendarAligned = of(holderKey, b.ID).CalendarAligned
-		case b.ProviderConfigID != nil:
-			h := of(holderProviderConfig, b.ID)
-			b.KeyID, b.IsCalendarAligned = h.HolderID, h.CalendarAligned
 		case b.TeamID != nil:
 			b.IsCalendarAligned = of(holderTeam, b.ID).CalendarAligned
 		case b.CustomerID != nil:
@@ -206,7 +173,7 @@ func RateLimitID(r *RateLimit) string { return r.ID }
 // RateLimitHeld reports whether a holder the registry knows holds r, as BudgetHeld does for a
 // budget.
 func RateLimitHeld(r *RateLimit) bool {
-	return r.KeyID != "" || r.TeamID != "" || r.CustomerID != "" || r.ModelConfigID != ""
+	return r.TeamID != "" || r.CustomerID != "" || r.ModelConfigID != ""
 }
 
 // SameRateLimitHolder reports whether old and cur, two records of one rate limit, name a holder and
@@ -215,12 +182,9 @@ func SameRateLimitHolder(old, cur *RateLimit) bool {
 	if old == nil || cur == nil || (!RateLimitHeld(old) && old.parent.owner == 0) {
 		return false
 	}
-	return old.KeyID == cur.KeyID && old.TeamID == cur.TeamID && old.CustomerID == cur.CustomerID &&
+	return old.TeamID == cur.TeamID && old.CustomerID == cur.CustomerID &&
 		old.ModelConfigID == cur.ModelConfigID && old.parent == cur.parent
 }
-
-// RateLimitKeyID is the virtual key holding a rate limit, "" for another holder.
-func RateLimitKeyID(r *RateLimit) string { return r.KeyID }
 
 // RateLimitTeamID is the team holding a rate limit, "" for another holder.
 func RateLimitTeamID(r *RateLimit) string { return r.TeamID }
@@ -246,45 +210,6 @@ func (lr LimitReads) RateLimitsPage(ctx context.Context, db *gorm.DB, after stri
 // RateLimitsByID reads the rate limits with these IDs; an ID with no row is left out.
 func (lr LimitReads) RateLimitsByID(ctx context.Context, db *gorm.DB, ids []string) ([]*RateLimit, error) {
 	return readRateLimits(ctx, db, lr.RateLimitOwners, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "id", ids)) })
-}
-
-// RateLimitsByKeys reads the rate limits of these virtual keys, their provider configs' included.
-// Like BudgetsByKeys it reads the two in separate queries, so each uses the primary key rather than
-// scanning every rate limit.
-func (lr LimitReads) RateLimitsByKeys(ctx context.Context, db *gorm.DB, keyIDs []string) ([]*RateLimit, error) {
-	own, err := readRateLimits(ctx, db, lr.RateLimitOwners, func(q *gorm.DB) *gorm.DB {
-		cond, arg := queryscope.InStrings(q, "id", keyIDs)
-		return q.Where("id IN (SELECT rate_limit_id FROM governance_virtual_keys WHERE "+cond+")", arg)
-	})
-	if err != nil {
-		return nil, err
-	}
-	viaConfigs, err := readRateLimits(ctx, db, lr.RateLimitOwners, func(q *gorm.DB) *gorm.DB {
-		cond, arg := queryscope.InStrings(q, "virtual_key_id", keyIDs)
-		return q.Where("id IN (SELECT rate_limit_id FROM governance_virtual_key_provider_configs WHERE "+cond+")", arg)
-	})
-	if err != nil {
-		return nil, err
-	}
-	return appendNew(own, viaConfigs, RateLimitID), nil
-}
-
-// appendNew appends to rows the records of more whose ID rows does not hold yet, so a limit both
-// queries of a key reader found is returned once.
-func appendNew[T any](rows, more []*T, id func(*T) string) []*T {
-	if len(more) == 0 {
-		return rows
-	}
-	seen := make(map[string]struct{}, len(rows))
-	for _, r := range rows {
-		seen[id(r)] = struct{}{}
-	}
-	for _, r := range more {
-		if _, ok := seen[id(r)]; !ok {
-			rows = append(rows, r)
-		}
-	}
-	return rows
 }
 
 // RateLimitsByTeams reads the rate limits of these teams.
@@ -341,8 +266,6 @@ func readRateLimits(ctx context.Context, db *gorm.DB, extra []LimitOwner, where 
 				continue
 			}
 			switch rateLimitOwners[owner].kind {
-			case holderKey, holderProviderConfig:
-				r.KeyID = h.HolderID
 			case holderTeam:
 				r.TeamID = h.HolderID
 			case holderCustomer:
@@ -531,7 +454,7 @@ func undecodableLimit(ctx context.Context, db *gorm.DB, ids []string, err error)
 // any a build adds through LimitReads. A limit several holders of one owner hold takes the one
 // whose ID sorts first, as text for a numeric one.
 //
-// The registry's own owners fill the record's holder fields (KeyID, TeamID and the others) from
+// The registry's own owners fill the record's holder fields (TeamID and the others) from
 // HolderID, because a limit's row names its holder and readers look limits up by holder. An owner a
 // build adds sets the calendar flag of a limit no registry owner holds, and when it names Parent,
 // the kind of the build's own records that hold its limits, the record names its holder of that
@@ -550,9 +473,7 @@ type LimitOwner struct {
 type holderKind int
 
 const (
-	holderKey holderKind = iota + 1
-	holderProviderConfig
-	holderTeam
+	holderTeam holderKind = iota + 1
 	holderCustomer
 	holderModelConfig
 )
@@ -560,19 +481,14 @@ const (
 // budgetOwners are the holders the registry knows of a budget. A budget names its holder on its own
 // row, so each owner starts from the budget.
 var budgetOwners = []LimitOwner{
-	{From: "governance_budgets l", Column: "l.id", Joins: "JOIN governance_virtual_keys o ON o.id = l.virtual_key_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderKey},
-	{From: "governance_budgets l", Column: "l.id", Joins: "JOIN governance_virtual_key_provider_configs pc ON pc.id = l.provider_config_id JOIN governance_virtual_keys o ON o.id = pc.virtual_key_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderProviderConfig},
 	{From: "governance_budgets l", Column: "l.id", Joins: "JOIN governance_teams o ON o.id = l.team_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderTeam},
 	{From: "governance_budgets l", Column: "l.id", Joins: "JOIN governance_customers o ON o.id = l.customer_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderCustomer},
 	{From: "governance_budgets l", Column: "l.id", Joins: "JOIN governance_model_configs o ON o.id = l.model_config_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderModelConfig},
 }
 
 // rateLimitOwners are the holders the registry knows of a rate limit, in the order a rate limit two
-// of them name picks its holder. Each names its rate limit by ID; a provider config's holder is its
-// key.
+// of them name picks its holder. Each names its rate limit by ID.
 var rateLimitOwners = []LimitOwner{
-	{From: "governance_virtual_keys o", Column: "o.rate_limit_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderKey},
-	{From: "governance_virtual_key_provider_configs pc", Column: "pc.rate_limit_id", Joins: "JOIN governance_virtual_keys o ON o.id = pc.virtual_key_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderProviderConfig},
 	{From: "governance_teams o", Column: "o.rate_limit_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderTeam},
 	{From: "governance_customers o", Column: "o.rate_limit_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderCustomer},
 	{From: "governance_model_configs o", Column: "o.rate_limit_id", Calendar: "o.calendar_aligned", HolderID: "o.id", kind: holderModelConfig},

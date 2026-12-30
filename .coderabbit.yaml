@@ -248,11 +248,12 @@ reviews:
           owner or tier a switch does not reach, a flag written through a path that can reset usage, a response
           computing a limit's usage another way, showing the stored figure or overlaid before a usage reset the same
           write makes, and a new owner or write route with no row or stated skip in limitownercontract_test.go.
-        - The deployment's own limits, a model's and a provider's, are limits with windows of scope global (AGENTS.md
-          "The deployment's own limits are limits with windows"). The API and config.json keep the shape of a model
-          config with budgets and a rate limit, translated only by tables.V2FromLimit and LimitConfig.EditV2. Flag a
-          budget, rate limit or model config row written for that scope or for a provider, a read of those tables
-          without the WithoutKept* filters, and a refresh of a limit before the saved counters of its new windows are loaded, or a load of those of a window memory holds. A model
+        - The deployment's own limits (a model's, a provider's) and a key's are limits with windows of scopes global and
+          virtual_key (AGENTS.md "The deployment's and a key's limits are limits with windows"). The API and config.json
+          keep the shape of a model config with budgets and a rate limit, translated only by tables.V2FromLimit and
+          LimitConfig.EditV2. Flag a budget, rate limit or model config row written for those scopes, a provider, a key
+          or a key's provider config, a read of those tables without the WithoutKept* filters, and a refresh of a limit
+          before the saved counters of its new windows are loaded, or a load of those of a window memory holds. A model
           limit without a cap is not stored, on purpose.
         - Only an explicit delete removes a record without reading it. A reload or reconcile that lists rows itself and
           finds a held record missing from that list must re-read that record (a plain ref), not remove it. RefreshKind

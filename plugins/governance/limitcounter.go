@@ -3,6 +3,7 @@ package governance
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -131,6 +132,117 @@ func (gs *LocalGovernanceStore) UpdateLimitCounter(key CounterKey, fn func(st Co
 		next := fn(cur)
 		return next, next != cur
 	})
+}
+
+// UsageMove is what a save made of a node's counters when it moved a token or request cap to another window: used is the
+// counter of the window the cap left and held that of the one it went to, each nil for none. It returns what the second
+// one is from then on, and false when the usage does not go along, its period being over.
+type UsageMove func(used, held *CounterState) (CounterState, bool)
+
+// MoveLimitUsage makes the owner's counters follow a save that moved the limit's only token or request cap, before and
+// after, to another window: what was used of it goes along, unless a whole period of that window has passed since the
+// old one's began (SaveOwnerLimits). next is the limit as it is stored now. A caller runs it before the refresh that
+// brings next in, while the window the cap left is still held, and after LoadLimitCounters for the windows next adds.
+//
+// It moves what memory counted: the saved row lacks what was used since the last save of the counters, and a node that
+// does not know of the change yet can write its old count over it. Each node moves its own usage and the LastDBUsage
+// they hold alike, so all agree and none counts another's as its own. A window that was there keeps the higher of its
+// own count and the moved one, which are the same requests as far as both saw them. follow is called with each move, for
+// a store that keeps other nodes' counters; nil for none.
+func (gs *LocalGovernanceStore) MoveLimitUsage(next *registry.Limit, follow func(from, to CounterKey, move UsageMove)) {
+	held, ok := gs.live.Collections.Limits.Get(next.ID)
+	if !ok {
+		return
+	}
+	now, switched := time.Now(), held.CalendarAligned != next.CalendarAligned
+	// As they are before any move: a window can lose one cap and get the other.
+	counted := make([]*CounterState, len(held.Windows))
+	for i := range held.Windows {
+		counted[i], _ = gs.limitCounters.Get(CounterKey{WindowID: held.Windows[i].ID})
+	}
+	for _, unit := range []struct {
+		capOf func(w *registry.LimitWindow) *int64
+		of    func(u *CounterUsage) *int64
+	}{
+		{func(w *registry.LimitWindow) *int64 { return w.MaxTokens }, func(u *CounterUsage) *int64 { return &u.Tokens }},
+		{func(w *registry.LimitWindow) *int64 { return w.MaxRequests }, func(u *CounterUsage) *int64 { return &u.Requests }},
+	} {
+		at, goes := onlyCapped(held, unit.capOf), onlyCapped(next, unit.capOf)
+		if at < 0 || goes < 0 || held.Windows[at].ID == next.Windows[goes].ID {
+			continue
+		}
+		from, to, used := &held.Windows[at], &next.Windows[goes], counted[at]
+		var was *registry.LimitWindow // to as this node holds it, nil for a window the save added
+		if i := slices.Index(registry.LimitWindowIDs(held), to.ID); i >= 0 {
+			was = &held.Windows[i]
+			if to.UsageResetAt != nil && (was.UsageResetAt == nil || was.UsageResetAt.Before(*to.UsageResetAt)) {
+				continue // the save cleared its usage
+			}
+		}
+		move := func(used, st *CounterState) (CounterState, bool) {
+			moved := inPeriod(held, from, used, now)
+			if !next.PeriodGoesOn(timeOfNanos(moved.Start, time.UTC), to.ResetPeriod, to.ResetConfig, switched, now) {
+				return CounterState{}, false
+			}
+			before := st
+			if was != nil {
+				cur := inPeriod(held, was, st, now)
+				before = &cur
+			}
+			cur := inPeriod(next, to, before, now)
+			if before == nil { // it counts since the usage it takes over did, as the row the save adds does
+				cur.ResetAt = unixNanos(from.CountsSince(timeOfNanos(moved.Start, time.UTC), timeOfNanos(moved.ResetAt, time.UTC)))
+			}
+			own, movedOwn := cur.OwnUsage(), moved.OwnUsage()
+			*unit.of(&own) = max(*unit.of(&own), *unit.of(&movedOwn))
+			*unit.of(&cur.LastDBUsage) = max(*unit.of(&cur.LastDBUsage), *unit.of(&moved.LastDBUsage))
+			cur.TotalUsage = cur.LastDBUsage
+			cur.TotalUsage.add(own)
+			return cur, true
+		}
+		moves := true
+		gs.changeCounter(CounterKey{WindowID: to.ID}, func(st *CounterState) (CounterState, bool) {
+			if was != nil {
+				cur, ok := move(used, st)
+				return cur, ok && (st == nil && cur.TotalUsage != CounterUsage{} || st != nil && cur != *st)
+			}
+			// The saved row of a window the save added says whether the usage was to go along. What it has of it is every
+			// node's, this one's included.
+			if moves = st != nil && *unit.of(&st.TotalUsage) != 0; !moves {
+				return CounterState{}, false
+			}
+			without := *st
+			*unit.of(&without.TotalUsage), *unit.of(&without.LastDBUsage) = 0, 0
+			return move(used, &without)
+		})
+		if moves && follow != nil {
+			follow(CounterKey{WindowID: from.ID}, CounterKey{WindowID: to.ID}, move)
+		}
+	}
+}
+
+// onlyCapped is the index of the one window of l that has the cap capOf reads, -1 when none or several do.
+func onlyCapped(l *registry.Limit, capOf func(w *registry.LimitWindow) *int64) int {
+	only := -1
+	for i := range l.Windows {
+		if capOf(&l.Windows[i]) == nil {
+			continue
+		}
+		if only >= 0 {
+			return -1
+		}
+		only = i
+	}
+	return only
+}
+
+// inPeriod is the owner's counter of w that st, nil for none, stands for in the period now is in.
+func inPeriod(limit *registry.Limit, w *registry.LimitWindow, st *CounterState, now time.Time) CounterState {
+	cur := counterAt(limit, w, w.CreatedAt, st, now)
+	if start, over := periodOver(limit, w, &cur, now); over {
+		cur.begin(start)
+	}
+	return cur
 }
 
 // EachCounterCharged calls fn with every counter a request charged to limit ref counts under: the counter

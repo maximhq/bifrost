@@ -3,6 +3,7 @@ package lib
 import (
 	"cmp"
 	"slices"
+	"time"
 
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -43,6 +44,7 @@ type ownerEntry struct {
 	id, name string
 	aligned  *bool
 	limits   []ownerLimits
+	savedAt  time.Time // when its row was last saved, zero for a kind that states no limits on providers
 }
 
 // ownerLimits is what an entry states about one of its limits on every model: its own, or the one on provider. budgetID is
@@ -108,7 +110,7 @@ var limitOwners = []limitOwner{
 	},
 	{
 		scope: configstoreTables.ModelConfigScopeVirtualKey, noun: "virtual key", section: "virtual_keys", lockedAt: 3,
-		table: configstoreTables.TableVirtualKey{}.TableName(), link: configstoreTables.V2LinkModelConfig,
+		table: configstoreTables.TableVirtualKey{}.TableName(), link: configstoreTables.V2LinkModelConfig, windows: true,
 		entries: func(g *configstore.GovernanceConfig) []ownerEntry {
 			return entriesOf(g.VirtualKeys, func(vk *configstoreTables.TableVirtualKey) ownerEntry {
 				limits := make([]ownerLimits, 1, 1+len(vk.ProviderConfigs))
@@ -117,7 +119,7 @@ var limitOwners = []limitOwner{
 					pc := &vk.ProviderConfigs[i]
 					limits = append(limits, ownerLimits{provider: pc.Provider, number: pc.ID, budgets: &pc.Budgets, rateLimitID: &pc.RateLimitID, rateLimit: &pc.RateLimit})
 				}
-				return ownerEntry{id: vk.ID, name: vk.Name, aligned: &vk.CalendarAligned, limits: limits}
+				return ownerEntry{id: vk.ID, name: vk.Name, aligned: &vk.CalendarAligned, limits: limits, savedAt: vk.UpdatedAt}
 			})
 		},
 		detach: func(g *configstore.GovernanceConfig) {

@@ -758,12 +758,10 @@ func TestCommitPoint_BudgetOverrideRecordedWhenReloadFails(t *testing.T) {
 		t.Fatalf("create virtual key: %v", err)
 	}
 	scopeID := vk.ID
-	if err := store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{
+	storeKeyLimit(t, store, &configstoreTables.TableModelConfig{
 		ID: "mc-override", ModelName: configstoreTables.ModelConfigAllModels, Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: &scopeID,
 		Budgets: []configstoreTables.TableBudget{{ID: "budget-override", MaxLimit: 100, ResetDuration: "1d"}},
-	}); err != nil {
-		t.Fatalf("create model config: %v", err)
-	}
+	})
 	manager.fail = "ReloadVirtualKey"
 
 	req := newTestRequestCtx(`{"amount":25,"mode":"cycles","cycles":4}`)

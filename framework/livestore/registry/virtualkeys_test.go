@@ -22,8 +22,7 @@ func virtualKeyIDsOf(rows []*VirtualKey) []string {
 }
 
 // TestVirtualKeysPageAndRecord checks that pages walk every key in ID order, and that a key's
-// record carries what it holds by ID (budgets in creation order, rate limit, each provider
-// config's budgets and rate limit), its organization, and its rotation and expiry fields, and
+// record carries its organization, its calendar switch, and its rotation and expiry fields, and
 // that its grant set carries the provider configs with their key IDs, the MCP configs with the
 // client's name, and the virtual MCPs in ascending order.
 func TestVirtualKeysPageAndRecord(t *testing.T) {
@@ -37,7 +36,6 @@ func TestVirtualKeysPageAndRecord(t *testing.T) {
 	now := time.Now().Truncate(time.Millisecond)
 	expired, graceUntil := now.Add(-time.Hour), now.Add(time.Hour)
 	insert(t, db,
-		rateLimitRow("rl-a", 1), rateLimitRow("rl-pc", 2),
 		&tables.TableCustomer{ID: "cust-1", Name: "Acme"},
 		&tables.TableTeam{ID: "team-1", Name: "Platform"},
 	)
@@ -45,7 +43,7 @@ func TestVirtualKeysPageAndRecord(t *testing.T) {
 	insert(t, db,
 		&tables.TableVirtualKey{ID: "vk-c", Name: "plain", Value: *schemas.NewSecretVar("sk-c"), PreviousValue: *schemas.NewSecretVar("sk-c-old")},
 		&tables.TableVirtualKey{
-			ID: "vk-a", Name: "full", Value: *schemas.NewSecretVar("sk-a"), TeamID: ptr("team-1"), RateLimitID: ptr("rl-a"),
+			ID: "vk-a", Name: "full", Value: *schemas.NewSecretVar("sk-a"), TeamID: ptr("team-1"),
 			CalendarAligned: true, AllowAllProviders: true, DisableContentLogging: ptr(true), Metadata: map[string]string{"env": "prod"},
 			CreatedByUserID: ptr("user-1"),
 		},
@@ -54,7 +52,7 @@ func TestVirtualKeysPageAndRecord(t *testing.T) {
 			PreviousValue: *schemas.NewSecretVar("sk-b-old"), PreviousValueExpiresAt: &graceUntil, ExpiresAt: &expired,
 		},
 	)
-	pc := &tables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-a", Provider: "openai", AllowedModels: schemas.WhiteList{"gpt-4o"}, RateLimitID: ptr("rl-pc")}
+	pc := &tables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-a", Provider: "openai", AllowedModels: schemas.WhiteList{"gpt-4o"}}
 	insert(t, db, pc)
 	var keyRows []tables.TableKey
 	require.NoError(t, db.Where("key_id IN ?", []string{"k1", "k3"}).Find(&keyRows).Error)
@@ -62,12 +60,6 @@ func TestVirtualKeysPageAndRecord(t *testing.T) {
 	for _, k := range keyRows {
 		insert(t, db, &tables.TableVirtualKeyProviderConfigKey{TableVirtualKeyProviderConfigID: pc.ID, TableKeyID: k.ID})
 	}
-	// The key's budgets are created with the later ID first, so creation order shows through.
-	first, second, pcBudget := budgetRow("b-2", 20), budgetRow("b-1", 10), budgetRow("b-pc", 30)
-	first.VirtualKeyID, first.CreatedAt = ptr("vk-a"), now.Add(-2*time.Minute)
-	second.VirtualKeyID, second.CreatedAt = ptr("vk-a"), now.Add(-time.Minute)
-	pcBudget.ProviderConfigID = ptr(pc.ID)
-	insert(t, db, first, second, pcBudget)
 	var client tables.TableMCPClient
 	require.NoError(t, db.Where("client_id = ?", "c1").First(&client).Error)
 	insert(t, db, &tables.TableVirtualKeyMCPConfig{VirtualKeyID: "vk-a", MCPClientID: client.ID, ToolsToExecute: schemas.WhiteList{"search"}})
@@ -105,8 +97,6 @@ func TestVirtualKeysPageAndRecord(t *testing.T) {
 	require.Equal(t, "team-1", VirtualKeyTeamID(full))
 	require.Empty(t, VirtualKeyCustomerID(full))
 	require.Equal(t, "user-1", full.CreatedByUserID)
-	require.Equal(t, "rl-a", full.RateLimitID)
-	require.Equal(t, []string{"b-2", "b-1"}, full.BudgetIDs, "budgets in the order they were created")
 	require.Equal(t, []uint{1, 3}, grants.VirtualMCPIDs, "virtual MCPs in ascending order")
 
 	require.Len(t, grants.Providers, 1)
@@ -114,15 +104,12 @@ func TestVirtualKeysPageAndRecord(t *testing.T) {
 	require.Equal(t, "openai", config.Provider)
 	require.Equal(t, schemas.WhiteList{"gpt-4o"}, config.AllowedModels)
 	require.ElementsMatch(t, []string{"k1", "k3"}, config.KeyIDs)
-	require.Equal(t, []ProviderLimit{{ConfigID: pc.ID, Provider: "openai", BudgetIDs: []string{"b-pc"}, RateLimitID: "rl-pc"}}, full.ProviderLimits,
-		"a config's budgets and rate limit are named by ID")
 
 	require.Len(t, grants.MCP, 1)
 	require.Equal(t, MCPGrant{ClientRowID: client.ID, ClientID: "c1", Tools: schemas.WhiteList{"search"}}, grants.MCP[0])
 
 	require.False(t, rotating.Active)
 	require.Equal(t, "cust-1", VirtualKeyCustomerID(rotating))
-	require.Empty(t, rotating.BudgetIDs)
 	require.Empty(t, rotating.Grants.VirtualMCPIDs)
 	require.Equal(t, rotating.Grants.ID, plain.Grants.ID, "keys granted the same things get one grant set ID, which the store shares")
 	require.Equal(t, "sk-b-old", rotating.PreviousValue)
@@ -178,24 +165,20 @@ func TestVirtualKeyUnresolvedValueIsNotIndexed(t *testing.T) {
 	require.Equal(t, []string{"sk-retired"}, VirtualKeyPreviousValue(rotating))
 }
 
-// TestVirtualKeyFromTableNamesConfigRateLimits checks the builder a gateway without a config store
-// uses: the record takes the given budget IDs, its grant set the given virtual MCP IDs, and a
-// provider config's rate limit is named by ID only.
-func TestVirtualKeyFromTableNamesConfigRateLimits(t *testing.T) {
+// TestVirtualKeyFromTableTakesVirtualMCPs checks the builder a gateway without a config store uses: the record's
+// grant set takes the given virtual MCP IDs and a grant per provider config.
+func TestVirtualKeyFromTableTakesVirtualMCPs(t *testing.T) {
 	expires := time.Unix(1_700_000_000, 0)
 	rec := VirtualKeyFromTable(&tables.TableVirtualKey{
 		ID: "vk-1", Name: "file", Value: *schemas.NewSecretVar("sk-file"), ExpiresAt: &expires,
-		ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{
-			Provider: "openai", RateLimitID: ptr("rl-1"), RateLimit: &tables.TableRateLimit{ID: "rl-1"},
-		}},
-	}, []string{"b-1"}, []uint{4})
+		ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{Provider: "openai"}},
+	}, []uint{4})
 	require.Equal(t, "sk-file", rec.Value)
 	require.True(t, rec.Active)
 	require.Equal(t, expires.UnixNano(), rec.ExpiresAt)
-	require.Equal(t, []string{"b-1"}, rec.BudgetIDs)
 	require.NotNil(t, rec.Grants)
 	require.Equal(t, []uint{4}, rec.Grants.VirtualMCPIDs)
-	require.Equal(t, []ProviderLimit{{Provider: "openai", RateLimitID: "rl-1"}}, rec.ProviderLimits)
+	require.Len(t, rec.Grants.Providers, 1)
 }
 
 // grantSetBase is the grant set the ID tests change one field of at a time: every list holds one

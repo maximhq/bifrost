@@ -14,6 +14,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -752,4 +753,107 @@ func TestANewWindowCountsOnFromTheCostItStartsWith(t *testing.T) {
 	decision, err := store.CheckLimits(t.Context(), limits, nil)
 	require.Error(t, err)
 	require.Equal(t, DecisionBudgetExceeded, decision)
+}
+
+// A token or request cap that a save moves to another window of its limit counts on there with all that memory counted
+// for it: what the saved row does not have yet, once whatever both windows counted, and in the period that is open then.
+// The counters begin as those of a limit made from a budget and a rate limit: each window counted what it caps alone.
+func TestAMovedCapCountsOnInMemory(t *testing.T) {
+	limitTo := schemas.Ptr(int64(1000))
+	window := func(id, reset string, cost, tokens, requests bool) configstoreTables.LimitWindowConfig {
+		w := configstoreTables.LimitWindowConfig{ID: id, Reset: reset}
+		if cost {
+			w.Cost = schemas.Ptr(100.0)
+		}
+		if tokens {
+			w.Tokens = limitTo
+		}
+		if requests {
+			w.Requests = limitTo
+		}
+		return w
+	}
+	type windows = []configstoreTables.LimitWindowConfig
+	const c, k, r, no = true, true, true, false
+	began := map[string]time.Duration{"1h": 10 * time.Minute, "1d": 20 * time.Minute, "1M": 240 * time.Hour}
+	charged := CounterUsage{Cost: 1, Tokens: 30, Requests: 1}
+	before := windows{window("hour", "1h", no, k, no), window("day", "1d", c, no, r), window("month", "1M", c, no, no)}
+	for _, tc := range []struct {
+		name   string
+		before windows
+		saves  []windows
+		reset  bool
+		used   string       // the window that has the caps in the end, by its reset period
+		want   CounterUsage // what it counted: 900 tokens, 5 requests and a cost of 2 before the start, and charged after
+		own    CounterUsage // how much of that is this node's
+	}{
+		{name: "to a window that was there", before: before, saves: []windows{{window("day", "1d", c, k, r), window("month", "1M", c, no, no)}},
+			used: "1d", want: CounterUsage{Cost: 3, Tokens: 930, Requests: 6}, own: charged},
+		{name: "to a budget's window whose longer period is over", before: before, saves: []windows{{window("day", "1d", c, no, r), window("month", "1h", c, k, no)}},
+			used: "1h", want: CounterUsage{Tokens: 930}, own: CounterUsage{Tokens: 30}},
+		{name: "to a window the save adds", before: before, saves: []windows{{window("day", "1d", c, no, r), window("month", "1M", c, no, no), window("", "1w", no, k, no)}},
+			used: "1w", want: CounterUsage{Tokens: 930}, own: CounterUsage{Tokens: 30}},
+		{name: "to a window the save adds, then to one that was there", before: before,
+			saves: []windows{{window("day", "1d", c, no, r), window("month", "1M", c, no, no), window("", "1w", no, k, no)}, {window("day", "1d", c, k, r), window("month", "1M", c, no, no)}},
+			used:  "1d", want: CounterUsage{Cost: 3, Tokens: 930, Requests: 6}, own: charged},
+		{name: "two windows swap their caps", before: windows{window("hour", "1h", no, k, no), window("day", "1d", no, no, r)}, saves: []windows{{window("hour", "1h", no, no, r), window("day", "1d", no, k, no)}},
+			used: "1d", want: CounterUsage{Cost: 1, Tokens: 930, Requests: 6}, own: charged},
+		{name: "to a period the old one began before", before: windows{window("month", "1M", c, k, no), window("day", "1d", c, no, no)}, saves: []windows{{window("month", "1M", c, no, no), window("day", "1d", c, k, no)}},
+			used: "1d", want: CounterUsage{Cost: 3, Tokens: 30, Requests: 1}, own: charged},
+		{name: "a save that clears the usage", before: before, saves: []windows{{window("day", "1d", c, k, r), window("month", "1M", c, no, no)}}, reset: true, used: "1d"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
+			store := h.mustGovernanceStore(NewMockLogger(), nil)
+			store.configStore = h.configStore
+			now := time.Now().UTC().Truncate(time.Microsecond)
+			require.NoError(t, h.db.Create(&configstoreTables.TableLimit{ID: "l", Scope: "global", Model: configstoreTables.ModelConfigAllModels, CreatedAt: now, UpdatedAt: now}).Error)
+			for _, w := range tc.before {
+				start := now.Add(-began[w.Reset])
+				used := configstoreTables.TableLimitCounter{WindowID: w.ID, WindowStart: &start, UsageResetAt: &start}
+				if w.Cost != nil {
+					used.Cost = 2
+				}
+				if w.Tokens != nil {
+					used.Tokens = 900
+				}
+				if w.Requests != nil {
+					used.Requests = 5
+				}
+				require.NoError(t, h.db.Create(&configstoreTables.TableLimitWindow{ID: w.ID, LimitID: "l", ResetPeriod: w.Reset, MaxCost: w.Cost, MaxTokens: w.Tokens, MaxRequests: w.Requests, CreatedAt: start}).Error)
+				require.NoError(t, h.db.Create(&used).Error)
+			}
+			refresh := func() { h.refresh(livestore.Ref{Kind: livestore.KindLimit, ID: "l"}) }
+			refresh()
+			restart(t, store)
+			store.ChargeLimits(t.Context(), []schemas.Limit{{ID: "l"}}, charged)
+
+			var stored []*registry.Limit
+			for _, caps := range tc.saves {
+				require.NoError(t, h.configStore.ExecuteTransaction(t.Context(), func(tx *gorm.DB) error {
+					_, err := h.configStore.SaveLimit(t.Context(), tx, "global", "", "l", configstore.PlacedLimit{Config: configstoreTables.LimitConfig{Windows: caps}, ResetUsage: tc.reset})
+					return err
+				}))
+				var err error
+				stored, err = registry.LimitsByID(t.Context(), h.db, []string{"l"})
+				require.NoError(t, err)
+				for range 2 { // a reload whose refresh failed runs again
+					require.NoError(t, store.LoadLimitCounters(t.Context(), "", "", registry.LimitWindowIDs(stored[0])))
+					store.MoveLimitUsage(stored[0], nil)
+				}
+				refresh()
+			}
+			at := slices.IndexFunc(stored[0].Windows, func(w registry.LimitWindow) bool { return w.ResetPeriod == tc.used })
+			st, _ := store.LimitCounter(CounterKey{WindowID: stored[0].Windows[at].ID})
+			require.Equal(t, tc.want, st.TotalUsage)
+			require.Equal(t, tc.own, st.OwnUsage(), "what every node loaded is no node's own")
+			require.Empty(t, store.ResetExpiredCounters(), "it is in the period that is open")
+
+			// It survives the next save of the counters and a restart.
+			saveCounters(t, store, nil)
+			restart(t, store)
+			st, _ = store.LimitCounter(CounterKey{WindowID: stored[0].Windows[at].ID})
+			require.Equal(t, tc.want, st.TotalUsage)
+		})
+	}
 }

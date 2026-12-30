@@ -16,18 +16,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// limitStateFixture is a store over a live store holding one key with budget "held-budget" and
+// limitStateFixture is a store over a live store holding one team with budget "held-budget" and
 // rate limit "held-rate", with usage on both rows.
 type limitStateFixture struct {
 	h         *liveHarness
 	store     *LocalGovernanceStore
-	vk        *configstoreTables.TableVirtualKey
+	team      *configstoreTables.TableTeam
 	budget    *configstoreTables.TableBudget
 	rateLimit *configstoreTables.TableRateLimit
 	lastReset time.Time
 }
 
-// newLimitStateFixture writes the key, its budget and its rate limit and builds a store over them.
+// newLimitStateFixture writes the team, its budget and its rate limit and builds a store over them.
 func newLimitStateFixture(t *testing.T) *limitStateFixture {
 	t.Helper()
 	lastReset := time.Now().UTC().Truncate(time.Second)
@@ -39,14 +39,13 @@ func newLimitStateFixture(t *testing.T) *limitStateFixture {
 	rateLimit.TokenResetDuration, rateLimit.RequestResetDuration = &hour, &hour
 	rateLimit.TokenLastReset, rateLimit.RequestLastReset = lastReset, lastReset.Add(-time.Minute)
 	rateLimit.CreatedAt = lastReset
-	vk := buildVirtualKeyWithBudget("vk-held", "sk-bf-held", "held", budget)
-	vk.RateLimit = rateLimit
-	vk.RateLimitID = &rateLimit.ID
+	team := buildTeam("team-held", "held", budget)
+	team.RateLimit, team.RateLimitID = rateLimit, &rateLimit.ID
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		RateLimits:  []configstoreTables.TableRateLimit{*rateLimit},
+		Teams:      []configstoreTables.TableTeam{*team},
+		RateLimits: []configstoreTables.TableRateLimit{*rateLimit},
 	}, nil)
-	return &limitStateFixture{h: h, store: h.mustGovernanceStore(NewMockLogger(), nil), vk: vk, budget: budget, rateLimit: rateLimit, lastReset: lastReset}
+	return &limitStateFixture{h: h, store: h.mustGovernanceStore(NewMockLogger(), nil), team: team, budget: budget, rateLimit: rateLimit, lastReset: lastReset}
 }
 
 // TestLimitStateSeedsFromRecord pins that a limit the live store holds starts from the usage its
@@ -67,7 +66,7 @@ func TestLimitStateSeedsFromRecord(t *testing.T) {
 	assert.True(t, rst.lastResetAt(TokenSlot).Equal(f.lastReset))
 	assert.True(t, rst.lastResetAt(RequestSlot).Equal(f.lastReset.Add(-time.Minute)))
 
-	loaded := f.store.LoadRateLimit(context.Background(), f.rateLimit.ID)
+	loaded := loadRateLimit(t, f.store, f.rateLimit.ID)
 	require.NotNil(t, loaded)
 	assert.Equal(t, int64(300), loaded.TokenCurrentUsage)
 	assert.Equal(t, int64(7), loaded.RequestCurrentUsage)
@@ -78,7 +77,6 @@ func TestLimitStateSeedsFromRecord(t *testing.T) {
 // replaces it as UpdateBudgetState does, and a read derives its remaining cycles from
 // the budget's last reset.
 func TestBudgetOverrideIsState(t *testing.T) {
-	ctx := context.Background()
 	store := newStandaloneStore(t)
 	anchor := time.Now().Truncate(time.Second).Add(-90 * time.Minute)
 	budget := &configstoreTables.TableBudget{ID: "override", MaxLimit: 100, ResetDuration: "1h", LastReset: anchor, CreatedAt: anchor}
@@ -89,20 +87,20 @@ func TestBudgetOverrideIsState(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, 25.0, st.Override.Amount, "the override is seeded from the row")
 	assert.Equal(t, 3, st.Override.CyclesTotal)
-	loaded := store.LoadBudget(ctx, budget.ID)
+	loaded := loadBudget(t, store, budget.ID)
 	require.NotNil(t, loaded)
 	assert.Equal(t, 125.0, loaded.EffectiveMaxLimit(), "a read carries the override")
 
 	cleared := *budget
 	cleared.ClearOverride()
 	reloadBudget(t, store, budget.ID, &cleared)
-	assert.False(t, store.LoadBudget(ctx, budget.ID).HasActiveOverride(), "a read of the row replaces it")
+	assert.False(t, loadBudget(t, store, budget.ID).HasActiveOverride(), "a read of the row replaces it")
 
 	require.True(t, store.UpdateBudgetState(budget.ID, func(s LimitState) (LimitState, bool) {
 		s.Override = BudgetOverride{Amount: 40, Mode: configstoreTables.BudgetOverrideModeForever}
 		return s, true
 	}))
-	loaded = store.LoadBudget(ctx, budget.ID)
+	loaded = loadBudget(t, store, budget.ID)
 	assert.Equal(t, 140.0, loaded.EffectiveMaxLimit(), "an update of the state replaces it, as accounting does")
 	assert.Equal(t, 100.0, loaded.MaxLimit, "the setting itself is untouched")
 
@@ -110,7 +108,7 @@ func TestBudgetOverrideIsState(t *testing.T) {
 	require.NoError(t, spent.SetOverride(25, configstoreTables.BudgetOverrideModeCycles, 1))
 	reloadBudget(t, store, budget.ID, &spent)
 	setUsage(store.budgetUsage, budget.ID, func(s *LimitState) { s.setLastReset(BudgetSlot, anchor.Add(2*time.Hour)) })
-	assert.False(t, store.LoadBudget(ctx, budget.ID).HasActiveOverride(), "a read derives the cycles a later last reset spent")
+	assert.False(t, loadBudget(t, store, budget.ID).HasActiveOverride(), "a read derives the cycles a later last reset spent")
 }
 
 // TestLimitStateSurvivesSettingsChange pins that changing a limit's settings through its record,
@@ -134,14 +132,14 @@ func TestLimitStateSurvivesSettingsChange(t *testing.T) {
 		editedRate.TokenCurrentUsage, editedRate.RequestCurrentUsage = 0, 0
 		f.h.putRateLimit(&editedRate)
 
-		budget := f.store.LoadBudget(ctx, f.budget.ID)
+		budget := loadBudget(t, f.store, f.budget.ID)
 		require.NotNil(t, budget)
 		assert.Equal(t, 250.0, budget.MaxLimit, "the record's new settings apply")
 		assert.Equal(t, 52.5, budget.CurrentUsage, "a settings change keeps the live usage, not the row's")
 		baseline, _ := budgetBaseline(f.store, f.budget.ID)
 		assert.Equal(t, 42.5, baseline, "and its baseline")
 
-		rateLimit := f.store.LoadRateLimit(ctx, f.rateLimit.ID)
+		rateLimit := loadRateLimit(t, f.store, f.rateLimit.ID)
 		require.NotNil(t, rateLimit)
 		assert.Equal(t, int64(5_000), *rateLimit.RequestMaxLimit)
 		assert.Equal(t, int64(350), rateLimit.TokenCurrentUsage)
@@ -154,7 +152,7 @@ func TestLimitStateSurvivesSettingsChange(t *testing.T) {
 		require.NoError(t, store.BumpBudgetUsageBy(ctx, "unheld", 1))
 		reloadBudget(t, store, "unheld", &configstoreTables.TableBudget{ID: "unheld", MaxLimit: 20, ResetDuration: "1d"})
 
-		budget := store.LoadBudget(ctx, "unheld")
+		budget := loadBudget(t, store, "unheld")
 		require.NotNil(t, budget)
 		assert.Equal(t, 20.0, budget.MaxLimit)
 		assert.Equal(t, 5.0, budget.CurrentUsage)
@@ -166,18 +164,17 @@ func TestLimitStateSurvivesSettingsChange(t *testing.T) {
 // TestLimitStateDroppedWithLimit pins that removing a limit's record drops its usage, whether a
 // holder's removal takes it or it is removed on its own: the state tables follow the records.
 func TestLimitStateDroppedWithLimit(t *testing.T) {
-	ctx := context.Background()
 
 	t.Run("record", func(t *testing.T) {
 		f := newLimitStateFixture(t)
-		f.h.deleteVirtualKey(f.vk.ID)
+		f.h.deleteTeam(f.team.ID)
 
 		_, ok := f.store.BudgetState(f.budget.ID)
 		assert.False(t, ok, "a budget the live store removed keeps no usage")
 		_, ok = f.store.RateLimitState(f.rateLimit.ID)
 		assert.False(t, ok, "a rate limit the live store removed keeps no usage")
-		assert.Nil(t, f.store.LoadBudget(ctx, f.budget.ID))
-		assert.Nil(t, f.store.LoadRateLimit(ctx, f.rateLimit.ID))
+		assert.Nil(t, loadBudget(t, f.store, f.budget.ID))
+		assert.Nil(t, loadRateLimit(t, f.store, f.rateLimit.ID))
 	})
 
 	t.Run("unheld row", func(t *testing.T) {
@@ -331,7 +328,7 @@ func TestLimitStateConcurrentChargesAndBaselines(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, [2]Count{WholeCount(chargers * perCharger * 5), WholeCount(chargers * perCharger * 2)}, rst.Usage)
 	assert.Equal(t, [2]Count{WholeCount(baselineWrites), WholeCount(2 * baselineWrites)}, rst.LastDBUsage)
-	rateLimit := store.LoadRateLimit(ctx, "rate")
+	rateLimit := loadRateLimit(t, store, "rate")
 	require.NotNil(t, rateLimit)
 	assert.Equal(t, int64(chargers*perCharger*5), rateLimit.TokenCurrentUsage)
 	assert.Equal(t, int64(chargers*perCharger*2), rateLimit.RequestCurrentUsage)
@@ -376,7 +373,6 @@ func TestDumpSkipsRowsReadBeforeAReset(t *testing.T) {
 // TestCloseDropsLimitTables pins that Close releases every table the store registered, so a
 // reloaded store can register them again and the old store's usage is gone with it.
 func TestCloseDropsLimitTables(t *testing.T) {
-	ctx := context.Background()
 	store := newStandaloneStore(t)
 	reloadBudget(t, store, "budget", &configstoreTables.TableBudget{ID: "budget", MaxLimit: 10, ResetDuration: "1d", CurrentUsage: 1})
 	reloadRateLimit(t, store, "rate", &configstoreTables.TableRateLimit{ID: "rate", TokenCurrentUsage: 1})
@@ -393,7 +389,7 @@ func TestCloseDropsLimitTables(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = store.RateLimitState("rate")
 	assert.False(t, ok)
-	assert.Nil(t, store.LoadBudget(ctx, "budget"))
+	assert.Nil(t, loadBudget(t, store, "budget"))
 }
 
 // TestLimitStateEncoding pins the encodings LimitState relies on: the zero time as 0 and back, an
@@ -420,7 +416,7 @@ func TestLimitStateEncoding(t *testing.T) {
 	const big = int64(1)<<53 + 1
 	reloadRateLimit(t, store, "big", &configstoreTables.TableRateLimit{ID: "big", TokenCurrentUsage: big, RequestCurrentUsage: big - 2})
 	require.NoError(t, store.BumpRateLimitUsageBy(ctx, "big", 2, 1))
-	rateLimit := store.LoadRateLimit(ctx, "big")
+	rateLimit := loadRateLimit(t, store, "big")
 	require.NotNil(t, rateLimit)
 	assert.Equal(t, big+2, rateLimit.TokenCurrentUsage)
 	assert.Equal(t, big-1, rateLimit.RequestCurrentUsage)

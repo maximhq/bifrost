@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -113,7 +114,6 @@ type BudgetUsageResetOwner struct {
 
 // Budget owner kinds, matching the enterprise cluster entity type values.
 const (
-	BudgetOwnerVirtualKey  = "virtual_key"
 	BudgetOwnerTeam        = "team"
 	BudgetOwnerCustomer    = "customer"
 	BudgetOwnerModelConfig = "model_config"
@@ -933,11 +933,6 @@ func excludeCachedReadTokensOrDefault(exclude *bool) bool {
 	return exclude != nil && *exclude
 }
 
-func isRateLimitRemovalRequest(req *UpdateRateLimitRequest) bool {
-	return req != nil && req.TokenMaxLimit == nil && req.RequestMaxLimit == nil &&
-		req.TokenResetDuration == nil && req.RequestResetDuration == nil
-}
-
 // budgetUsageReset carries an operator's explicit "reset usage" choice through
 // budget reconciliation and collects the budgets it was applied to.
 //
@@ -1206,19 +1201,16 @@ func (h *GovernanceHandler) reconcileCustomerBudgets(ctx context.Context, tx *go
 }
 
 // vkModelConfigDesired is the desired governance state for one VK-scoped model config tier
-// (provider=nil for the VK top-level, or a specific provider). The *Provided flags distinguish
-// "leave unchanged" (false, used by partial VK updates) from "set to the given value" (true).
-// The rateLimit carries only the limit/duration fields (no ID/usage).
+// (provider=nil for the VK top-level, or a specific provider). A false budgetsProvided and a nil
+// rateLimit leave that part unchanged, which partial VK updates use.
 type vkModelConfigDesired struct {
 	provider *string
 	// modelName is the model tier this config governs. Empty defaults to the "*" all-models
 	// tier (VK top-level / per-provider); a concrete model name targets a per-model budget.
-	modelName         string
-	budgetsProvided   bool
-	budgets           []CreateBudgetRequest
-	rateLimitProvided bool
-	rateLimitRemove   bool
-	rateLimit         *UpdateRateLimitRequest
+	modelName       string
+	budgetsProvided bool
+	budgets         []CreateBudgetRequest
+	rateLimit       *UpdateRateLimitRequest // without a maximum it removes the rate limit
 	// reconcileModelBudgets applies to a provider's "*" tier entry: when true the request's
 	// per-model budgets for this provider are authoritative and configs absent from them are
 	// pruned; when false (model_budgets omitted) existing per-model configs are left untouched.
@@ -1233,284 +1225,84 @@ func (d vkModelConfigDesired) modelNameOrAll() string {
 	return d.modelName
 }
 
-// syncVKGovernanceToModelConfigs folds a virtual key's governance (top-level + per-provider
-// budgets/rate-limits) into VK-scoped model configs, the single source of truth. It reconciles
-// the top-level and per-provider configs and removes configs for providers no longer configured.
-// Must run inside the VK create/update transaction. reconcileProviders controls per-provider
-// handling: true treats perProvider as the full desired set (reconciling and removing absent
-// providers); false leaves all per-provider configs untouched (for a partial VK update that
-// omits provider_configs).
-func (h *GovernanceHandler) syncVKGovernanceToModelConfigs(ctx context.Context, tx *gorm.DB, vk *configstoreTables.TableVirtualKey, top vkModelConfigDesired, perProvider []vkModelConfigDesired, reconcileProviders bool, usageReset *budgetUsageReset) error {
-	if err := h.reconcileVKModelConfig(ctx, tx, vk, top, usageReset); err != nil {
+// syncVKGovernanceToModelConfigs saves a virtual key's governance (its own, per-provider and per-model
+// budgets and rate limits) as the limits of the key, the one place they are stored. It must run inside the
+// transaction that saves the key, which holds the key's row. reconcileProviders controls per-provider
+// handling: true treats perProvider as the full desired set (saving it and removing the limits of absent
+// providers); false leaves all of them untouched (for a partial VK update that omits provider_configs).
+// resetUsage clears the usage of the budgets the request names.
+func (h *GovernanceHandler) syncVKGovernanceToModelConfigs(ctx context.Context, tx *gorm.DB, vk *configstoreTables.TableVirtualKey, top vkModelConfigDesired, perProvider []vkModelConfigDesired, reconcileProviders bool, resetUsage bool) error {
+	existing, err := h.configStore.GetModelConfigsByScopeAndScopeIDs(ctx, configstoreTables.ModelConfigScopeVirtualKey, []string{vk.ID}, tx)
+	if err != nil {
+		return err
+	}
+	if err := h.saveVKModelConfig(ctx, tx, vk, existing, top, resetUsage); err != nil {
 		return err
 	}
 	if !reconcileProviders {
 		return nil
 	}
-	// Keyed by provider + model tier so both the per-provider "*" config and each per-model
-	// config are retained; everything else under this VK's providers is reconciled away.
-	keep := make(map[string]bool, len(perProvider))
-	configuredProviders := make(map[string]bool)
-	pruneModelBudgets := make(map[string]bool)
-	for _, pg := range perProvider {
-		if pg.provider == nil {
-			continue
-		}
-		keep[*pg.provider+"\x00"+pg.modelNameOrAll()] = true
-		if pg.modelName == "" {
-			configuredProviders[*pg.provider] = true
-			if pg.reconcileModelBudgets {
-				pruneModelBudgets[*pg.provider] = true
-			}
-		}
-		if err := h.reconcileVKModelConfig(ctx, tx, vk, pg, usageReset); err != nil {
-			return err
-		}
-	}
-	// Delete VK-scoped provider model configs that are no longer desired: all tiers for a
-	// provider dropped from the VK, plus per-model configs pruned from a provider whose
-	// model_budgets set was supplied. Per-model configs of a still-configured provider whose
-	// model_budgets were omitted are left untouched (e.g. ones set via the model-config API).
-	var existing []configstoreTables.TableModelConfig
-	if err := tx.Preload("Budgets").
-		Where("scope = ? AND scope_id = ? AND provider IS NOT NULL",
-			configstoreTables.ModelConfigScopeVirtualKey, vk.ID).
-		Find(&existing).Error; err != nil {
-		return err
-	}
 	for i := range existing {
 		mc := &existing[i]
-		if mc.Provider == nil || keep[*mc.Provider+"\x00"+mc.ModelName] {
+		if mc.Provider == nil {
 			continue
 		}
-		isModelTier := mc.ModelName != configstoreTables.ModelConfigAllModels
-		if isModelTier && configuredProviders[*mc.Provider] && !pruneModelBudgets[*mc.Provider] {
+		// A limit no longer desired goes: every tier of a provider dropped from the key, and per-model ones absent from
+		// a model_budgets set the request gave. Where it gave none they stay (e.g. ones set via the model-config API).
+		keep, configured, pruneModelBudgets := false, false, false
+		for _, d := range perProvider {
+			if d.provider == nil || *d.provider != *mc.Provider {
+				continue
+			}
+			keep = keep || d.modelNameOrAll() == mc.ModelName
+			if d.modelName == "" {
+				configured, pruneModelBudgets = true, pruneModelBudgets || d.reconcileModelBudgets
+			}
+		}
+		if keep || (mc.ModelName != configstoreTables.ModelConfigAllModels && configured && !pruneModelBudgets) {
 			continue
 		}
-		if err := h.deleteVKModelConfig(ctx, tx, mc); err != nil {
+		if err := h.configStore.DeleteModelConfig(ctx, mc.ID, tx); err != nil {
+			return err
+		}
+	}
+	for _, d := range perProvider {
+		if d.provider == nil {
+			continue
+		}
+		if err := h.saveVKModelConfig(ctx, tx, vk, existing, d, resetUsage); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// reconcileVKModelConfig reconciles a single VK-scoped model config to the desired state.
-func (h *GovernanceHandler) reconcileVKModelConfig(ctx context.Context, tx *gorm.DB, vk *configstoreTables.TableVirtualKey, d vkModelConfigDesired, usageReset *budgetUsageReset) error {
-	modelName := d.modelNameOrAll()
-	q := tx.Preload("Budgets").Where("scope = ? AND scope_id = ? AND model_name = ?",
-		configstoreTables.ModelConfigScopeVirtualKey, vk.ID, modelName)
-	if d.provider == nil {
-		q = q.Where("provider IS NULL")
-	} else {
-		q = q.Where("provider = ?", *d.provider)
+// saveVKModelConfig saves the limit of a virtual key on one provider and model tier as d says. existing are the key's
+// limits as tx reads them.
+func (h *GovernanceHandler) saveVKModelConfig(ctx context.Context, tx *gorm.DB, vk *configstoreTables.TableVirtualKey, existing []configstoreTables.TableModelConfig, d vkModelConfigDesired, resetUsage bool) error {
+	at := slices.IndexFunc(existing, func(mc configstoreTables.TableModelConfig) bool {
+		return mc.ModelName == d.modelNameOrAll() && (mc.Provider == nil) == (d.provider == nil) && (d.provider == nil || *mc.Provider == *d.provider)
+	})
+	mc := configstoreTables.TableModelConfig{ID: uuid.NewString(), ModelName: d.modelNameOrAll(), Provider: d.provider, Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: &vk.ID}
+	if at >= 0 {
+		mc = existing[at]
 	}
-	var existingList []configstoreTables.TableModelConfig
-	if err := q.Limit(1).Find(&existingList).Error; err != nil {
-		return err
-	}
-	isNew := len(existingList) == 0
-
-	var mc configstoreTables.TableModelConfig
-	if isNew {
-		mc = configstoreTables.TableModelConfig{
-			ID:              uuid.NewString(),
-			ModelName:       modelName,
-			Provider:        d.provider,
-			Scope:           configstoreTables.ModelConfigScopeVirtualKey,
-			ScopeID:         &vk.ID,
-			CalendarAligned: vk.CalendarAligned,
-			CreatedAt:       time.Now(),
-			UpdatedAt:       time.Now(),
-		}
-	} else {
-		mc = existingList[0]
-		mc.CalendarAligned = vk.CalendarAligned // keep in sync with the owning VK
-	}
-
-	// Rate limit (mc references it via RateLimitID, so resolve before persisting the mc).
-	var rateLimitIDToDelete string
-	if d.rateLimitProvided {
-		switch {
-		case d.rateLimitRemove:
-			if mc.RateLimitID != nil {
-				rateLimitIDToDelete = *mc.RateLimitID
-				mc.RateLimitID = nil
-				mc.RateLimit = nil
-			}
-		case mc.RateLimitID != nil:
-			rl := configstoreTables.TableRateLimit{}
-			if err := tx.First(&rl, "id = ?", *mc.RateLimitID).Error; err != nil {
-				return err
-			}
-			rl.TokenMaxLimit = d.rateLimit.TokenMaxLimit
-			rl.TokenResetDuration = d.rateLimit.TokenResetDuration
-			rl.RequestMaxLimit = d.rateLimit.RequestMaxLimit
-			rl.RequestResetDuration = d.rateLimit.RequestResetDuration
-			applyExcludeCachedReadTokens(&rl, d.rateLimit.ExcludeCachedReadTokens)
-			if err := validateRateLimit(&rl); err != nil {
-				return &badRequestError{err: err}
-			}
-			if err := h.configStore.UpdateRateLimit(ctx, &rl, tx); err != nil {
-				return err
-			}
-			mc.RateLimit = &rl
-		default:
-			// Adopt the VK's existing rate limit (config.json flow) instead of creating a duplicate.
-			if isNew && vk.RateLimitID != nil {
-				rl := configstoreTables.TableRateLimit{}
-				if err := tx.First(&rl, "id = ?", *vk.RateLimitID).Error; err != nil {
-					if !errors.Is(err, gorm.ErrRecordNotFound) {
-						return err
-					}
-				} else {
-					rl.TokenMaxLimit = d.rateLimit.TokenMaxLimit
-					rl.TokenResetDuration = d.rateLimit.TokenResetDuration
-					rl.RequestMaxLimit = d.rateLimit.RequestMaxLimit
-					rl.RequestResetDuration = d.rateLimit.RequestResetDuration
-					applyExcludeCachedReadTokens(&rl, d.rateLimit.ExcludeCachedReadTokens)
-					if err := validateRateLimit(&rl); err != nil {
-						return &badRequestError{err: err}
-					}
-					if err := h.configStore.UpdateRateLimit(ctx, &rl, tx); err != nil {
-						return err
-					}
-					if err := tx.Model(&configstoreTables.TableVirtualKey{}).
-						Where("id = ?", vk.ID).
-						Update("rate_limit_id", nil).Error; err != nil {
-						return fmt.Errorf("failed to clear VK rate limit reference: %w", err)
-					}
-					vk.RateLimitID = nil
-					mc.RateLimitID = &rl.ID
-					mc.RateLimit = &rl
-					break
-				}
-			}
-			rl := configstoreTables.TableRateLimit{
-				ID:                      uuid.NewString(),
-				TokenMaxLimit:           d.rateLimit.TokenMaxLimit,
-				TokenResetDuration:      d.rateLimit.TokenResetDuration,
-				RequestMaxLimit:         d.rateLimit.RequestMaxLimit,
-				RequestResetDuration:    d.rateLimit.RequestResetDuration,
-				ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(d.rateLimit.ExcludeCachedReadTokens),
-				TokenLastReset:          time.Now(),
-				RequestLastReset:        time.Now(),
-			}
-			if err := validateRateLimit(&rl); err != nil {
-				return &badRequestError{err: err}
-			}
-			if err := h.configStore.CreateRateLimit(ctx, &rl, tx); err != nil {
-				return err
-			}
-			mc.RateLimitID = &rl.ID
-			mc.RateLimit = &rl
-		}
-	}
-
-	// Resulting budget count: the desired set if provided, else the existing set.
-	finalBudgetCount := len(mc.Budgets)
+	mc.CalendarAligned = vk.CalendarAligned // the switch is the key's, for every limit it has
+	edit := configstore.ModelConfigLimitEdit{ResetUsage: d.budgetsProvided && resetUsage}
+	edit.CalendarAligned = &vk.CalendarAligned
 	if d.budgetsProvided {
-		finalBudgetCount = len(d.budgets)
-	}
-	hasGovernance := mc.RateLimitID != nil || finalBudgetCount > 0
-
-	if !hasGovernance {
-		// No governance left → drop the model config (and its budgets) if it existed.
-		if !isNew {
-			for i := range mc.Budgets {
-				if err := h.configStore.DeleteBudget(ctx, mc.Budgets[i].ID, tx); err != nil {
-					return err
-				}
-			}
-			if err := tx.Delete(&configstoreTables.TableModelConfig{}, "id = ?", mc.ID).Error; err != nil {
-				return err
-			}
-		}
-		if rateLimitIDToDelete != "" {
-			if err := tx.Delete(&configstoreTables.TableRateLimit{}, "id = ?", rateLimitIDToDelete).Error; err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	// Persist the mc (create or update) before touching budgets, which FK to it.
-	if isNew {
-		if err := h.configStore.CreateModelConfig(ctx, &mc, tx); err != nil {
+		planned, err := planOwnedBudgets(mc.Budgets, d.budgets)
+		if err != nil {
 			return err
 		}
-		// Adopt standalone VK budgets (config.json flow) into this MC so UpdateBudget sees the correct owner.
-		if len(vk.Budgets) > 0 && d.provider == nil {
-			ids := make([]string, len(vk.Budgets))
-			for i, b := range vk.Budgets {
-				ids[i] = b.ID
-			}
-			// Only the owner moves. Skip hooks: TableBudget.BeforeSave would validate the zero-value
-			// model passed to Model() and reject its empty ResetDuration.
-			if err := tx.Session(&gorm.Session{SkipHooks: true}).Model(&configstoreTables.TableBudget{}).
-				Where("id IN ? AND virtual_key_id = ?", ids, vk.ID).
-				Updates(map[string]interface{}{
-					"model_config_id": mc.ID,
-					"virtual_key_id":  nil,
-					"updated_at":      time.Now(),
-				}).Error; err != nil {
-				return fmt.Errorf("failed to adopt standalone VK budgets into model config: %w", err)
-			}
-			if err := tx.Where("model_config_id = ?", mc.ID).Find(&mc.Budgets).Error; err != nil {
-				return fmt.Errorf("failed to reload adopted budgets for model config: %w", err)
-			}
-		}
-	} else {
-		mc.UpdatedAt = time.Now()
-		if err := h.configStore.UpdateModelConfig(ctx, &mc, tx); err != nil {
-			return err
-		}
+		edit.Budgets = &planned
 	}
-
-	if d.budgetsProvided {
-		if err := h.reconcileModelConfigBudgets(ctx, tx, &mc, d.budgets, usageReset); err != nil {
-			return err
-		}
+	var err error
+	if edit.RateLimit, err = rateLimitEdit(d.rateLimit); err != nil {
+		return &badRequestError{err: err}
 	}
-
-	if rateLimitIDToDelete != "" {
-		if err := tx.Delete(&configstoreTables.TableRateLimit{}, "id = ?", rateLimitIDToDelete).Error; err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// deleteVKModelConfig removes a VK-scoped model config and its owned
-// budgets/rate-limit (used when a provider config is removed from the VK).
-func (h *GovernanceHandler) deleteVKModelConfig(ctx context.Context, tx *gorm.DB, mc *configstoreTables.TableModelConfig) error {
-	for i := range mc.Budgets {
-		if err := h.configStore.DeleteBudget(ctx, mc.Budgets[i].ID, tx); err != nil {
-			return err
-		}
-	}
-	rlID := mc.RateLimitID
-	if err := tx.Delete(&configstoreTables.TableModelConfig{}, "id = ?", mc.ID).Error; err != nil {
-		return err
-	}
-	if rlID != nil {
-		if err := tx.Delete(&configstoreTables.TableRateLimit{}, "id = ?", *rlID).Error; err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// rateLimitFromRequestFields builds the transient rate limit settings the VK governance sync
-// applies, from the shared rate-limit request field shape. A nil exclude keeps a stored limit's
-// cached read flag and leaves a new one counting cached reads.
-func rateLimitFromRequestFields(tokenMax *int64, tokenDur *string, reqMax *int64, reqDur *string, exclude *bool) *UpdateRateLimitRequest {
-	return &UpdateRateLimitRequest{
-		TokenMaxLimit:           tokenMax,
-		TokenResetDuration:      tokenDur,
-		RequestMaxLimit:         reqMax,
-		RequestResetDuration:    reqDur,
-		ExcludeCachedReadTokens: exclude,
-	}
+	_, err = configstore.SaveModelConfigLimit(ctx, h.configStore, tx, &mc, edit, at < 0)
+	return err
 }
 
 // maxVKModelBudgetsPerProvider bounds how many per-model budget groups a single provider
@@ -1552,17 +1344,12 @@ func buildVKCreateModelBudgets(provider *string, providerName string, mbs []vkMo
 	}
 	out := make([]vkModelConfigDesired, 0, len(mbs))
 	for _, mb := range mbs {
-		var rl *UpdateRateLimitRequest
-		if mb.RateLimit != nil {
-			rl = rateLimitFromRequestFields(mb.RateLimit.TokenMaxLimit, mb.RateLimit.TokenResetDuration, mb.RateLimit.RequestMaxLimit, mb.RateLimit.RequestResetDuration, mb.RateLimit.ExcludeCachedReadTokens)
-		}
 		out = append(out, vkModelConfigDesired{
-			provider:          provider,
-			modelName:         strings.TrimSpace(mb.ModelName),
-			budgetsProvided:   true,
-			budgets:           mb.Budgets,
-			rateLimitProvided: mb.RateLimit != nil,
-			rateLimit:         rl,
+			provider:        provider,
+			modelName:       strings.TrimSpace(mb.ModelName),
+			budgetsProvided: true,
+			budgets:         mb.Budgets,
+			rateLimit:       (*UpdateRateLimitRequest)(mb.RateLimit),
 		})
 	}
 	return out, nil
@@ -1581,23 +1368,12 @@ func buildVKUpdateModelBudgets(provider *string, providerName string, mbs []vkMo
 	}
 	out := make([]vkModelConfigDesired, 0, len(mbs))
 	for _, mb := range mbs {
-		rlRemove := false
-		var rl *UpdateRateLimitRequest
-		if mb.RateLimit != nil {
-			if isRateLimitRemovalRequest(mb.RateLimit) {
-				rlRemove = true
-			} else {
-				rl = rateLimitFromRequestFields(mb.RateLimit.TokenMaxLimit, mb.RateLimit.TokenResetDuration, mb.RateLimit.RequestMaxLimit, mb.RateLimit.RequestResetDuration, mb.RateLimit.ExcludeCachedReadTokens)
-			}
-		}
 		out = append(out, vkModelConfigDesired{
-			provider:          provider,
-			modelName:         strings.TrimSpace(mb.ModelName),
-			budgetsProvided:   true,
-			budgets:           mb.Budgets,
-			rateLimitProvided: mb.RateLimit != nil,
-			rateLimitRemove:   rlRemove,
-			rateLimit:         rl,
+			provider:        provider,
+			modelName:       strings.TrimSpace(mb.ModelName),
+			budgetsProvided: true,
+			budgets:         mb.Budgets,
+			rateLimit:       mb.RateLimit,
 		})
 	}
 	return out, nil
@@ -1889,20 +1665,6 @@ func virtualKeyPtrs(vks []configstoreTables.TableVirtualKey) []*configstoreTable
 		ptrs[i] = &vks[i]
 	}
 	return ptrs
-}
-
-func collectProviderConfigDeleteIDs(
-	config configstoreTables.TableVirtualKeyProviderConfig,
-	budgetIDs []string,
-	rateLimitIDs []string,
-) ([]string, []string) {
-	for _, b := range config.Budgets {
-		budgetIDs = append(budgetIDs, b.ID)
-	}
-	if config.RateLimitID != nil {
-		rateLimitIDs = append(rateLimitIDs, *config.RateLimitID)
-	}
-	return budgetIDs, rateLimitIDs
 }
 
 // CreateTeamRequest represents the request body for creating a team
@@ -2569,16 +2331,11 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 				// Provider-config budgets/rate-limit are stored in the VK-scoped model config
 				// for this provider (written by syncVKGovernanceToModelConfigs).
 				providerNameStr := string(providerName)
-				var pcRateLimit *UpdateRateLimitRequest
-				if pc.RateLimit != nil {
-					pcRateLimit = rateLimitFromRequestFields(pc.RateLimit.TokenMaxLimit, pc.RateLimit.TokenResetDuration, pc.RateLimit.RequestMaxLimit, pc.RateLimit.RequestResetDuration, pc.RateLimit.ExcludeCachedReadTokens)
-				}
 				vkGovProviders = append(vkGovProviders, vkModelConfigDesired{
 					provider:              &providerNameStr,
 					budgetsProvided:       true,
 					budgets:               pc.Budgets,
-					rateLimitProvided:     pc.RateLimit != nil,
-					rateLimit:             pcRateLimit,
+					rateLimit:             (*UpdateRateLimitRequest)(pc.RateLimit),
 					reconcileModelBudgets: true,
 				})
 				modelDesired, err := buildVKCreateModelBudgets(&providerNameStr, providerNameStr, pc.ModelBudgets)
@@ -2589,16 +2346,11 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 			}
 		}
 		// Fold VK top-level + per-provider governance into VK-scoped model configs.
-		var topRateLimit *UpdateRateLimitRequest
-		if req.RateLimit != nil {
-			topRateLimit = rateLimitFromRequestFields(req.RateLimit.TokenMaxLimit, req.RateLimit.TokenResetDuration, req.RateLimit.RequestMaxLimit, req.RateLimit.RequestResetDuration, req.RateLimit.ExcludeCachedReadTokens)
-		}
 		if err := h.syncVKGovernanceToModelConfigs(ctx, tx, &vk, vkModelConfigDesired{
-			budgetsProvided:   true,
-			budgets:           req.Budgets,
-			rateLimitProvided: req.RateLimit != nil,
-			rateLimit:         topRateLimit,
-		}, vkGovProviders, true, nil); err != nil {
+			budgetsProvided: true,
+			budgets:         req.Budgets,
+			rateLimit:       (*UpdateRateLimitRequest)(req.RateLimit),
+		}, vkGovProviders, true, false); err != nil {
 			return err
 		}
 		if req.MCPConfigs != nil {
@@ -2833,31 +2585,24 @@ func (h *GovernanceHandler) mutateVirtualKeyBudgetOverride(ctx *fasthttp.Request
 	}
 	before := auditBudgetOverride(budget)
 
-	if clear {
-		budget.ClearOverride()
-	} else {
+	change := func(b *configstoreTables.TableBudget) error {
+		b.ClearOverride()
+		return nil
+	}
+	if !clear {
 		var req BudgetOverrideRequest
 		if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
 			SendError(ctx, fasthttp.StatusBadRequest, "invalid request body")
 			return
 		}
-		if err := budget.SetOverride(req.Amount, req.Mode, req.Cycles); err != nil {
+		change = func(b *configstoreTables.TableBudget) error { return b.SetOverride(req.Amount, req.Mode, req.Cycles) }
+		if err := change(budget); err != nil {
 			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 			return
 		}
 	}
 
-	// IsCalendarAligned was stamped onto the budget by the virtual key's AfterFind
-	// during loadVirtualKeyBudget, and the store needs it to anchor a finite grant
-	// on the same lattice the budget actually resets on.
-	budget, err = h.configStore.UpdateBudgetOverride(
-		ctx,
-		budget.ID,
-		budget.OverrideAmount,
-		budget.OverrideMode,
-		budget.OverrideCyclesRemaining,
-		budget.IsCalendarAligned,
-	)
+	budget, err = h.configStore.UpdateOwnerOverride(ctx, budget.ID, change)
 	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, "budget not found")
@@ -2919,13 +2664,6 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, err.Error())
 		return
 	}
-	// The operator's explicit "reset usage" choice, surfaced by the UI's
-	// Preserve / Reset dialog. Carried into budget reconciliation and collected
-	// there, so the in-memory store can be cleared once the transaction commits.
-	usageReset := &budgetUsageReset{requested: req.ResetBudgetUsage != nil && *req.ResetBudgetUsage}
-	// See adoptCalendarAlignment: captured before the update so open windows are
-	// re-anchored rather than reset when alignment is switched on.
-	alignmentSwitchedOn := false
 	// Parse expires_at when provided: a timestamp must be in the future, "" clears the expiry.
 	var newExpiresAt *time.Time
 	if req.ExpiresAt != nil && *req.ExpiresAt != "" {
@@ -2960,13 +2698,8 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		var rateLimitIDToDelete string
-		var providerBudgetIDsToDelete []string
-		var providerRateLimitIDsToDelete []string
 		var lockedVK configstoreTables.TableVirtualKey
 		if err := dbForUpdate(tx.WithContext(ctx)).
-			Preload("Budgets").
-			Preload("RateLimit").
 			Preload("ProviderConfigs").
 			First(&lockedVK, "id = ?", vkID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -2975,12 +2708,10 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 			return err
 		}
 		vk = &lockedVK
-		sort.Slice(vk.Budgets, func(i, j int) bool {
-			if vk.Budgets[i].ResetDuration == vk.Budgets[j].ResetDuration {
-				return vk.Budgets[i].ID < vk.Budgets[j].ID
-			}
-			return vk.Budgets[i].ResetDuration < vk.Budgets[j].ResetDuration
-		})
+		// Held before the rows that name them, the order a provider's delete takes them in.
+		if err := configstore.HoldProviders(ctx, tx, updateProviders...); err != nil {
+			return err
+		}
 
 		// Update fields if provided
 		if req.Name != nil {
@@ -3008,7 +2739,6 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 			return &badRequestError{err: err}
 		}
 		if req.CalendarAligned != nil {
-			alignmentSwitchedOn = !vk.CalendarAligned && *req.CalendarAligned
 			vk.CalendarAligned = *req.CalendarAligned
 		}
 		if req.AllowAllProviders != nil {
@@ -3030,7 +2760,6 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 			// with whatever this row carries.
 			var existingConfigs []configstoreTables.TableVirtualKeyProviderConfig
 			if err := tx.Where("virtual_key_id = ?", vk.ID).
-				Preload("Budgets").
 				Preload("Keys").
 				Find(&existingConfigs).Error; err != nil {
 				return err
@@ -3110,20 +2839,11 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 					}
 					// Provider-config governance is stored in the VK-scoped model config for this provider.
 					pName := string(providerName)
-					// A rate limit with no caps and no windows is a removal on an update, as for an
-					// existing config, so a new config never stores a limit with nothing to limit.
-					rlRemove := isRateLimitRemovalRequest(pc.RateLimit)
-					var pcRL *UpdateRateLimitRequest
-					if pc.RateLimit != nil && !rlRemove {
-						pcRL = rateLimitFromRequestFields(pc.RateLimit.TokenMaxLimit, pc.RateLimit.TokenResetDuration, pc.RateLimit.RequestMaxLimit, pc.RateLimit.RequestResetDuration, pc.RateLimit.ExcludeCachedReadTokens)
-					}
 					vkGovProviders = append(vkGovProviders, vkModelConfigDesired{
 						provider:              &pName,
 						budgetsProvided:       true,
 						budgets:               pc.Budgets,
-						rateLimitProvided:     pc.RateLimit != nil,
-						rateLimitRemove:       rlRemove,
-						rateLimit:             pcRL,
+						rateLimit:             pc.RateLimit,
 						reconcileModelBudgets: pc.ModelBudgets != nil,
 					})
 					modelDesired, err := buildVKUpdateModelBudgets(&pName, pName, pc.ModelBudgets)
@@ -3186,22 +2906,11 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 					// provider (written by syncVKGovernanceToModelConfigs). pc.Budgets == nil
 					// leaves existing budgets unchanged; an explicit set reconciles them.
 					pName := string(providerName)
-					rlRemove := false
-					var pcRL *UpdateRateLimitRequest
-					if pc.RateLimit != nil {
-						if isRateLimitRemovalRequest(pc.RateLimit) {
-							rlRemove = true
-						} else {
-							pcRL = rateLimitFromRequestFields(pc.RateLimit.TokenMaxLimit, pc.RateLimit.TokenResetDuration, pc.RateLimit.RequestMaxLimit, pc.RateLimit.RequestResetDuration, pc.RateLimit.ExcludeCachedReadTokens)
-						}
-					}
 					vkGovProviders = append(vkGovProviders, vkModelConfigDesired{
 						provider:              &pName,
 						budgetsProvided:       pc.Budgets != nil,
 						budgets:               pc.Budgets,
-						rateLimitProvided:     pc.RateLimit != nil,
-						rateLimitRemove:       rlRemove,
-						rateLimit:             pcRL,
+						rateLimit:             pc.RateLimit,
 						reconcileModelBudgets: pc.ModelBudgets != nil,
 					})
 					modelDesired, err := buildVKUpdateModelBudgets(&pName, pName, pc.ModelBudgets)
@@ -3222,11 +2931,6 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 			sort.Slice(configIDs, func(i, j int) bool { return configIDs[i] < configIDs[j] })
 			for _, id := range configIDs {
 				if !requestConfigsMap[id] {
-					providerBudgetIDsToDelete, providerRateLimitIDsToDelete = collectProviderConfigDeleteIDs(
-						existingConfigsMap[id],
-						providerBudgetIDsToDelete,
-						providerRateLimitIDsToDelete,
-					)
 					if err := h.configStore.DeleteVirtualKeyProviderConfig(ctx, id, tx); err != nil {
 						return err
 					}
@@ -3237,29 +2941,17 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 		// (provided-aware); per-provider configs are reconciled only when the request supplied
 		// provider_configs (else they're left untouched).
 		top := vkModelConfigDesired{
-			budgetsProvided:   req.Budgets != nil,
-			budgets:           req.Budgets,
-			rateLimitProvided: req.RateLimit != nil,
+			budgetsProvided: req.Budgets != nil,
+			budgets:         req.Budgets,
+			rateLimit:       req.RateLimit,
 		}
-		if req.RateLimit != nil {
-			if isRateLimitRemovalRequest(req.RateLimit) {
-				top.rateLimitRemove = true
-			} else {
-				top.rateLimit = rateLimitFromRequestFields(req.RateLimit.TokenMaxLimit, req.RateLimit.TokenResetDuration, req.RateLimit.RequestMaxLimit, req.RateLimit.RequestResetDuration, req.RateLimit.ExcludeCachedReadTokens)
-			}
-		}
-		if err := h.syncVKGovernanceToModelConfigs(ctx, tx, vk, top, vkGovProviders, req.ProviderConfigs != nil, usageReset); err != nil {
+		if err := h.syncVKGovernanceToModelConfigs(ctx, tx, vk, top, vkGovProviders, req.ProviderConfigs != nil, req.ResetBudgetUsage != nil && *req.ResetBudgetUsage); err != nil {
 			return err
 		}
 		// A calendar switch reaches every tier of the key, those this request leaves alone included,
-		// in both directions. It is written on each key-scoped model config as one column, touching no
-		// budget row, so the write itself resets no usage; after a switch off, a window already past its
-		// rolling reset resets at the next sweep, as the key's own limits do. Written by table name: a
-		// blank model would have the row's save hook validate zero values.
+		// in both directions, and resets no usage.
 		if req.CalendarAligned != nil {
-			if err := tx.Table(configstoreTables.TableModelConfig{}.TableName()).
-				Where("scope = ? AND scope_id = ?", configstoreTables.ModelConfigScopeVirtualKey, vk.ID).
-				Update("calendar_aligned", vk.CalendarAligned).Error; err != nil {
+			if err := configstore.SwitchOwnerLimitsCalendar(ctx, tx, configstoreTables.ModelConfigScopeVirtualKey, vk.ID, vk.CalendarAligned); err != nil {
 				return fmt.Errorf("failed to write calendar alignment to the virtual key's tiers: %w", err)
 			}
 		}
@@ -3374,24 +3066,6 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 			}
 		}
 
-		if rateLimitIDToDelete != "" {
-			if err := h.configStore.DeleteRateLimit(ctx, rateLimitIDToDelete, tx); err != nil {
-				return err
-			}
-		}
-		sort.Strings(providerBudgetIDsToDelete)
-		for _, id := range providerBudgetIDsToDelete {
-			if err := h.configStore.DeleteBudget(ctx, id, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
-				return err
-			}
-		}
-		sort.Strings(providerRateLimitIDsToDelete)
-		for _, id := range providerRateLimitIDsToDelete {
-			if err := h.configStore.DeleteRateLimit(ctx, id, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
-				return err
-			}
-		}
-
 		return nil
 	}); err != nil {
 		var badReqErr *badRequestError
@@ -3439,46 +3113,6 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 		logger.Error("failed to reload virtual key after update: %v", err)
 		SendReloadFailure(ctx, "Virtual key updated")
 		return
-	}
-	// Clear usage in the store that actually enforces spend. This must run after
-	// the reload, not before: ReloadVirtualKey rebuilds the virtual key in memory
-	// and deliberately carries the cached CurrentUsage forward, which would undo
-	// the reset. Enterprise additionally propagates this to cluster peers.
-	if len(usageReset.budgetIDs) > 0 {
-		if err := h.manager.ResetBudgetUsageInMemory(ctx, BudgetUsageResetOwner{Kind: BudgetOwnerVirtualKey, ID: vk.ID}, usageReset.budgetIDs); err != nil {
-			logger.Error("failed to reset in-memory budget usage after update: %v", err)
-			SendReloadFailure(ctx, "Virtual key updated")
-			return
-		}
-	}
-	if alignmentSwitchedOn {
-		// The VK's own windows, plus every tier: each key-scoped model config took the
-		// key's flag in the transaction above. The row read after the commit holds the
-		// limits; fall back to the row the transaction held when that read failed.
-		adoptBudgets, adoptRateLimitID := vk.Budgets, vk.RateLimitID
-		if preloadedVk != nil {
-			adoptBudgets, adoptRateLimitID = preloadedVk.Budgets, preloadedVk.RateLimitID
-		}
-		if err := h.adoptCalendarAlignment(ctx, true,
-			BudgetUsageResetOwner{Kind: BudgetOwnerVirtualKey, ID: vk.ID}, adoptBudgets, adoptRateLimitID); err != nil {
-			logger.Error("failed to adopt calendar alignment for virtual key: %v", err)
-			SendReloadFailure(ctx, "Virtual key updated")
-			return
-		}
-		modelConfigs, err := h.configStore.GetModelConfigsByScopeAndScopeIDs(ctx, configstoreTables.ModelConfigScopeVirtualKey, []string{vk.ID})
-		if err != nil {
-			logger.Error("failed to load model configs for calendar alignment adoption: %v", err)
-			SendReloadFailure(ctx, "Virtual key updated")
-			return
-		}
-		for i := range modelConfigs {
-			if err := h.adoptCalendarAlignment(ctx, true,
-				BudgetUsageResetOwner{Kind: BudgetOwnerModelConfig, ID: modelConfigs[i].ID}, modelConfigs[i].Budgets, modelConfigs[i].RateLimitID); err != nil {
-				logger.Error("failed to adopt calendar alignment for model config %s: %v", modelConfigs[i].ID, err)
-				SendReloadFailure(ctx, "Virtual key updated")
-				return
-			}
-		}
 	}
 
 	rec.SetAfter(auditVirtualKey(preloadedVk))
@@ -4919,29 +4553,33 @@ func (h *GovernanceHandler) prefetchModelConfigScopeNames(ctx context.Context, c
 // (governance.CanonicalModelConfigName: trim, lower-case, own-provider prefix stripped) to the
 // same key as another config in the same scope, scope_id and provider. The governance store
 // indexes configs by that key, so two such configs would shadow each other and one set of
-// limits would silently stop being enforced. excludeID is the config being renamed, so a
-// re-spelling of its own name is not a collision. On rejection the 409 has been sent and true
-// is returned; the caller must return immediately.
+// limits would silently stop being enforced. It reads that owner's configs only, not those of every
+// key. excludeID is the config being renamed, so a re-spelling of its own name is not a collision.
+// On rejection the 409 has been sent and true is returned; the caller must return immediately.
 func (h *GovernanceHandler) rejectModelConfigSpellingCollision(ctx *fasthttp.RequestCtx, scope string, scopeID, provider *string, modelName, excludeID string) bool {
-	all, err := h.configStore.GetModelConfigs(ctx)
+	owner := ""
+	if scopeID != nil {
+		owner = *scopeID
+	}
+	held, err := h.configStore.GetModelConfigsByScopeAndScopeIDs(ctx, scope, []string{owner})
 	if err != nil {
 		logger.Error("failed to list model configs for spelling check: %v", err)
 		SendError(ctx, 500, "Failed to check existing model configs")
 		return true
 	}
-	sameRef := func(a, b *string) bool {
-		if a == nil || b == nil {
-			return a == nil && b == nil
+	sameProvider := func(existing *string) bool {
+		if existing == nil || provider == nil {
+			return existing == nil && provider == nil
 		}
-		return strings.EqualFold(strings.TrimSpace(*a), strings.TrimSpace(*b))
+		return strings.EqualFold(strings.TrimSpace(*existing), strings.TrimSpace(*provider))
 	}
 	// Compare on the key the governance store indexes by, which is catalog-aware: a
 	// provider-less dated alias collapses onto its base model.
 	indexKey := h.manager.ModelConfigIndexKey
 	want := indexKey(modelName, provider)
-	for i := range all {
-		existing := &all[i]
-		if existing.ID == excludeID || existing.Scope != scope || !sameRef(existing.ScopeID, scopeID) || !sameRef(existing.Provider, provider) {
+	for i := range held {
+		existing := &held[i]
+		if existing.ID == excludeID || !sameProvider(existing.Provider) {
 			continue
 		}
 		if indexKey(existing.ModelName, existing.Provider) != want {

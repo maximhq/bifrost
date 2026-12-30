@@ -59,7 +59,7 @@ func putWindow(tb testing.TB, store *LocalGovernanceStore, id string, cost *floa
 
 // keyLimit is the limit id, held by the test's virtual key.
 func keyLimit(id string) schemas.Limit {
-	return schemas.Limit{ID: id, OwnerKind: string(grant.LimitOwnerVirtualKey), OwnerID: "vk-w", OwnerName: "Window VK"}
+	return schemas.Limit{ID: id, OwnerKind: string(grant.LimitOwnerVirtualKeyModelConfig), OwnerID: "vk-w", OwnerName: "Window VK"}
 }
 
 // Every path a request can take holds it to its limits with windows and charges the counters it was
