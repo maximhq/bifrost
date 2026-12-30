@@ -167,11 +167,17 @@ func (provider *OpenAIProvider) LiveSessionContent(ctx *schemas.BifrostContext, 
 	}
 	if resp.StatusCode() != fasthttp.StatusOK {
 		defer providerUtils.ReleaseStreamingResponse(ctx, resp)
+		// The shared streamed-error reader is capped at 512 KiB. Never present its
+		// bounded prefix as a complete provider response.
+		// 中文：大响应的错误正文读取有 512 KiB 上限，达到上限时明确标识可能截断。
+		threshold, _ := ctx.Value(schemas.BifrostContextKeyLargeResponseThreshold).(int64)
+		bounded := threshold > 0 && resp.BodyStream() != nil
 		providerUtils.MaterializeStreamErrorBody(ctx, resp)
 		upstreamErr := ParseOpenAIError(resp)
+		raw := append([]byte(nil), resp.Body()...)
 		upstreamErr.LiveHTTPResponse = &schemas.LiveHTTPErrorResponse{
 			StatusCode: resp.StatusCode(), Headers: liveWebRTCErrorHeaders(&resp.Header),
-			Body: append([]byte(nil), resp.Body()...),
+			Body: raw, Truncated: bounded && len(raw) >= 512*1024,
 		}
 		upstreamErr.ExtraFields.RequestType = schemas.LiveRequest
 		upstreamErr.ExtraFields.RoutingInfo.Provider = provider.GetProviderKey()

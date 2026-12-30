@@ -369,10 +369,32 @@ func TestAdmission_LiveVersionMatrix(t *testing.T) {
 					for _, tr := range transports {
 						t.Run(string(tr), func(t *testing.T) {
 							vk := createVirtualKey(t, virtualKeySpec{})
-							opts := clientOptions{path: path, headers: vkHeaders(vk), session: sessionFor(t, "openai/"+model, backendModel, nil)}
+							extra := map[string]any{"future_config": map[string]any{"enabled": true, "items": []any{1, "keep"}}}
+							if model == "gpt-live-1.2" {
+								extra["speech_eagerness"] = "low"
+								extra["delegation"] = map[string]any{"type": "responses", "responses": map[string]any{
+									"model": backendModel, "include_input_audio": true,
+								}}
+							}
+							opts := clientOptions{path: path, headers: vkHeaders(vk), session: sessionFor(t, "openai/"+model, backendModel, extra)}
 							c := openLive(t, tr, opts)
 							s := fake.WaitSession(t, opts.session["instructions"].(string))
 							assert.Equal(t, model, s.StartModel())
+							start := s.WaitInbound(t, "session.start", 1)
+							assert.JSONEq(t, `{"enabled":true,"items":[1,"keep"]}`, start.Get("session.future_config").Raw)
+							if model == "gpt-live-1.2" {
+								assert.Equal(t, "low", start.Get("session.speech_eagerness").Str)
+								assert.True(t, start.Get("session.delegation.responses.include_input_audio").Bool())
+							}
+							// The fake accepts future commands, as a future upstream could. The relay
+							// must not discard or reserialize them merely because its schema is older.
+							// 中文：模拟未来命令与事件，验证上下游原始 JSON 均不被旧版结构体过滤。
+							const command = `{ "type":"session.future.command", "event_id":"future_client", "extra":{"data":[true,7]} }`
+							c.Send(command)
+							assert.Equal(t, command, s.WaitInbound(t, "session.future.command", 1).Raw)
+							const event = `{ "type":"session.future.event", "event_id":"future_server", "extra":[{"unknown":42}] }`
+							s.Emit(event)
+							assert.Equal(t, event, c.WaitFor("session.future.event").Raw)
 							c.CloseSession()
 						})
 					}
@@ -395,5 +417,29 @@ func TestAdmission_LiveWebSocketHandshakeError(t *testing.T) {
 			assert.Equal(t, int64(429), refusal.Get("http_status").Int())
 			assert.Equal(t, "the provider refused the session", refusal.Get("error.message").Str)
 		})
+	}
+}
+
+// TestAdmission_LiveWebRTCVideoVersionGuard rejects known audio-only model IDs without
+// creating a provider session. 中文：旧模型带视频请求时应明确拒绝，不能静默降级或创建收费会话。
+func TestAdmission_LiveWebRTCVideoVersionGuard(t *testing.T) {
+	requireFake(t)
+	for _, model := range []string{"gpt-live-1", "gpt-live-1.1"} {
+		for _, path := range []string{"/v1/live/sessions", "/openai/v1/live/sessions"} {
+			t.Run(model+path, func(t *testing.T) {
+				vk := createVirtualKey(t, virtualKeySpec{})
+				camera, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{
+					MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
+					SDPFmtpLine: "packetization-mode=1;profile-level-id=42e01f",
+				}, "camera", "live-version-guard")
+				require.NoError(t, err)
+				session := sessionFor(t, "openai/"+model, backendModel, nil)
+				client, status, body := offerWebRTCSession(t, clientOptions{path: path, headers: vkHeaders(vk), session: session, camera: camera})
+				require.Nil(t, client)
+				assert.Equal(t, http.StatusBadRequest, status)
+				assert.Contains(t, string(body), "does not support video input")
+				assert.Zero(t, fake.SessionCount(session["instructions"].(string)))
+			})
+		}
 	}
 }

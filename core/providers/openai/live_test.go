@@ -121,12 +121,12 @@ func TestCreateLiveWebRTCSession(t *testing.T) {
 		return schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	}
 
-	status, reply = http.StatusCreated, `{"session":{"id":"live_123"},"transport":{"type":"webrtc","sdp":"v=0 answer"}}`
+	status, reply = http.StatusCreated, `{"session":{"id":"live_123","future":7},"transport":{"type":"webrtc","sdp":"v=0 answer","future":true}}`
 	created, bifrostErr := provider.CreateLiveWebRTCSession(newCtx(), key, body)
 	if bifrostErr != nil {
 		t.Fatalf("CreateLiveWebRTCSession() error = %v", bifrostErr.Error)
 	}
-	if created.Session.ID != "live_123" || created.Transport.SDP != "v=0 answer" {
+	if created.Session.ID != "live_123" || created.Transport.SDP != "v=0 answer" || string(created.RawResponse) != reply {
 		t.Fatalf("CreateLiveWebRTCSession() = %+v", created)
 	}
 

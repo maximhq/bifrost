@@ -17,6 +17,7 @@ import (
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -313,7 +314,7 @@ func liveHandshakeEvent(err *schemas.BifrostError) []byte {
 	raw := err.LiveHTTPResponse
 	// SetRawJSONField uses raw JSON rather than parsing and serializing the provider's object.
 	providerError := providerUtils.GetJSONField(raw.Body, "error")
-	if !raw.Truncated && providerError.IsObject() {
+	if !raw.Truncated && gjson.ValidBytes(raw.Body) && providerError.IsObject() {
 		if updated, setErr := providerUtils.SetRawJSONField(raw.Body, "type", []byte(`"error"`)); setErr == nil {
 			payload = updated
 		}

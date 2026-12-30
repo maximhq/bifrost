@@ -197,6 +197,19 @@ func TestPoolDialIncludesHandshakeDetails(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, handshake.StatusCode)
 	assert.Equal(t, []byte("invalid websocket token"), handshake.Body)
 	assert.False(t, handshake.Truncated)
+
+	// The underlying WebSocket dialer exposes at most the first 1024 bytes.
+	large := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(strings.Repeat("x", 2048)))
+	}))
+	defer large.Close()
+	key.Endpoint = "ws" + strings.TrimPrefix(large.URL, "http")
+	_, err = pool.Get(key, nil, nil)
+	require.ErrorAs(t, err, &handshake)
+	assert.Equal(t, http.StatusTooManyRequests, handshake.StatusCode)
+	assert.Len(t, handshake.Body, 1024)
+	assert.True(t, handshake.Truncated)
 }
 
 func TestDialUpstreamCloseDoesNotAffectPoolCapacityCounters(t *testing.T) {
