@@ -3627,6 +3627,85 @@ func TestGetMCPClients_APerUserDiscoveryClientListsTheToolNamesItsCallersSee(t *
 	assert.Nil(t, listed[wiki.ID].CallersByTool)
 }
 
+// TestGetMCPClients_APageReturnsItsOwnRowsWithTools: GET /api/mcp/clients with a server filter and
+// limit=1 answers that one client with its live tools, prompts and state. The catalogs of the
+// other connected clients are neither returned nor read to build the page (issue #11839), and a
+// page with no rows reads none at all.
+func TestGetMCPClients_APageReturnsItsOwnRowsWithTools(t *testing.T) {
+	ctx := context.Background()
+	alpha := &schemas.MCPClientConfig{
+		ID: "client-alpha", Name: "alpha", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:1"), Disabled: true, ToolsToExecute: schemas.WhiteList{"*"},
+	}
+	beta := &schemas.MCPClientConfig{
+		ID: "client-beta", Name: "beta", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:2"), Disabled: true, ToolsToExecute: schemas.WhiteList{"*"},
+	}
+	runtime := newVerificationRuntime(t, alpha, beta)
+	// Disabled clients hold no connection, so the test installs their discoveries directly.
+	runtime.SetClientDiscovery(alpha.ID, &schemas.MCPDiscovery{
+		Tools: map[string]schemas.ChatTool{
+			"alpha-zeta":  {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "alpha-zeta"}},
+			"alpha-index": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "alpha-index"}},
+		},
+		Prompts: []mcpgo.Prompt{mcpgo.NewPrompt("alpha-review")},
+	})
+	runtime.SetClientDiscovery(beta.ID, &schemas.MCPDiscovery{
+		Tools: map[string]schemas.ChatTool{
+			"beta-only": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "beta-only"}},
+		},
+		Prompts: []mcpgo.Prompt{mcpgo.NewPrompt("beta-review")},
+	})
+	h, _ := newVerificationHandler(t, runtime)
+	for _, client := range []*schemas.MCPClientConfig{alpha, beta} {
+		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
+	}
+
+	type list struct {
+		Clients    []MCPClientResponse `json:"clients"`
+		Count      int                 `json:"count"`
+		TotalCount int                 `json:"total_count"`
+	}
+	get := func(uri string) list {
+		t.Helper()
+		rctx := getCtx(uri)
+		h.getMCPClients(rctx)
+		require.Equal(t, fasthttp.StatusOK, rctx.Response.StatusCode(), string(rctx.Response.Body()))
+		var got list
+		require.NoError(t, json.Unmarshal(rctx.Response.Body(), &got), string(rctx.Response.Body()))
+		return got
+	}
+
+	// The dashboards' per-server count read: one row, only that client's catalog.
+	page := get("/api/mcp/clients?server=" + alpha.ID + "&limit=1")
+	require.Equal(t, 1, page.TotalCount)
+	require.Len(t, page.Clients, 1)
+	got := page.Clients[0]
+	assert.Equal(t, alpha.ID, got.Config.ID)
+	assert.Equal(t, []schemas.MCPClientTool{
+		{ChatToolFunction: schemas.ChatToolFunction{Name: "index"}},
+		{ChatToolFunction: schemas.ChatToolFunction{Name: "zeta"}},
+	}, got.Tools, "only alpha's tools, prefix trimmed and sorted")
+	assert.Equal(t, []mcpgo.Prompt{mcpgo.NewPrompt("alpha-review")}, got.Prompts)
+	assert.NotContains(t, fmt.Sprint(got), "beta-only")
+
+	// Every row in one page carries its own catalog, not a shared one.
+	all := get("/api/mcp/clients")
+	require.Len(t, all.Clients, 2)
+	byID := map[string]MCPClientResponse{}
+	for _, c := range all.Clients {
+		byID[c.Config.ID] = c
+	}
+	assert.Len(t, byID[alpha.ID].Tools, 2)
+	require.Len(t, byID[beta.ID].Tools, 1)
+	assert.Equal(t, "only", byID[beta.ID].Tools[0].Name)
+
+	// A page with no rows is answered without reading any client.
+	none := get("/api/mcp/clients?server=client-missing")
+	assert.Empty(t, none.Clients)
+	assert.Zero(t, none.TotalCount)
+}
+
 // verificationRecorder stands in for the runtime on the admin verification
 // routes: verification finds one tool, and it records whether the result was
 // handed over as tools or as a config recording the verification.

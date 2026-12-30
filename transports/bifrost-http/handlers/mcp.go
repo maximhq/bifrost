@@ -1913,16 +1913,15 @@ func headerCredentialStatus(c *configstoreTables.TableMCPPerUserHeaderCredential
 }
 
 func (h *MCPHandler) getMCPClientsPaginated(ctx *fasthttp.RequestCtx, params configstore.MCPClientsQueryParams, states []string) {
-	// Get connected clients from Bifrost engine — used both to resolve the
-	// runtime state filter and to merge live state/tools onto each row below.
-	clientsInBifrost, err := h.client.GetMCPClients()
+	// Get the runtime state of the connected clients from the Bifrost engine —
+	// only state is needed to resolve the state filter below. A client's tools
+	// are read later, for the rows this page returns alone: reading them for
+	// every connected client here deep-copied the whole tool catalog on each
+	// request, once per "all tools" server the dashboard lists in parallel.
+	clientsInBifrost, err := h.client.GetMCPClientStates()
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get MCP clients from Bifrost: %v", err))
 		return
-	}
-	connectedClientsMap := make(map[string]schemas.MCPClient)
-	for _, client := range clientsInBifrost {
-		connectedClientsMap[client.Config.ID] = client
 	}
 
 	// Resolve the runtime state filter into a connected-id allow/block list the
@@ -1951,6 +1950,26 @@ func (h *MCPHandler) getMCPClientsPaginated(ctx *fasthttp.RequestCtx, params con
 		logger.Error("failed to retrieve MCP clients: %v", err)
 		SendError(ctx, 500, "Failed to retrieve MCP clients")
 		return
+	}
+
+	// Merge live state, tools, resources and prompts onto the rows this page
+	// returns. Only these clients' discoveries are read and their tools copied,
+	// so the work a request does is bounded by its page rather than by how many
+	// clients are connected; a page that is empty reads none.
+	connectedClientsMap := make(map[string]schemas.MCPClient, len(dbClients))
+	if len(dbClients) > 0 {
+		pageClientIDs := make([]string, 0, len(dbClients))
+		for _, c := range dbClients {
+			pageClientIDs = append(pageClientIDs, c.ClientID)
+		}
+		pageClients, err := h.client.GetMCPClientsByIDs(pageClientIDs)
+		if err != nil {
+			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get MCP clients from Bifrost: %v", err))
+			return
+		}
+		for _, client := range pageClients {
+			connectedClientsMap[client.Config.ID] = client
+		}
 	}
 
 	// Batch-fetch all VK assignments for this page in a single query, then group by client ID.

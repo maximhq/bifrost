@@ -9908,6 +9908,130 @@ func TestGetMCPClients_ListedToolsAreOwned(t *testing.T) {
 	}
 }
 
+// twoClientDiscoveryRuntime returns a Bifrost instance holding two disabled
+// HTTP clients (so no upstream is dialled) with a discovery installed for each.
+func twoClientDiscoveryRuntime(t *testing.T) *Bifrost {
+	t.Helper()
+	account := NewMockAccount()
+	account.SetMCPClient(&schemas.MCPClientConfig{ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("http://127.0.0.1:1"), Disabled: true})
+	account.SetMCPClient(&schemas.MCPClientConfig{ID: "wiki-id", Name: "wiki", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("http://127.0.0.1:2"), Disabled: true})
+	b, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger(), MCPConfig: &schemas.MCPConfig{}})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	t.Cleanup(b.Shutdown)
+	for _, id := range []string{"docs-id", "wiki-id"} {
+		if err := b.ReloadMCPClient(context.Background(), id); err != nil {
+			t.Fatalf("ReloadMCPClient(%s): %v", id, err)
+		}
+	}
+	b.SetClientDiscovery("docs-id", &schemas.MCPDiscovery{
+		Tools: map[string]schemas.ChatTool{
+			"docs-search": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "docs-search"}},
+			"docs-get":    {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "docs-get"}},
+		},
+		Resources: []mcpgo.Resource{mcpgo.NewResource("file:///b.md", "b")},
+		Prompts:   []mcpgo.Prompt{mcpgo.NewPrompt("docs-review")},
+	})
+	b.SetClientDiscovery("wiki-id", &schemas.MCPDiscovery{
+		Tools: map[string]schemas.ChatTool{
+			"wiki-read": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "wiki-read"}},
+		},
+		Prompts: []mcpgo.Prompt{mcpgo.NewPrompt("wiki-review")},
+	})
+	return b
+}
+
+// TestGetMCPClientStates_OmitsCatalogsAndKeepsState: the state-only view lists every managed
+// client with its configuration, connection state and last failure, and nothing read from its
+// discovery, so resolving a state filter never copies or sorts a tool.
+func TestGetMCPClientStates_OmitsCatalogsAndKeepsState(t *testing.T) {
+	b := twoClientDiscoveryRuntime(t)
+
+	full, err := b.GetMCPClients()
+	if err != nil {
+		t.Fatalf("GetMCPClients: %v", err)
+	}
+	states, err := b.GetMCPClientStates()
+	if err != nil {
+		t.Fatalf("GetMCPClientStates: %v", err)
+	}
+	if len(states) != len(full) || len(states) != 2 {
+		t.Fatalf("GetMCPClientStates returned %d clients, want 2", len(states))
+	}
+	fullByID := make(map[string]schemas.MCPClient, len(full))
+	for _, c := range full {
+		fullByID[c.Config.ID] = c
+	}
+	for _, s := range states {
+		want, ok := fullByID[s.Config.ID]
+		if !ok {
+			t.Fatalf("GetMCPClientStates listed unknown client %q", s.Config.ID)
+		}
+		if s.Tools != nil || s.Resources != nil || s.ResourceTemplates != nil || s.Prompts != nil {
+			t.Fatalf("GetMCPClientStates copied catalog data for %s: tools=%v resources=%v templates=%v prompts=%v", s.Config.ID, s.Tools, s.Resources, s.ResourceTemplates, s.Prompts)
+		}
+		if s.State != want.State || s.LastFailure != want.LastFailure {
+			t.Fatalf("client %s: state %q failure %v, want %q %v", s.Config.ID, s.State, s.LastFailure, want.State, want.LastFailure)
+		}
+	}
+}
+
+// TestGetMCPClientsByIDs_ReadsOnlyTheRequestedCatalogs: the by-ID view returns the named clients
+// with the same tools (prefix trimmed, sorted), resources and prompts GetMCPClients returns, each
+// copy owned by the caller; unknown IDs are skipped and an empty request reads nothing.
+func TestGetMCPClientsByIDs_ReadsOnlyTheRequestedCatalogs(t *testing.T) {
+	b := twoClientDiscoveryRuntime(t)
+
+	docs, err := b.GetMCPClientsByIDs([]string{"docs-id"})
+	if err != nil {
+		t.Fatalf("GetMCPClientsByIDs: %v", err)
+	}
+	if len(docs) != 1 || docs[0].Config == nil || docs[0].Config.ID != "docs-id" {
+		t.Fatalf("GetMCPClientsByIDs returned %+v, want only docs-id", docs)
+	}
+	if len(docs[0].Tools) != 2 || docs[0].Tools[0].Name != "get" || docs[0].Tools[1].Name != "search" {
+		t.Fatalf("docs-id tools = %+v, want [get search]", docs[0].Tools)
+	}
+	if len(docs[0].Prompts) != 1 || docs[0].Prompts[0].Name != "docs-review" {
+		t.Fatalf("docs-id prompts = %+v, want docs-review", docs[0].Prompts)
+	}
+
+	// A page naming a client that is not connected any more still gets the ones that are.
+	mixed, err := b.GetMCPClientsByIDs([]string{"wiki-id", "gone-id"})
+	if err != nil {
+		t.Fatalf("GetMCPClientsByIDs: %v", err)
+	}
+	if len(mixed) != 1 || mixed[0].Config.ID != "wiki-id" || len(mixed[0].Tools) != 1 || mixed[0].Tools[0].Name != "read" {
+		t.Fatalf("GetMCPClientsByIDs([wiki-id gone-id]) = %+v, want only wiki-id with [read]", mixed)
+	}
+
+	empty, err := b.GetMCPClientsByIDs(nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("GetMCPClientsByIDs(nil) = %v, %v; want empty, nil", empty, err)
+	}
+
+	// The copy is the caller's: editing it does not change the tool the manager serves.
+	docs[0].Tools[0].Name = "edited"
+	if served := b.mcpManager.GetClientDiscovery(context.Background(), "docs-id"); served.Tools["docs-get"].Function.Name != "docs-get" {
+		t.Fatalf("editing a listed tool changed the served one: %q", served.Tools["docs-get"].Function.Name)
+	}
+
+	// Without an MCP manager both views refuse, like GetMCPClients does.
+	if bare, err := Init(context.Background(), schemas.BifrostConfig{Account: NewMockAccount(), Logger: NewNoOpLogger()}); err == nil {
+		bare.mcpManager = nil
+		if _, err := bare.GetMCPClientStates(); err == nil {
+			bare.Shutdown()
+			t.Fatal("GetMCPClientStates must fail without an MCP manager")
+		}
+		if _, err := bare.GetMCPClientsByIDs([]string{"docs-id"}); err == nil {
+			bare.Shutdown()
+			t.Fatal("GetMCPClientsByIDs must fail without an MCP manager")
+		}
+		bare.Shutdown()
+	}
+}
+
 // TestSetMCPInProcessServerFactory_RacesLazyManagerCreation: the HTTP transport
 // registers the openapi factory after Init, while a request may be lazily
 // creating the MCP manager. Whichever wins, the manager that ends up serving
