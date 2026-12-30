@@ -118,7 +118,7 @@ func TestAConsumersOverrideRaisesThatConsumersCapOnly(t *testing.T) {
 	putLimit(t, store, configstoreTables.TableLimit{ID: "l"},
 		configstoreTables.TableLimitWindow{ID: "day", ResetPeriod: "1d", MaxCost: schemas.Ptr(10.0), CreatedAt: now.Add(-time.Hour)},
 		configstoreTables.TableLimitWindow{ID: "month", ResetPeriod: "1M", MaxCost: schemas.Ptr(100.0), CreatedAt: now.Add(-time.Hour)})
-	store.SetConsumerStart(func(_, _ string) (time.Time, bool) { return now.Add(-time.Hour), true })
+	store.SetConsumerTerms(consumersSince(now.Add(-time.Hour)))
 	owner := schemas.LimitRef{ID: "l"}
 	store.ChargeLimits(ctx, limitsFor(ana, ben, owner), CounterUsage{Cost: 12})
 	check := func(ref schemas.LimitRef) Decision {
@@ -158,7 +158,7 @@ func TestABatchChargesTheLimitsOnItsModelsOnce(t *testing.T) {
 	})
 	plugin, windows := newWindowPlugin(t)
 	store := windows.LocalGovernanceStore
-	store.SetConsumerStart(func(_, _ string) (time.Time, bool) { return time.Now().Add(-time.Hour), true })
+	store.SetConsumerTerms(consumersSince(time.Now().Add(-time.Hour)))
 	putPlaced(t, store, "mini", "access_profile", "7", "openai", "gpt-4o-mini")
 	putPlaced(t, store, "five", "access_profile", "7", "", "gpt-5")
 	putPlaced(t, store, "all", "access_profile", "7", "", "*")

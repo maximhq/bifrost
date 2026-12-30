@@ -119,7 +119,7 @@ func (gs *LocalGovernanceStore) UpdateLimitCounter(key CounterKey, fn func(st Co
 	if !ok {
 		return false
 	}
-	began, counts := gs.consumerBegan(w, key)
+	began, _, counts := gs.consumerTerms(limit, w, key)
 	now := time.Now()
 	return gs.changeCounter(key, func(st *CounterState) (CounterState, bool) {
 		if st == nil && !counts {
@@ -260,7 +260,7 @@ func (gs *LocalGovernanceStore) EachCounterCharged(ref schemas.LimitRef, usage C
 	for i := range limit.Windows {
 		w := &limit.Windows[i]
 		key := CounterKey{WindowID: w.ID, ConsumerType: ref.ConsumerType, ConsumerID: ref.ConsumerID}
-		began, ok := gs.consumerBegan(w, key)
+		began, _, ok := gs.consumerTerms(limit, w, key)
 		if !ok {
 			continue
 		}
@@ -279,22 +279,99 @@ func (gs *LocalGovernanceStore) currentCounter(key CounterKey, st *CounterState,
 	if !ok {
 		return *st
 	}
-	began, ok := gs.consumerBegan(w, key)
+	began, _, ok := gs.consumerTerms(limit, w, key)
 	if !ok {
 		return *st
 	}
 	return counterAt(limit, w, began, st, now)
 }
 
-// ConsumerStart returns when a consumer was given what it counts on, and false when the consumer no
-// longer exists.
-type ConsumerStart func(consumerType, consumerID string) (time.Time, bool)
+// OwnCaps says whose caps a consumer is held to: zero for the window's, else its own, with the units it is not
+// capped in.
+type OwnCaps uint8
 
-// SetConsumerStart sets how the store learns that a consumer exists and since when. A build that
-// gives one limit to several consumers sets it before any request is governed; until then a limit counts
-// for its owner only.
-func (gs *LocalGovernanceStore) SetConsumerStart(fn ConsumerStart) {
-	gs.consumerStart.Store(&fn)
+const (
+	HasOwnCaps   OwnCaps = 1 << iota // held to its own caps in all three units
+	NoCostCap                        // and not capped in cost
+	NoTokenCap                       // and not capped in tokens
+	NoRequestCap                     // and not capped in requests
+)
+
+// ConsumerCaps is the caps a consumer is held to on a window. The zero value is the window's caps. With any flag of
+// Own set, the consumer's own hold in place of the window's in every unit, and a unit left out is a cap of 0, which
+// refuses: a unit that is not capped has to say so. They are values in four fields, so an answer worked out for
+// every request allocates nothing and is returned in registers.
+type ConsumerCaps struct {
+	Cost     float64
+	Tokens   int64
+	Requests int64
+	Own      OwnCaps
+}
+
+// cost is the cost cap a consumer with these caps has on w before any raise, and false for none.
+func (c ConsumerCaps) cost(w *registry.LimitWindow) (float64, bool) {
+	if c.Own != 0 {
+		return c.Cost, c.Own&NoCostCap == 0
+	}
+	if w.MaxCost == nil {
+		return 0, false
+	}
+	return *w.MaxCost, true
+}
+
+// tokens is the token cap a consumer with these caps has on w, and false for none.
+func (c ConsumerCaps) tokens(w *registry.LimitWindow) (int64, bool) {
+	if c.Own != 0 {
+		return c.Tokens, c.Own&NoTokenCap == 0
+	}
+	if w.MaxTokens == nil {
+		return 0, false
+	}
+	return *w.MaxTokens, true
+}
+
+// requests is the request cap a consumer with these caps has on w, and false for none.
+func (c ConsumerCaps) requests(w *registry.LimitWindow) (int64, bool) {
+	if c.Own != 0 {
+		return c.Requests, c.Own&NoRequestCap == 0
+	}
+	if w.MaxRequests == nil {
+		return 0, false
+	}
+	return *w.MaxRequests, true
+}
+
+// on is w as a consumer with these caps sees it: w itself under the window's caps, and a copy with the consumer's
+// under its own, since w is shared and never edited.
+func (c ConsumerCaps) on(w *registry.LimitWindow) *registry.LimitWindow {
+	if c.Own == 0 {
+		return w
+	}
+	own := *w
+	own.MaxCost, own.MaxTokens, own.MaxRequests = nil, nil, nil
+	if limitTo, ok := c.cost(w); ok {
+		own.MaxCost = &limitTo
+	}
+	if limitTo, ok := c.tokens(w); ok {
+		own.MaxTokens = &limitTo
+	}
+	if limitTo, ok := c.requests(w); ok {
+		own.MaxRequests = &limitTo
+	}
+	return &own
+}
+
+// ConsumerTermsFunc returns the terms a consumer has on a window of limit: since when it counts there and the caps
+// it is held to. ok is false when it has none: it no longer exists, or does not count on that window. The limit says
+// whose it is, which the consumer's ID alone may not. It runs for every window of every request checked or charged,
+// so it reads memory only.
+type ConsumerTermsFunc func(limit *registry.Limit, w *registry.LimitWindow, consumerType, consumerID string) (since time.Time, caps ConsumerCaps, ok bool)
+
+// SetConsumerTerms sets how the store learns that a consumer counts on a window, since when and with which
+// caps. A build that gives one limit to several consumers sets it before any request is governed; until then a
+// limit counts for its owner only.
+func (gs *LocalGovernanceStore) SetConsumerTerms(fn ConsumerTermsFunc) {
+	gs.termsOfConsumer.Store(&fn)
 }
 
 // overrideOf is the raised cap key's consumer has on w, nil for none.
@@ -308,23 +385,23 @@ func (gs *LocalGovernanceStore) overrideOf(w *registry.LimitWindow, key CounterK
 	return nil
 }
 
-// consumerBegan is when key's consumer began to count on w: the window's creation, or the time the consumer
-// was given the limit when that is later. It does not move the periods, which are the window's for everyone.
-// ok is false for a consumer that is gone or that no build answers for: it is neither checked nor charged, so
-// usage settled after a consumer was deleted leaves no counter behind.
-func (gs *LocalGovernanceStore) consumerBegan(w *registry.LimitWindow, key CounterKey) (began time.Time, ok bool) {
+// consumerTerms is when key's consumer began to count on w, and the caps it is held to there. It began at the
+// window's creation, or when the consumer was given the limit if that is later. That does not move the periods, which
+// are the window's for everyone. ok is false for a consumer without terms or that no build answers for: it is neither
+// checked nor charged, so usage settled after a consumer was deleted leaves no counter behind.
+func (gs *LocalGovernanceStore) consumerTerms(limit *registry.Limit, w *registry.LimitWindow, key CounterKey) (began time.Time, caps ConsumerCaps, ok bool) {
 	if schemas.CountsForOwner(key.ConsumerType, key.ConsumerID) {
-		return w.CreatedAt, true
+		return w.CreatedAt, caps, true
 	}
-	fn := gs.consumerStart.Load()
+	fn := gs.termsOfConsumer.Load()
 	if fn == nil || *fn == nil {
-		return time.Time{}, false
+		return began, caps, false
 	}
-	since, ok := (*fn)(key.ConsumerType, key.ConsumerID)
-	if since.Before(w.CreatedAt) {
-		since = w.CreatedAt
+	began, caps, ok = (*fn)(limit, w, key.ConsumerType, key.ConsumerID)
+	if began.Before(w.CreatedAt) {
+		began = w.CreatedAt
 	}
-	return since, ok
+	return began, caps, ok
 }
 
 // periodStart is when the period of w holding now began, for a counter whose rolling periods are counted
@@ -395,17 +472,18 @@ func counterAt(limit *registry.Limit, w *registry.LimitWindow, began time.Time, 
 	return cur
 }
 
-// costCap is w's cost cap for key's consumer in the period that began at start: the window's cap, plus the
-// consumer's override while it is active. ok is false for a window that caps no cost.
-func (gs *LocalGovernanceStore) costCap(limit *registry.Limit, w *registry.LimitWindow, key CounterKey, start int64) (limitTo float64, ok bool) {
-	if w.MaxCost == nil {
+// costCap is the cost cap key's consumer has on w in the period that began at start: the window's, or its own
+// when it has caps of its own, plus its override while that is active. ok is false for a consumer without a cost cap.
+func (gs *LocalGovernanceStore) costCap(limit *registry.Limit, w *registry.LimitWindow, key CounterKey, caps ConsumerCaps, start int64) (limitTo float64, ok bool) {
+	limitTo, ok = caps.cost(w)
+	if !ok {
 		return 0, false
 	}
 	o := gs.overrideOf(w, key)
 	if o == nil {
-		return *w.MaxCost, true
+		return limitTo, true
 	}
-	return *w.MaxCost + overrideAmount(limit, w, o, timeOfNanos(start, time.UTC)), true
+	return limitTo + overrideAmount(limit, w, o, timeOfNanos(start, time.UTC)), true
 }
 
 // overrideAmount is what o adds to w's cost cap in the period that began at start, 0 when it is not
@@ -436,13 +514,14 @@ func overrideAmount(limit *registry.Limit, w *registry.LimitWindow, o *configsto
 	return 0
 }
 
-// CheckLimits reports whether any window of the given limits has reached one of its caps. Each limit is
-// read once, in the order given, on its consumer's counter with what remote returns for it added, and
-// refused in its owner's name. The first limit over a token or request cap is reported at once, naming
-// every such cap it has reached. A spent cost cap is reported, the first found, only when no limit is over
-// a token or request cap. Of a limit's own caps the token ones are named before the request ones, each in
-// the order of its windows. A window whose period has ended is skipped until the reset sweep or a charge
-// starts the next one, and a live session's continuation is not held to request caps.
+// CheckLimits reports whether any window of the given limits has reached one of its caps. Each limit is read
+// once, in the order given, on its consumer's counter with what remote returns for it added, against the caps
+// that consumer has, and refused in its owner's name. The first limit over a token or request cap is reported
+// at once, naming every such cap it has reached. A spent cost cap is reported, the first found, only when no
+// limit is over a token or request cap. Of a limit's own caps the token ones are named before the request
+// ones, each in the order of its windows. Of a window whose period has ended nothing is used, also before the reset
+// sweep or a charge starts the next one, so only a cap of zero refuses there. A live session's continuation is
+// not held to request caps.
 func (gs *LocalGovernanceStore) CheckLimits(ctx context.Context, limits []schemas.Limit, remote RemoteUsage) (Decision, error) {
 	if len(limits) == 0 {
 		return DecisionAllow, nil
@@ -459,26 +538,25 @@ func (gs *LocalGovernanceStore) CheckLimits(ctx context.Context, limits []schema
 		for i := range limit.Windows {
 			w := &limit.Windows[i]
 			key := CounterKey{WindowID: w.ID, ConsumerType: held.ConsumerType, ConsumerID: held.ConsumerID}
-			began, ok := gs.consumerBegan(w, key)
+			began, caps, ok := gs.consumerTerms(limit, w, key)
 			if !ok {
 				continue
 			}
 			st, _ := gs.limitCounters.Get(key)
 			used := counterAt(limit, w, began, st, now)
-			if _, over := periodOver(limit, w, &used, now); over {
-				continue
-			}
-			if remote != nil {
+			if start, over := periodOver(limit, w, &used, now); over {
+				used.Start, used.TotalUsage = start, CounterUsage{}
+			} else if remote != nil {
 				used.TotalUsage.add(remote(key, used.ResetAt))
 			}
-			if limitTo, ok := gs.costCap(limit, w, key, used.Start); ok && used.TotalUsage.Cost >= limitTo && costSpent == nil {
+			if limitTo, ok := gs.costCap(limit, w, key, caps, used.Start); ok && used.TotalUsage.Cost >= limitTo && costSpent == nil {
 				costSpent = fmt.Errorf("%s budget exceeded: %.4f >= %.4f dollars", limitLabel(held), used.TotalUsage.Cost, limitTo)
 			}
-			if w.MaxTokens != nil && used.TotalUsage.Tokens >= *w.MaxTokens {
-				tokens = append(tokens, fmt.Sprintf("token limit exceeded (%d/%d, %s)", used.TotalUsage.Tokens, *w.MaxTokens, rateLimitResetCadence(&w.ResetPeriod)))
+			if limitTo, ok := caps.tokens(w); ok && used.TotalUsage.Tokens >= limitTo {
+				tokens = append(tokens, fmt.Sprintf("token limit exceeded (%d/%d, %s)", used.TotalUsage.Tokens, limitTo, rateLimitResetCadence(&w.ResetPeriod)))
 			}
-			if !continuation && w.MaxRequests != nil && used.TotalUsage.Requests >= *w.MaxRequests {
-				requests = append(requests, fmt.Sprintf("request limit exceeded (%d/%d, %s)", used.TotalUsage.Requests, *w.MaxRequests, rateLimitResetCadence(&w.ResetPeriod)))
+			if limitTo, ok := caps.requests(w); ok && !continuation && used.TotalUsage.Requests >= limitTo {
+				requests = append(requests, fmt.Sprintf("request limit exceeded (%d/%d, %s)", used.TotalUsage.Requests, limitTo, rateLimitResetCadence(&w.ResetPeriod)))
 			}
 		}
 		if len(tokens) == 0 && len(requests) == 0 {
@@ -521,7 +599,7 @@ func (gs *LocalGovernanceStore) ChargeLimits(ctx context.Context, limits []schem
 		for i := range limit.Windows {
 			w := &limit.Windows[i]
 			key := CounterKey{WindowID: w.ID, ConsumerType: held.ConsumerType, ConsumerID: held.ConsumerID}
-			began, ok := gs.consumerBegan(w, key)
+			began, _, ok := gs.consumerTerms(limit, w, key)
 			if !ok {
 				continue
 			}
@@ -541,7 +619,8 @@ func (gs *LocalGovernanceStore) ChargeLimits(ctx context.Context, limits []schem
 	}
 }
 
-// WindowUse is where one consumer stands on a window of a limit.
+// WindowUse is where one consumer stands on a window of a limit. The window carries the caps the consumer is held
+// to: a consumer with caps of its own gets them in a copy, and the limit still has the window's.
 type WindowUse struct {
 	*registry.LimitWindow
 	CounterUsage                                       // what the consumer used in the period it is counting
@@ -564,7 +643,7 @@ func (gs *LocalGovernanceStore) LimitUse(ref schemas.LimitRef, remote RemoteUsag
 	for i := range limit.Windows {
 		w := &limit.Windows[i]
 		key := CounterKey{WindowID: w.ID, ConsumerType: ref.ConsumerType, ConsumerID: ref.ConsumerID}
-		began, ok := gs.consumerBegan(w, key)
+		began, caps, ok := gs.consumerTerms(limit, w, key)
 		if !ok {
 			continue
 		}
@@ -574,7 +653,8 @@ func (gs *LocalGovernanceStore) LimitUse(ref schemas.LimitRef, remote RemoteUsag
 		if remote != nil {
 			use.add(remote(key, cur.ResetAt))
 		}
-		use.CostCap, _ = gs.costCap(limit, w, key, cur.Start)
+		use.CostCap, _ = gs.costCap(limit, w, key, caps, cur.Start)
+		use.LimitWindow = caps.on(w)
 		out = append(out, use)
 	}
 	return limit, out
@@ -651,7 +731,7 @@ func (gs *LocalGovernanceStore) ResetExpiredCounters() []CounterKey {
 		if !ok {
 			return true
 		}
-		began, ok := gs.consumerBegan(w, key)
+		began, _, ok := gs.consumerTerms(limit, w, key)
 		if !ok {
 			return true
 		}

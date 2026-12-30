@@ -58,6 +58,13 @@ func assignmentRef(id string) schemas.LimitRef {
 	return schemas.LimitRef{ID: "l", ConsumerType: "assignment", ConsumerID: id}
 }
 
+// consumersSince gives every consumer the caps of each window, counting since the same time.
+func consumersSince(since time.Time) ConsumerTermsFunc {
+	return func(*registry.Limit, *registry.LimitWindow, string, string) (time.Time, ConsumerCaps, bool) {
+		return since, ConsumerCaps{}, true
+	}
+}
+
 // limitsFor is the limits a request carries when it is charged to refs.
 func limitsFor(refs ...schemas.LimitRef) []schemas.Limit {
 	limits := make([]schemas.Limit, len(refs))
@@ -364,7 +371,7 @@ func TestAResetUsageClearsEveryConsumersCounter(t *testing.T) {
 	now := time.Now().UTC()
 	store := newStandaloneStore(t)
 	consumers := []schemas.LimitRef{{ID: "l"}, assignmentRef("ana"), assignmentRef("ben")}
-	store.SetConsumerStart(func(_, _ string) (time.Time, bool) { return now.Add(-3 * time.Hour), true })
+	store.SetConsumerTerms(consumersSince(now.Add(-3 * time.Hour)))
 	window := configstoreTables.TableLimitWindow{ID: "w", ResetPeriod: "1M", MaxCost: schemas.Ptr(10.0), CreatedAt: now.Add(-3 * time.Hour)}
 	putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, window)
 	limits := limitsFor(consumers...)
@@ -402,9 +409,9 @@ func TestConsumersOfOneLimitCountApart(t *testing.T) {
 	store.ChargeLimits(ctx, limitsFor(ana), CounterUsage{Cost: 1, Tokens: 100, Requests: 1})
 	require.Zero(t, store.limitCounters.Len(), "no build answers for a consumer yet, so none is charged")
 
-	store.SetConsumerStart(func(consumerType, consumerID string) (time.Time, bool) {
+	store.SetConsumerTerms(func(_ *registry.Limit, _ *registry.LimitWindow, consumerType, consumerID string) (time.Time, ConsumerCaps, bool) {
 		at, ok := since[consumerID]
-		return at, ok && consumerType == "assignment"
+		return at, ConsumerCaps{}, ok && consumerType == "assignment"
 	})
 	store.ChargeLimits(ctx, limitsFor(ana), CounterUsage{Cost: 11, Tokens: 100, Requests: 1})
 	store.ChargeLimits(ctx, limitsFor(ben), CounterUsage{Cost: 1, Tokens: 1, Requests: 1})
@@ -432,6 +439,155 @@ func TestConsumersOfOneLimitCountApart(t *testing.T) {
 	}
 }
 
+// Of the units a window caps, a consumer with caps of its own is held to its own amount in each, lower or higher
+// than the window's, and a cap of 0 refuses its first request. A unit it is not capped in never refuses it. Its use
+// is counted in every unit either way, and a raise adds to its own cost cap. The owner keeps the window's caps.
+func TestAConsumerIsHeldToItsOwnCaps(t *testing.T) {
+	one := CounterUsage{Cost: 1, Tokens: 1, Requests: 1}
+	for name, tc := range map[string]struct {
+		caps    ConsumerCaps
+		raise   float64
+		allowed int // requests of one unit of each kind before the refusal, -1 for no refusal
+		want    Decision
+		message string
+	}{
+		"cost below the window's":     {ConsumerCaps{Cost: 2, Own: NoTokenCap | NoRequestCap}, 0, 2, DecisionBudgetExceeded, "2.0000 >= 2.0000"},
+		"cost above the window's":     {ConsumerCaps{Cost: 7, Own: NoTokenCap | NoRequestCap}, 0, 7, DecisionBudgetExceeded, "7.0000 >= 7.0000"},
+		"cost raised":                 {ConsumerCaps{Cost: 2, Own: NoTokenCap | NoRequestCap}, 4, 6, DecisionBudgetExceeded, "6.0000 >= 6.0000"},
+		"tokens below the window's":   {ConsumerCaps{Tokens: 2, Own: NoCostCap | NoRequestCap}, 0, 2, DecisionTokenLimited, "(2/2, "},
+		"tokens above the window's":   {ConsumerCaps{Tokens: 7, Own: NoCostCap | NoRequestCap}, 0, 7, DecisionTokenLimited, "(7/7, "},
+		"requests below the window's": {ConsumerCaps{Requests: 2, Own: NoCostCap | NoTokenCap}, 0, 2, DecisionRequestLimited, "(2/2, "},
+		"requests above the window's": {ConsumerCaps{Requests: 7, Own: NoCostCap | NoTokenCap}, 0, 7, DecisionRequestLimited, "(7/7, "},
+		"no cost":                     {ConsumerCaps{Own: NoTokenCap | NoRequestCap}, 0, 0, DecisionBudgetExceeded, "0.0000 >= 0.0000"},
+		"no tokens":                   {ConsumerCaps{Own: NoCostCap | NoRequestCap}, 0, 0, DecisionTokenLimited, "(0/0, "},
+		"no requests":                 {ConsumerCaps{Own: NoCostCap | NoTokenCap}, 0, 0, DecisionRequestLimited, "(0/0, "},
+		"no unit named":               {ConsumerCaps{Own: HasOwnCaps}, 0, 0, DecisionRateLimited, "(0/0, "},
+		"no cap":                      {ConsumerCaps{Own: NoCostCap | NoTokenCap | NoRequestCap}, 0, -1, DecisionAllow, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newStandaloneStore(t)
+			putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{
+				ID: "w", ResetPeriod: "1d", MaxCost: schemas.Ptr(4.0), MaxTokens: schemas.Ptr(int64(4)), MaxRequests: schemas.Ptr(int64(4)), CreatedAt: time.Now().Add(-time.Hour),
+			})
+			ana, owner := assignmentRef("ana"), schemas.LimitRef{ID: "l"}
+			if tc.raise > 0 {
+				raise := &configstoreTables.TableLimitOverride{WindowID: "w", ConsumerType: ana.ConsumerType, ConsumerID: ana.ConsumerID, Amount: tc.raise, Mode: configstoreTables.BudgetOverrideModeForever}
+				require.NoError(t, harnessDB(t, store).Create(raise).Error)
+				require.NoError(t, store.live.Refresh(t.Context(), []livestore.Ref{{Kind: livestore.KindLimitOverride, ID: registry.LimitOverrideKey("w", ana.ConsumerType, ana.ConsumerID)}}))
+			}
+			store.SetConsumerTerms(func(*registry.Limit, *registry.LimitWindow, string, string) (time.Time, ConsumerCaps, bool) {
+				return time.Time{}, tc.caps, true
+			})
+			for n := range 10 {
+				decision, err := store.CheckLimits(t.Context(), limitsFor(ana), nil)
+				if n == tc.allowed {
+					require.Equal(t, tc.want, decision, "after %d requests", n)
+					require.ErrorContains(t, err, tc.message)
+					break
+				}
+				require.Equal(t, DecisionAllow, decision, "after %d requests: %v", n, err)
+				store.ChargeLimits(t.Context(), limitsFor(ana), one)
+				require.Equal(t, CounterUsage{Cost: float64(n + 1), Tokens: int64(n + 1), Requests: int64(n + 1)}, counterOf(t, store, "w", ana).TotalUsage)
+			}
+
+			store.ChargeLimits(t.Context(), limitsFor(owner), CounterUsage{Cost: 3, Tokens: 3, Requests: 3})
+			decision, _ := store.CheckLimits(t.Context(), limitsFor(owner), nil)
+			require.Equal(t, DecisionAllow, decision, "the owner below the window's caps")
+			store.ChargeLimits(t.Context(), limitsFor(owner), one)
+			decision, _ = store.CheckLimits(t.Context(), limitsFor(owner), nil)
+			require.Equal(t, DecisionRateLimited, decision, "the owner at the window's caps")
+		})
+	}
+}
+
+// A consumer's terms are those of the limit and window it counts on: one ID on two owners' limits has two caps, and
+// a window it has no terms on neither refuses nor counts it, while the limit's other window does both.
+func TestAConsumersTermsAreThoseOfTheLimitAndWindow(t *testing.T) {
+	store := newStandaloneStore(t)
+	for _, owner := range []string{"red", "blue"} {
+		putLimit(t, store, configstoreTables.TableLimit{ID: owner, Scope: "team", ScopeID: schemas.Ptr("team " + owner)},
+			configstoreTables.TableLimitWindow{ID: owner + " day", ResetPeriod: "1d", MaxCost: schemas.Ptr(100.0), CreatedAt: time.Now()},
+			configstoreTables.TableLimitWindow{ID: owner + " month", ResetPeriod: "1M", MaxCost: schemas.Ptr(0.0), CreatedAt: time.Now()})
+	}
+	store.SetConsumerTerms(func(limit *registry.Limit, w *registry.LimitWindow, consumerType, consumerID string) (time.Time, ConsumerCaps, bool) {
+		if consumerType != "assignment" || consumerID != "ana" || w.ResetPeriod != "1d" {
+			return time.Time{}, ConsumerCaps{}, false
+		}
+		return time.Time{}, ConsumerCaps{Cost: map[string]float64{"team red": 1, "team blue": 5}[*limit.ScopeID], Own: NoTokenCap | NoRequestCap}, true
+	})
+	red, blue := assignmentRef("ana"), assignmentRef("ana")
+	red.ID, blue.ID = "red", "blue"
+	store.ChargeLimits(t.Context(), limitsFor(red, blue), CounterUsage{Cost: 2})
+	for _, tc := range []struct {
+		ref  schemas.LimitRef
+		want Decision
+	}{{red, DecisionBudgetExceeded}, {blue, DecisionAllow}} {
+		decision, _ := store.CheckLimits(t.Context(), limitsFor(tc.ref), nil)
+		require.Equal(t, tc.want, decision, tc.ref.ID)
+		_, windows := store.LimitUse(tc.ref, nil)
+		require.Len(t, windows, 1)
+		require.Equal(t, tc.ref.ID+" day", windows[0].ID)
+	}
+	require.Equal(t, 2, store.limitCounters.Len(), "none on a window without terms")
+	require.False(t, store.UpdateLimitCounter(counterKey("red month", red), func(st CounterState) CounterState { st.TotalUsage.Cost++; return st }))
+}
+
+// Where a consumer stands is told against its own caps, in what an answer shows and in the share routing reads.
+// The window every other reader shares keeps the caps it has.
+func TestAConsumersUseIsShownAgainstItsOwnCaps(t *testing.T) {
+	store := newStandaloneStore(t)
+	putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{
+		ID: "w", ResetPeriod: "1d", MaxCost: schemas.Ptr(100.0), MaxTokens: schemas.Ptr(int64(1000)), CreatedAt: time.Now(),
+	})
+	store.SetConsumerTerms(func(_ *registry.Limit, _ *registry.LimitWindow, _, consumerID string) (time.Time, ConsumerCaps, bool) {
+		if consumerID != "ana" {
+			return time.Time{}, ConsumerCaps{}, true
+		}
+		return time.Time{}, ConsumerCaps{Cost: 10, Requests: 4, Own: NoTokenCap}, true
+	})
+	for _, tc := range []struct {
+		consumer         schemas.LimitRef
+		caps             configstoreTables.TableLimitWindow
+		cost, tok, reqts float64
+	}{
+		{assignmentRef("ana"), configstoreTables.TableLimitWindow{MaxCost: schemas.Ptr(10.0), MaxRequests: schemas.Ptr(int64(4))}, 50, 0, 25},
+		{assignmentRef("ben"), configstoreTables.TableLimitWindow{MaxCost: schemas.Ptr(100.0), MaxTokens: schemas.Ptr(int64(1000))}, 5, 20, 0},
+		{schemas.LimitRef{ID: "l"}, configstoreTables.TableLimitWindow{MaxCost: schemas.Ptr(100.0), MaxTokens: schemas.Ptr(int64(1000))}, 5, 20, 0},
+	} {
+		store.ChargeLimits(t.Context(), limitsFor(tc.consumer), CounterUsage{Cost: 5, Tokens: 200, Requests: 1})
+		limit, windows := store.LimitUse(tc.consumer, nil)
+		require.Len(t, windows, 1)
+		w := windows[0]
+		require.Equal(t, []any{tc.caps.MaxCost, tc.caps.MaxTokens, tc.caps.MaxRequests}, []any{w.MaxCost, w.MaxTokens, w.MaxRequests}, tc.consumer.ConsumerID)
+		require.Equal(t, *tc.caps.MaxCost, w.CostCap)
+		require.Equal(t, CounterUsage{Cost: 5, Tokens: 200, Requests: 1}, w.CounterUsage)
+		require.Equal(t, 100.0, *limit.Windows[0].MaxCost)
+		require.Nil(t, limit.Windows[0].MaxRequests)
+		status := &BudgetAndRateLimitStatus{}
+		store.AddLimitStatus(status, limitsFor(tc.consumer), nil)
+		require.Equal(t, []float64{tc.cost, tc.tok, tc.reqts}, []float64{status.BudgetPercentUsed, status.RateLimitTokenPercentUsed, status.RateLimitRequestPercentUsed}, tc.consumer.ConsumerID)
+	}
+}
+
+// A check allocates nothing, whoever's use it reads and whoever's caps it is held to.
+func TestCheckingLimitsAllocatesNothing(t *testing.T) {
+	store := newStandaloneStore(t)
+	putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{
+		ID: "w", ResetPeriod: "1M", MaxCost: schemas.Ptr(1e9), MaxTokens: schemas.Ptr(int64(1e9)), MaxRequests: schemas.Ptr(int64(1e9)), CreatedAt: time.Now(),
+	})
+	store.SetConsumerTerms(func(_ *registry.Limit, w *registry.LimitWindow, _, consumerID string) (time.Time, ConsumerCaps, bool) {
+		if consumerID != "ana" {
+			return time.Time{}, ConsumerCaps{}, true
+		}
+		return time.Time{}, ConsumerCaps{Cost: *w.MaxCost / 3, Tokens: *w.MaxTokens / 3, Requests: *w.MaxRequests / 3, Own: HasOwnCaps}, true
+	})
+	for _, consumer := range []schemas.LimitRef{{ID: "l"}, assignmentRef("ben"), assignmentRef("ana")} {
+		limits := limitsFor(consumer)
+		store.ChargeLimits(t.Context(), limits, CounterUsage{Cost: 1, Tokens: 1, Requests: 1})
+		require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = store.CheckLimits(t.Context(), limits, nil) }), consumer.ConsumerID)
+	}
+}
+
 // TestAConsumersFirstPeriodTakesARequestThatBeganBeforeIt checks the first charge of a consumer that has no
 // counter yet, for a request that began before the window's current period. It counts for a consumer given the
 // limit inside the period, which nothing was cleared for, and not for one that had the period before.
@@ -440,7 +596,9 @@ func TestAConsumersFirstPeriodTakesARequestThatBeganBeforeIt(t *testing.T) {
 	store := newStandaloneStore(t)
 	putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{ID: "day", ResetPeriod: "1d", MaxCost: schemas.Ptr(10.0), CreatedAt: now.Add(-90 * time.Hour)})
 	given := map[string]time.Time{"earlier": now.Add(-30 * time.Hour), "since": now.Add(-time.Hour)}
-	store.SetConsumerStart(func(_, consumerID string) (time.Time, bool) { return given[consumerID], true })
+	store.SetConsumerTerms(func(_ *registry.Limit, _ *registry.LimitWindow, _, consumerID string) (time.Time, ConsumerCaps, bool) {
+		return given[consumerID], ConsumerCaps{}, true
+	})
 	began := now.Add(-18*time.Hour - time.Minute) // a minute before the period
 	for id, want := range map[string]float64{"earlier": 0, "since": 3} {
 		ref := assignmentRef(id)
@@ -457,7 +615,7 @@ func TestAConsumersFirstPeriodTakesARequestThatBeganBeforeIt(t *testing.T) {
 func TestACounterFoundWithTypeAndIDSwappedIsAnother(t *testing.T) {
 	store := newStandaloneStore(t)
 	putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{ID: "w", ResetPeriod: "1d", MaxCost: schemas.Ptr(5.0), CreatedAt: time.Now()})
-	store.SetConsumerStart(func(_, _ string) (time.Time, bool) { return time.Now(), true })
+	store.SetConsumerTerms(consumersSince(time.Now()))
 	ana := assignmentRef("ana")
 	swapped := schemas.LimitRef{ID: "l", ConsumerType: ana.ConsumerID, ConsumerID: ana.ConsumerType}
 	store.ChargeLimits(t.Context(), limitsFor(ana), CounterUsage{Cost: 1})
@@ -543,8 +701,8 @@ func TestALoggedRequestCountsAsItsChargeDid(t *testing.T) {
 	ana := assignmentRef("ana")
 	for _, exclude := range []bool{false, true} {
 		store := newStandaloneStore(t)
-		store.SetConsumerStart(func(consumerType, consumerID string) (time.Time, bool) {
-			return now.Add(-time.Hour), consumerType == ana.ConsumerType && consumerID == ana.ConsumerID
+		store.SetConsumerTerms(func(_ *registry.Limit, _ *registry.LimitWindow, consumerType, consumerID string) (time.Time, ConsumerCaps, bool) {
+			return now.Add(-time.Hour), ConsumerCaps{}, consumerType == ana.ConsumerType && consumerID == ana.ConsumerID
 		})
 		putLimit(t, store, configstoreTables.TableLimit{ID: "l", ExcludeCachedReadTokens: exclude},
 			configstoreTables.TableLimitWindow{ID: "day", ResetPeriod: "1d", MaxTokens: schemas.Ptr(int64(1000)), CreatedAt: now.Add(-50 * time.Hour)},
@@ -573,13 +731,28 @@ func TestALoggedRequestCountsAsItsChargeDid(t *testing.T) {
 	}
 }
 
+// TestACapOfZeroHoldsBetweenPeriods checks that a cost cap of zero refuses a request also when the counted period has ended
+// and nothing began the next one yet. No period of it has room for a request.
+func TestACapOfZeroHoldsBetweenPeriods(t *testing.T) {
+	store := newStandaloneStore(t)
+	now := time.Now().UTC()
+	putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{ID: "w", ResetPeriod: "1h", MaxCost: schemas.Ptr(0.0), CreatedAt: now.Add(-90 * time.Minute)})
+	for name, began := range map[string]time.Time{"in its period": now.Add(-30 * time.Minute), "after its period": now.Add(-90 * time.Minute)} {
+		t.Run(name, func(t *testing.T) {
+			holdCounter(store, CounterKey{WindowID: "w"}, CounterState{Start: unixNanos(began), ResetAt: unixNanos(began)})
+			decision, err := store.CheckLimits(t.Context(), limitsFor(schemas.LimitRef{ID: "l"}), nil)
+			require.Equal(t, DecisionBudgetExceeded, decision, "%v", err)
+		})
+	}
+}
+
 // TestConcurrentChargesAndResetsLoseNoUsage charges two consumers of one window from many goroutines
 // while its first periods are swept, and checks that every charge is counted once.
 func TestConcurrentChargesAndResetsLoseNoUsage(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	store := newStandaloneStore(t)
-	store.SetConsumerStart(func(_, _ string) (time.Time, bool) { return now.Add(-50 * time.Hour), true })
+	store.SetConsumerTerms(consumersSince(now.Add(-50 * time.Hour)))
 	putLimit(t, store, configstoreTables.TableLimit{ID: "l"}, configstoreTables.TableLimitWindow{ID: "w", ResetPeriod: "1d", MaxCost: schemas.Ptr(10.0), CreatedAt: now.Add(-50 * time.Hour)})
 	consumers := []schemas.LimitRef{{ID: "l"}, assignmentRef("ana")}
 	limits := limitsFor(consumers...)
@@ -654,7 +827,8 @@ func TestUpdateLimitCounterStartsFromWhatCountsNow(t *testing.T) {
 }
 
 // BenchmarkLimitWindows compares a check and a charge of one monthly limit capping all three units with
-// the budget and rate limit pair it stands for.
+// the budget and rate limit pair it stands for, for the limit's owner, for a consumer held to its caps and for
+// one with caps of its own.
 func BenchmarkLimitWindows(b *testing.B) {
 	ctx := withUsageSettlement(context.Background(), time.Now(), 0)
 	for _, aligned := range []bool{false, true} {
@@ -664,7 +838,17 @@ func BenchmarkLimitWindows(b *testing.B) {
 		held := []schemas.Limit{{ID: tc.id, OwnerKind: "virtual_key", OwnerName: "vk"}}
 		store.ResetExpiredBudgetsInMemory(ctx, false)
 		store.ResetExpiredRateLimitsInMemory(ctx, false)
-		store.ChargeLimits(ctx, held, CounterUsage{Requests: 1})
+		store.SetConsumerTerms(func(_ *registry.Limit, _ *registry.LimitWindow, _, consumerID string) (time.Time, ConsumerCaps, bool) {
+			if consumerID == "own" {
+				return tc.created, ConsumerCaps{Cost: 1e12, Tokens: 1e15, Requests: 1e15, Own: HasOwnCaps}, true
+			}
+			return tc.created, ConsumerCaps{}, true
+		})
+		consumer := []schemas.Limit{{ID: tc.id, OwnerKind: "access_profile", OwnerName: "ap", ConsumerType: "assignment", ConsumerID: "7"}}
+		own := []schemas.Limit{{ID: tc.id, OwnerKind: "access_profile", OwnerName: "ap", ConsumerType: "assignment", ConsumerID: "own"}}
+		for _, limits := range [][]schemas.Limit{held, consumer, own} {
+			store.ChargeLimits(ctx, limits, CounterUsage{Requests: 1})
+		}
 		for _, bc := range []struct {
 			name string
 			run  func()
@@ -682,6 +866,18 @@ func BenchmarkLimitWindows(b *testing.B) {
 			}},
 			{"charge/window", func() {
 				store.ChargeLimits(ctx, held, CounterUsage{Cost: 0.5, Tokens: 7, Requests: 1})
+			}},
+			{"check/consumer", func() {
+				_, _ = store.CheckLimits(ctx, consumer, nil)
+			}},
+			{"charge/consumer", func() {
+				store.ChargeLimits(ctx, consumer, CounterUsage{Cost: 0.5, Tokens: 7, Requests: 1})
+			}},
+			{"check/own caps", func() {
+				_, _ = store.CheckLimits(ctx, own, nil)
+			}},
+			{"charge/own caps", func() {
+				store.ChargeLimits(ctx, own, CounterUsage{Cost: 0.5, Tokens: 7, Requests: 1})
 			}},
 		} {
 			b.Run(fmt.Sprintf("aligned=%t/%s", aligned, bc.name), func(b *testing.B) {
@@ -723,10 +919,10 @@ func TestAnOwnersOverrideRaisesTheCostCapAsABudgetsDoes(t *testing.T) {
 						require.NoError(t, budget.SetOverrideAt(5, mode, cycles, anchor))
 						budget.RefreshOverrideCyclesRemaining()
 						w.Override = &configstoreTables.TableLimitOverride{WindowID: tc.id, Amount: 5, Mode: mode, CyclesTotal: cycles, AnchorReset: &anchor}
-						got, ok := store.costCap(limit, w, CounterKey{}, unixNanos(start.Add(drift)))
+						got, ok := store.costCap(limit, w, CounterKey{}, ConsumerCaps{}, unixNanos(start.Add(drift)))
 						require.True(t, ok)
 						require.Equal(t, budget.EffectiveMaxLimit(), got, "%s %s for %d, %d periods on, drift %s", tc.id, mode, total, periods, drift)
-						got, _ = store.costCap(limit, w, CounterKey{ConsumerType: "consumer", ConsumerID: "h"}, unixNanos(start))
+						got, _ = store.costCap(limit, w, CounterKey{ConsumerType: "consumer", ConsumerID: "h"}, ConsumerCaps{}, unixNanos(start))
 						require.Equal(t, 10.0, got)
 					}
 				}
@@ -743,7 +939,7 @@ func TestAnOwnersOverrideRaisesTheCostCapAsABudgetsDoes(t *testing.T) {
 	}
 	calendar := &registry.Limit{TableLimit: configstoreTables.TableLimit{CalendarAligned: true}}
 	for start, want := range map[time.Time]float64{february: 15, february.AddDate(0, 1, 0): 10} {
-		got, _ := store.costCap(calendar, monthly, CounterKey{}, unixNanos(start))
+		got, _ := store.costCap(calendar, monthly, CounterKey{}, ConsumerCaps{}, unixNanos(start))
 		require.Equal(t, want, got, "in the month from %s", start)
 	}
 
