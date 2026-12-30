@@ -654,18 +654,30 @@ func (bifrost *Bifrost) lastKnownModelsFromCatalog(providerKey schemas.ModelProv
 type listModelsContextKey string
 
 // listAllModelsFallbackKey marks a per-provider poll started by ListAllModels, the only caller
-// whose failed poll may be answered from the model catalog. Its value is the provider's
-// *listAllModelsPoll, which the worker writes back to through the request's derived contexts.
+// whose failed poll may be answered from the model catalog. Its value is a *catalogOutcome the
+// worker fills in when it delivers its answer.
 const listAllModelsFallbackKey listModelsContextKey = "list-all-models-catalog-fallback"
 
-// listAllModelsPoll is what a worker reports back to ListAllModels about a provider's poll.
-type listAllModelsPoll struct {
-	// catalogEmpty is set by the worker when it answered a failed first-page poll and the catalog
-	// had no models for the provider, so a last-known pass would end in the same error and only
-	// add a second failed list-models log row. A poll the page deadline cut off, or one that
-	// never reached the worker, leaves it unset. Atomic: a worker cut off by the deadline may
-	// still set it while ListAllModels reads it.
-	catalogEmpty atomic.Bool
+// catalogOutcome is what the model catalog contributed to the answer ListAllModels received for a
+// provider's poll.
+type catalogOutcome uint8
+
+const (
+	catalogNotRead catalogOutcome = iota // a live answer, or a failed poll no worker answered
+	catalogServed                        // the models are the catalog's, not a live poll's
+	catalogEmpty                         // the poll failed and the catalog had nothing for its provider
+)
+
+// deliver reports the outcome to the ListAllModels poll ctx belongs to. The worker calls it after
+// claiming delivery and before sending, so a poll its caller abandoned never sees an outcome and
+// the channel send orders the write before the caller's read.
+func (o catalogOutcome) deliver(ctx *schemas.BifrostContext) {
+	if o == catalogNotRead {
+		return
+	}
+	if poll, _ := ctx.Value(listAllModelsFallbackKey).(*catalogOutcome); poll != nil {
+		*poll = o
+	}
 }
 
 // listAllModelsLastKnownKey carries the failed poll (a *lastKnownPoll) for the last-known pass
@@ -696,41 +708,44 @@ func isExpectedListModelsError(err *schemas.BifrostError) bool {
 }
 
 // lastKnownListModelsResponse answers a failed first-page poll from ListAllModels with the
-// provider's last-known models from the catalog, or returns nil to keep the error. It runs in
-// the worker after retries and before the post-hooks, so plugins narrow the last-known list
-// exactly as they narrow a live one: a virtual key's model allow and block lists still apply.
-func (bifrost *Bifrost) lastKnownListModelsResponse(ctx *schemas.BifrostContext, providerKey schemas.ModelProvider, req *schemas.BifrostListModelsRequest, err *schemas.BifrostError) *schemas.BifrostResponse {
+// provider's last-known models from the catalog, or returns nil to keep the error, along with
+// what the catalog contributed. It runs in the worker after retries and before the post-hooks, so
+// plugins narrow the last-known list exactly as they narrow a live one: a virtual key's model
+// allow and block lists still apply.
+func (bifrost *Bifrost) lastKnownListModelsResponse(ctx *schemas.BifrostContext, providerKey schemas.ModelProvider, req *schemas.BifrostListModelsRequest, err *schemas.BifrostError) (*schemas.BifrostResponse, catalogOutcome) {
 	if req == nil || req.PageToken != "" || isExpectedListModelsError(err) {
-		return nil
+		return nil, catalogNotRead
 	}
-	poll, _ := ctx.Value(listAllModelsFallbackKey).(*listAllModelsPoll)
-	if poll == nil {
-		return nil
+	if poll, _ := ctx.Value(listAllModelsFallbackKey).(*catalogOutcome); poll == nil {
+		return nil, catalogNotRead
 	}
 	models := bifrost.lastKnownModelsFromCatalog(providerKey, req.Unfiltered)
 	if len(models) == 0 {
-		poll.catalogEmpty.Store(true)
-		return nil
+		return nil, catalogEmpty
 	}
 	bifrost.logger.Warn("serving %d last-known models for provider %s from the model catalog after its live poll failed: %s", len(models), providerKey, err.GetErrorString())
-	return &schemas.BifrostResponse{ListModelsResponse: lastKnownListModels(providerKey, models, err)}
+	return &schemas.BifrostResponse{ListModelsResponse: lastKnownListModels(providerKey, models, err)}, catalogServed
 }
 
-// lastKnownListModels wraps a provider's last-known models with the failed poll's key statuses,
-// or a provider-level list_models_failed status when the error carries none (a timeout), so the
+// failedPollStatuses returns a failed poll's key statuses, or a provider-level list_models_failed
+// status when the error carries none (a timeout).
+func failedPollStatuses(providerKey schemas.ModelProvider, err *schemas.BifrostError) []schemas.KeyStatus {
+	if len(err.ExtraFields.KeyStatuses) > 0 {
+		return err.ExtraFields.KeyStatuses
+	}
+	return []schemas.KeyStatus{{
+		Provider: providerKey,
+		Status:   schemas.KeyStatusListModelsFailed,
+		Error:    err,
+	}}
+}
+
+// lastKnownListModels wraps a provider's last-known models with the failed poll's statuses, so the
 // listing always tells the client this provider's part of it is not live.
 func lastKnownListModels(providerKey schemas.ModelProvider, models []schemas.Model, err *schemas.BifrostError) *schemas.BifrostListModelsResponse {
-	keyStatuses := err.ExtraFields.KeyStatuses
-	if len(keyStatuses) == 0 {
-		keyStatuses = []schemas.KeyStatus{{
-			Provider: providerKey,
-			Status:   schemas.KeyStatusListModelsFailed,
-			Error:    err,
-		}}
-	}
 	return &schemas.BifrostListModelsResponse{
 		Data:        models,
-		KeyStatuses: keyStatuses,
+		KeyStatuses: failedPollStatuses(providerKey, err),
 	}
 }
 
@@ -822,13 +837,19 @@ func stripClientRawFields(ctx *schemas.BifrostContext, resp *schemas.BifrostResp
 }
 
 // listLastKnownModels serves a provider's last-known catalog models for a first-page poll that
-// failed without the worker answering it, or returns nil when the catalog has none or the pass
-// fails. The listing goes through the request pipeline as a short-circuit, so the pre-hooks
-// admit it and the post-hooks narrow it to what the caller may see exactly as for a live poll;
-// the provider is not called again. The pass runs under its own request ID, so it never shares a
-// log row with the poll, whose late reply may still land on the poll's own row; it names the poll
-// as its parent request so the logs show it as that poll's last-known pass.
+// failed without the worker answering it, or returns nil when the caller's context has ended, the
+// catalog has none or the pass fails. The listing goes through the request pipeline as a
+// short-circuit, so the pre-hooks admit it and the post-hooks narrow it to what the caller may see
+// exactly as for a live poll; the provider is not called again. The pass runs under its own
+// request ID, so it never shares a log row with the poll, whose late reply may still land on the
+// poll's own row; it names the poll as its parent request so the logs show it as that poll's
+// last-known pass.
 func (bifrost *Bifrost) listLastKnownModels(ctx *schemas.BifrostContext, pollRequestID string, req *schemas.BifrostListModelsRequest, pollErr *schemas.BifrostError) *schemas.BifrostListModelsResponse {
+	// A poll that ended with the caller's own context keeps its error. The deadline is compared
+	// too: the poll's context shares it, and its timer can fire before ctx records its own end.
+	if deadline, ok := ctx.Deadline(); ctx.Err() != nil || ok && !time.Now().Before(deadline) {
+		return nil
+	}
 	// The abandoned poll's worker may still read req, and the pass's pre-hooks may write the
 	// request they get, so the pass runs on its own copy, taken after the poll's pre-hooks routed it.
 	// ExtraParams is copied too: a hook writing a key into it would otherwise write the map the
@@ -862,6 +883,16 @@ func (bifrost *Bifrost) listLastKnownModels(ctx *schemas.BifrostContext, pollReq
 		return nil
 	}
 	bifrost.logger.Warn("last-known pass %s serving %d catalog models for provider %s after its live poll %s failed: %s", passRequestID, len(resp.Data), req.Provider, pollRequestID, pollErr.GetErrorString())
+	// A plugin's own answer to the pass need not mention the poll it stands in for. The response
+	// may be one the plugin keeps, so the statuses go on a copy.
+	failed := failedPollStatuses(pollProvider, pollErr)
+	if !slices.ContainsFunc(resp.KeyStatuses, func(ks schemas.KeyStatus) bool {
+		return ks.Status == schemas.KeyStatusListModelsFailed && ks.Provider == failed[0].Provider
+	}) {
+		withFailure := *resp
+		withFailure.KeyStatuses = slices.Concat(resp.KeyStatuses, failed)
+		resp = &withFailure
+	}
 	return resp
 }
 
@@ -921,7 +952,7 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 		models      []schemas.Model
 		keyStatuses []schemas.KeyStatus
 		err         *schemas.BifrostError
-		fromCatalog bool // models are a last-known pass's catalog listing, not a live poll's
+		fromCatalog bool // models are last-known ones, not a live poll's
 	}
 
 	results := make(chan providerResult, len(providerKeys))
@@ -952,9 +983,8 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 			providerModels := make([]schemas.Model, 0)
 			var providerKeyStatuses []schemas.KeyStatus
 			var providerErr *schemas.BifrostError
-			fromCatalog := false
-			// Only the first page's worker writes to it, so one per provider is enough.
-			poll := &listAllModelsPoll{}
+			// Only the first page can be answered from the catalog, so one per provider is enough.
+			var catalog catalogOutcome
 
 			// Create request for this provider with limit of 1000
 			providerRequest := &schemas.BifrostListModelsRequest{
@@ -985,7 +1015,7 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 				// is abandoned, not cancelled) and wg.Wait() finishes.
 				pageCtx := schemas.NewBifrostContext(ctx, time.Now().Add(listAllModelsProviderTimeout))
 				pageCtx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
-				pageCtx.SetValue(listAllModelsFallbackKey, poll)
+				pageCtx.SetValue(listAllModelsFallbackKey, &catalog)
 				response, bifrostErr := bifrost.ListModelsRequest(pageCtx, providerRequest)
 				pageCtx.Cancel()
 				if bifrostErr != nil {
@@ -995,14 +1025,14 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 						bifrost.logger.Warn("failed to list models for provider %s: %s", providerKey, bifrostErr.GetErrorString())
 						// The worker answers a failed first-page poll from the catalog only while
 						// tryRequest still waits for it; a poll cut off by the page deadline, or one
-						// that never reached the worker, gets that answer here instead. A worker that
-						// already found the catalog empty for it gets no second pass: it would end in
-						// the same error and log a second failed list-models row.
-						if providerRequest.PageToken == "" && !poll.catalogEmpty.Load() {
+						// that never reached the worker, gets that answer here instead. When the
+						// worker already read the catalog for this answer, a pass would end in the same
+						// error and log a second failed list-models row.
+						if providerRequest.PageToken == "" && catalog == catalogNotRead {
 							if lastKnown := bifrost.listLastKnownModels(ctx, requestID, providerRequest, bifrostErr); lastKnown != nil {
 								providerModels = append(providerModels, lastKnown.Data...)
 								providerKeyStatuses = append(providerKeyStatuses, lastKnown.KeyStatuses...)
-								fromCatalog = true
+								catalog = catalogServed
 								break
 							}
 						}
@@ -1041,7 +1071,7 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 				models:      providerModels,
 				keyStatuses: providerKeyStatuses,
 				err:         providerErr,
-				fromCatalog: fromCatalog,
+				fromCatalog: catalog == catalogServed,
 			}
 		}(providerKey)
 	}
@@ -1071,8 +1101,8 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 			firstError = result.err
 		}
 	}
-	// A last-known pass a hook routed to another provider can list models that provider's live
-	// poll also returned: each ID is listed once, and a live entry keeps its metadata.
+	// A hook can route a poll or a last-known pass to a provider whose live poll returned the same
+	// models: each ID is listed once, and a live entry keeps its metadata.
 	if len(catalogModels) > 0 {
 		listed := make(map[string]struct{}, len(allModels)+len(catalogModels))
 		for i := range allModels {
@@ -8694,6 +8724,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		_, model, _ := req.BifrostRequest.GetRequestFields()
 
 		var result *schemas.BifrostResponse
+		var catalog catalogOutcome // set only for a failed list-models poll
 		var stream chan *schemas.BifrostStreamChunk
 		var bifrostError *schemas.BifrostError
 		var err error
@@ -9132,7 +9163,9 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				return bifrost.handleProviderRequest(provider, config, req, k, keys)
 			}, keyProvider, req.RequestType, provider.GetProviderKey(), model, &req.BifrostRequest, bifrost.logger)
 			if bifrostError != nil && req.RequestType == schemas.ListModelsRequest {
-				if fallback := bifrost.lastKnownListModelsResponse(req.Context, provider.GetProviderKey(), req.BifrostRequest.ListModelsRequest, bifrostError); fallback != nil {
+				var fallback *schemas.BifrostResponse
+				fallback, catalog = bifrost.lastKnownListModelsResponse(req.Context, provider.GetProviderKey(), req.BifrostRequest.ListModelsRequest, bifrostError)
+				if fallback != nil {
 					result, bifrostError = fallback, nil
 				}
 			}
@@ -9197,6 +9230,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// channel drained on acquire, so this never blocks. No ctx.Done arm:
 				// with a done context both arms are ready, select flips a coin, and a
 				// discarded value strands the committed caller forever (#7308).
+				catalog.deliver(req.Context)
 				req.Err <- *bifrostError
 			}
 		} else {
@@ -9232,6 +9266,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// cap-1 channel drained on acquire, so this never blocks. No ctx.Done
 				// arm: with a done context both arms are ready, select flips a coin, and
 				// a discarded value strands the committed caller forever (#7308).
+				catalog.deliver(req.Context)
 				req.Response <- result
 			}
 		}
