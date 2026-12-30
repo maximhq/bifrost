@@ -36,7 +36,10 @@ export function parseEvent(raw: string): LivePayload | undefined {
 }
 
 export class LiveHTTPError extends Error {
-	constructor(public status: number, public body: string) {
+	constructor(
+		public status: number,
+		public body: string,
+	) {
 		super("HTTP " + status);
 	}
 }
@@ -85,7 +88,8 @@ export interface TranscriptFragment {
 }
 
 export function transcriptFragment(event: LivePayload): TranscriptFragment | undefined {
-	const role = event.type === "session.input_transcript.delta" ? "user" : event.type === "session.output_transcript.delta" ? "assistant" : undefined;
+	const role =
+		event.type === "session.input_transcript.delta" ? "user" : event.type === "session.output_transcript.delta" ? "assistant" : undefined;
 	if (!role || typeof event.delta !== "string" || typeof event.start_ms !== "number" || typeof event.end_ms !== "number") return;
 	// Keep spaces, repetitions and session timestamps exactly as received.
 	// 保留原始空格、重复词及会话时间戳，而非按网络抵达时间猜测句子。

@@ -14,22 +14,37 @@ const config: LiveConfig = {
 class FakeTrack extends EventTarget {
 	enabled = true;
 	readyState = "live";
-	constructor(public kind: string) { super(); }
-	stop() { this.readyState = "ended"; }
+	constructor(public kind: string) {
+		super();
+	}
+	stop() {
+		this.readyState = "ended";
+	}
 }
 
 class FakeStream {
 	constructor(private tracks: FakeTrack[]) {}
-	getTracks() { return this.tracks; }
-	getAudioTracks() { return this.tracks.filter((track) => track.kind === "audio"); }
-	getVideoTracks() { return this.tracks.filter((track) => track.kind === "video"); }
+	getTracks() {
+		return this.tracks;
+	}
+	getAudioTracks() {
+		return this.tracks.filter((track) => track.kind === "audio");
+	}
+	getVideoTracks() {
+		return this.tracks.filter((track) => track.kind === "video");
+	}
 }
 
 class FakeChannel extends EventTarget {
 	readyState = "open";
 	send = vi.fn();
-	close = vi.fn(() => { this.readyState = "closed"; this.dispatchEvent(new Event("close")); });
-	receive(raw: string) { this.dispatchEvent(new MessageEvent("message", { data: raw })); }
+	close = vi.fn(() => {
+		this.readyState = "closed";
+		this.dispatchEvent(new Event("close"));
+	});
+	receive(raw: string) {
+		this.dispatchEvent(new MessageEvent("message", { data: raw }));
+	}
 }
 
 class FakePeer extends EventTarget {
@@ -59,10 +74,20 @@ beforeEach(() => {
 	mic = new FakeTrack("audio");
 	camera = new FakeTrack("video");
 	getUserMedia = vi.fn(async (constraints: MediaStreamConstraints) => new FakeStream(constraints.audio ? [mic] : [camera]));
-	http = vi.fn(async () => new Response(JSON.stringify({ session: { id: "live_test" }, transport: { type: "webrtc", sdp: "fake-answer" } }), { status: 201 }));
+	http = vi.fn(
+		async () =>
+			new Response(JSON.stringify({ session: { id: "live_test" }, transport: { type: "webrtc", sdp: "fake-answer" } }), { status: 201 }),
+	);
 	vi.stubGlobal("window", { isSecureContext: true, __BIFROST_BASE_PATH__: "/gateway" });
 	vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
-	vi.stubGlobal("RTCPeerConnection", class { constructor() { return peer; } });
+	vi.stubGlobal(
+		"RTCPeerConnection",
+		class {
+			constructor() {
+				return peer;
+			}
+		},
+	);
 	vi.stubGlobal("RTCRtpSender", { getCapabilities: () => ({ codecs: [{ mimeType: "video/H264" }, { mimeType: "video/VP8" }] }) });
 	vi.stubGlobal("fetch", http);
 });
@@ -76,20 +101,38 @@ afterEach(() => {
 function setup() {
 	let state: LiveState | undefined;
 	const events: LiveEvent[] = [];
-	session = new LiveSession((next) => { state = next; }, (event) => events.push(event));
+	session = new LiveSession(
+		(next) => {
+			state = next;
+		},
+		(event) => events.push(event),
+	);
 	return { controller: session, state: () => state, events };
 }
 
 describe("Live WebRTC playground", () => {
 	it("creates a same-origin session, with no provider key or redirects", async () => {
-		const result = await createLiveSession({ ...config, backendModel: "gpt-6-luna", webSearch: true }, "fake-offer", new AbortController().signal);
+		const result = await createLiveSession(
+			{ ...config, backendModel: "gpt-6-luna", webSearch: true },
+			"fake-offer",
+			new AbortController().signal,
+		);
 		expect(result).toEqual({ id: "live_test", sdp: "fake-answer" });
-		expect(http).toHaveBeenCalledWith("/gateway/openai/v1/live/sessions", expect.objectContaining({
-			method: "POST", credentials: "omit", redirect: "error", headers: { "Content-Type": "application/json", "x-bf-vk": "sk-bf-test" },
-		}));
+		expect(http).toHaveBeenCalledWith(
+			"/gateway/openai/v1/live/sessions",
+			expect.objectContaining({
+				method: "POST",
+				credentials: "omit",
+				redirect: "error",
+				headers: { "Content-Type": "application/json", "x-bf-vk": "sk-bf-test" },
+			}),
+		);
 		const body = JSON.parse(http.mock.calls[0][1].body);
 		expect(body.transport).toEqual({ type: "webrtc", sdp: "fake-offer" });
-		expect(body.session.delegation).toEqual({ type: "responses", responses: { model: "gpt-6-luna", tools: [{ type: "web_search" }], tool_choice: "auto" } });
+		expect(body.session.delegation).toEqual({
+			type: "responses",
+			responses: { model: "gpt-6-luna", tools: [{ type: "web_search" }], tool_choice: "auto" },
+		});
 	});
 
 	it("waits for session.started, shares H264 on the existing peer, and waits for final usage", async () => {
@@ -152,7 +195,12 @@ describe("Live WebRTC playground", () => {
 
 	it("releases permission results that arrive after cancellation", async () => {
 		let resolve!: (stream: FakeStream) => void;
-		getUserMedia.mockImplementationOnce(() => new Promise<FakeStream>((done) => { resolve = done; }));
+		getUserMedia.mockImplementationOnce(
+			() =>
+				new Promise<FakeStream>((done) => {
+					resolve = done;
+				}),
+		);
 		const view = setup();
 		const starting = view.controller.start(config);
 		view.controller.end();
@@ -164,6 +212,11 @@ describe("Live WebRTC playground", () => {
 	});
 
 	it("preserves transcript whitespace and timing", () => {
-		expect(transcriptFragment({ type: "session.output_transcript.delta", delta: " hi  hi", start_ms: 1, end_ms: 2 })).toEqual({ role: "assistant", text: " hi  hi", startMs: 1, endMs: 2 });
+		expect(transcriptFragment({ type: "session.output_transcript.delta", delta: " hi  hi", start_ms: 1, end_ms: 2 })).toEqual({
+			role: "assistant",
+			text: " hi  hi",
+			startMs: 1,
+			endMs: 2,
+		});
 	});
 });

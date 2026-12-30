@@ -31,58 +31,103 @@ export default function LiveMedia({ state, setMuted, setCamera }: LiveMediaProps
 		if (!state.remoteAudio) return;
 		let active = true;
 		setPlayBlocked(false);
-		void player.play().catch(() => { if (active) setPlayBlocked(true); });
-		return () => { active = false; player.srcObject = null; };
+		void player.play().catch(() => {
+			if (active) setPlayBlocked(true);
+		});
+		return () => {
+			active = false;
+			player.srcObject = null;
+		};
 	}, [state.remoteAudio]);
 
 	useEffect(() => {
 		if (!state.canShare || !navigator.mediaDevices?.enumerateDevices) return;
 		let active = true;
 		const refresh = () => {
-			void navigator.mediaDevices.enumerateDevices().then((list) => {
-				if (active) setDevices(list.filter((device) => device.kind === "videoinput"));
-			}).catch(() => { /* The default camera remains usable. 默认摄像头仍可使用。 */ });
+			void navigator.mediaDevices
+				.enumerateDevices()
+				.then((list) => {
+					if (active) setDevices(list.filter((device) => device.kind === "videoinput"));
+				})
+				.catch(() => {
+					/* The default camera remains usable. 默认摄像头仍可使用。 */
+				});
 		};
 		refresh();
 		navigator.mediaDevices.addEventListener("devicechange", refresh);
-		return () => { active = false; navigator.mediaDevices.removeEventListener("devicechange", refresh); };
+		return () => {
+			active = false;
+			navigator.mediaDevices.removeEventListener("devicechange", refresh);
+		};
 	}, [state.canShare, state.camera]);
 
 	const connected = state.status === "connected";
 	return (
 		<Card>
-			<CardHeader><CardTitle>{t("media")}</CardTitle></CardHeader>
+			<CardHeader>
+				<CardTitle>{t("media")}</CardTitle>
+			</CardHeader>
 			<CardContent className="space-y-4">
-				<div className="relative flex aspect-video items-center justify-center overflow-hidden rounded-sm border bg-muted">
-					<video ref={video} autoPlay playsInline muted aria-label={t("preview")} className={state.camera ? "size-full object-contain" : "hidden"} />
-					{!state.camera && <div className="flex flex-col items-center gap-2 text-sm text-muted-foreground"><VideoOff className="size-8" />{t("cameraOff")}</div>}
+				<div className="bg-muted relative flex aspect-video items-center justify-center overflow-hidden rounded-sm border">
+					<video
+						ref={video}
+						autoPlay
+						playsInline
+						muted
+						aria-label={t("preview")}
+						className={state.camera ? "size-full object-contain" : "hidden"}
+					/>
+					{!state.camera && (
+						<div className="text-muted-foreground flex flex-col items-center gap-2 text-sm">
+							<VideoOff className="size-8" />
+							{t("cameraOff")}
+						</div>
+					)}
 				</div>
 				<div className="flex flex-wrap gap-2">
 					<Button type="button" variant="outline" disabled={!connected} onClick={() => setMuted(!state.muted)}>
-						{state.muted ? <MicOff /> : <Mic />}{t(state.muted ? "unmute" : "mute")}
+						{state.muted ? <MicOff /> : <Mic />}
+						{t(state.muted ? "unmute" : "mute")}
 					</Button>
-					<Button type="button" variant="outline" disabled={!connected || !state.canShare || state.cameraBusy} onClick={() => setCamera(!state.camera, deviceId || undefined)}>
-						{state.camera ? <VideoOff /> : <Video />}{t(state.cameraBusy ? "cameraLoading" : state.camera ? "stopCamera" : "shareCamera")}
+					<Button
+						type="button"
+						variant="outline"
+						disabled={!connected || !state.canShare || state.cameraBusy}
+						onClick={() => setCamera(!state.camera, deviceId || undefined)}
+					>
+						{state.camera ? <VideoOff /> : <Video />}
+						{t(state.cameraBusy ? "cameraLoading" : state.camera ? "stopCamera" : "shareCamera")}
 					</Button>
 				</div>
-				{connected && !state.canShare && <p className="text-sm text-muted-foreground">{t("videoUnavailable")}</p>}
+				{connected && !state.canShare && <p className="text-muted-foreground text-sm">{t("videoUnavailable")}</p>}
 				{state.canShare && devices.length > 0 && (
 					<div className="space-y-2">
 						<Label htmlFor="live-camera">{t("cameraDevice")}</Label>
-						<select id="live-camera" className="w-full rounded-sm border bg-background px-3 py-2 text-sm" value={deviceId} disabled={!connected || state.cameraBusy}
+						<select
+							id="live-camera"
+							className="bg-background w-full rounded-sm border px-3 py-2 text-sm"
+							value={deviceId}
+							disabled={!connected || state.cameraBusy}
 							onChange={(event) => {
 								setDeviceId(event.target.value);
 								if (state.camera) setCamera(true, event.target.value || undefined);
-							}}>
+							}}
+						>
 							<option value="">{t("defaultCamera")}</option>
-							{devices.filter((device) => device.deviceId).map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || t("cameraNumber", { number: index + 1 })}</option>)}
+							{devices
+								.filter((device) => device.deviceId)
+								.map((device, index) => (
+									<option key={device.deviceId} value={device.deviceId}>
+										{device.label || t("cameraNumber", { number: index + 1 })}
+									</option>
+								))}
 						</select>
 					</div>
 				)}
 				<div className="space-y-2">
 					<Label>{t("assistantAudio")}</Label>
 					<audio ref={audio} autoPlay controls aria-label={t("assistantAudio")} className="w-full" onPlay={() => setPlayBlocked(false)} />
-					{state.remoteAudio && playBlocked && <p className="text-sm text-muted-foreground">{t("playAudio")}</p>}
+					{state.remoteAudio && playBlocked && <p className="text-muted-foreground text-sm">{t("playAudio")}</p>}
 				</div>
 			</CardContent>
 		</Card>

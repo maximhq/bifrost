@@ -86,7 +86,10 @@ export class LiveSession {
 	private timer?: ReturnType<typeof setTimeout>;
 	private disposed = false;
 
-	constructor(private onState: (state: LiveState) => void, private onEvent: (event: LiveEvent) => void) {}
+	constructor(
+		private onState: (state: LiveState) => void,
+		private onEvent: (event: LiveEvent) => void,
+	) {}
 
 	private patch(patch: Partial<LiveState>) {
 		this.state = { ...this.state, ...patch };
@@ -105,7 +108,8 @@ export class LiveSession {
 
 	private emit(direction: LiveEvent["direction"], raw: string, type?: string) {
 		const payload = parseEvent(raw);
-		if (!this.disposed) this.onEvent({ direction, raw, payload, type: type ?? (typeof payload?.type === "string" ? payload.type : "unknown") });
+		if (!this.disposed)
+			this.onEvent({ direction, raw, payload, type: type ?? (typeof payload?.type === "string" ? payload.type : "unknown") });
 	}
 
 	async start(config: LiveConfig) {
@@ -206,7 +210,9 @@ export class LiveSession {
 			type: "session.thinking.append",
 			event_id: crypto.randomUUID(),
 			delegation_id: null,
-			content: sharing ? "The caller is sharing their camera." : "The caller stopped sharing their camera. The last view may be out of date.",
+			content: sharing
+				? "The caller is sharing their camera."
+				: "The caller stopped sharing their camera. The last view may be out of date.",
 		});
 	}
 
@@ -256,7 +262,9 @@ export class LiveSession {
 
 	setMuted(muted: boolean) {
 		if (this.state.status !== "connected") return;
-		this.microphone?.getAudioTracks().forEach((track) => { track.enabled = !muted; });
+		this.microphone?.getAudioTracks().forEach((track) => {
+			track.enabled = !muted;
+		});
 		this.patch({ muted });
 	}
 
@@ -285,7 +293,11 @@ export class LiveSession {
 	dispose() {
 		this.disposed = true;
 		if (!this.abort.signal.aborted && this.state.status === "connected") {
-			try { this.send({ type: "session.close" }); } catch { /* Best effort on page exit. 页面退出时尽力关闭。 */ }
+			try {
+				this.send({ type: "session.close" });
+			} catch {
+				/* Best effort on page exit. 页面退出时尽力关闭。 */
+			}
 		}
 		this.release();
 	}
