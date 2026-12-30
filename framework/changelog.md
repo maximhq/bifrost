@@ -1,4 +1,7 @@
-- fix: webhooks - a slow endpoint's backlog no longer delays webhooks to other endpoints [@Abhishek00810](https://github.com/Abhishek00810)
+- fix: webhooks - a slow endpoint's backlog no longer delays webhooks to other endpoints (thanks [@Abhishek00810](https://github.com/Abhishek00810)!)
+  <Warning>
+  Breaking for custom stores and mocks: `ListDueWebhookJobs` in `configstore.ConfigStore` and `webhooks.ConfigStore` takes a new last parameter, `excludeEndpointIDs ...string`. Add it to your method; existing calls still compile.
+  </Warning>
 - fix: configstore, jobaccounting - a batch job created through a key alias keeps the alias target in the new `batch_jobs.target_model` column and settles under it
 - fix: model catalog - keep configured vLLM names routable during partial model discovery
 - fix: model catalog - match vLLM names and aliases to the key that contributed each model
