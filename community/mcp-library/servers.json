@@ -2537,6 +2537,27 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "Atomic Mail",
+      "description": "Search an agent inbox, read email, and send or reply to messages using a dedicated inbox API key.",
+      "category": "Communication",
+      "connection_type": "http",
+      "connection_url": "https://mcp.atomicmail.ai/mcp",
+      "auth_type": "per_user_headers",
+      "required_header_keys": [
+        "X-API-Key"
+      ],
+      "docs_url": "https://docs.atomicmail.ai/mcp-remote",
+      "publisher": "Atomic Mail",
+      "tags": [
+        "atomicmail",
+        "email",
+        "inbox",
+        "search",
+        "replies"
+      ],
+      "icon_url": "https://docs.atomicmail.ai/apple-touch-icon.png"
     }
   ]
 }
