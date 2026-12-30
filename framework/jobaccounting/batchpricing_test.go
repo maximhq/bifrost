@@ -12,6 +12,7 @@ import (
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
+	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet/datasheettest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -20,12 +21,12 @@ func loadPricingFromFile(t *testing.T) *modelcatalog.ModelCatalog {
 	t.Helper()
 	abs, err := filepath.Abs("testdata/pricing.json")
 	require.NoError(t, err, "resolve testdata/pricing.json path")
-	ds := datasheet.New(nil, bifrost.NewNoOpLogger(), datasheet.Config{URL: "file://" + abs})
+	ds := datasheetForTest(t, nil, bifrost.NewNoOpLogger(), datasheet.Config{URL: "file://" + abs})
 	require.NoError(t, ds.LoadFromURLIntoMemory(context.Background()), "failed to load pricing datasheet")
-	return modelcatalog.NewTestCatalogWithDatasheet(ds)
+	return catalogWithDatasheetForTest(t, ds)
 }
 
-func assertSweeperAccountsBatchWithPricing(t *testing.T, mc *modelcatalog.ModelCatalog, job *cstables.TableProviderJob, results []schemas.BatchResultItem, expectedCost float64) {
+func assertSweeperAccountsBatchWithPricing(t *testing.T, mc *modelcatalog.ModelCatalog, job *cstables.TableProviderJob, results []schemas.BatchResultItem, expectedCost float64) (*fakeAccountingStore, *fakeUsageReporter) {
 	t.Helper()
 	store := newFakeAccountingStore()
 	require.NoError(t, store.UpsertProviderJob(context.Background(), job))
@@ -43,11 +44,11 @@ func assertSweeperAccountsBatchWithPricing(t *testing.T, mc *modelcatalog.ModelC
 	emitter := &fakeAggregateLogWriter{}
 	reporter := &fakeUsageReporter{}
 
-	kv := &fakeKVStore{setNXAllowed: true}
+	leases, _ := pollLeasesForTest(t, ProviderJobKindBatch)
 	sweeper := NewBatchSweeper(store, store, mc, fetcher, emitter, reporter, SweeperConfig{
 		Interval: time.Minute,
 		Limit:    10,
-		KVStore:  kv,
+		Leases:   leases,
 	})
 
 	sweeper.SweepOnce(context.Background())
@@ -68,6 +69,7 @@ func assertSweeperAccountsBatchWithPricing(t *testing.T, mc *modelcatalog.ModelC
 	assert.Len(t, emitter.emitted, 1, "one emit should fire")
 	require.Len(t, reporter.reports, 1, "one governance report should fire")
 	assert.Equal(t, *logEntry.Cost, reporter.reports[0].Cost, "governance cost should match log cost")
+	return store, reporter
 }
 
 func TestBatchPricing_ClaudeSonnet5_Anthropic(t *testing.T) {
@@ -191,11 +193,11 @@ func TestBatchPricing_UnknownModel_StillUnpriceable(t *testing.T) {
 		},
 	}
 
-	kv := &fakeKVStore{setNXAllowed: true}
+	leases, _ := pollLeasesForTest(t, ProviderJobKindBatch)
 	sweeper := NewBatchSweeper(store, store, mc, fetcher, nil, nil, SweeperConfig{
 		Interval: time.Minute,
 		Limit:    10,
-		KVStore:  kv,
+		Leases:   leases,
 	})
 
 	sweeper.SweepOnce(context.Background())
@@ -255,11 +257,11 @@ func TestBatchPricing_MultiModel(t *testing.T) {
 		},
 	}
 
-	kv := &fakeKVStore{setNXAllowed: true}
+	leases, _ := pollLeasesForTest(t, ProviderJobKindBatch)
 	sweeper := NewBatchSweeper(store, store, mc, fetcher, nil, nil, SweeperConfig{
 		Interval: time.Minute,
 		Limit:    10,
-		KVStore:  kv,
+		Leases:   leases,
 	})
 
 	sweeper.SweepOnce(context.Background())
@@ -287,4 +289,46 @@ func TestBatchPricing_MultiModel(t *testing.T) {
 	assert.InDelta(t, 200*1.5e-06+50*7.5e-06, *breakdown["anthropic.claude-sonnet-4-6"].Cost, 1e-12)
 	require.NotNil(t, breakdown["global.anthropic.claude-sonnet-4-6"].Cost)
 	assert.InDelta(t, 150*1.5e-06+30*7.5e-06, *breakdown["global.anthropic.claude-sonnet-4-6"].Cost, 1e-12)
+}
+
+// catalogWithDatasheetForTest returns a test model catalog over ds that is
+// cleaned up when the test ends, failing the test if it cannot be built.
+func catalogWithDatasheetForTest(t testing.TB, ds *datasheet.Store) *modelcatalog.ModelCatalog {
+	t.Helper()
+	catalog, err := modelcatalog.NewTestCatalogWithDatasheet(ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = catalog.Cleanup() })
+	return catalog
+}
+
+// datasheetForTest returns a datasheet over a new live store closed when the test ends.
+var datasheetForTest = datasheettest.New
+
+// A job created through a key alias is stored under the alias so the sweeper's
+// retrieve passes key selection. Gemini result rows carry no model, so the batch
+// must be priced, labelled and reported to governance under the stored target.
+func TestBatchPricing_Gemini25Flash_KeyAliasSettlesUnderTarget(t *testing.T) {
+	mc := loadPricingFromFile(t)
+	now := time.Now().UTC().Add(-time.Minute)
+	target := "gemini-2.5-flash"
+	job := &cstables.TableProviderJob{
+		ID:               cstables.ProviderJobID(cstables.ProviderJobKindBatch, string(schemas.Gemini), "batch_gemini_alias"),
+		Provider:         string(schemas.Gemini),
+		JobID:            "batch_gemini_alias",
+		Model:            "fast",
+		TargetModel:      &target,
+		AccountingStatus: cstables.ProviderJobAccountingStatusPending,
+		NextCheckAt:      &now,
+	}
+	store, reporter := assertSweeperAccountsBatchWithPricing(t, mc, job, []schemas.BatchResultItem{geminiResult(300, 150)}, 300*1.5e-07+150*1.25e-06)
+
+	logEntry := store.logs[AccountingLogID(ProviderJobKindBatch, schemas.Gemini, "batch_gemini_alias")]
+	assert.Equal(t, target, logEntry.Model)
+	breakdowns := logEntry.BatchDebugParsed.Accounting.ModelBreakdowns
+	assert.Len(t, breakdowns, 1)
+	assert.Contains(t, breakdowns, target)
+	require.Len(t, reporter.reports[0].ModelUsage, 1)
+	assert.Equal(t, target, reporter.reports[0].ModelUsage[0].Model, "model-scoped limits are charged by this name")
 }

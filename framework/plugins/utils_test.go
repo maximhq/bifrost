@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ func newPlainClient() *http.Client {
 }
 
 func TestDownloadPlugin_DirectDownload(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "*")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(fakePluginBytes))
@@ -47,6 +49,7 @@ func TestDownloadPlugin_DirectDownload(t *testing.T) {
 }
 
 func TestDownloadPlugin_FollowsRedirect(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "*")
 	// Final destination
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -70,6 +73,7 @@ func TestDownloadPlugin_FollowsRedirect(t *testing.T) {
 }
 
 func TestDownloadPlugin_TooManyRedirects(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "*")
 	// Server that always redirects to itself
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -83,6 +87,7 @@ func TestDownloadPlugin_TooManyRedirects(t *testing.T) {
 }
 
 func TestDownloadPlugin_NonOKStatus(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "*")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
@@ -94,6 +99,7 @@ func TestDownloadPlugin_NonOKStatus(t *testing.T) {
 }
 
 func TestDownloadPlugin_FileExtensionPreserved(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "*")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(fakePluginBytes))
@@ -111,6 +117,7 @@ func TestDownloadPlugin_FileExtensionPreserved(t *testing.T) {
 // refuses a plugin URL pointing at a loopback address, since that's exactly the class of
 // internal/metadata-endpoint target this guard exists to block.
 func TestDownloadPlugin_BlocksSSRFToLoopback(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "*")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(fakePluginBytes))
@@ -125,6 +132,7 @@ func TestDownloadPlugin_BlocksSSRFToLoopback(t *testing.T) {
 // TestDownloadPlugin_RejectsNonHTTPScheme verifies non-http(s) schemes are rejected
 // before any network call is made.
 func TestDownloadPlugin_RejectsNonHTTPScheme(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "*")
 	_, err := DownloadPlugin("file:///etc/passwd", ".so", NewPluginDownloadClient(nil))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unsupported plugin URL scheme")
@@ -133,6 +141,7 @@ func TestDownloadPlugin_RejectsNonHTTPScheme(t *testing.T) {
 // TestDownloadPlugin_AllowlistPermitsLoopbackWhenHostAllowlisted verifies that a plugin
 // download to a private/loopback address succeeds once that exact host is allowlisted.
 func TestDownloadPlugin_AllowlistPermitsLoopbackWhenHostAllowlisted(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "*")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(fakePluginBytes))
@@ -157,6 +166,7 @@ func TestDownloadPlugin_AllowlistPermitsLoopbackWhenHostAllowlisted(t *testing.T
 // host-specific - allowlisting a different private address does not open up all private
 // targets.
 func TestDownloadPlugin_AllowlistDoesNotPermitDifferentPrivateHost(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "*")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(fakePluginBytes))
@@ -176,6 +186,7 @@ func TestDownloadPlugin_AllowlistDoesNotPermitDifferentPrivateHost(t *testing.T)
 // proxy, an allowlisted private host too, and a non-allowlisted private host is refused
 // before anything reaches the proxy.
 func TestProxiedPluginDownloadClientHonoursGlobalProxy(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "*")
 	set := proxytest.NewSet(t)
 	factory := network.NewHTTPClientFactory(&network.GlobalProxyConfig{
 		Enabled:      true,
@@ -209,5 +220,26 @@ func TestProxiedPluginDownloadClientHonoursGlobalProxy(t *testing.T) {
 			continue
 		}
 		proxytest.AssertRoute(t, set, tt.want, tt.target, nil)
+	}
+}
+
+// TestDownloadPlugin_ErrorsNameNoURL checks that a plugin URL that cannot be parsed or reached is not
+// quoted in the error, since it can be a signed one.
+func TestDownloadPlugin_ErrorsNameNoURL(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "127.0.0.1")
+	const marker = "signature-marker-0123456789"
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	for _, pluginURL := range []string{gone.URL + "/p.so?signature=" + marker, "http://127.0.0.1/%zz?signature=" + marker} {
+		_, err := DownloadPlugin(pluginURL, ".so", newPlainClient())
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if strings.Contains(err.Error(), marker) {
+			t.Fatalf("the error quotes the URL: %v", err)
+		}
+	}
+	if err := CheckPluginURLAllowed("http://127.0.0.1/%zz?signature=" + marker); err == nil || strings.Contains(err.Error(), marker) {
+		t.Fatalf("the error quotes the URL, or there is none: %v", err)
 	}
 }

@@ -76,8 +76,8 @@ func (r *perUserHeadersResolver) ForceRefresh(_ *schemas.BifrostContext, _ *sche
 	return nil
 }
 
-// AdminConnectionHeaders resolves the retained admin header credential (see
-// verifyMCPClientHeaders' persistence call in transports/bifrost-http/handlers/mcp.go)
+// AdminConnectionHeaders resolves the retained admin header credential (kept by
+// addMCPClient and verifyMCPClientHeaders in transports/bifrost-http/handlers/mcp.go)
 // for periodic tool-discovery refresh. Reuses missingRequiredHeaderKeys and
 // buildPerUserHeaderValues below — same schema-drift and value-filtering
 // logic ConnectionHeaders applies for a real caller's credential.
@@ -93,6 +93,11 @@ func (r *perUserHeadersResolver) AdminConnectionHeaders(ctx context.Context, con
 		return nil, fmt.Errorf("admin header credential for %s is missing required keys: %v", config.Name, missing)
 	}
 	return buildPerUserHeaderValues(config.PerUserHeaderKeys, cred.Headers), nil
+}
+
+// TryAdminConnectionHeaders: see tryAdminHeadersOnce.
+func (r *perUserHeadersResolver) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (rejected bool, err error)) error {
+	return tryAdminHeadersOnce(ctx, config, r.AdminConnectionHeaders, try)
 }
 
 // buildAuthRequiredError creates a pending mcp_per_user_header_flows row

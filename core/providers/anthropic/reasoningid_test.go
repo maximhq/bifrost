@@ -68,8 +68,8 @@ func TestConvertAnthropicContentBlocksGrouped_RedactedThinkingRecoversEmbeddedID
 	out := convertAnthropicContentBlocksToResponsesMessagesGrouped(blocks, &roleVal, false)
 	msg := findReasoningMessage(t, out)
 
-	if msg.ID == nil || *msg.ID != originalID {
-		t.Errorf("recovered id = %v, want %q", msg.ID, originalID)
+	if msg.ID == nil || *msg.ID != originalID || !msg.RecoveredID {
+		t.Errorf("recovered id = %v (RecoveredID %v), want %q", msg.ID, msg.RecoveredID, originalID)
 	}
 	if msg.ResponsesReasoning == nil || msg.ResponsesReasoning.EncryptedContent == nil || *msg.ResponsesReasoning.EncryptedContent != ciphertext {
 		t.Errorf("recovered encrypted_content = %v, want %q", msg.ResponsesReasoning, ciphertext)
@@ -103,7 +103,8 @@ func TestConvertAnthropicContentBlocks_ThinkingRecoversEmbeddedID(t *testing.T) 
 // TestConvertAnthropicContentBlocks_GenuineSignatureFallsBackToRandomID is the
 // safety-net case: a plain, unmarked signature/data value -- exactly what a
 // genuine Anthropic-native thinking/redacted_thinking block looks like -- must
-// keep falling back to a fresh random id, and must never have its bytes altered.
+// keep falling back to a fresh random id, and must never have its bytes altered: it is
+// carried labelled as Claude's redacted thinking, its payload byte for byte.
 // This must pass both before and after the fix.
 func TestConvertAnthropicContentBlocks_GenuineSignatureFallsBackToRandomID(t *testing.T) {
 	const genuineData = "EqoBCkYIARgCKkCVn3G8_a_real_anthropic_redacted_thinking_payload"
@@ -119,8 +120,8 @@ func TestConvertAnthropicContentBlocks_GenuineSignatureFallsBackToRandomID(t *te
 	if msg.ID == nil || !hasPrefix(*msg.ID, "rs_") {
 		t.Errorf("fallback id = %v, want a fresh rs_-prefixed random id", msg.ID)
 	}
-	if msg.ResponsesReasoning == nil || msg.ResponsesReasoning.EncryptedContent == nil || *msg.ResponsesReasoning.EncryptedContent != genuineData {
-		t.Errorf("genuine data must pass through byte-for-byte unchanged, got %v", msg.ResponsesReasoning)
+	if want := schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindRedacted, genuineData); msg.ResponsesReasoning == nil || msg.ResponsesReasoning.EncryptedContent == nil || *msg.ResponsesReasoning.EncryptedContent != want {
+		t.Errorf("genuine data must pass through byte-for-byte, labelled as Claude's redacted thinking, got %v", msg.ResponsesReasoning)
 	}
 }
 
@@ -146,7 +147,7 @@ func TestConvertBifrostReasoning_BothSummaryAndEncryptedContentEmitBothBlocks(t 
 		},
 	}
 
-	blocks := convertBifrostReasoningToAnthropicThinking(schemas.NewBifrostContext(nil, schemas.NoDeadline), msg, schemas.OpenAI, "gpt-5")
+	blocks := convertBifrostReasoningToAnthropicThinking(schemas.NewBifrostContext(nil, schemas.NoDeadline), msg, schemas.OpenAI, "gpt-5", false)
 
 	var sawThinking, sawRedacted bool
 	for _, b := range blocks {
@@ -204,7 +205,7 @@ func TestBifrostAnthropicToOpenAI_RedactedThinkingReplayPreservesID(t *testing.T
 	}
 
 	// 2. Egress: convert to the Anthropic block Claude Code receives.
-	blocks := convertBifrostReasoningToAnthropicThinking(schemas.NewBifrostContext(nil, schemas.NoDeadline), original, schemas.OpenAI, "gpt-5")
+	blocks := convertBifrostReasoningToAnthropicThinking(schemas.NewBifrostContext(nil, schemas.NoDeadline), original, schemas.OpenAI, "gpt-5", false)
 	if len(blocks) != 1 || blocks[0].Type != AnthropicContentBlockTypeRedactedThinking {
 		t.Fatalf("expected 1 redacted_thinking block, got %+v", blocks)
 	}
@@ -437,7 +438,7 @@ func TestToBifrostResponsesRequestBareClaudeKeepsRedactedThinkingOrder(t *testin
 		switch *m.Type {
 		case schemas.ResponsesMessageTypeReasoning:
 			if m.ResponsesReasoning != nil && m.ResponsesReasoning.EncryptedContent != nil {
-				got = append(got, "redacted:"+*m.ResponsesReasoning.EncryptedContent)
+				got = append(got, "redacted:"+schemas.ReasoningTokenPayload(*m.ResponsesReasoning.EncryptedContent))
 			} else {
 				got = append(got, "thinking:"+*m.Content.ContentBlocks[0].Signature)
 			}
@@ -613,6 +614,12 @@ func TestOrderedConversionKeepsEmbeddedReasoningIDsPerRun(t *testing.T) {
 	one := reasoning[0]
 	if one.ID == nil || *one.ID != "rs_one" {
 		t.Fatalf("run one id = %v, want rs_one", one.ID)
+	}
+	// Only an id that came from the client's blocks is reported as recovered.
+	for i, want := range []bool{true, false, true} {
+		if reasoning[i].RecoveredID != want {
+			t.Errorf("reasoning item %d RecoveredID = %v, want %v", i, reasoning[i].RecoveredID, want)
+		}
 	}
 	if one.Content == nil || len(one.Content.ContentBlocks) != 1 || *one.Content.ContentBlocks[0].Signature != "sig-one" {
 		t.Fatalf("run one thinking block lost or rewritten: %+v", one.Content)

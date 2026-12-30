@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/postgresconn"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	mocker "github.com/maximhq/bifrost/plugins/mocker"
 )
@@ -178,6 +179,26 @@ func getQdrantConfigFromEnv() vectorstore.QdrantConfig {
 	}
 }
 
+// getPgVectorConfigFromEnv retrieves pgvector configuration from environment
+// variables, defaulting to the postgres service in tests/docker-compose.yml.
+func getPgVectorConfigFromEnv() vectorstore.PgVectorConfig {
+	envOr := func(name, fallback string) *schemas.SecretVar {
+		value := schemas.NewSecretVar("env." + name)
+		if value.GetValue() == "" {
+			return schemas.NewSecretVar(fallback)
+		}
+		return value
+	}
+	return vectorstore.PgVectorConfig{Config: postgresconn.Config{
+		Host:     envOr("PGVECTOR_HOST", "localhost"),
+		Port:     envOr("PGVECTOR_PORT", "5432"),
+		User:     envOr("PGVECTOR_USER", "bifrost"),
+		Password: envOr("PGVECTOR_PASSWORD", "bifrost_password"),
+		DBName:   envOr("PGVECTOR_DB", "bifrost"),
+		SSLMode:  envOr("PGVECTOR_SSL_MODE", "disable"),
+	}}
+}
+
 // getPineconeConfigFromEnv retrieves Pinecone configuration from environment variables
 func getPineconeConfigFromEnv() vectorstore.PineconeConfig {
 	apiKey := schemas.NewSecretVar("env.PINECONE_API_KEY")
@@ -244,6 +265,41 @@ func (baseAccount *BaseAccount) GetConfigForProvider(providerKey schemas.ModelPr
 			BufferSize:  10,
 		},
 	}, nil
+}
+
+// GetConfiguredMCPClients lists no MCP clients: this account configures none.
+func (baseAccount *BaseAccount) GetConfiguredMCPClients() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClient finds no MCP client: this account configures none.
+func (baseAccount *BaseAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfigForMCPClientByName finds no MCP client: this account configures none.
+func (baseAccount *BaseAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredRelays lists no relays: this account configures none.
+func (baseAccount *BaseAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (baseAccount *BaseAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (baseAccount *BaseAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (baseAccount *BaseAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
 }
 
 // getMockRules returns a list of mock rules for the semantic cache tests

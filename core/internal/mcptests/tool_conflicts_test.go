@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,7 +36,7 @@ func TestToolNameConflict_MultipleClients(t *testing.T) {
 
 	manager := setupMCPManager(t, client1Config, client2Config)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Execute a tool that exists on both clients
 	ctx := createTestContext()
@@ -65,7 +66,7 @@ func TestToolNameConflict_Resolution(t *testing.T) {
 	require.NoError(t, RegisterEchoTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -104,7 +105,7 @@ func TestToolNameConflict_WithFiltering(t *testing.T) {
 	require.NoError(t, RegisterEchoTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -140,7 +141,7 @@ func TestToolNameConflict_LocalVsExternal(t *testing.T) {
 
 	manager := setupMCPManager(t, httpClient, inProcessClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Register "echo" tool in InProcess client
 	echoTool := GetSampleEchoTool()
@@ -190,7 +191,7 @@ func TestMultipleSameNameTools_ThreeClients(t *testing.T) {
 	require.NoError(t, RegisterCalculatorTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -225,7 +226,7 @@ func TestMultipleSameNameTools_DifferentImplementations(t *testing.T) {
 
 	manager := setupMCPManager(t, inProcessClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Register custom "process_data" tool in InProcess client
 	processTool := schemas.ChatTool{
@@ -304,7 +305,7 @@ func TestToolConflict_OneClientDisconnected(t *testing.T) {
 	require.NoError(t, RegisterEchoTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Wait a bit for client2 to fail connection
 	time.Sleep(2 * time.Second)
@@ -345,7 +346,7 @@ func TestToolConflict_BothClientsDisconnected(t *testing.T) {
 
 	manager := setupMCPManager(t, client1, client2)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// Wait for both to fail connection
 	time.Sleep(2 * time.Second)
@@ -395,7 +396,7 @@ func TestToolConflict_ChatFormat(t *testing.T) {
 	require.NoError(t, RegisterWeatherTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -450,7 +451,7 @@ func TestToolConflict_ResponsesFormat(t *testing.T) {
 	require.NoError(t, RegisterWeatherTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -518,7 +519,7 @@ func TestToolConflict_ComprehensiveScenarios(t *testing.T) {
 	require.NoError(t, RegisterWeatherTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 

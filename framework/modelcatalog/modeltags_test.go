@@ -2,44 +2,58 @@ package modelcatalog
 
 import (
 	"context"
-	"errors"
-	"sync"
+	"path/filepath"
 	"testing"
-	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// fakeModelTagsStore serves GetModelTags; every other ConfigStore method is unused here.
-type fakeModelTagsStore struct {
-	configstore.ConfigStore
-	tags map[string]map[string][]string
-	err  error
-}
-
-func (f *fakeModelTagsStore) GetModelTags(context.Context) (map[string]map[string][]string, error) {
-	return f.tags, f.err
-}
-
-// TestModelTagsOverlay covers the overlay's nil and store-less no-ops, copy-on-read, whole
-// replacement on reload, and keeping the last good overlay when a reload fails.
-func TestModelTagsOverlay(t *testing.T) {
+// followTagStore makes mc follow a live store loaded from a new sqlite config store holding one
+// provider ("openai"), as a catalog from Init does, and returns the config store.
+func followTagStore(t *testing.T, mc *ModelCatalog) configstore.ConfigStore {
+	t.Helper()
 	ctx := context.Background()
+	cs, err := configstore.NewConfigStore(ctx, &configstore.Config{
+		Enabled: true,
+		Type:    configstore.ConfigStoreTypeSQLite,
+		Config:  &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")},
+	}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cs.Close(ctx) })
+	require.NoError(t, cs.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
+	store, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(store.Close)
+	require.NoError(t, store.LoadAll(ctx, cs.DB()))
+	mc.store = store
+	mc.configStore = cs
+	return cs
+}
 
-	var nilCatalog *ModelCatalog
-	assert.Nil(t, nilCatalog.GetModelTags(schemas.OpenAI, "gpt-5.1"))
-	require.NoError(t, nilCatalog.ReloadModelTags(ctx))
+// taggedCatalog builds a catalog following a live store with one provider ("openai"), and returns
+// it with the config store.
+func taggedCatalog(t *testing.T) (*ModelCatalog, configstore.ConfigStore) {
+	t.Helper()
+	mc := catalogForTest(t, nil)
+	return mc, followTagStore(t, mc)
+}
 
-	noStore := &ModelCatalog{}
-	require.NoError(t, noStore.ReloadModelTags(ctx), "without a config store there is nothing to load")
-	assert.Nil(t, noStore.GetModelTags(schemas.OpenAI, "gpt-5.1"))
+// TestModelTagsFollowTheLiveStore covers the tags read from the live store: nothing before a
+// write is followed, a refresh brings a tag write in whole, a replace and a clear are followed, a
+// reader gets a copy, and the filter reads the record in place.
+func TestModelTagsFollowTheLiveStore(t *testing.T) {
+	ctx := context.Background()
+	mc, cs := taggedCatalog(t)
+	assert.Nil(t, mc.GetModelTags(schemas.OpenAI, "gpt-5.1"))
 
-	store := &fakeModelTagsStore{tags: map[string]map[string][]string{"openai": {"gpt-5.1": {"approved-for-pii", "prod"}}}}
-	mc := &ModelCatalog{configStore: store}
-	require.NoError(t, mc.ReloadModelTags(ctx))
+	require.NoError(t, cs.SetModelTags(ctx, "openai", "gpt-5.1", []string{"prod", "approved-for-pii"}))
+	assert.Nil(t, mc.GetModelTags(schemas.OpenAI, "gpt-5.1"), "a committed write is not in memory until it is followed")
+	require.NoError(t, mc.RefreshModelTags(ctx))
 	assert.Equal(t, []string{"approved-for-pii", "prod"}, mc.GetModelTags(schemas.OpenAI, "gpt-5.1"))
 	assert.Nil(t, mc.GetModelTags(schemas.OpenAI, "gpt-4o"))
 	assert.Nil(t, mc.GetModelTags(schemas.Anthropic, "gpt-5.1"))
@@ -48,23 +62,68 @@ func TestModelTagsOverlay(t *testing.T) {
 	got[0] = "mutated"
 	assert.Equal(t, "approved-for-pii", mc.GetModelTags(schemas.OpenAI, "gpt-5.1")[0], "callers must get a copy")
 
-	store.tags = map[string]map[string][]string{"anthropic": {"claude-sonnet-4-5": {"prod"}}}
-	require.NoError(t, mc.ReloadModelTags(ctx))
-	assert.Nil(t, mc.GetModelTags(schemas.OpenAI, "gpt-5.1"), "a reload replaces the overlay as a whole")
-	assert.Equal(t, []string{"prod"}, mc.GetModelTags(schemas.Anthropic, "claude-sonnet-4-5"))
+	assert.True(t, mc.ModelHasAllTags(schemas.OpenAI, "gpt-5.1", []string{"prod"}))
+	assert.True(t, mc.ModelHasAllTags(schemas.OpenAI, "gpt-5.1", []string{"prod", "approved-for-pii"}))
+	assert.False(t, mc.ModelHasAllTags(schemas.OpenAI, "gpt-5.1", []string{"prod", "staging"}))
+	assert.False(t, mc.ModelHasAllTags(schemas.OpenAI, "gpt-4o", []string{"prod"}), "an untagged model has none of them")
+	assert.True(t, mc.ModelHasAllTags(schemas.OpenAI, "gpt-4o", nil), "no tags wanted matches every model")
 
-	store.err = errors.New("db down")
-	require.Error(t, mc.ReloadModelTags(ctx))
-	assert.Equal(t, []string{"prod"}, mc.GetModelTags(schemas.Anthropic, "claude-sonnet-4-5"), "a failed reload keeps the last good overlay")
+	require.NoError(t, cs.SetModelTags(ctx, "openai", "gpt-5.1", []string{"staging"}))
+	require.NoError(t, mc.RefreshModelTags(ctx))
+	assert.Equal(t, []string{"staging"}, mc.GetModelTags(schemas.OpenAI, "gpt-5.1"), "a refresh replaces the tags as a whole")
+
+	require.NoError(t, cs.SetModelTags(ctx, "openai", "gpt-5.1", nil))
+	require.NoError(t, mc.RefreshModelTags(ctx))
+	assert.Nil(t, mc.GetModelTags(schemas.OpenAI, "gpt-5.1"), "cleared tags leave no record")
+}
+
+// TestModelTagsGoWithTheirProvider checks that deleting a provider takes its model tags out of
+// memory with its record, so a provider created later under the same name starts untagged.
+func TestModelTagsGoWithTheirProvider(t *testing.T) {
+	ctx := context.Background()
+	mc, cs := taggedCatalog(t)
+	require.NoError(t, cs.SetModelTags(ctx, "openai", "gpt-5.1", []string{"prod"}))
+	require.NoError(t, mc.RefreshModelTags(ctx))
+	require.Equal(t, []string{"prod"}, mc.GetModelTags(schemas.OpenAI, "gpt-5.1"))
+
+	require.NoError(t, cs.DeleteProvider(ctx, schemas.OpenAI))
+	require.NoError(t, mc.store.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindProvider, ID: "openai", Remove: true}}))
+	assert.Nil(t, mc.GetModelTags(schemas.OpenAI, "gpt-5.1"), "the provider's removal removes its model tag records")
+}
+
+// TestModelTagsWithoutAStoreAreNoOps covers the catalogs with nothing to read tags from.
+func TestModelTagsWithoutAStoreAreNoOps(t *testing.T) {
+	ctx := context.Background()
+	var nilCatalog *ModelCatalog
+	assert.Nil(t, nilCatalog.GetModelTags(schemas.OpenAI, "gpt-5.1"))
+	assert.True(t, nilCatalog.ModelHasAllTags(schemas.OpenAI, "gpt-5.1", nil))
+	assert.False(t, nilCatalog.ModelHasAllTags(schemas.OpenAI, "gpt-5.1", []string{"prod"}))
+	require.NoError(t, nilCatalog.RefreshModelTags(ctx))
+
+	mc := catalogForTest(t, nil)
+	require.NoError(t, mc.RefreshModelTags(ctx), "without a config store there are no tags to refresh")
+	assert.Nil(t, mc.GetModelTags(schemas.OpenAI, "gpt-5.1"))
+}
+
+// TestReloadFromDBRefreshesModelTags checks that a peer's reload, which runs ReloadFromDB, brings
+// in the tags another node wrote, and that the tags are refreshed even when the pricing reload
+// fails first: neither failure hides the other.
+func TestReloadFromDBRefreshesModelTags(t *testing.T) {
+	ctx := context.Background()
+	mc, cs := taggedCatalog(t)
+	require.NoError(t, cs.SetModelTags(ctx, "openai", "gpt-5.1", []string{"prod"}))
+	_ = mc.ReloadFromDB(ctx) // the pricing reload may fail here; the tags must be refreshed anyway
+	assert.Equal(t, []string{"prod"}, mc.GetModelTags(schemas.OpenAI, "gpt-5.1"))
 }
 
 // TestApplyModelTags pins the lookup by ID then alias, replacement of upstream tags, and the
 // nil-catalog behavior.
 func TestApplyModelTags(t *testing.T) {
-	mc := &ModelCatalog{configStore: &fakeModelTagsStore{tags: map[string]map[string][]string{
-		"openai": {"gpt-5.1": {"prod"}, "gpt-5.1-2026-01-01": {"pinned"}},
-	}}}
-	require.NoError(t, mc.ReloadModelTags(context.Background()))
+	ctx := context.Background()
+	mc, cs := taggedCatalog(t)
+	require.NoError(t, cs.SetModelTags(ctx, "openai", "gpt-5.1", []string{"prod"}))
+	require.NoError(t, cs.SetModelTags(ctx, "openai", "gpt-5.1-2026-01-01", []string{"pinned"}))
+	require.NoError(t, mc.RefreshModelTags(ctx))
 
 	byID := &schemas.Model{ID: "openai/gpt-5.1", Tags: []string{"from-upstream"}}
 	mc.ApplyModelTags(byID)
@@ -87,136 +146,6 @@ func TestApplyModelTags(t *testing.T) {
 
 	assert.True(t, mc.HasModelTags())
 	assert.False(t, nilCatalog.HasModelTags())
-	assert.False(t, (&ModelCatalog{}).HasModelTags(), "an unloaded overlay has no tags")
+	assert.False(t, catalogForTest(t, nil).HasModelTags(), "a catalog with no tags has none")
 	assert.Equal(t, []string{"pinned"}, mc.ModelTagsFor(schemas.OpenAI, "my-deployment", &alias), "ModelTagsFor falls back to the alias")
 }
-
-// sequencedModelTagsStore returns snapshots[i] on the i-th GetModelTags call. The first call
-// signals entered and then waits for release, so a test can hold one reload inside its read.
-type sequencedModelTagsStore struct {
-	configstore.ConfigStore
-	mu        sync.Mutex
-	calls     int
-	snapshots []map[string]map[string][]string
-	entered   chan struct{}
-	release   chan struct{}
-}
-
-func (s *sequencedModelTagsStore) GetModelTags(context.Context) (map[string]map[string][]string, error) {
-	s.mu.Lock()
-	call := s.calls
-	s.calls++
-	s.mu.Unlock()
-	if call == 0 {
-		close(s.entered)
-		<-s.release
-	}
-	return s.snapshots[call], nil
-}
-
-// TestReloadModelTags_OlderSnapshotCannotPublishLast holds a first reload inside its store read
-// (it has read the older snapshot) while a second reload runs. Reloads are serialized, so the
-// second one reads only after the first has published, and the newer snapshot ends up live.
-func TestReloadModelTags_OlderSnapshotCannotPublishLast(t *testing.T) {
-	ctx := context.Background()
-	store := &sequencedModelTagsStore{
-		snapshots: []map[string]map[string][]string{
-			{"openai": {"gpt-5.1": {"old"}}},
-			{"openai": {"gpt-5.1": {"new"}}},
-		},
-		entered: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	mc := &ModelCatalog{configStore: store}
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); assert.NoError(t, mc.ReloadModelTags(ctx)) }()
-	<-store.entered
-	go func() { defer wg.Done(); assert.NoError(t, mc.ReloadModelTags(ctx)) }()
-	// Give the second reload time to run ahead if it were not serialized.
-	time.Sleep(50 * time.Millisecond)
-	close(store.release)
-	wg.Wait()
-
-	assert.Equal(t, []string{"new"}, mc.GetModelTags(schemas.OpenAI, "gpt-5.1"), "the newer snapshot must be the one left live")
-}
-
-// flakyModelTagsStore fails GetModelTags for the first failures calls, then serves tags.
-type flakyModelTagsStore struct {
-	configstore.ConfigStore
-	mu       sync.Mutex
-	calls    int
-	failures int
-	tags     map[string]map[string][]string
-}
-
-func (f *flakyModelTagsStore) GetModelTags(context.Context) (map[string]map[string][]string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.calls++
-	if f.calls <= f.failures {
-		return nil, errors.New("config store unavailable")
-	}
-	return f.tags, nil
-}
-
-// TestLoadModelTagsAtStartup_RetriesAfterFailure pins that a failed startup load of the tag
-// overlay is retried in the background instead of leaving every listing without tags until the
-// next tag write, and that the retry stops when the catalog shuts down.
-func TestLoadModelTagsAtStartup_RetriesAfterFailure(t *testing.T) {
-	store := &flakyModelTagsStore{failures: 2, tags: map[string]map[string][]string{"openai": {"gpt-5.1": {"prod"}}}}
-	mc := &ModelCatalog{configStore: store, done: make(chan struct{})}
-	mc.loadModelTagsAtStartup(context.Background(), []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond})
-	require.Eventually(t, func() bool { return len(mc.GetModelTags(schemas.OpenAI, "gpt-5.1")) == 1 }, time.Second, 5*time.Millisecond,
-		"the overlay must load once the config store recovers")
-	mc.wg.Wait()
-
-	down := &flakyModelTagsStore{failures: 1000}
-	stopped := &ModelCatalog{configStore: down, done: make(chan struct{})}
-	stopped.loadModelTagsAtStartup(context.Background(), []time.Duration{time.Hour})
-	close(stopped.done)
-	stopped.wg.Wait()
-	assert.Nil(t, stopped.modelTags.Load(), "a shut-down catalog stops retrying")
-}
-
-// TestRetryModelTags_StaleOverlayIsReloaded pins that a failed reload after an overlay was already
-// published (a tag write whose reload and retries all failed) marks the overlay stale, and that the
-// periodic retry keeps reloading until the store answers, then stops.
-func TestRetryModelTags_StaleOverlayIsReloaded(t *testing.T) {
-	store := &fakeModelTagsStore{tags: map[string]map[string][]string{"openai": {"gpt-5.1": {"old"}}}}
-	mc := NewTestCatalogWithConfigStore(store)
-	require.NoError(t, mc.ReloadModelTags(context.Background()))
-	assert.False(t, mc.ModelTagsStale())
-
-	// A tag write commits "new", but the reload after it fails: the overlay keeps "old" and is stale.
-	store.tags = map[string]map[string][]string{"openai": {"gpt-5.1": {"new"}}}
-	store.err = errors.New("config store unavailable")
-	require.Error(t, mc.ReloadModelTags(context.Background()))
-	assert.True(t, mc.ModelTagsStale(), "a failed reload must mark the published overlay stale")
-	mc.retryModelTagsIfNeeded(context.Background())
-	assert.Equal(t, []string{"old"}, mc.GetModelTags(schemas.OpenAI, "gpt-5.1"))
-	assert.True(t, mc.ModelTagsStale(), "the overlay stays stale while the store is down")
-
-	store.err = nil
-	mc.retryModelTagsIfNeeded(context.Background())
-	assert.Equal(t, []string{"new"}, mc.GetModelTags(schemas.OpenAI, "gpt-5.1"), "the periodic retry must publish the committed tags")
-	assert.False(t, mc.ModelTagsStale())
-}
-
-// TestReloadFromDB_ModelTagFailureIsNotFatal checks that a cluster reload whose pricing and
-// parameter reloads succeed is not reported as failed when only the tag reload fails: the
-// overlay is marked stale instead, and the periodic retry publishes the tags later.
-func TestReloadFromDB_ModelTagFailureIsNotFatal(t *testing.T) {
-	store := &fakeModelTagsStore{err: errors.New("config store unavailable")}
-	mc := NewTestCatalogWithConfigStore(store)
-
-	require.NoError(t, mc.ReloadFromDB(context.Background()), "a tag reload failure must not fail the pricing reload")
-	assert.True(t, mc.ModelTagsStale(), "the failed tag reload must leave the overlay marked stale for the retry")
-
-	store.err = nil
-	store.tags = map[string]map[string][]string{"openai": {"gpt-5.1": {"prod"}}}
-	mc.retryModelTagsIfNeeded(context.Background())
-	assert.Equal(t, []string{"prod"}, mc.GetModelTags(schemas.OpenAI, "gpt-5.1"))
-}
-

@@ -100,6 +100,15 @@ func (m *HeaderMatcher) MatchesAllow(headerName string) bool {
 	return false
 }
 
+// NamesAllow returns true if the allowlist holds headerName itself, not only a "*" or
+// prefix entry that covers it. headerName must be lowercased by the caller.
+func (m *HeaderMatcher) NamesAllow(headerName string) bool {
+	if m == nil {
+		return false
+	}
+	return m.allowExact[headerName]
+}
+
 // MatchesDeny returns true if headerName matches any denylist entry.
 // headerName must be lowercased by the caller.
 func (m *HeaderMatcher) MatchesDeny(headerName string) bool {

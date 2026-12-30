@@ -1,15 +1,20 @@
 package datasheet
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
+	"strings"
 	"time"
 
+	"github.com/bytedance/sonic"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/network"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -25,6 +30,62 @@ var (
 	pricingFetchTimeout = DefaultPricingTimeout
 	paramsFetchTimeout  = DefaultModelParametersTimeout
 )
+
+// NewHTTPClient builds the client for a catalog feed download (pricing, model
+// parameters, MCP library) whose URL came from config.json or is the built-in
+// default; see FeedHTTPClient. It is a var, not a direct call to
+// network.NewPrivateNetworkHTTPClient, only so tests can wrap the transport:
+// the guarded client builds its own *http.Transport, so swapping
+// http.DefaultTransport no longer intercepts these fetches. Without this hook
+// every LoadConfig in transports/bifrost-http/lib tests downloads the full
+// public datasheets (~29MB), which took that package from minutes to ~35 min
+// under -race in CI. Production code must not reassign it.
+var NewHTTPClient = network.NewPrivateNetworkHTTPClient
+
+// NewPublicHTTPClient builds the client for a feed URL that was saved through
+// the API: every connection is checked against the resolved address at dial
+// time and every redirect hop is vetted, so the fetch only ever reaches a public
+// address. Behind an egress proxy the dialer only sees the proxy, so the check
+// runs on the name before it is sent, and a name the local resolver cannot
+// answer is refused rather than left to the proxy to resolve.
+//
+// On that proxied path the name is checked against the gateway's resolver and
+// then sent to the proxy, which resolves it again on its own side. The fetch is
+// not pinned to the address that was checked. A feed host whose DNS answers
+// differ between the two resolvers can therefore still be reached at an
+// address the gateway did not check. That is an accepted limit of the proxied
+// path: the egress proxy is the operator's enforcement point there and should
+// refuse private destinations itself. Without a proxy the connection is dialed
+// to the checked address itself.
+//
+// A var for the same reason as NewHTTPClient; production code must not reassign it.
+var NewPublicHTTPClient = network.NewStrictSSRFSafeHTTPClient
+
+// ErrFileURLNeedsConfigFile is returned when a feed URL that was saved through
+// the API turns out to be a file:// URL. Only config.json may name a local file.
+var ErrFileURLNeedsConfigFile = errors.New("file:// URLs can only be configured in config.json")
+
+// CheckFeedURL validates an http(s) feed URL before it is fetched. publicOnly is
+// true for a URL that was saved through the API: it was accepted as a public
+// address, so it is held to that on every sync. A URL from config.json may name
+// a host on the operator's own network.
+func CheckFeedURL(rawURL string, publicOnly bool) error {
+	return bifrost.ValidateExternalURL(rawURL, !publicOnly)
+}
+
+// FeedHTTPClient returns the client that downloads a catalog feed. For a URL
+// saved through the API (publicOnly) every connection and redirect hop must
+// land on a public address, the rule the URL was accepted under, and behind a
+// proxy a name that cannot be checked locally is refused. Otherwise it is
+// NewHTTPClient, which also reaches private-network hosts. Every feed URL,
+// whatever its source, is first resolved locally by CheckFeedURL, so a feed
+// host must resolve on the gateway itself.
+func FeedHTTPClient(timeout time.Duration, publicOnly bool) *http.Client {
+	if publicOnly {
+		return NewPublicHTTPClient(timeout)
+	}
+	return NewHTTPClient(timeout)
+}
 
 // SyncFromURL fetches the upstream pricing datasheet, persists it to the DB
 // (when configStore != nil), and refreshes the in-memory cache + derived
@@ -59,20 +120,10 @@ func (s *Store) SyncFromURL(ctx context.Context) error {
 	}
 
 	if s.configStore != nil {
-		// Dedup by (model, provider, mode) before the write: the batched upsert
+		// One row per (model, provider, mode) before the write: the batched upsert
 		// below issues multi-row ON CONFLICT statements, and PostgreSQL rejects a
 		// statement whose VALUES list hits the same conflict target twice.
-		records := make([]configstoreTables.TableModelPricing, 0, len(pricingData))
-		seen := make(map[string]struct{}, len(pricingData))
-		for modelKey, entry := range pricingData {
-			pricing := convertEntryToTablePricing(modelKey, entry)
-			key := makeKey(pricing.Model, pricing.Provider, pricing.Mode)
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			records = append(records, pricing)
-		}
+		records := s.resolvePricingRows(pricingData)
 		if err := s.configStore.UpsertModelPricesBatch(ctx, records); err != nil {
 			return fmt.Errorf("failed to sync pricing data to database: %w", err)
 		}
@@ -91,6 +142,117 @@ func (s *Store) SyncFromURL(ctx context.Context) error {
 	return nil
 }
 
+// pricingCandidate is one datasheet row competing for a stored key. Only the datasheet key is
+// kept: the full row is converted once, for the winner, so a sync does not copy every large row.
+type pricingCandidate struct {
+	modelKey string
+	exact    bool // the row's own provider is already the stored provider, nothing was folded
+}
+
+// beats reports whether c should replace other as the stored row for their shared key. The answer
+// depends only on the two rows, never on the order they are visited in.
+func (c pricingCandidate) beats(other pricingCandidate) bool {
+	if c.exact != other.exact {
+		return c.exact
+	}
+	return c.modelKey < other.modelKey
+}
+
+// samePricing reports whether two rows carry identical prices on every cost field, not just the
+// base token rates. Options is all pointer fields, so == would compare addresses; its encoding
+// compares the values instead (struct fields encode in declaration order, nil ones are omitted), and
+// new cost fields are covered without maintenance here. Only rows that fold pay for this.
+func samePricing(a, b Entry) bool {
+	ea, errA := sonic.Marshal(a.Options)
+	eb, errB := sonic.Marshal(b.Options)
+	return errA == nil && errB == nil && bytes.Equal(ea, eb)
+}
+
+// resolvePricingRows turns the parsed datasheet into one stored row per (model, provider, mode).
+// Several datasheet rows can fold onto one key: extractModelName drops the "bedrock_mantle/" prefix
+// and normalizeProvider maps both providers to "bedrock". The survivor is chosen by rule so every
+// sync of the same datasheet stores the same price: a row whose own provider already is the stored
+// provider beats a folded-in one, then the smaller datasheet key wins. Rows come back in key order.
+//
+// A fold that drops a row with different pricing is logged. When the exact-provider rule picked the
+// survivor it is the intended outcome and goes to Debug; when only key order separated the rows the
+// choice is arbitrary, so it is a Warn worth looking at.
+func (s *Store) resolvePricingRows(pricingData map[string]Entry) []configstoreTables.TableModelPricing {
+	winners := make(map[string]pricingCandidate, len(pricingData))
+	var losers map[string][]pricingCandidate // stored key -> rows that lost it; empty unless rows fold
+	for modelKey, entry := range pricingData {
+		// Same identity convertEntryToTablePricing stores the row under. Not makeKeyNormalized:
+		// the database keeps each casing as its own row.
+		provider := normalizeProvider(entry.Provider)
+		key := makeKey(extractModelName(modelKey), provider, entry.Mode)
+		cand := pricingCandidate{modelKey: modelKey, exact: entry.Provider == provider}
+		cur, taken := winners[key]
+		lost := cand
+		switch {
+		case !taken:
+			winners[key] = cand
+			continue
+		case cand.beats(cur):
+			winners[key] = cand
+			lost = cur
+		}
+		if losers == nil {
+			losers = make(map[string][]pricingCandidate)
+		}
+		losers[key] = append(losers[key], lost)
+	}
+
+	keys := make([]string, 0, len(winners))
+	for key := range winners {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	records := make([]configstoreTables.TableModelPricing, 0, len(keys))
+	var byKeyOrder, byRule []string
+	for _, key := range keys {
+		win := winners[key]
+		records = append(records, convertEntryToTablePricing(win.modelKey, pricingData[win.modelKey]))
+		var dropped []string
+		arbitrary := false
+		for _, lost := range losers[key] {
+			if samePricing(pricingData[win.modelKey], pricingData[lost.modelKey]) {
+				continue
+			}
+			dropped = append(dropped, lost.modelKey)
+			arbitrary = arbitrary || lost.exact == win.exact
+		}
+		if len(dropped) == 0 {
+			continue
+		}
+		sort.Strings(dropped)
+		conflict := fmt.Sprintf("%s kept over %s", win.modelKey, strings.Join(dropped, ", "))
+		if arbitrary {
+			byKeyOrder = append(byKeyOrder, conflict)
+		} else {
+			byRule = append(byRule, conflict)
+		}
+	}
+	if s.logger != nil {
+		if len(byKeyOrder) > 0 {
+			s.logger.Warn("pricing datasheet has %d stored keys where rows with different prices fold onto one key and only datasheet key order chose the kept row (e.g. %s)", len(byKeyOrder), foldExamples(byKeyOrder))
+		}
+		if len(byRule) > 0 {
+			s.logger.Debug("pricing datasheet has %d stored keys where a folded-in row with different prices lost to the row whose provider matches (e.g. %s)", len(byRule), foldExamples(byRule))
+		}
+	}
+	return records
+}
+
+// foldExamples joins the first few fold conflicts for a log line.
+func foldExamples(conflicts []string) string {
+	const shown = 5
+	if len(conflicts) > shown {
+		conflicts = conflicts[:shown]
+	}
+	return strings.Join(conflicts, "; ")
+}
+
 // LoadFromDB reloads the in-memory pricing cache + datasheet view from the
 // config store. Used by the composer at bootstrap and as the gossip
 // ReloadFromDB handler on non-leader pods.
@@ -104,12 +266,7 @@ func (s *Store) LoadFromDB(ctx context.Context) error {
 	}
 
 	s.mu.Lock()
-	s.pricingData = make(map[string]configstoreTables.TableModelPricing, len(records))
-	for _, pricing := range records {
-		key := makeKey(pricing.Model, pricing.Provider, pricing.Mode)
-		s.pricingData[key] = pricing
-	}
-	s.rebuildDatasheetViewUnsafe()
+	s.setPricingRowsUnsafe(records)
 	s.mu.Unlock()
 
 	if s.logger != nil {
@@ -135,14 +292,9 @@ func (s *Store) LoadFromURLIntoMemory(ctx context.Context) error {
 // from a freshly-parsed URL payload. Used by the LoadFromURLIntoMemory
 // path and the no-configstore SyncFromURL fallback.
 func (s *Store) applyPricingData(pricingData map[string]Entry) {
+	records := s.resolvePricingRows(pricingData)
 	s.mu.Lock()
-	s.pricingData = make(map[string]configstoreTables.TableModelPricing, len(pricingData))
-	for modelKey, entry := range pricingData {
-		pricing := convertEntryToTablePricing(modelKey, entry)
-		key := makeKey(pricing.Model, pricing.Provider, pricing.Mode)
-		s.pricingData[key] = pricing
-	}
-	s.rebuildDatasheetViewUnsafe()
+	s.setPricingRowsUnsafe(records)
 	s.mu.Unlock()
 }
 
@@ -175,7 +327,7 @@ func FilePathFromURL(parsed *url.URL) string {
 // configured URL. Honors ctx for cancellation.
 func (s *Store) loadPricingFromURL(ctx context.Context) (map[string]Entry, error) {
 	s.syncCfgMu.RLock()
-	rawURL := s.url
+	rawURL, publicOnly := s.url, s.urlPublicOnly
 	s.syncCfgMu.RUnlock()
 
 	parsed, err := url.Parse(rawURL)
@@ -186,18 +338,21 @@ func (s *Store) loadPricingFromURL(ctx context.Context) (map[string]Entry, error
 	var data []byte
 
 	if parsed.Scheme == "file" {
+		if publicOnly {
+			return nil, fmt.Errorf("pricing URL: %w", ErrFileURLNeedsConfigFile)
+		}
 		data, err = os.ReadFile(FilePathFromURL(parsed))
 		if err != nil {
 			return nil, fmt.Errorf("failed to read pricing file: %w", err)
 		}
 	} else {
-		if err := bifrost.ValidateExternalURL(rawURL, true); err != nil {
+		if err := CheckFeedURL(rawURL, publicOnly); err != nil {
 			return nil, fmt.Errorf("pricing URL validation failed: %w", err)
 		}
-		// ValidateExternalURL screens the configured host once; the guarded
+		// CheckFeedURL screens the configured host once; the guarded
 		// client holds every connection and redirect hop to the same policy.
-		client := network.NewPrivateNetworkHTTPClient(DefaultPricingTimeout)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL(), nil)
+		client := FeedHTTPClient(DefaultPricingTimeout, publicOnly)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create HTTP request: %w", err)
 		}

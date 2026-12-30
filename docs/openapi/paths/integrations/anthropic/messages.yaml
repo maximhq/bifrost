@@ -34,6 +34,8 @@ messages:
         type: integer
         default: 3600
       description: Override the default result TTL in seconds. Results expire after this duration from completion time.
+        The value is capped at 2592000 (30 days), or at the configured default `client.async_job_result_ttl`
+        when that is longer. A larger value is clamped to the cap; the request is not rejected.
     requestBody:
       required: true
       content:
@@ -52,6 +54,14 @@ messages:
               $ref: '../../../schemas/integrations/anthropic/messages.yaml#/AnthropicStreamEvent'
       '400':
         description: Bad request
+        content:
+          application/json:
+            schema:
+              $ref: '../../../schemas/integrations/anthropic/common.yaml#/AnthropicError'
+      '401':
+        description: |
+          Unauthorized. When `enforce_auth_on_inference` is on, a request without a credential
+          is refused, including an async submit sent with `x-bf-async: true`.
         content:
           application/json:
             schema:

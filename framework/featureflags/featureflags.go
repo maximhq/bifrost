@@ -1,26 +1,33 @@
 // Package featureflags provides a process-wide boolean toggle registry with
-// layered configuration sources (code default, configstore DB, config.json
-// file) and an optional SyncDelegate hook for cluster gossip.
+// layered configuration sources: the default declared in code, the override
+// saved in the config store and the value config.json pins.
 //
 // Precedence (highest wins):
 //
 //	config.json file  >  configstore DB  >  code default
 //
-// File-locked flags reject Set() with ErrLocked and silently ignore
-// ApplyRemote, preserving the GitOps invariant that operators' config.json /
-// Helm values cannot be overridden at runtime by either UI toggles or peer
-// gossip. The DB row is still kept around inert so it re-emerges if the file
-// override is later removed.
+// The saved overrides are the live store's feature flag records, which follow
+// the database as every record does: a toggle is written there and its record
+// read back. A pinned flag refuses a toggle (Validate), so config.json and
+// Helm values cannot be overridden at runtime; its row stays, and counts again
+// once the pin is removed.
 package featureflags
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
-	"sync"
+	"slices"
+	"strings"
 	"time"
+
+	"github.com/maximhq/bifrost/framework/livestore"
+	liveregistry "github.com/maximhq/bifrost/framework/livestore/registry"
 )
+
+// pinsTable is the live-store table the values config.json pins live in. A process has one flag
+// store.
+const pinsTable = "feature_flag_pins"
 
 // Source records which configuration layer produced the effective value.
 // Surfaced in the API/UI so operators can see why a flag is on or off
@@ -30,7 +37,6 @@ type Source string
 const (
 	SourceDefault Source = "default"
 	SourceDB      Source = "db"
-	SourceRemote  Source = "remote"
 	SourceFile    Source = "file"
 )
 
@@ -69,63 +75,54 @@ type FlagStatus struct {
 	UpdatedAt      int64  `json:"updated_at,omitempty"`
 }
 
-// HydrationRow is the shape produced by configstore.ListFeatureFlags. We
-// avoid importing configstore here to keep the package free of DB types.
-type HydrationRow struct {
-	ID        string
-	Enabled   bool
-	UpdatedAt int64
-}
-
-// SyncDelegate is invoked synchronously after a local Set() succeeds.
-// Enterprise's gossip layer implements this and broadcasts each change to
-// peers. ApplyRemote is the inbound path; it deliberately does NOT call the
-// delegate to prevent echo loops.
-type SyncDelegate interface {
-	OnSet(id string, enabled bool, writtenAt int64)
-}
-
 // Config controls Store behavior.
 type Config struct {
 	// IsEnterprise should be true when the binary is the enterprise build.
 	// Flags registered with EnterpriseOnly=true are inert when this is
-	// false: IsEnabled returns false, Set rejects with ErrFlagEnterpriseOnly,
+	// false: IsEnabled returns false, Validate rejects with ErrFlagEnterpriseOnly,
 	// and the UI renders them disabled. Wired from initFeatureFlags by
 	// checking schemas.BifrostContextKeyIsEnterprise on the bootstrap ctx.
 	IsEnterprise bool
 }
 
-type entry struct {
+// override is the value that applies to a flag in place of its code default: config.json's pin, or
+// the saved toggle.
+type override struct {
 	enabled   bool
 	source    Source
 	writtenAt int64
-	fromFile  bool
 }
 
-// Store holds the per-process effective state for every flag.
+// Store answers the effective state of every flag. The saved overrides are the live store's records,
+// and pins holds the values config.json sets, written once at boot.
 type Store struct {
-	mu           sync.RWMutex
-	entries      map[string]entry
-	delegate     SyncDelegate
-	delegateM    sync.RWMutex
+	pins         *livestore.Table[string, override]
+	saved        *livestore.Collection[liveregistry.FeatureFlag]
 	isEnterprise bool
 }
 
-// New creates a Store. Call Hydrate and ApplyFile during bootstrap to load
-// DB and file overrides respectively.
-func New(cfg Config) (*Store, error) {
-	return &Store{
-		entries:      make(map[string]entry),
-		isEnterprise: cfg.IsEnterprise,
-	}, nil
+// New creates a Store reading live's feature flag records, with no pins. ApplyFile adds them during
+// boot.
+func New(live *livestore.Store, cfg Config) (*Store, error) {
+	if live == nil {
+		return nil, fmt.Errorf("feature flags: %w", livestore.ErrNoLiveStore)
+	}
+	pins, err := live.NewTable[string, override](context.Background(), pinsTable)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{pins: pins, saved: live.Collections.FeatureFlags, isEnterprise: cfg.IsEnterprise}, nil
 }
 
-// SetDelegate installs (or replaces) the gossip hook. Safe to call before or
-// after the store has any entries; only future Set() calls are observed.
-func (s *Store) SetDelegate(d SyncDelegate) {
-	s.delegateM.Lock()
-	s.delegate = d
-	s.delegateM.Unlock()
+// override returns what applies to id in place of its code default, if anything does.
+func (s *Store) override(id string) (override, bool) {
+	if pin, ok := s.pins.Get(id); ok {
+		return pin, true
+	}
+	if rec, ok := s.saved.Get(id); ok {
+		return override{enabled: rec.Enabled, source: SourceDB, writtenAt: rec.UpdatedAt}, true
+	}
+	return override{}, false
 }
 
 // IsEnabled is the hot-path read. Unregistered/unknown flags return false so
@@ -134,176 +131,66 @@ func (s *Store) SetDelegate(d SyncDelegate) {
 // which lets guarding code use the flag uniformly across builds without
 // extra plumbing.
 func (s *Store) IsEnabled(id string) bool {
-	if def, ok := LookupDef(id); ok && def.EnterpriseOnly && !s.isEnterprise {
+	def, registered := LookupDef(id)
+	if registered && def.EnterpriseOnly && !s.isEnterprise {
 		return false
 	}
-	s.mu.RLock()
-	if e, ok := s.entries[id]; ok {
-		s.mu.RUnlock()
-		return e.enabled
+	if o, ok := s.override(id); ok {
+		return o.enabled
 	}
-	s.mu.RUnlock()
-	if def, ok := LookupDef(id); ok {
-		return def.DefaultFor(s.isEnterprise)
-	}
-	return false
+	return registered && def.DefaultFor(s.isEnterprise)
 }
 
-// Set is the LOCAL toggle path. Used by the HTTP handler when an operator
-// flips a switch in the UI. Returns ErrFlagLocked if the flag is currently
-// pinned by config.json, ErrFlagUnregistered if no code registered it.
-func (s *Store) Set(_ context.Context, id string, enabled bool) (FlagStatus, error) {
+// Validate reports whether a toggle of id would be accepted: ErrFlagUnregistered when no code
+// registered it, ErrFlagEnterpriseOnly for an enterprise-only flag in OSS mode, ErrFlagLocked when
+// config.json pins it. A caller checks the toggle before writing the database.
+func (s *Store) Validate(id string) error {
 	def, registered := LookupDef(id)
 	if !registered {
-		return FlagStatus{}, fmt.Errorf("%w: %q", ErrFlagUnregistered, id)
+		return fmt.Errorf("%w: %q", ErrFlagUnregistered, id)
 	}
 	if def.EnterpriseOnly && !s.isEnterprise {
-		return FlagStatus{}, fmt.Errorf("%w: %q", ErrFlagEnterpriseOnly, id)
+		return fmt.Errorf("%w: %q", ErrFlagEnterpriseOnly, id)
 	}
-
-	now := time.Now().UnixNano()
-
-	s.mu.Lock()
-	if cur, ok := s.entries[id]; ok && cur.fromFile {
-		s.mu.Unlock()
-		return FlagStatus{}, fmt.Errorf("%w: %q", ErrFlagLocked, id)
+	if _, pinned := s.pins.Get(id); pinned {
+		return fmt.Errorf("%w: %q", ErrFlagLocked, id)
 	}
-	s.entries[id] = entry{
-		enabled:   enabled,
-		source:    SourceDB,
-		writtenAt: now,
-	}
-	s.mu.Unlock()
-
-	s.delegateM.RLock()
-	d := s.delegate
-	s.delegateM.RUnlock()
-	if d != nil {
-		d.OnSet(id, enabled, now)
-	}
-
-	return s.statusFor(def, registered), nil
+	return nil
 }
 
-// ApplyRemote is the inbound gossip path. Last-write-wins by writtenAt.
-// File-locked flags are silently ignored: each node trusts its own config.
-// The delegate is NOT invoked, preventing echo loops.
-func (s *Store) ApplyRemote(id string, enabled bool, writtenAt int64) {
-	s.mu.Lock()
-	cur, exists := s.entries[id]
-	if exists && cur.fromFile {
-		s.mu.Unlock()
-		return
-	}
-	if exists && cur.writtenAt > writtenAt {
-		s.mu.Unlock()
-		return
-	}
-	s.entries[id] = entry{
-		enabled:   enabled,
-		source:    SourceRemote,
-		writtenAt: writtenAt,
-	}
-	s.mu.Unlock()
-}
-
-// ApplyFile installs a value from config.json. Called LAST during bootstrap
-// (after Hydrate) so file values win. fromFile=true means subsequent Set
-// calls reject and gossip is ignored. The delegate is NOT invoked since
-// file values are node-local by design.
+// ApplyFile pins id to a value from config.json during boot. A pin applies to this process alone:
+// each one trusts its own file.
 func (s *Store) ApplyFile(id string, enabled bool) {
-	now := time.Now().UnixNano()
-	s.mu.Lock()
-	s.entries[id] = entry{
-		enabled:   enabled,
-		source:    SourceFile,
-		writtenAt: now,
-		fromFile:  true,
-	}
-	s.mu.Unlock()
+	s.pins.Put(id, override{enabled: enabled, source: SourceFile, writtenAt: time.Now().UnixNano()})
 }
 
-// EntrySnapshot opaquely captures the full prior state of a feature flag
-// override (enabled / source / writtenAt / fromFile) so a caller can roll
-// back a subsequent failed mutation without corrupting metadata. The
-// fields are unexported - the only valid use is passing the snapshot back
-// to Restore.
-type EntrySnapshot struct {
-	e entry
-}
-
-// Snapshot captures the current override for id, if any. The second
-// return is false when no override exists; pass it back to Restore to
-// preserve "no override -> fall back to default/code" semantics, rather
-// than mis-recording the flag as a forever-pinned remote entry.
-func (s *Store) Snapshot(id string) (EntrySnapshot, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	e, ok := s.entries[id]
-	return EntrySnapshot{e: e}, ok
-}
-
-// Restore reverts the in-memory entry for id to a snapshot captured
-// earlier. When hadEntry is false (no override existed when the snapshot
-// was taken), the current entry is deleted instead so the flag returns
-// to its code default. Restore does NOT fire the gossip delegate;
-// rollback is a local concern and re-broadcasting would create cluster
-// noise after a single-node failure.
-func (s *Store) Restore(id string, snap EntrySnapshot, hadEntry bool) {
-	s.mu.Lock()
-	if hadEntry {
-		s.entries[id] = snap.e
-	} else {
-		delete(s.entries, id)
-	}
-	s.mu.Unlock()
-}
-
-// Hydrate loads DB overrides during bootstrap. Call BEFORE ApplyFile so
-// file values overwrite any DB conflicts in-memory while leaving the DB row
-// intact (so removing the file override later re-exposes the DB value).
-func (s *Store) Hydrate(rows []HydrationRow) {
-	s.mu.Lock()
-	for _, row := range rows {
-		s.entries[row.ID] = entry{
-			enabled:   row.Enabled,
-			source:    SourceDB,
-			writtenAt: row.UpdatedAt,
-		}
-	}
-	s.mu.Unlock()
-}
-
-// List returns a status row for every flag known to the process: registered
-// flags (always included, even when at default) plus any orphan rows in the
-// override map (e.g. a config.json or DB entry whose code registration was
-// removed). Sorted by id for deterministic output.
+// List returns a status row for every flag known to the process: registered flags (always included,
+// even when at default) plus any override whose code registration was removed. Sorted by id for
+// deterministic output.
 func (s *Store) List() []FlagStatus {
-	defs := RegisteredDefs()
-	defByID := make(map[string]FlagDef, len(defs))
+	defs := map[string]FlagDef{}
+	for _, d := range RegisteredDefs() {
+		defs[d.ID] = d
+	}
+	out := make([]FlagStatus, 0, len(defs))
 	for _, d := range defs {
-		defByID[d.ID] = d
+		out = append(out, s.statusFor(d, true))
 	}
-
-	s.mu.RLock()
-	ids := make(map[string]struct{}, len(defs)+len(s.entries))
-	for _, d := range defs {
-		ids[d.ID] = struct{}{}
-	}
-	for id := range s.entries {
-		ids[id] = struct{}{}
-	}
-	out := make([]FlagStatus, 0, len(ids))
-	for id := range ids {
-		def, registered := defByID[id]
-		if !registered {
-			def = FlagDef{ID: id}
+	orphan := func(id string) {
+		if _, listed := defs[id]; !listed {
+			defs[id] = FlagDef{ID: id}
+			out = append(out, s.statusFor(defs[id], false))
 		}
-		out = append(out, s.statusForLocked(def, registered))
 	}
-	s.mu.RUnlock()
-
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	s.pins.Range(func(id string, _ override) bool {
+		orphan(id)
+		return true
+	})
+	s.saved.Range(func(rec *liveregistry.FeatureFlag) bool {
+		orphan(rec.ID)
+		return true
+	})
+	slices.SortFunc(out, func(a, b FlagStatus) int { return strings.Compare(a.ID, b.ID) })
 	return out
 }
 
@@ -311,28 +198,17 @@ func (s *Store) List() []FlagStatus {
 // override return ErrFlagNotFound.
 func (s *Store) Status(id string) (FlagStatus, error) {
 	def, registered := LookupDef(id)
-	s.mu.RLock()
-	_, hasOverride := s.entries[id]
-	s.mu.RUnlock()
-	if !registered && !hasOverride {
-		return FlagStatus{}, fmt.Errorf("%w: %q", ErrFlagNotFound, id)
-	}
 	if !registered {
+		if _, ok := s.override(id); !ok {
+			return FlagStatus{}, fmt.Errorf("%w: %q", ErrFlagNotFound, id)
+		}
 		def = FlagDef{ID: id}
 	}
 	return s.statusFor(def, registered), nil
 }
 
-// statusFor takes the read lock; safe to call from public methods.
+// statusFor is the status of the flag def declares.
 func (s *Store) statusFor(def FlagDef, registered bool) FlagStatus {
-	s.mu.RLock()
-	out := s.statusForLocked(def, registered)
-	s.mu.RUnlock()
-	return out
-}
-
-// statusForLocked must be called with s.mu held (read or write).
-func (s *Store) statusForLocked(def FlagDef, registered bool) FlagStatus {
 	// Default is reported per build, so the UI's "default" label and a reset
 	// to default both mean what this binary actually does.
 	buildDefault := def.DefaultFor(s.isEnterprise)
@@ -346,11 +222,11 @@ func (s *Store) statusForLocked(def FlagDef, registered bool) FlagStatus {
 		Registered:     registered,
 		EnterpriseOnly: def.EnterpriseOnly,
 	}
-	if e, ok := s.entries[def.ID]; ok {
-		status.Enabled = e.enabled
-		status.Source = e.source
-		status.Locked = e.fromFile
-		status.UpdatedAt = e.writtenAt
+	if o, ok := s.override(def.ID); ok {
+		status.Enabled = o.enabled
+		status.Source = o.source
+		status.Locked = o.source == SourceFile
+		status.UpdatedAt = o.writtenAt
 	}
 	// In OSS mode, enterprise-only flags are forced off and reported as
 	// locked so the UI can render them disabled without needing to look

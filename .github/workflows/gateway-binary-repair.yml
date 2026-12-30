@@ -1,0 +1,99 @@
+name: Repair Gateway Binary Signature
+
+# Signs the release manifest of a gateway release that went out without a
+# signature. It never touches the tag, the GitHub release or the binaries, and
+# nothing waits on it, so it cannot re-run any release job. The checksums come
+# from the artifacts the release run kept (release-pipeline.yml on main, 90
+# days), are checked against the binaries on R2, and the signed manifest goes
+# to the version's path and, only while latest/ still serves that version, to
+# latest/. Do not run it while a gateway release is in progress.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Gateway version without the leading v (for example 2.9.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gateway-binary-repair
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    if: github.ref == 'refs/heads/main'
+    runs-on: builder-8-32
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            7defe2860d5ee49a1e667e1eeea34b25.r2.cloudflarestorage.com:443
+            api.github.com:443
+            files.pythonhosted.org:443
+            fulcio.sigstore.dev:443
+            github.com:443
+            pypi.org:443
+            rekor.sigstore.dev:443
+            release-assets.githubusercontent.com:443
+            tuf-repo-cdn.sigstore.dev:443
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Find the release run
+        id: record
+        run: ./.github/workflows/scripts/release-record.sh find "gateway-checksums-v${VERSION}-x86"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+
+      - name: Download the build checksums of that run
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: gateway-checksums-v${{ inputs.version }}-*
+          run-id: ${{ steps.record.outputs.run-id }}
+          github-token: ${{ github.token }}
+          path: release-dist
+          merge-multiple: true
+
+      - name: Install cosign
+        run: ./.github/workflows/scripts/install-cosign.sh
+
+      - name: Install the AWS CLI
+        run: ./.github/workflows/scripts/install-awscli.sh
+
+      - name: Configure R2
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SKIP_AWSCLI_INSTALL: "true"
+        run: bash ./.github/workflows/scripts/configure-r2.sh
+
+      - name: Build, sign and upload the release manifest
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          VERSION: ${{ inputs.version }}
+          REQUIRE_SIGNATURES: "true"
+        run: |
+          timeout 600 aws s3 cp "s3://$R2_BUCKET/bifrost/v$VERSION/" release-dist/ --recursive \
+            --exclude '*.sha256' --exclude 'release-manifest.json*' \
+            --endpoint-url "$(echo "$R2_ENDPOINT" | tr -d '[:space:]')" --profile R2 --no-progress
+          ./.github/workflows/scripts/release-manifest.sh build --product bifrost-http --version "$VERSION" \
+            --out release-manifest.json --verify-binaries release-dist
+          ./.github/workflows/scripts/release-manifest.sh sign release-manifest.json
+          ./.github/workflows/scripts/release-manifest.sh upload --manifest release-manifest.json \
+            --dest "s3://$R2_BUCKET/bifrost/v$VERSION/" --latest "s3://$R2_BUCKET/bifrost/latest/"

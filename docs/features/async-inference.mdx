@@ -162,7 +162,9 @@ curl -X GET http://localhost:8080/v1/async/chat/completions/1e89b165-d4fe-49e8-b
 - TTL starts from **completion time**, not submission time.
 - Server default is configured in `client.async_job_result_ttl`.
 - Per-request override uses `x-bf-async-job-result-ttl`.
-- If the header is invalid or `<= 0`, Bifrost falls back to the default TTL.
+- The override is capped at **2592000 seconds (30 days)**. A larger value is clamped to the cap, and the request still succeeds.
+- If `client.async_job_result_ttl` is longer than 30 days, that configured default becomes the cap.
+- If the header is not a number or is negative, Bifrost falls back to the default TTL. A value of `0` is kept: the result expires as soon as the job finishes.
 - Expired jobs return `404 Job not found or expired`.
 - Expired async jobs are cleaned up every minute.
 
@@ -176,6 +178,8 @@ No webhook fires by default, even if you have endpoints registered. Delivery is 
 - The header only affects submission; it has no effect on the poll (`GET`) request.
 
 ## Virtual Key Authorization
+
+- When [`enforce_auth_on_inference`](/deployment-guides/config-json/client#security--cors) is on, a submit without a credential (virtual key, API key, or user token) is refused with `401` before any job is created. This applies to the `/v1/async/*` endpoints and to SDK routes called with `x-bf-async: true`.
 
 - If a job is created with a virtual key, the job stores that virtual key identity.
 - Polling must use the same virtual key value.

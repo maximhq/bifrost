@@ -15,6 +15,10 @@ For Bedrock SDK:
 - **Provider routing** is done via the `x-model-provider` header
 
 <Note>
+**S3 locations with a virtual key:** a request made with a virtual key may name only the S3 buckets the Bedrock key lists in `batch_s3_config.buckets` (inside the prefix when one is set). A key that lists no buckets refuses them with a 403 unless it sets `batch_s3_config.allow_any_bucket`. See [Bedrock batch S3 configuration](../../deployment-guides/config-json/providers) for the full rule.
+</Note>
+
+<Note>
 **Anthropic Limitation:** Anthropic does not support file upload via the S3-compatible API. For Anthropic batch operations, use the [Anthropic SDK](../anthropic-sdk/files-and-batch) with inline requests instead.
 </Note>
 

@@ -2,7 +2,219 @@
     height: 1.50rem;
 }
 
+/* Book a demo's right side was tighter than its left, which made the
+   space between the buttons look uneven. */
+div:has(> nav[aria-label="Main"]) {
+    gap: 1.5rem;
+}
+
+nav[aria-label="Main"] > ul {
+    gap: 1rem;
+}
+
+nav[aria-label="Main"] a[href*="book-a-demo"] {
+    padding: 0.4375rem 0.625rem;
+}
+
+nav[aria-label="Main"] a[href*="book-a-demo"] svg {
+    display: none;
+}
+
+div:has(> nav[aria-label="Main"]) > *,
+nav[aria-label="Main"] > ul > * {
+    margin-inline: 0;
+}
+
+nav[aria-label="Main"] .navbar-link a[href*="#free-license"] {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid rgb(var(--primary-dark));
+    border-radius: 0.75rem;
+    box-sizing: border-box;
+    padding: calc(0.4375rem - 1px) 0.625rem;
+    color: rgb(var(--primary-dark));
+    background: transparent;
+    font-size: 0.875rem;
+    font-weight: 500;
+    line-height: 1.25rem;
+}
+
+nav[aria-label="Main"] .navbar-link a[href*="#free-license"]:hover {
+    background-color: rgb(var(--primary-dark) / 0.1);
+}
+
+.dark nav[aria-label="Main"] .navbar-link a[href*="#free-license"] {
+    border-color: rgb(var(--primary-light));
+    color: rgb(var(--primary-light));
+}
+
+.dark nav[aria-label="Main"] .navbar-link a[href*="#free-license"]:hover {
+    background-color: rgb(var(--primary-light) / 0.12);
+}
+
 
 #sidebar-group > li > button > div{
     line-height: normal;
+}
+
+.footer-compliance {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    max-width: 100%;
+}
+
+.footer-compliance img {
+    width: 2.5rem;
+    height: 2.5rem;
+    flex: none;
+    object-fit: contain;
+}
+
+/* Phone: stack the logo, badges, and social icons so they don't share one row. */
+@media (max-width: 767px) {
+    footer.advanced-footer > div > div:first-child > div:first-child {
+        flex-direction: column;
+        align-items: flex-start;
+        justify-content: flex-start;
+        row-gap: 1rem;
+        width: 100%;
+        height: auto;
+    }
+
+    footer.advanced-footer > div > div:first-child > div:first-child > div:last-child {
+        justify-content: flex-start;
+        min-width: 0;
+        max-width: 100%;
+    }
+
+    footer.advanced-footer > div > div:first-child > div:last-child,
+    footer.advanced-footer > div > div:first-child > div:last-child > div,
+    footer.advanced-footer a[class*="truncate"] {
+        white-space: normal !important;
+    }
+}
+
+/* Desktop: pull the columns toward the logo and show full link labels. */
+@media (min-width: 768px) {
+    footer.advanced-footer > div > div:first-child {
+        justify-content: flex-start;
+        column-gap: 3rem;
+    }
+
+    footer.advanced-footer > div > div:first-child > div:first-child {
+        min-width: 0;
+        justify-content: flex-start;
+        align-items: flex-start;
+        row-gap: 1.25rem;
+    }
+
+    footer.advanced-footer > div > div:first-child > div:first-child > div:last-child {
+        margin-top: auto;
+    }
+
+    footer.advanced-footer > div > div:first-child > div:last-child {
+        flex: 0 1 auto;
+        justify-content: start;
+        grid-template-columns: repeat(4, max-content) !important;
+        column-gap: 4rem !important;
+    }
+
+    footer.advanced-footer > div > div:first-child > div:last-child > div {
+        align-items: flex-start;
+        width: auto;
+        flex: none;
+    }
+
+    footer.advanced-footer a[class*="truncate"] {
+        max-width: none !important;
+        overflow: visible !important;
+        text-overflow: unset !important;
+        white-space: nowrap !important;
+    }
+}
+
+/* "Deploy to the cloud in one click" card on the gateway quickstart. */
+/* One-click deploy buttons (quickstart and deployment guides). They follow the
+   docs theme rather than vendor badges: outlined, tinted with the theme color
+   on hover, and carrying a single-color platform mark from
+   docs/snippets/deploy-marks.jsx that inherits the text color. One hover
+   state for every button, no transforms or filters. */
+.deploy-cloud {
+    margin: 1.5rem 0;
+    padding: 1.25rem 1.5rem;
+    border: 1px solid rgb(var(--gray-200, 229 231 235));
+    border-radius: 0.75rem;
+}
+
+.dark .deploy-cloud {
+    border-color: rgb(255 255 255 / 0.12);
+}
+
+.deploy-cloud > strong {
+    display: block;
+    font-size: 1.125rem;
+    margin-bottom: 0.5rem;
+}
+
+.deploy-cloud > p {
+    margin: 0 0 1rem 0;
+}
+
+.deploy-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.625rem;
+}
+
+a.deploy-btn,
+a.deploy-btn:hover,
+a.deploy-btn:focus-visible {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.5rem 0.875rem;
+    border: 1px solid rgb(var(--gray-200, 229 231 235));
+    border-radius: 0.625rem;
+    background-color: rgb(var(--gray-50, 249 250 251));
+    color: rgb(var(--gray-800, 31 41 55)) !important;
+    font-size: 0.875rem;
+    font-weight: 500;
+    line-height: 1.25rem;
+    text-decoration: none !important;
+    transform: none;
+    filter: none;
+    transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+a.deploy-btn:hover,
+a.deploy-btn:focus-visible {
+    border-color: rgb(var(--primary-dark));
+    background-color: rgb(var(--primary-dark) / 0.08);
+    color: rgb(var(--primary-dark)) !important;
+}
+
+.dark a.deploy-btn {
+    border-color: rgb(255 255 255 / 0.12);
+    background-color: rgb(255 255 255 / 0.04);
+    color: rgb(var(--gray-200, 229 231 235)) !important;
+}
+
+.dark a.deploy-btn:hover,
+.dark a.deploy-btn:focus-visible {
+    border-color: rgb(var(--primary-light));
+    background-color: rgb(var(--primary-light) / 0.12);
+    color: rgb(var(--primary-light)) !important;
+}
+
+.deploy-btn-mark {
+    width: 1.125rem;
+    height: 1.125rem;
+    flex: none;
+    fill: currentColor;
+}
+
+.deploy-btn-mark-wide {
+    width: 1.875rem;
 }

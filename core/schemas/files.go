@@ -37,6 +37,16 @@ const (
 	FileStorageMemory FileStorageBackend = "memory" // In-memory (for Anthropic virtual files)
 )
 
+// FileStore names which of a provider's file stores a file operation addresses, read from
+// BifrostContextKeyFileStore. Only Azure keeps more than one: Microsoft Foundry stores Claude
+// files apart from Azure OpenAI files.
+type FileStore string
+
+const (
+	FileStoreOpenAI    FileStore = "openai"    // Azure OpenAI files, the default
+	FileStoreAnthropic FileStore = "anthropic" // Foundry's Claude files, served by Anthropic's Files API
+)
+
 // FileObject represents a file object returned by the API.
 type FileObject struct {
 	ID            string      `json:"id"`
@@ -60,6 +70,7 @@ type BifrostFileUploadRequest struct {
 
 	// File content
 	File        []byte      `json:"-"`                      // Raw file content (not serialized)
+	FileSource  BodySource  `json:"-"`                      // File as a handle (HTTP uploads), used instead of File; see FileSourceUploader
 	Filename    string      `json:"filename"`               // Original filename
 	Purpose     FilePurpose `json:"purpose"`                // Purpose of the file (e.g., "batch")
 	ContentType *string     `json:"content_type,omitempty"` // MIME type of the file
