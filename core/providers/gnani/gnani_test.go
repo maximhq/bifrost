@@ -163,6 +163,19 @@ func TestGnaniUnfilteredModels(t *testing.T) {
 	require.ElementsMatch(t, expected.Data, result.Data)
 }
 
+func TestGnaniBlockAllModels(t *testing.T) {
+	p := providerFor(t, "https://unused.invalid")
+	ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+	defer cancel()
+	keys := []schemas.Key{{ID: "blocked", Models: []string{"*"}, BlacklistedModels: []string{"*"}}}
+	result, err := p.ListModels(ctx, keys, &schemas.BifrostListModelsRequest{})
+	require.Nil(t, err)
+	require.Empty(t, result.Data)
+	result, err = p.ListModels(ctx, keys, &schemas.BifrostListModelsRequest{Unfiltered: true})
+	require.Nil(t, err)
+	require.NotEmpty(t, result.Data)
+}
+
 func TestGnaniModelRestrictions(t *testing.T) {
 	provider := providerFor(t, "https://unused.invalid")
 	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
