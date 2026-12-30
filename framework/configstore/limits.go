@@ -765,24 +765,14 @@ func LimitModelConfigScopes() []string {
 }
 
 // RegisterLimitModelConfigScope adds scope to those ModelConfigsAreLimits names, for a build whose upgrade converts the
-// model configs of a scope of its own (ConvertV2Limits). From then on the scope's rows in the model config table are
-// kept rows, so a start that has yet to convert them calls UnregisterLimitModelConfigScope before it reads the store, and
-// this one again once it has.
+// model configs of a scope of its own (ConvertV2Limits). The scope's rows in the model config table are kept rows then, so
+// the build converts them before anything reads them.
 func RegisterLimitModelConfigScope(scope string) {
 	limitModelConfigScopesMu.Lock()
 	defer limitModelConfigScopesMu.Unlock()
 	if !slices.Contains(limitModelConfigScopes, scope) {
 		limitModelConfigScopes = append(slices.Clone(limitModelConfigScopes), scope)
 	}
-}
-
-// UnregisterLimitModelConfigScope takes a registered scope off the list: its model configs are rows until they are
-// converted. The config.json sync, which runs before that, then compares the file with the rows and writes them, and the
-// conversion takes what it wrote.
-func UnregisterLimitModelConfigScope(scope string) {
-	limitModelConfigScopesMu.Lock()
-	defer limitModelConfigScopesMu.Unlock()
-	limitModelConfigScopes = slices.DeleteFunc(slices.Clone(limitModelConfigScopes), func(s string) bool { return s == scope })
 }
 
 // KeptLimits names the rows a build's own limits with windows were made from, where they are not a model config's or a
