@@ -88,6 +88,41 @@ func TestParseOpenAIError_PreservesFastAPIDetailWhenNestedMessageIsWhitespace(t 
 	}
 }
 
+var benchParseOpenAIErrorSink *schemas.BifrostError
+
+func BenchmarkParseOpenAIError(b *testing.B) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "nested_message",
+			body: `{"error":{"message":"invalid api key","type":"invalid_request_error"}}`,
+		},
+		{
+			name: "blank_nested_message_with_detail",
+			body: `{"detail":"request too large","error":{"message":"   "}}`,
+		},
+		{
+			name: "flat_detail",
+			body: `{"detail":"context length exceeded"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			var resp fasthttp.Response
+			resp.SetStatusCode(fasthttp.StatusBadRequest)
+			resp.SetBodyString(tc.body)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				benchParseOpenAIErrorSink = ParseOpenAIError(&resp)
+			}
+		})
+	}
+}
+
 func TestParseOpenAIError_FallbackMessageWhenBodyIsEmpty(t *testing.T) {
 	var resp fasthttp.Response
 	resp.SetStatusCode(fasthttp.StatusBadRequest)
