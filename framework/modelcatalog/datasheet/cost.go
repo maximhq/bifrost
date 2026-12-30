@@ -921,7 +921,7 @@ func (s *Store) computeCostFromInput(input costInput, routingInfo schemas.Routin
 	case schemas.ContainerCreateRequest:
 		cost = computeContainerCreationCost(pricing)
 	case schemas.LiveRequest:
-		cost = computeLiveCost(pricing, input.audioSeconds)
+		cost = computeLiveCost(pricing, input.audioSeconds, input.usage)
 	default:
 		return nil
 	}
@@ -1103,6 +1103,7 @@ func responsesUsageToBifrostUsage(u *schemas.ResponsesResponseUsage) *schemas.Bi
 		CompletionTokens: u.OutputTokens,
 		TotalTokens:      u.TotalTokens,
 		AudioSeconds:     u.AudioSeconds,
+		LiveUsage:        u.LiveUsage,
 		Cost:             u.Cost,
 	}
 	// Map token details for cache and search query pricing
@@ -2180,13 +2181,43 @@ func videoResolutionBand(size string) int {
 	return min(width, height)
 }
 
-// computeLiveCost bills GPT Live voice duration: session seconds × input_cost_per_second.
-// Backend model tokens are priced separately as Responses usage.
-func computeLiveCost(pricing *configstoreTables.TableModelPricing, seconds *float64) *schemas.BifrostCost {
+// computeLiveCost bills independently observed standby, active audio and active video duration.
+// Older snapshots, unknown models and unclassified time use the catalog's normal per-second rate.
+// Video is a subset of active time, not an additional full session charge.
+// 中文：待机、纯音频、音视频按互斥时长计费；视频是活跃时长的子集，不能重复收费。
+func computeLiveCost(pricing *configstoreTables.TableModelPricing, seconds *float64, usage *schemas.BifrostLLMUsage) *schemas.BifrostCost {
 	if seconds == nil || *seconds <= 0 || pricing.InputCostPerSecond == nil {
 		return nil
 	}
-	cost := *seconds * *pricing.InputCostPerSecond
+	activeRate := *pricing.InputCostPerSecond
+	pausedRate, videoRate := activeRate, activeRate
+	// The existing datasheet supplies the active rate. For the exact OpenAI model IDs whose
+	// distinct duration prices are documented, use the documented standby/video defaults until
+	// the catalog exposes a dedicated standby rate. Keep this policy solely in the pricing layer.
+	// https://developers.openai.com/api/docs/pricing#live-session-duration
+	// 中文：当前目录没有独立待机价格字段，只在这里为官方已知模型补充公开价格。
+	if pricing.Provider == "openai" {
+		switch pricing.Model {
+		case "gpt-live-1.1", "gpt-live-1.2":
+			pausedRate = 0.02 / 60
+		}
+		if pricing.Model == "gpt-live-1.2" {
+			videoRate = 0.07 / 60
+		}
+	}
+	if pricing.InputCostPerVideoPerSecond != nil {
+		videoRate = *pricing.InputCostPerVideoPerSecond
+	}
+	paused, video := 0.0, 0.0
+	if usage != nil && usage.LiveUsage != nil {
+		if usage.LiveUsage.PausedSeconds != nil {
+			paused = min(max(*usage.LiveUsage.PausedSeconds, 0), *seconds)
+		}
+		if usage.LiveUsage.VideoSeconds != nil {
+			video = min(max(*usage.LiveUsage.VideoSeconds, 0), *seconds-paused)
+		}
+	}
+	cost := (*seconds-paused-video)*activeRate + paused*pausedRate + video*videoRate
 	return newInputOutputCostWithDetails(cost, 0, &schemas.InputCostDetails{AudioCost: cost}, nil)
 }
 

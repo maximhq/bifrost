@@ -21,6 +21,7 @@ const liveSessionObject = "live.session"
 type liveSessionState struct {
 	mu           sync.Mutex
 	voiceSeconds float64
+	liveUsage    *schemas.LiveSessionUsage
 	voiceCost    float64
 	backendCost  float64
 	usage        *schemas.BifrostLLMUsage // backend tokens, summed
@@ -103,8 +104,10 @@ func (p *LoggerPlugin) postLiveUnit(ctx *schemas.BifrostContext, kind string, re
 		state.voiceCost += cost
 		if result != nil && result.ResponsesResponse != nil && result.ResponsesResponse.Usage != nil && result.ResponsesResponse.Usage.AudioSeconds != nil {
 			state.voiceSeconds += *result.ResponsesResponse.Usage.AudioSeconds
+			state.liveUsage = schemas.AddLiveUsage(state.liveUsage, result.ResponsesResponse.Usage.LiveUsage)
 		} else if result == nil && bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage != nil && bifrostErr.ExtraFields.BilledUsage.AudioSeconds != nil {
 			state.voiceSeconds += *bifrostErr.ExtraFields.BilledUsage.AudioSeconds
+			state.liveUsage = schemas.AddLiveUsage(state.liveUsage, bifrostErr.ExtraFields.BilledUsage.LiveUsage)
 		}
 	case "backend":
 		// A backend lane's open unit closes empty at session end; only calls that ran are delegations.
@@ -280,6 +283,12 @@ func (p *LoggerPlugin) buildLiveSessionEntry(ctx *schemas.BifrostContext, pendin
 		usage = &schemas.BifrostLLMUsage{}
 	}
 	usage.AudioSeconds = new(session.VoiceSeconds)
+	if state.liveUsage != nil {
+		breakdown := *state.liveUsage
+		breakdown.Seconds = session.VoiceSeconds
+		usage.LiveUsage = &breakdown
+		session.Usage = &breakdown
+	}
 	entry.TokenUsageParsed = usage
 	entry.PromptTokens = usage.PromptTokens
 	entry.CompletionTokens = usage.CompletionTokens

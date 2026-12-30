@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/fasthttp/router"
@@ -69,20 +70,25 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 	body := append([]byte(nil), ctx.PostBody()...)
 	var create liveCreateRequest
 	if err := schemas.Unmarshal(body, &create); err != nil {
-		sendLiveWebRTCError(ctx, newRealtimeWireBifrostError(400, "invalid_request_error", "the request body must be JSON with session and transport"))
+		sendLiveHTTPError(ctx, newRealtimeWireBifrostError(400, "invalid_request_error", "the request body must be JSON with session and transport"))
 		return
 	}
 	if create.Transport == nil || create.Transport.Type != "webrtc" || strings.TrimSpace(create.Transport.SDP) == "" {
-		sendLiveWebRTCError(ctx, newRealtimeWireBifrostError(400, "invalid_request_error", `transport must be {"type": "webrtc", "sdp": "<SDP offer>"}`))
+		sendLiveHTTPError(ctx, newRealtimeWireBifrostError(400, "invalid_request_error", `transport must be {"type": "webrtc", "sdp": "<SDP offer>"}`))
 		return
 	}
 	if create.Session == nil || strings.TrimSpace(create.Session.Model) == "" {
-		sendLiveWebRTCError(ctx, newRealtimeWireBifrostError(400, "invalid_request_error", "session.model is required"))
+		sendLiveHTTPError(ctx, newRealtimeWireBifrostError(400, "invalid_request_error", "session.model is required"))
+		return
+	}
+	dcid, bifrostErr := liveDataChannelID(body)
+	if bifrostErr != nil {
+		sendLiveHTTPError(ctx, bifrostErr)
 		return
 	}
 	clientEvents, bifrostErr := liveWebRTCClientEvents(body)
 	if bifrostErr != nil {
-		sendLiveWebRTCError(ctx, bifrostErr)
+		sendLiveHTTPError(ctx, bifrostErr)
 		return
 	}
 
@@ -97,7 +103,7 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 		preReqCtx.SetValue(schemas.BifrostContextKeyIsAzureUserAgent, true)
 	}
 	if authErr := h.gateway.refuseAnonymous(preReqCtx); authErr != nil {
-		sendLiveWebRTCError(ctx, authErr)
+		sendLiveHTTPError(ctx, authErr)
 		return
 	}
 	populateRealtimeRequestContext(ctx, preReqCtx)
@@ -105,13 +111,13 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 
 	target, bifrostErr := h.gateway.resolveTarget(preReqCtx, path, create.Session)
 	if bifrostErr != nil {
-		sendLiveWebRTCError(ctx, bifrostErr)
+		sendLiveHTTPError(ctx, bifrostErr)
 		return
 	}
 	sessionID := uuid.NewString()
 	admission, bifrostErr := h.gateway.admit(setupHeaders, preReqCtx, middlewareValues, path, target, sessionID)
 	if bifrostErr != nil {
-		sendLiveWebRTCError(ctx, bifrostErr)
+		sendLiveHTTPError(ctx, bifrostErr)
 		return
 	}
 	admission.meter.setTransport("webrtc")
@@ -120,7 +126,7 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 		bifrostErr := newRealtimeWireBifrostError(500, "server_error", "failed to prepare the session: "+err.Error())
 		admission.meter.abort(bifrostErr)
 		admission.cancel()
-		sendLiveWebRTCError(ctx, bifrostErr)
+		sendLiveHTTPError(ctx, bifrostErr)
 		return
 	}
 
@@ -133,6 +139,8 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 		dataChannelLabel: liveWebRTCDataChannelLabel,
 		browserOffer:     create.Transport.SDP,
 		selectVideoCodec: selectLiveVideoCodec,
+		videoInputError:  liveVideoInputError(admission.key.Aliases.Resolve(target.voiceModel)),
+		dataChannelID:    dcid,
 		handshakeCtx:     admission.ctx,
 		exchangeSDP: func(upstreamOffer string) (string, *schemas.BifrostError) {
 			created, messages.serverEvents, bifrostErr = createLiveWebRTCSession(admission, body, upstreamOffer)
@@ -152,18 +160,15 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 		// A relay that failed before it existed has not billed or released its admission yet.
 		admission.meter.abort(bifrostErr)
 		admission.cancel()
-		sendLiveWebRTCError(ctx, bifrostErr)
+		sendLiveHTTPError(ctx, bifrostErr)
 		return
 	}
 	go messages.watchStale()
 
-	response, err := schemas.Marshal(schemas.LiveCreateResponse{
-		Session:   &schemas.LiveSession{ID: created.Session.ID},
-		Transport: &schemas.LiveTransport{Type: "webrtc", SDP: browserAnswer},
-	})
+	response, err := liveWebRTCClientAnswer(created, messages.serverEvents, browserAnswer)
 	if err != nil {
 		messages.relay.close()
-		sendLiveWebRTCError(ctx, newRealtimeWireBifrostError(500, "server_error", "failed to encode the session response"))
+		sendLiveHTTPError(ctx, newRealtimeWireBifrostError(500, "server_error", "failed to encode the session response"))
 		return
 	}
 	ctx.SetStatusCode(fasthttp.StatusCreated)
@@ -171,18 +176,42 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 	ctx.SetBody(response)
 }
 
-// sendLiveWebRTCError preserves an actual upstream HTTP failure. Admission, SDP and
+// liveWebRTCClientAnswer keeps all provider response fields, replacing only the answer SDP
+// that belongs to the downstream peer (and the original event policy when widened internally).
+// 中文：成功响应同样保留原始 JSON，除下游 SDP 和内部临时扩展过的权限外不重新组装。
+func liveWebRTCClientAnswer(created *schemas.LiveCreateResponse, filter *liveWebRTCEventFilter, answer string) ([]byte, error) {
+	if len(created.RawResponse) == 0 {
+		return schemas.Marshal(schemas.LiveCreateResponse{
+			Session:   &schemas.LiveSession{ID: created.Session.ID},
+			Transport: &schemas.LiveTransport{Type: "webrtc", SDP: answer},
+		})
+	}
+	sdp, err := schemas.Marshal(answer)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := providerUtils.SetRawJSONField(created.RawResponse, "transport.sdp", sdp)
+	if err != nil {
+		return nil, err
+	}
+	if filter != nil && providerUtils.JSONFieldExists(raw, liveServerEventsPath) {
+		return providerUtils.SetRawJSONField(raw, liveServerEventsPath, filter.original)
+	}
+	return raw, nil
+}
+
+// sendLiveHTTPError preserves an actual upstream HTTP failure. Admission, SDP and
 // network errors without an HTTP response still use Bifrost's normal error writer.
 // 中文：上游真的返回了 HTTP 响应时，保留状态码和响应体；本地错误继续走原有安全错误处理。
-func sendLiveWebRTCError(ctx *fasthttp.RequestCtx, bifrostErr *schemas.BifrostError) {
-	if bifrostErr == nil || bifrostErr.LiveWebRTCResponse == nil {
+func sendLiveHTTPError(ctx *fasthttp.RequestCtx, bifrostErr *schemas.BifrostError) {
+	if bifrostErr == nil || bifrostErr.LiveHTTPResponse == nil {
 		ctx.Response.Header.Set(lib.HeaderBifrostErrorSource, "gateway")
 		SendBifrostError(ctx, bifrostErr)
 		return
 	}
 	lib.StampRootSpanError(ctx, bifrostErr)
 	lib.ApplyBifrostErrorResponseHeaders(ctx, nil, bifrostErr.ExtraFields)
-	response := bifrostErr.LiveWebRTCResponse
+	response := bifrostErr.LiveHTTPResponse
 	ctx.SetStatusCode(response.StatusCode)
 	for name, value := range response.Headers {
 		ctx.Response.Header.Set(name, value)
@@ -192,6 +221,13 @@ func sendLiveWebRTCError(ctx *fasthttp.RequestCtx, bifrostErr *schemas.BifrostEr
 	// 中文：上游可能返回 HTML，防止浏览器在网关域名下执行其内容。
 	ctx.Response.Header.Set("X-Content-Type-Options", "nosniff")
 	ctx.Response.Header.Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	if response.Truncated {
+		ctx.Response.Header.Del("Content-Encoding")
+		ctx.Response.Header.Set("X-Bifrost-Upstream-Body-Truncated", "true")
+		ctx.SetContentType("application/json")
+		ctx.SetBody(liveHandshakeEvent(bifrostErr))
+		return
+	}
 	ctx.SetBody(response.Body)
 }
 
@@ -215,7 +251,9 @@ func createLiveWebRTCSession(admission *liveAdmission, body []byte, upstreamOffe
 	if bifrostErr != nil {
 		return nil, nil, bifrostErr
 	}
-	admission.meter.setMinimumSeconds(liveWebRTCMinimumSeconds)
+	if providerUtils.GetJSONField(body, "session.wake_policy.type").Str != "speech" {
+		admission.meter.setMinimumSeconds(liveWebRTCMinimumSeconds)
+	}
 	if err := admission.meter.setProviderSessionID(created.Session.ID); err != nil {
 		// The session exists at the provider and has incurred its minimum, but its id is never
 		// answered: without an owner on record it would be reachable to every key on the provider.
@@ -290,31 +328,54 @@ func (m *liveWebRTCMessages) closed() {
 	m.upstreamEndedEarly(m.relay.failureReason())
 }
 
+// liveVideoInputError rejects video only for known audio-only Live models. Keep unknown model
+// IDs open to normal negotiation and upstream validation; do not invent a version allowlist.
+// 中文：仅判断已知不支持视频的旧模型，未知版本由实际 SDP 协商及上游验证决定。
+func liveVideoInputError(model string) *schemas.BifrostError {
+	switch model {
+	case "gpt-live-1", "gpt-live-1.1":
+		return newRealtimeWireBifrostError(400, "invalid_request_error", "the requested live model does not support video input")
+	default:
+		return nil
+	}
+}
+
+// liveDataChannelID reads the optional WARP signaling field. Both peer connections must create
+// their own negotiated channel with this ID; forwarding the field without doing so breaks SCTP.
+// 中文：dcid 必须与两段连接实际建立的预协商通道一致，不能只透传字段而仍使用带内协商。
+func liveDataChannelID(body []byte) (*uint16, *schemas.BifrostError) {
+	value := providerUtils.GetJSONField(body, "transport.dcid")
+	if !value.Exists() {
+		return nil, nil
+	}
+	id, err := strconv.ParseUint(value.Raw, 10, 16)
+	if err != nil || id > 65534 {
+		return nil, newRealtimeWireBifrostError(400, "invalid_request_error", "transport.dcid must be an integer between 0 and 65534")
+	}
+	return new(uint16(id)), nil
+}
+
 // selectLiveVideoCodec expresses the Live API's input codec policy, separately from the relay.
-// A single H.264 Constrained Baseline, packetization-mode=1 track is negotiated on both legs.
-// 中文：编码选择属于 Live API 适配层，而不是转发层。先支持浏览器常用的 H.264
-// Constrained Baseline（42e01f，packetization-mode=1），两段使用同一编码以避免转码。
+// Select a H.264 format negotiated by Pion, preferring the common Constrained Baseline
+// packetization-mode=1. The relay offers the selected format unchanged to the provider.
+// 中文：从 Pion 已协商的 H.264 能力中优先选择浏览器常用格式；其他已协商格式也可尝试，
+// 但上游必须接受同一格式，绝不在 VPS 上转码。
 func selectLiveVideoCodec(codecs []webrtc.RTPCodecParameters) (webrtc.RTPCodecParameters, bool) {
+	var fallback *webrtc.RTPCodecParameters
 	for _, codec := range codecs {
-		if !strings.EqualFold(codec.MimeType, webrtc.MimeTypeH264) || codec.ClockRate != 90000 {
+		mode, profile, ok := liveH264Format(codec)
+		if !ok {
 			continue
 		}
-		var packetizationMode, profile string
-		for _, parameter := range strings.Split(codec.SDPFmtpLine, ";") {
-			key, value, ok := strings.Cut(strings.TrimSpace(parameter), "=")
-			if !ok {
-				continue
-			}
-			switch strings.ToLower(strings.TrimSpace(key)) {
-			case "packetization-mode":
-				packetizationMode = strings.TrimSpace(value)
-			case "profile-level-id":
-				profile = strings.TrimSpace(value)
-			}
-		}
-		if packetizationMode == "1" && strings.EqualFold(profile, "42e01f") {
+		if mode == "1" && profile == "42e01f" {
 			return codec, true
 		}
+		if fallback == nil {
+			fallback = new(codec)
+		}
+	}
+	if fallback != nil {
+		return *fallback, true
 	}
 	return webrtc.RTPCodecParameters{}, false
 }

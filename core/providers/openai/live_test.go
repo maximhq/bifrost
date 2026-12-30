@@ -139,14 +139,14 @@ func TestCreateLiveWebRTCSession(t *testing.T) {
 
 	// Raw bytes survive the response pool and retain fields unknown to the parser.
 	// 中文：响应池释放后，原始报错的字节、未知字段和诊断头仍须可用。
-	raw := bifrostErr.LiveWebRTCResponse
+	raw := bifrostErr.LiveHTTPResponse
 	if raw == nil || raw.StatusCode != status || string(raw.Body) != reply ||
 		raw.Headers["X-Request-Id"] != "req_live_error" || raw.Headers["Retry-After"] != "9" ||
 		raw.Headers["Set-Cookie"] != "" {
 		t.Fatalf("original upstream response = %+v", raw)
 	}
 	encoded, err := schemas.Marshal(bifrostErr)
-	if err != nil || bytes.Contains(encoded, []byte("LiveWebRTCResponse")) {
+	if err != nil || bytes.Contains(encoded, []byte("LiveHTTPResponse")) {
 		t.Fatalf("raw transport response leaked into normalized JSON: %s, %v", encoded, err)
 	}
 

@@ -33,7 +33,7 @@ The suite creates its own virtual keys and pricing overrides through the API and
 
 ### Video input relay (fake provider)
 
-`TestAdmission_LiveWebRTCVideoRTP` covers both Live WebRTC create routes with a synthetic H.264 RTP packet on `gpt-live-1.2`. It checks that the packet reaches the fake provider without changing the encoded payload, sequence number or timestamp. It does not validate camera image recognition or codec performance. This is an experimental transport change: Bifrost's existing Live meter still accounts for voice seconds, not separate video usage; provider charges remain independent.
+`TestAdmission_LiveWebRTCVideoRTP` covers both Live WebRTC create routes with a synthetic H.264 RTP packet on `gpt-live-1.2`. It checks that the packet reaches the fake provider without changing the encoded payload, sequence number or timestamp. It does not validate camera image recognition or codec performance. The relay preserves encoded RTP payloads, uses compatible H.264 parameters on both legs, and never transcodes. Provider-reported duration breakdowns are accounted separately when supplied; provider charges remain independent.
 
 ```bash
 make test-live TESTCASE=TestAdmission_LiveWebRTCVideoRTP
@@ -41,7 +41,7 @@ make test-live TESTCASE=TestAdmission_LiveWebRTCVideoRTP
 (cd transports && go test ./bifrost-http/handlers -run '^$' -bench '^BenchmarkSelectLiveVideoCodec$' -benchmem)
 ```
 
-中文：第一条命令通过真实的网关 HTTP 路由、模拟上游和 H.264 RTP 数据包验证视频转发，无需真实 API Key 或摄像头。后两条命令验证中继、编码和上游 SDP，并测量视频协商开销。初始版本只支持一路 H.264 Constrained Baseline（42e01f，packetization-mode=1）输入；音频仍使用原有的 Opus 转发。当前未验证真实摄像头理解和网络部署；Bifrost 原有用量统计仍按语音秒数计算，未补充视频计费，OpenAI 的实际账单独立计算。
+中文：第一条命令通过真实的网关 HTTP 路由、模拟上游和 H.264 RTP 数据包验证视频转发，无需真实 API Key 或摄像头。后两条命令验证中继、编码和上游 SDP，并测量视频协商开销。一路 H.264 输入优先选择 Constrained Baseline，但上下游实际协商的封包模式和 profile/level 必须一致；音频仍使用 Opus 直转。当前未验证真实摄像头理解和网络部署；新版统计记录上游报告的活跃、视频、待机时长。OpenAI 实际账单独立计算。
 
 ### Real mode
 
@@ -127,4 +127,28 @@ continues to drain final usage. An explicit `allowed_server_events` list is stil
 ```bash
 make test-live TESTCASE=TestAdmission_LiveWebRTCErrors
 (cd transports && go test ./bifrost-http/handlers -run 'TestLiveWebRTC(RawHTTPError|RelayEndToEnd|MediaWriteFailure|AudioRTPRelay)|TestWebRTCRelayQueues' -count=1)
+```
+
+
+### Live protocol compatibility
+
+The gateway relays unknown session fields, JSON events and provider create-response fields; only
+model routing, SDP, frontend event permissions and internal accounting require inspection or
+rewriting. Known audio-only GPT-Live 1/1.1 reject video; unknown model IDs go through normal
+negotiation/upstream validation. `transport.dcid` opts into a pre-negotiated channel on both
+WebRTC legs (not a claim of full DTLS 1.3/SPED/SNAP support). The dynamic peer test uses a
+Pion placeholder track with no RTP until sharing starts, then replaces the source without SDP
+renegotiation. The live meter uses normal catalog pricing and known documented OpenAI 1.1/1.2
+standby and 1.2 video defaults until separate pricing fields are available. An upstream WS HTTP
+rejection after the downstream upgrade becomes an error event with `http_status`; non-JSON
+bytes are base64 encoded and the WebSocket library's 1024-byte capture limit is marked.
+
+中文：默认透传未知会话参数、事件及建连响应；只改写必须重建的 SDP、模型路由和权限。
+已知旧模型不接受视频，未知模型不被硬编码名单拦截。dcid 是预协商通道支持而非完整 WARP。
+处理 WS 握手错误时保留状态和能够获取的上游原始字节，截断明确标识。
+
+```bash
+make test-live TESTCASE=TestAdmission_LiveVersionMatrix
+make test-live TESTCASE=TestAdmission_LiveWebSocketHandshakeError
+(cd transports && go test ./bifrost-http/handlers -run 'TestLive(WebRTC|WebSocket|Video|Meter)' -count=1)
 ```

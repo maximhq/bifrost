@@ -80,7 +80,7 @@ func (provider *OpenAIProvider) CreateLiveWebRTCSession(ctx *schemas.BifrostCont
 		// Keep the exact wire response for Live WebRTC while retaining the parsed error
 		// for accounting and hooks. Copy before releasing fasthttp's pooled response.
 		// 中文：计费/日志仍使用解析后的错误，客户端使用响应池释放前复制的原始响应。
-		upstreamErr.LiveWebRTCResponse = &schemas.LiveWebRTCErrorResponse{
+		upstreamErr.LiveHTTPResponse = &schemas.LiveHTTPErrorResponse{
 			StatusCode: resp.StatusCode(),
 			Headers:    liveWebRTCErrorHeaders(&resp.Header),
 			Body:       append([]byte(nil), resp.Body()...),
@@ -103,6 +103,7 @@ func (provider *OpenAIProvider) CreateLiveWebRTCSession(ctx *schemas.BifrostCont
 	if created.Session == nil || created.Session.ID == "" {
 		return nil, providerUtils.NewBifrostOperationError("live session create response has no session id", nil)
 	}
+	created.RawResponse = append([]byte(nil), resp.Body()...)
 	return &created, nil
 }
 
@@ -168,6 +169,10 @@ func (provider *OpenAIProvider) LiveSessionContent(ctx *schemas.BifrostContext, 
 		defer providerUtils.ReleaseStreamingResponse(ctx, resp)
 		providerUtils.MaterializeStreamErrorBody(ctx, resp)
 		upstreamErr := ParseOpenAIError(resp)
+		upstreamErr.LiveHTTPResponse = &schemas.LiveHTTPErrorResponse{
+			StatusCode: resp.StatusCode(), Headers: liveWebRTCErrorHeaders(&resp.Header),
+			Body: append([]byte(nil), resp.Body()...),
+		}
 		upstreamErr.ExtraFields.RequestType = schemas.LiveRequest
 		upstreamErr.ExtraFields.RoutingInfo.Provider = provider.GetProviderKey()
 		upstreamErr.ExtraFields.Provider = provider.GetProviderKey()

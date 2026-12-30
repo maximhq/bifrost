@@ -18,6 +18,7 @@ import (
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -755,7 +756,7 @@ func (c *liveSessionController) fromUpstream(message []byte) bool {
 	case schemas.LiveEventOutputTranscriptDelta:
 		c.appendTranscript("assistant", message)
 	case schemas.LiveEventUsageUpdated:
-		if refusal := c.meter.onUsage(providerUtils.GetJSONField(message, "usage.seconds").Float()); refusal != nil {
+		if refusal := c.meter.onUsageSnapshot(liveUsageSnapshot(message)); refusal != nil {
 			c.endForRefusal(refusal)
 		}
 	case schemas.LiveEventResponseEvent:
@@ -799,11 +800,30 @@ func (c *liveSessionController) fromUpstream(message []byte) bool {
 	case schemas.LiveEventSessionClosed:
 		c.sessionClosed.Store(true)
 		c.meter.setEnding(c.transcript.snapshot())
-		c.meter.finish(providerUtils.GetJSONField(message, "usage.seconds").Float())
+		c.meter.finishUsage(liveUsageSnapshot(message))
 		c.markUpstreamDone()
 		return true
 	}
 	return false
+}
+
+// liveUsageSnapshot reads only the counters required by the meter, leaving the actual event
+// untouched (including unknown fields). Missing optional duration counters stay absent.
+// 中文：只读取内部用量统计所需字段，原始 JSON 事件和未来新增字段仍原样转发。
+func liveUsageSnapshot(message []byte) schemas.LiveSessionUsage {
+	read := func(path string) *float64 {
+		field := providerUtils.GetJSONField(message, path)
+		if field.Type != gjson.Number {
+			return nil
+		}
+		return new(field.Float())
+	}
+	return schemas.LiveSessionUsage{
+		Seconds:       providerUtils.GetJSONField(message, "usage.seconds").Float(),
+		ActiveSeconds: read("usage.active_seconds"),
+		PausedSeconds: read("usage.paused_seconds"),
+		VideoSeconds:  read("usage.video_seconds"),
+	}
 }
 
 // delegationError reads an upstream error frame about the session's delegation; nil for any other.

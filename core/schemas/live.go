@@ -208,9 +208,40 @@ type LiveDelegation struct {
 	ResponseID *string            `json:"response_id,omitempty"` // responses target only
 }
 
-// LiveSessionUsage is the cumulative voice duration. Snapshots replace, never sum.
+// LiveSessionUsage is the provider's duration breakdown. Snapshots are cumulative; only deltas
+// are billed. Optional pointers distinguish older providers from a reported zero.
+// 中文：累计用量快照只计算增量；可选字段区分旧模型未提供细分与实际为零。
 type LiveSessionUsage struct {
-	Seconds float64 `json:"seconds"`
+	Seconds       float64  `json:"seconds"`
+	ActiveSeconds *float64 `json:"active_seconds,omitempty"`
+	PausedSeconds *float64 `json:"paused_seconds,omitempty"`
+	VideoSeconds  *float64 `json:"video_seconds,omitempty"`
+}
+
+// AddLiveUsage adds non-cumulative billing windows for a log. Do not use this on provider snapshots.
+// 中文：仅用于已经计算出的账单增量汇总，不能直接累加上游累计快照。
+func AddLiveUsage(total, delta *LiveSessionUsage) *LiveSessionUsage {
+	if delta == nil {
+		return total
+	}
+	if total == nil {
+		total = &LiveSessionUsage{}
+	}
+	out := *total
+	out.Seconds += delta.Seconds
+	add := func(a, b *float64) *float64 {
+		if b == nil {
+			return a
+		}
+		if a == nil {
+			return new(*b)
+		}
+		return new(*a + *b)
+	}
+	out.ActiveSeconds = add(out.ActiveSeconds, delta.ActiveSeconds)
+	out.PausedSeconds = add(out.PausedSeconds, delta.PausedSeconds)
+	out.VideoSeconds = add(out.VideoSeconds, delta.VideoSeconds)
+	return &out
 }
 
 type LiveContextWindow struct {
@@ -312,17 +343,19 @@ type LiveContentResponse struct {
 
 // LiveCreateResponse is the answer to POST /v1/live/sessions.
 type LiveCreateResponse struct {
-	Session   *LiveSession   `json:"session"`
-	Transport *LiveTransport `json:"transport"`
+	Session     *LiveSession   `json:"session"`
+	Transport   *LiveTransport `json:"transport"`
+	RawResponse []byte         `json:"-"` // Original provider JSON; replace only the SDP at the relay.
 }
 
-// LiveWebRTCErrorResponse retains the provider's HTTP failure for the WebRTC create handler.
+// LiveHTTPErrorResponse retains the provider's HTTP failure for a Live handler.
 // 中文：保留真实上游 HTTP 错误，避免对 JSON、文本或压缩响应重新序列化。
 // This is separate from parsed BifrostError and is not part of its JSON representation.
-type LiveWebRTCErrorResponse struct {
+type LiveHTTPErrorResponse struct {
 	StatusCode int
 	Headers    map[string]string
 	Body       []byte
+	Truncated  bool // WebSocket dialer may expose only an error prefix
 }
 
 // LiveTransport is the media transport of a Live session; its SDP is an offer in the request
@@ -339,6 +372,7 @@ type LiveSessionLog struct {
 	Transport         string               `json:"transport,omitempty"` // websocket or webrtc
 	ProviderSessionID string               `json:"provider_session_id,omitempty"`
 	VoiceSeconds      float64              `json:"voice_seconds"`
+	Usage             *LiveSessionUsage    `json:"usage,omitempty"`
 	VoiceCost         *float64             `json:"voice_cost,omitempty"`
 	BackendCost       *float64             `json:"backend_cost,omitempty"`
 	Transcript        []LiveTranscriptLine `json:"transcript,omitempty"`

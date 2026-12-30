@@ -119,6 +119,7 @@ func (provider *AzureProvider) CreateLiveWebRTCSession(ctx *schemas.BifrostConte
 	if created.Session == nil || created.Session.ID == "" {
 		return nil, providerUtils.NewBifrostOperationError("live session create response has no session id", nil)
 	}
+	created.RawResponse = append([]byte(nil), resp.Body()...)
 	return &created, nil
 }
 

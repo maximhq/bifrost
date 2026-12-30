@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"strconv"
+	"strings"
 	"sync/atomic"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -18,6 +19,7 @@ type webrtcVideoInput struct {
 	track       *webrtc.TrackLocalStaticRTP
 	receiver    *webrtc.RTPReceiver
 	payloadType webrtc.PayloadType
+	codec       webrtc.RTPCodecParameters
 	source      atomic.Pointer[webrtc.TrackRemote]
 }
 
@@ -42,6 +44,9 @@ func (r *webrtcRelay) configureVideoInput(setup webrtcRelaySetup) *schemas.Bifro
 	}
 	if incoming == nil {
 		return nil
+	}
+	if setup.videoInputError != nil {
+		return setup.videoInputError
 	}
 	receiver := incoming.Receiver()
 	if receiver == nil {
@@ -76,9 +81,49 @@ func (r *webrtcRelay) configureVideoInput(setup webrtcRelaySetup) *schemas.Bifro
 		return setup.fail(fasthttp.StatusInternalServerError, "server_error", "failed to negotiate the provider video codec", err)
 	}
 
-	r.videoInput = &webrtcVideoInput{track: track, receiver: receiver, payloadType: browserPayloadType}
+	r.videoInput = &webrtcVideoInput{track: track, receiver: receiver, payloadType: browserPayloadType, codec: codec}
 	go r.videoInput.forwardFeedback(outgoing.Sender(), r.downstreamPC)
 	return nil
+}
+
+// liveH264Format extracts the two relevant negotiated format parameters without translating
+// payloads. RFC 6184 defaults to packetization mode 0 and profile-level-id 42e01f when omitted.
+// 中文：只读取封包模式与 profile-level-id，不转换媒体；缺省值遵循 H.264 SDP 规范。
+func liveH264Format(codec webrtc.RTPCodecParameters) (string, string, bool) {
+	if !strings.EqualFold(codec.MimeType, webrtc.MimeTypeH264) || codec.ClockRate != 90000 {
+		return "", "", false
+	}
+	mode, profile := "0", "42e01f"
+	for _, parameter := range strings.Split(codec.SDPFmtpLine, ";") {
+		key, value, ok := strings.Cut(strings.TrimSpace(parameter), "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "packetization-mode":
+			mode = strings.TrimSpace(value)
+		case "profile-level-id":
+			profile = strings.ToLower(strings.TrimSpace(value))
+		}
+	}
+	_, err := strconv.ParseUint(profile, 16, 24)
+	return mode, profile, (mode == "0" || mode == "1") && len(profile) == 6 && err == nil
+}
+
+// acceptsCodec requires identical packetization and profile/level on both legs. A different
+// profile or level is not necessarily decodable; fail the handshake rather than transcode.
+// 中文：上下游实际接受的封包模式与 profile/level 必须一致，不兼容时明确报错。
+func (v *webrtcVideoInput) acceptsCodec(codecs []webrtc.RTPCodecParameters) (webrtc.RTPCodecParameters, bool) {
+	mode, profile, ok := liveH264Format(v.codec)
+	if ok {
+		for _, codec := range codecs {
+			gotMode, gotProfile, valid := liveH264Format(codec)
+			if valid && mode == gotMode && profile == gotProfile {
+				return codec, true
+			}
+		}
+	}
+	return webrtc.RTPCodecParameters{}, false
 }
 
 // videoAnswerReceives checks that the upstream SDP accepts the offered video codec and direction.

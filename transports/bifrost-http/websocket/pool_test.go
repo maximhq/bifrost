@@ -192,6 +192,11 @@ func TestPoolDialIncludesHandshakeDetails(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "401 Unauthorized")
 	assert.Contains(t, err.Error(), "invalid websocket token")
+	var handshake *HandshakeError
+	require.ErrorAs(t, err, &handshake)
+	assert.Equal(t, http.StatusUnauthorized, handshake.StatusCode)
+	assert.Equal(t, []byte("invalid websocket token"), handshake.Body)
+	assert.False(t, handshake.Truncated)
 }
 
 func TestDialUpstreamCloseDoesNotAffectPoolCapacityCounters(t *testing.T) {

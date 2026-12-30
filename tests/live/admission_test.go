@@ -357,3 +357,43 @@ func TestAdmission_LiveWebRTCErrors(t *testing.T) {
 		})
 	}
 }
+
+// TestAdmission_LiveVersionMatrix keeps the shared voice protocol working across model versions
+// and both route families. 中文：1、1.1、1.2 使用相同音频转发通路，模型号不被替换。
+func TestAdmission_LiveVersionMatrix(t *testing.T) {
+	requireFake(t)
+	for _, model := range []string{"gpt-live-1", "gpt-live-1.1", "gpt-live-1.2"} {
+		t.Run(model, func(t *testing.T) {
+			for _, path := range []string{"/v1/live/sessions", "/openai/v1/live/sessions"} {
+				t.Run(path, func(t *testing.T) {
+					for _, tr := range transports {
+						t.Run(string(tr), func(t *testing.T) {
+							vk := createVirtualKey(t, virtualKeySpec{})
+							opts := clientOptions{path: path, headers: vkHeaders(vk), session: sessionFor(t, "openai/"+model, backendModel, nil)}
+							c := openLive(t, tr, opts)
+							s := fake.WaitSession(t, opts.session["instructions"].(string))
+							assert.Equal(t, model, s.StartModel())
+							c.CloseSession()
+						})
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestAdmission_LiveWebSocketHandshakeError covers the actual gateway after the downstream
+// upgrade. 中文：上游握手 429 仍保留 HTTP 状态及错误正文，不变成 502。
+func TestAdmission_LiveWebSocketHandshakeError(t *testing.T) {
+	requireFake(t)
+	for _, path := range []string{"/v1/live/sessions", "/openai/v1/live/sessions"} {
+		t.Run(path, func(t *testing.T) {
+			vk := createVirtualKey(t, virtualKeySpec{})
+			fake.SetRefuse(http.StatusTooManyRequests)
+			defer fake.SetRefuse(0)
+			refusal := openRefused(t, wsTransport, clientOptions{path: path, headers: vkHeaders(vk), session: sessionFor(t, voiceModel, backendModel, nil)})
+			assert.Equal(t, int64(429), refusal.Get("http_status").Int())
+			assert.Equal(t, "the provider refused the session", refusal.Get("error.message").Str)
+		})
+	}
+}

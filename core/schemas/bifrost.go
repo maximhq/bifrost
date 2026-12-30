@@ -2444,15 +2444,15 @@ func (bs BifrostStreamChunk) MarshalJSON() ([]byte, error) {
 // - AllowFallbacks = &false: Bifrost will return this error immediately, no fallbacks
 // - AllowFallbacks = nil: Treated as true by default (fallbacks allowed for resilience)
 type BifrostError struct {
-	EventID            *string                  `json:"event_id,omitempty"`
-	Type               *string                  `json:"type,omitempty"`
-	IsBifrostError     bool                     `json:"is_bifrost_error"`
-	StatusCode         *int                     `json:"status_code,omitempty"`
-	Error              *ErrorField              `json:"error"`
-	AllowFallbacks     *bool                    `json:"-"` // Optional: Controls fallback behavior (nil = true by default)
-	StreamControl      *StreamControl           `json:"-"` // Optional: Controls stream behavior
-	LiveWebRTCResponse *LiveWebRTCErrorResponse `json:"-"` // Original HTTP error for Live WebRTC create; never serialized in normalized errors.
-	ExtraFields        BifrostErrorExtraFields  `json:"extra_fields"`
+	EventID          *string                 `json:"event_id,omitempty"`
+	Type             *string                 `json:"type,omitempty"`
+	IsBifrostError   bool                    `json:"is_bifrost_error"`
+	StatusCode       *int                    `json:"status_code,omitempty"`
+	Error            *ErrorField             `json:"error"`
+	AllowFallbacks   *bool                   `json:"-"` // Optional: Controls fallback behavior (nil = true by default)
+	StreamControl    *StreamControl          `json:"-"` // Optional: Controls stream behavior
+	LiveHTTPResponse *LiveHTTPErrorResponse  `json:"-"` // Original HTTP error for Live operations; never serialized in normalized errors.
+	ExtraFields      BifrostErrorExtraFields `json:"extra_fields"`
 }
 
 // PopulateExtraFields sets RequestType, Provider, OriginalModelRequested, and ResolvedModelUsed on the

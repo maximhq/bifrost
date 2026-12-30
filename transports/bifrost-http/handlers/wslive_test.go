@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -884,4 +885,27 @@ func TestLiveRelayClosesEveryLaneWhenABackendPostHookPanicsAtSessionEnd(t *testi
 		}
 	}
 	assert.True(t, ended, "the voice unit still records the session end")
+}
+
+// TestLiveWebSocketHandshakeError verifies the original HTTP response and the event adapter
+// after a downstream upgrade, including future JSON fields and binary/truncated bodies.
+// 中文：验证 HTTP 拒绝和升级后的错误事件，不重写上游 JSON 字段或泄露 Cookie。
+func TestLiveWebSocketHandshakeError(t *testing.T) {
+	raw := []byte(`{"error":{"type":"rate_limit_error","code":"quota","message":"try later","future":42},"another":"value"}`)
+	handshake := &bfws.HandshakeError{StatusCode: 429, Body: raw, Headers: http.Header{
+		"Content-Type": {"application/json"}, "Retry-After": {"7"}, "Set-Cookie": {"private"},
+	}}
+	rejection := liveHandshakeError(handshake)
+	var ctx fasthttp.RequestCtx
+	sendLiveHTTPError(&ctx, rejection)
+	assert.Equal(t, 429, ctx.Response.StatusCode())
+	assert.Equal(t, raw, ctx.Response.Body())
+	assert.Equal(t, "7", string(ctx.Response.Header.Peek("Retry-After")))
+	assert.Empty(t, string(ctx.Response.Header.Peek("Set-Cookie")))
+	event := liveHandshakeEvent(rejection)
+	assert.JSONEq(t, `{"type":"error","error":{"type":"rate_limit_error","code":"quota","message":"try later","future":42},"another":"value","http_status":429}`, string(event))
+	handshake.Body, handshake.Truncated = []byte{0xff, 0x00}, true
+	event = liveHandshakeEvent(liveHandshakeError(handshake))
+	assert.Contains(t, string(event), `"upstream_body_base64":"/wA="`)
+	assert.Contains(t, string(event), `"upstream_body_truncated":true`)
 }

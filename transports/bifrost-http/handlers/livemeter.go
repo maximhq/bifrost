@@ -47,6 +47,7 @@ type liveLane struct {
 	current       *liveBillingUnit
 
 	seconds     float64                         // voice: accrued, unbilled seconds
+	liveUsage   *schemas.LiveSessionUsage       // voice: accrued, unbilled duration breakdown
 	usage       *schemas.ResponsesResponseUsage // backend: accrued, unbilled tokens
 	serviceTier *schemas.BifrostServiceTier
 	status      *string
@@ -80,7 +81,8 @@ type liveMeter struct {
 	voice             *liveLane
 	backends          map[string]*liveLane
 	activeBackend     string
-	reportedSeconds   float64 // latest cumulative seconds OpenAI reported
+	reportedSeconds   float64                  // latest cumulative seconds OpenAI reported
+	reportedUsage     schemas.LiveSessionUsage // last cumulative optional duration counters
 	lastUsageAt       time.Time
 	billedResponses   map[string]struct{}
 	allowedKeys       []string              // keys every admitted unit may use, as governance narrowed them
@@ -223,10 +225,14 @@ func (m *liveMeter) failStart(bifrostErr *schemas.BifrostError) bool {
 // onUsage records a cumulative session.usage.updated snapshot and bills a full window.
 // It returns the refusal that ends the session, if the next window was not admitted.
 func (m *liveMeter) onUsage(cumulativeSeconds float64) *schemas.BifrostError {
+	return m.onUsageSnapshot(schemas.LiveSessionUsage{Seconds: cumulativeSeconds})
+}
+
+func (m *liveMeter) onUsageSnapshot(snapshot schemas.LiveSessionUsage) *schemas.BifrostError {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.lastUsageAt = time.Now()
-	m.accrueSecondsLocked(cumulativeSeconds)
+	m.accrueUsageLocked(snapshot)
 	if m.voice == nil || m.voice.seconds < m.window {
 		return m.refusal
 	}
@@ -357,13 +363,18 @@ func (m *liveMeter) setMinimumSeconds(seconds float64) {
 // finish bills everything still accrued. finalSeconds is session.closed's usage, or the last
 // reported snapshot when the session ended without one.
 func (m *liveMeter) finish(finalSeconds float64) {
+	m.finishUsage(schemas.LiveSessionUsage{Seconds: finalSeconds})
+}
+
+func (m *liveMeter) finishUsage(snapshot schemas.LiveSessionUsage) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.finished {
 		return
 	}
 	m.finished = true
-	m.accrueSecondsLocked(max(finalSeconds, m.minimumSeconds))
+	m.accrueUsageLocked(snapshot)
+	m.accrueSecondsLocked(m.minimumSeconds)
 	// The voice lane closes last: its unit carries the session's end for plugins. Every lane is
 	// closed even if a post hook panics on one: finish runs once, so a lane skipped here would never
 	// be billed or cleaned, and the voice unit's session end would be lost. The first panic is
@@ -402,6 +413,53 @@ func (m *liveMeter) accrueSecondsLocked(cumulativeSeconds float64) {
 	}
 	m.voice.seconds += cumulativeSeconds - m.reportedSeconds
 	m.reportedSeconds = cumulativeSeconds
+}
+
+// accrueUsageLocked tracks independent optional counters without counting duplicate snapshots,
+// resetting missing fields, or attributing a negative duration. The total remains the provider's
+// cumulative billable seconds; unclassified seconds are charged at the normal active rate.
+// 中文：旧版本可能没有细分字段，重复快照或遗漏字段不能重复计费或清零。总秒数仍以上游
+// 报告为准，尚未分类的时长按普通语音处理。
+func (m *liveMeter) accrueUsageLocked(snapshot schemas.LiveSessionUsage) {
+	if m.voice == nil || m.finished && m.voice.current == nil || snapshot.Seconds < m.reportedSeconds {
+		return
+	}
+	m.accrueSecondsLocked(snapshot.Seconds)
+	// A counter may appear only on eligible sessions. Preserve the presence of an explicit zero.
+	delta := func(current *float64, last **float64) *float64 {
+		if current == nil || *current < 0 || *current > snapshot.Seconds {
+			return nil
+		}
+		previous := 0.0
+		if *last != nil {
+			previous = **last
+		}
+		if *current < previous {
+			return nil
+		}
+		*last = new(*current)
+		return new(*current - previous)
+	}
+	breakdown := &schemas.LiveSessionUsage{
+		ActiveSeconds: delta(snapshot.ActiveSeconds, &m.reportedUsage.ActiveSeconds),
+		PausedSeconds: delta(snapshot.PausedSeconds, &m.reportedUsage.PausedSeconds),
+		VideoSeconds:  delta(snapshot.VideoSeconds, &m.reportedUsage.VideoSeconds),
+	}
+	if breakdown.ActiveSeconds != nil || breakdown.PausedSeconds != nil || breakdown.VideoSeconds != nil {
+		m.voice.liveUsage = schemas.AddLiveUsage(m.voice.liveUsage, breakdown)
+	}
+}
+
+// laneUsage supplies the existing duration field for old plugins, with the additional breakdown
+// for pricing and logs. A window owns its own counters, so the next window starts empty.
+// 中文：保留原有 audio_seconds，同时附带细分用量；每个计费窗口只交付自身增量。
+func (lane *liveLane) laneUsage() *schemas.LiveSessionUsage {
+	if lane.liveUsage == nil {
+		return nil
+	}
+	usage := *lane.liveUsage
+	usage.Seconds = lane.seconds
+	return &usage
 }
 
 // rotateLocked admits the lane's next unit, then bills the accrued usage on the current one.
@@ -470,8 +528,8 @@ func (m *liveMeter) closeLaneLocked(lane *liveLane) {
 		lane.status, lane.responseErr = nil, nil
 	} else {
 		seconds := lane.seconds
-		resp.Usage = &schemas.ResponsesResponseUsage{AudioSeconds: &seconds}
-		lane.seconds = 0
+		resp.Usage = &schemas.ResponsesResponseUsage{AudioSeconds: &seconds, LiveUsage: lane.laneUsage()}
+		lane.seconds, lane.liveUsage = 0, nil
 	}
 	if !lane.backend && m.finished {
 		m.markEndLocked(postCtx)
@@ -492,8 +550,8 @@ func (m *liveMeter) closeUnitWithError(kind string, unit *liveBillingUnit, model
 	if kind == liveUnitVoice && m.finished {
 		m.markEndLocked(postCtx)
 		if m.voice.seconds > 0 {
-			postErr.ExtraFields.BilledUsage = &schemas.BifrostLLMUsage{AudioSeconds: new(m.voice.seconds)}
-			m.voice.seconds = 0
+			postErr.ExtraFields.BilledUsage = &schemas.BifrostLLMUsage{AudioSeconds: new(m.voice.seconds), LiveUsage: m.voice.laneUsage()}
+			m.voice.seconds, m.voice.liveUsage = 0, nil
 		}
 	}
 	m.runPostHooks(unit, postCtx, nil, &postErr)

@@ -8960,3 +8960,21 @@ func BenchmarkComputeEmbeddingCostRegional(b *testing.B) {
 		})
 	}
 }
+
+// TestCalculateCost_LiveUsageBreakdown prices mutually exclusive active-audio, active-video and
+// standby seconds for both successful units and failures. 中文：检查视频、音频与待机不会重复计价。
+func TestCalculateCost_LiveUsageBreakdown(t *testing.T) {
+	pricing := configstoreTables.TableModelPricing{
+		Model: "gpt-live-1.2", Provider: "openai", Mode: "live", InputCostPerSecond: new(0.05 / 60),
+	}
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(pricing.Model, pricing.Provider, pricing.Mode): pricing,
+	})
+	resp := liveVoiceWindow(pricing.Model, 60)
+	breakdown := &schemas.LiveSessionUsage{Seconds: 60, ActiveSeconds: new(45.0), PausedSeconds: new(15.0), VideoSeconds: new(20.0)}
+	resp.ResponsesResponse.Usage.LiveUsage = breakdown
+	want := (25*0.05 + 15*0.02 + 20*0.07) / 60
+	assert.InDelta(t, want, s.CalculateCost(resp, nil), 1e-12)
+	usage := &schemas.BifrostLLMUsage{AudioSeconds: new(60.0), LiveUsage: breakdown}
+	assert.InDelta(t, want, s.CalculateCostForUsage(usage, schemas.RoutingInfo{Provider: schemas.OpenAI, Model: pricing.Model}, schemas.LiveRequest, nil), 1e-12)
+}

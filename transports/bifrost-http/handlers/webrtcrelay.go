@@ -57,6 +57,8 @@ type webrtcRelaySetup struct {
 	// selectVideoCodec is nil for audio-only APIs. A Live adapter may opt in to one inbound video track.
 	// 中文：纯音频 API 保持 nil；Live 适配器可选择启用一路视频输入并决定支持的编码。
 	selectVideoCodec func([]webrtc.RTPCodecParameters) (webrtc.RTPCodecParameters, bool)
+	videoInputError  *schemas.BifrostError
+	dataChannelID    *uint16 // pre-negotiated channel ID, nil for standard in-band negotiation
 	// exchangeSDP sends the relay's upstream offer to the provider and returns its SDP answer.
 	exchangeSDP func(upstreamOffer string) (string, *schemas.BifrostError)
 	// onCreate registers the relay as soon as it exists, so shutdown can reach it mid-handshake.
@@ -81,6 +83,7 @@ type webrtcRelay struct {
 
 	handler          webrtcMessageHandler
 	dataChannelLabel string
+	dataChannelID    *uint16
 	cancel           context.CancelFunc
 	onClose          func()
 
@@ -119,6 +122,7 @@ func establishWebRTCRelay(setup webrtcRelaySetup) (string, *schemas.BifrostError
 		upstreamPC:       upstreamPC,
 		handler:          setup.handler,
 		dataChannelLabel: strings.TrimSpace(setup.dataChannelLabel),
+		dataChannelID:    setup.dataChannelID,
 		cancel:           setup.cancel,
 		onClose:          setup.onClose,
 	}
@@ -199,7 +203,7 @@ func establishWebRTCRelay(setup webrtcRelaySetup) (string, *schemas.BifrostError
 		return "", setup.fail(fasthttp.StatusBadGateway, "upstream_connection_error", "invalid upstream SDP answer", err)
 	}
 
-	if relay.videoInput != nil && !videoAnswerReceives(upstreamAnswer, setup.selectVideoCodec) {
+	if relay.videoInput != nil && !videoAnswerReceives(upstreamAnswer, relay.videoInput.acceptsCodec) {
 		relay.close()
 		return "", setup.fail(fasthttp.StatusBadGateway, "upstream_connection_error", "upstream did not accept the video track", nil)
 	}
@@ -339,12 +343,26 @@ func (r *webrtcRelay) installDataChannelRelay() error {
 	if r.dataChannelLabel == "" {
 		return nil
 	}
-	upstreamDC, err := r.upstreamPC.CreateDataChannel(r.dataChannelLabel, nil)
+	var options *webrtc.DataChannelInit
+	if r.dataChannelID != nil {
+		options = &webrtc.DataChannelInit{Negotiated: new(true), ID: r.dataChannelID}
+	}
+	upstreamDC, err := r.upstreamPC.CreateDataChannel(r.dataChannelLabel, options)
 	if err != nil {
 		return err
 	}
 	r.bindUpstreamChannel(upstreamDC)
 
+	// Negotiated channels do not fire OnDataChannel. Each leg creates its channel directly.
+	// 中文：预协商通道不会触发 OnDataChannel；两段连接各自主动建立相同编号的通道。
+	if options != nil {
+		downstreamDC, err := r.downstreamPC.CreateDataChannel(r.dataChannelLabel, options)
+		if err != nil {
+			return err
+		}
+		r.bindDownstreamChannel(downstreamDC)
+		return nil
+	}
 	r.downstreamPC.OnDataChannel(func(dc *webrtc.DataChannel) {
 		r.bindDownstreamChannel(dc)
 	})

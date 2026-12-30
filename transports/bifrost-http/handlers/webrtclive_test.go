@@ -1,9 +1,11 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -60,12 +62,12 @@ func TestLiveWebRTCRawHTTPError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := &fasthttp.RequestCtx{}
 			bifrostErr := newRealtimeWireBifrostError(tc.status, "server_error", "normalized detail")
-			bifrostErr.LiveWebRTCResponse = &schemas.LiveWebRTCErrorResponse{
+			bifrostErr.LiveHTTPResponse = &schemas.LiveHTTPErrorResponse{
 				StatusCode: tc.status,
 				Body:       []byte(tc.body),
 				Headers:    map[string]string{"Content-Type": tc.contentType, "X-Request-Id": "req_123", "Retry-After": "9"},
 			}
-			sendLiveWebRTCError(ctx, bifrostErr)
+			sendLiveHTTPError(ctx, bifrostErr)
 			assert.Equal(t, tc.status, ctx.Response.StatusCode())
 			assert.Equal(t, tc.body, string(ctx.Response.Body()))
 			assert.Equal(t, tc.contentType, string(ctx.Response.Header.ContentType()))
@@ -881,8 +883,8 @@ func TestLiveVideoCodecSelection(t *testing.T) {
 	}{
 		{"baseline", webrtc.MimeTypeH264, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", true},
 		{"parameter order", webrtc.MimeTypeH264, "profile-level-id=42E01F; packetization-mode=1", true},
-		{"packetization mode zero", webrtc.MimeTypeH264, "packetization-mode=0;profile-level-id=42e01f", false},
-		{"different profile", webrtc.MimeTypeH264, "packetization-mode=1;profile-level-id=64001f", false},
+		{"packetization mode zero", webrtc.MimeTypeH264, "packetization-mode=0;profile-level-id=42e01f", true},
+		{"different profile", webrtc.MimeTypeH264, "packetization-mode=1;profile-level-id=64001f", true},
 		{"VP8", webrtc.MimeTypeVP8, "", false},
 		{"H265", "video/H265", "", false},
 	} {
@@ -930,7 +932,10 @@ func TestLiveVideoAnswerReceives(t *testing.T) {
 		{"no video", header + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, videoAnswerReceives(tc.sdp, selectLiveVideoCodec))
+			input := &webrtcVideoInput{codec: webrtc.RTPCodecParameters{RTPCodecCapability: webrtc.RTPCodecCapability{
+				MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "packetization-mode=1;profile-level-id=42e01f",
+			}}}
+			assert.Equal(t, tc.want, videoAnswerReceives(tc.sdp, input.acceptsCodec))
 		})
 	}
 }
@@ -941,6 +946,11 @@ func TestLiveVideoAnswerReceives(t *testing.T) {
 // 中文：使用两个真实的 Pion 对端模拟浏览器和 OpenAI，不消耗 API 额度。
 // 检查实际 RTP 载荷、序号、时间戳及关键帧反馈；这里并不宣称验证了真实图像理解。
 func TestLiveWebRTCVideoRTPRelay(t *testing.T) {
+	t.Run("standard", func(t *testing.T) { testLiveWebRTCVideoRTPRelay(t, false) })
+	t.Run("pre-negotiated camera", func(t *testing.T) { testLiveWebRTCVideoRTPRelay(t, true) })
+}
+
+func testLiveWebRTCVideoRTPRelay(t *testing.T, dynamic bool) {
 	SetLogger(&mockLogger{})
 	browser := newWebRTCTestPeer(t)
 	_, err := browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
@@ -963,20 +973,38 @@ func TestLiveWebRTCVideoRTPRelay(t *testing.T) {
 	require.True(t, ok)
 	require.NoError(t, cameraTransceiver.SetCodecPreferences([]webrtc.RTPCodecParameters{codec}))
 
-	browserDC, err := browser.pc.CreateDataChannel(liveWebRTCDataChannelLabel, nil)
+	var dcid *uint16
+	var options *webrtc.DataChannelInit
+	if dynamic {
+		dcid = new(uint16(4))
+		options = &webrtc.DataChannelInit{Negotiated: new(true), ID: dcid}
+	}
+	browserDC, err := browser.pc.CreateDataChannel(liveWebRTCDataChannelLabel, options)
 	require.NoError(t, err)
 	browser.bind(browserDC)
 
 	provider := newWebRTCTestPeer(t)
-	provider.pc.OnDataChannel(provider.bind)
-	received := make(chan *rtp.Packet, 1)
+	if options != nil {
+		dc, err := provider.pc.CreateDataChannel(liveWebRTCDataChannelLabel, options)
+		require.NoError(t, err)
+		provider.bind(dc)
+	} else {
+		provider.pc.OnDataChannel(provider.bind)
+	}
+	received := make(chan *rtp.Packet, 16)
 	provider.pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		if track.Kind() != webrtc.RTPCodecTypeVideo {
 			return
 		}
-		packet, _, readErr := track.ReadRTP()
-		if readErr == nil {
-			received <- packet
+		for {
+			packet, _, readErr := track.ReadRTP()
+			if readErr != nil {
+				return
+			}
+			select {
+			case received <- packet:
+			default:
+			}
 		}
 	})
 
@@ -992,6 +1020,7 @@ func TestLiveWebRTCVideoRTPRelay(t *testing.T) {
 		browserOffer:     gatheredSDP(t, browser.pc, offer),
 		handshakeCtx:     ctx,
 		selectVideoCodec: selectLiveVideoCodec,
+		dataChannelID:    dcid,
 		exchangeSDP: func(upstreamOffer string) (string, *schemas.BifrostError) {
 			require.Contains(t, upstreamOffer, "m=video ")
 			require.NoError(t, provider.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: upstreamOffer}))
@@ -1010,6 +1039,12 @@ func TestLiveWebRTCVideoRTPRelay(t *testing.T) {
 	require.NoError(t, browser.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}))
 	browser.waitOpen(t)
 	provider.waitOpen(t)
+	if dynamic {
+		// Pion needs an initially bound placeholder track; no RTP is sent until sharing starts.
+		// 中文：Pion 测试先保留占位轨道，实际媒体在用户分享时才开始发送。
+		require.NoError(t, cameraSender.ReplaceTrack(nil))
+		require.NoError(t, cameraSender.ReplaceTrack(camera))
+	}
 
 	// This is a test NAL payload, not a decodable camera frame. Preserve it byte for byte.
 	// 中文：这里用测试 NAL 数据包检查位级一致性，不需要真正的摄像头或编码器。
@@ -1042,6 +1077,31 @@ func TestLiveWebRTCVideoRTPRelay(t *testing.T) {
 	assert.True(t, got.Marker)
 	assert.Positive(t, got.SequenceNumber)
 	assert.Equal(t, uint32(got.SequenceNumber)*3000, got.Timestamp)
+
+	if dynamic {
+		// A new camera/screen source replaces the same negotiated transceiver. Neither
+		// peer exchanges another SDP and the relay need not re-encode the payload.
+		// 中文：同一个已协商轨道停止共享后，替换为新摄像头或屏幕源，不重新交换 SDP。
+		require.NoError(t, cameraSender.ReplaceTrack(nil))
+		replacement, err := webrtc.NewTrackLocalStaticRTP(camera.Codec(), "screen", "live-video-test")
+		require.NoError(t, err)
+		require.NoError(t, cameraSender.ReplaceTrack(replacement))
+		replacementPayload := []byte{0x65, 0x90, 0x11, 0x22}
+		require.Eventually(t, func() bool {
+			sequence++
+			if err := replacement.WriteRTP(&rtp.Packet{Header: rtp.Header{
+				Version: 2, Marker: true, SequenceNumber: sequence, Timestamp: uint32(sequence) * 3000,
+			}, Payload: replacementPayload}); err != nil {
+				return false
+			}
+			select {
+			case packet := <-received:
+				return bytes.Equal(packet.Payload, replacementPayload)
+			default:
+				return false
+			}
+		}, 5*time.Second, 30*time.Millisecond)
+	}
 
 	// Upstream and downstream SSRCs are independent. A PLI must reach the browser's sender.
 	// 中文：上游关键帧请求使用中继轨道的 SSRC，转发到浏览器时必须换成摄像头轨道的 SSRC。
@@ -1169,4 +1229,37 @@ func TestLiveWebRTCAudioRTPRelay(t *testing.T) {
 	}
 	assert.Greater(t, gotBrowser.SequenceNumber, uint16(1000))
 	assert.Less(t, gotProvider.SequenceNumber, uint16(1000))
+}
+
+// TestLiveVideoModelAndDataChannelPolicy exercises exact known model IDs and the official dcid
+// field without narrowing unknown future model IDs. 中文：检查已知版本限制及 dcid 边界。
+func TestLiveVideoModelAndDataChannelPolicy(t *testing.T) {
+	for _, model := range []string{"gpt-live-1", "gpt-live-1.1"} {
+		require.NotNil(t, liveVideoInputError(model))
+	}
+	for _, model := range []string{"gpt-live-1.2", "future-live-model"} {
+		require.Nil(t, liveVideoInputError(model))
+	}
+	for _, raw := range []string{"-1", "65535", "4.5", "null", `"4"`, "true"} {
+		_, err := liveDataChannelID([]byte(`{"transport":{"dcid":` + raw + `}}`))
+		require.NotNil(t, err, raw)
+	}
+	omitted, err := liveDataChannelID([]byte(`{"transport":{}}`))
+	require.Nil(t, err)
+	require.Nil(t, omitted)
+	for _, raw := range []string{"0", "4", "65534"} {
+		id, err := liveDataChannelID([]byte(`{"transport":{"dcid":` + raw + `}}`))
+		require.Nil(t, err)
+		require.NotNil(t, id)
+		assert.Equal(t, raw, strconv.Itoa(int(*id)))
+	}
+}
+
+// TestLiveWebRTCResponsePassthrough protects unknown provider response fields as APIs evolve.
+// 中文：验证新版未知字段在成功建连响应中仍原样保留，只替换 SDP。
+func TestLiveWebRTCResponsePassthrough(t *testing.T) {
+	raw := []byte(`{ "session":{"id":"live_123","future":{"v":7}}, "transport":{"type":"webrtc","sdp":"provider","future":true}, "trace":"keep" }`)
+	answer, err := liveWebRTCClientAnswer(&schemas.LiveCreateResponse{RawResponse: raw}, nil, "browser")
+	require.NoError(t, err)
+	assert.Equal(t, strings.Replace(string(raw), `"provider"`, `"browser"`, 1), string(answer))
 }
