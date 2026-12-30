@@ -31,22 +31,34 @@ type TableModelPricing struct {
 	OutputCostPerTokenUltrafast *float64 `gorm:"default:null;column:output_cost_per_token_ultrafast" json:"output_cost_per_token_ultrafast,omitempty"`
 	InputCostPerTokenFlex       *float64 `gorm:"default:null;column:input_cost_per_token_flex" json:"input_cost_per_token_flex,omitempty"`
 	OutputCostPerTokenFlex      *float64 `gorm:"default:null;column:output_cost_per_token_flex" json:"output_cost_per_token_flex,omitempty"`
+	// Deferred tier (Vertex Interactions service_tier "deferred").
+	InputCostPerTokenDeferred  *float64 `gorm:"default:null;column:input_cost_per_token_deferred" json:"input_cost_per_token_deferred,omitempty"`
+	OutputCostPerTokenDeferred *float64 `gorm:"default:null;column:output_cost_per_token_deferred" json:"output_cost_per_token_deferred,omitempty"`
 	// Fast mode (Anthropic research preview, speed:"fast" on Opus 4.6/4.7/4.8).
 	// Flat rate across the full context window; cache tokens use the _fast cache columns below.
 	InputCostPerTokenFast  *float64 `gorm:"default:null;column:input_cost_per_token_fast" json:"input_cost_per_token_fast,omitempty"`
 	OutputCostPerTokenFast *float64 `gorm:"default:null;column:output_cost_per_token_fast" json:"output_cost_per_token_fast,omitempty"`
 	InputCostPerCharacter  *float64 `gorm:"default:null;column:input_cost_per_character" json:"input_cost_per_character,omitempty"`
+	// Costs - Decisions. Rates for decision requests on a row of another mode
+	// (e.g. a chat row served natively on /v1/decisions); see decisionRates.
+	InputCostPerTokenDecisions  *float64 `gorm:"default:null;column:input_cost_per_token_decisions" json:"input_cost_per_token_decisions,omitempty"`
+	OutputCostPerTokenDecisions *float64 `gorm:"default:null;column:output_cost_per_token_decisions" json:"output_cost_per_token_decisions,omitempty"`
 	// Costs - 128k Tier
 	InputCostPerTokenAbove128kTokens          *float64 `gorm:"default:null;column:input_cost_per_token_above_128k_tokens" json:"input_cost_per_token_above_128k_tokens,omitempty"`
 	InputCostPerImageAbove128kTokens          *float64 `gorm:"default:null;column:input_cost_per_image_above_128k_tokens" json:"input_cost_per_image_above_128k_tokens,omitempty"`
 	InputCostPerVideoPerSecondAbove128kTokens *float64 `gorm:"default:null;column:input_cost_per_video_per_second_above_128k_tokens" json:"input_cost_per_video_per_second_above_128k_tokens,omitempty"`
 	InputCostPerAudioPerSecondAbove128kTokens *float64 `gorm:"default:null;column:input_cost_per_audio_per_second_above_128k_tokens" json:"input_cost_per_audio_per_second_above_128k_tokens,omitempty"`
 	OutputCostPerTokenAbove128kTokens         *float64 `gorm:"default:null;column:output_cost_per_token_above_128k_tokens" json:"output_cost_per_token_above_128k_tokens,omitempty"`
+	// Costs - 100k Tier
+	InputCostPerTokenAbove100kTokens  *float64 `gorm:"default:null;column:input_cost_per_token_above_100k_tokens" json:"input_cost_per_token_above_100k_tokens,omitempty"`
+	OutputCostPerTokenAbove100kTokens *float64 `gorm:"default:null;column:output_cost_per_token_above_100k_tokens" json:"output_cost_per_token_above_100k_tokens,omitempty"`
 	// Costs - 200k Tier
 	InputCostPerTokenAbove200kTokens          *float64 `gorm:"default:null;column:input_cost_per_token_above_200k_tokens" json:"input_cost_per_token_above_200k_tokens,omitempty"`
 	InputCostPerTokenAbove200kTokensPriority  *float64 `gorm:"default:null;column:input_cost_per_token_above_200k_tokens_priority" json:"input_cost_per_token_above_200k_tokens_priority,omitempty"`
 	OutputCostPerTokenAbove200kTokens         *float64 `gorm:"default:null;column:output_cost_per_token_above_200k_tokens" json:"output_cost_per_token_above_200k_tokens,omitempty"`
 	OutputCostPerTokenAbove200kTokensPriority *float64 `gorm:"default:null;column:output_cost_per_token_above_200k_tokens_priority" json:"output_cost_per_token_above_200k_tokens_priority,omitempty"`
+	InputCostPerTokenAbove200kTokensDeferred  *float64 `gorm:"default:null;column:input_cost_per_token_above_200k_tokens_deferred" json:"input_cost_per_token_above_200k_tokens_deferred,omitempty"`
+	OutputCostPerTokenAbove200kTokensDeferred *float64 `gorm:"default:null;column:output_cost_per_token_above_200k_tokens_deferred" json:"output_cost_per_token_above_200k_tokens_deferred,omitempty"`
 	// Costs - 272k Tier
 	InputCostPerTokenAbove272kTokens           *float64 `gorm:"default:null;column:input_cost_per_token_above_272k_tokens" json:"input_cost_per_token_above_272k_tokens,omitempty"`
 	InputCostPerTokenAbove272kTokensPriority   *float64 `gorm:"default:null;column:input_cost_per_token_above_272k_tokens_priority" json:"input_cost_per_token_above_272k_tokens_priority,omitempty"`
@@ -65,10 +77,15 @@ type TableModelPricing struct {
 	CacheReadInputTokenCostAbove200kTokensPriority     *float64 `gorm:"default:null;column:cache_read_input_token_cost_above_200k_tokens_priority" json:"cache_read_input_token_cost_above_200k_tokens_priority,omitempty"`
 	CacheCreationInputTokenCostAbove1hr                *float64 `gorm:"default:null;column:cache_creation_input_token_cost_above_1hr" json:"cache_creation_input_token_cost_above_1hr,omitempty"`
 	CacheCreationInputTokenCostAbove1hrAbove200kTokens *float64 `gorm:"default:null;column:cache_creation_input_token_cost_above_1hr_above_200k_tokens" json:"cache_creation_input_token_cost_above_1hr_above_200k_tokens,omitempty"`
+	CacheCreationInputTokenCostAbove100kTokens         *float64 `gorm:"default:null;column:cache_creation_input_token_cost_above_100k_tokens" json:"cache_creation_input_token_cost_above_100k_tokens,omitempty"`
+	CacheReadInputTokenCostAbove100kTokens             *float64 `gorm:"default:null;column:cache_read_input_token_cost_above_100k_tokens" json:"cache_read_input_token_cost_above_100k_tokens,omitempty"`
+	CacheCreationInputTokenCostAbove1hrAbove100kTokens *float64 `gorm:"default:null;column:cache_creation_input_token_cost_above_1hr_above_100k_tokens" json:"cache_creation_input_token_cost_above_1hr_above_100k_tokens,omitempty"`
 	CacheCreationInputAudioTokenCost                   *float64 `gorm:"default:null;column:cache_creation_input_audio_token_cost" json:"cache_creation_input_audio_token_cost,omitempty"`
 	CacheReadInputTokenCostPriority                    *float64 `gorm:"default:null;column:cache_read_input_token_cost_priority" json:"cache_read_input_token_cost_priority,omitempty"`
 	CacheReadInputTokenCostUltrafast                   *float64 `gorm:"default:null;column:cache_read_input_token_cost_ultrafast" json:"cache_read_input_token_cost_ultrafast,omitempty"`
 	CacheReadInputTokenCostFlex                        *float64 `gorm:"default:null;column:cache_read_input_token_cost_flex" json:"cache_read_input_token_cost_flex,omitempty"`
+	CacheReadInputTokenCostDeferred                    *float64 `gorm:"default:null;column:cache_read_input_token_cost_deferred" json:"cache_read_input_token_cost_deferred,omitempty"`
+	CacheReadInputTokenCostAbove200kTokensDeferred     *float64 `gorm:"default:null;column:cache_read_input_token_cost_above_200k_tokens_deferred" json:"cache_read_input_token_cost_above_200k_tokens_deferred,omitempty"`
 	CacheReadInputImageTokenCost                       *float64 `gorm:"default:null;column:cache_read_input_image_token_cost" json:"cache_read_input_image_token_cost,omitempty"`
 	CacheReadInputTokenCostAbove272kTokens             *float64 `gorm:"default:null;column:cache_read_input_token_cost_above_272k_tokens" json:"cache_read_input_token_cost_above_272k_tokens,omitempty"`
 	CacheReadInputTokenCostAbove272kTokensPriority     *float64 `gorm:"default:null;column:cache_read_input_token_cost_above_272k_tokens_priority" json:"cache_read_input_token_cost_above_272k_tokens_priority,omitempty"`
@@ -86,6 +103,15 @@ type TableModelPricing struct {
 	CacheCreationInputTokenCostFast         *float64 `gorm:"default:null;column:cache_creation_input_token_cost_fast" json:"cache_creation_input_token_cost_fast,omitempty"`
 	CacheCreationInputTokenCostAbove1hrFast *float64 `gorm:"default:null;column:cache_creation_input_token_cost_above_1hr_fast" json:"cache_creation_input_token_cost_above_1hr_fast,omitempty"`
 	CacheReadInputTokenCostFast             *float64 `gorm:"default:null;column:cache_read_input_token_cost_fast" json:"cache_read_input_token_cost_fast,omitempty"`
+	// OpenAI 12h cache-write rates (prompt_cache_breakpoint.ttl "12h"), tiered like the 30m rates.
+	CacheCreationInputTokenCostAbove12hr                         *float64 `gorm:"default:null;column:cache_creation_input_token_cost_above_12hr" json:"cache_creation_input_token_cost_above_12hr,omitempty"`
+	CacheCreationInputTokenCostAbove12hrAbove272kTokens          *float64 `gorm:"default:null;column:cache_creation_input_token_cost_above_12hr_above_272k_tokens" json:"cache_creation_input_token_cost_above_12hr_above_272k_tokens,omitempty"`
+	CacheCreationInputTokenCostAbove12hrPriority                 *float64 `gorm:"default:null;column:cache_creation_input_token_cost_above_12hr_priority" json:"cache_creation_input_token_cost_above_12hr_priority,omitempty"`
+	CacheCreationInputTokenCostAbove12hrAbove272kTokensPriority  *float64 `gorm:"default:null;column:cache_creation_input_token_cost_above_12hr_above_272k_priority" json:"cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority,omitempty"`
+	CacheCreationInputTokenCostAbove12hrFlex                     *float64 `gorm:"default:null;column:cache_creation_input_token_cost_above_12hr_flex" json:"cache_creation_input_token_cost_above_12hr_flex,omitempty"`
+	CacheCreationInputTokenCostAbove12hrAbove272kTokensFlex      *float64 `gorm:"default:null;column:cache_creation_input_token_cost_above_12hr_above_272k_flex" json:"cache_creation_input_token_cost_above_12hr_above_272k_tokens_flex,omitempty"`
+	CacheCreationInputTokenCostAbove12hrUltrafast                *float64 `gorm:"default:null;column:cache_creation_input_token_cost_above_12hr_ultrafast" json:"cache_creation_input_token_cost_above_12hr_ultrafast,omitempty"`
+	CacheCreationInputTokenCostAbove12hrAbove272kTokensUltrafast *float64 `gorm:"default:null;column:cache_creation_input_token_cost_above_12hr_above_272k_ultrafast" json:"cache_creation_input_token_cost_above_12hr_above_272k_tokens_ultrafast,omitempty"`
 
 	// Costs - Image
 	InputCostPerImage                             *float64 `gorm:"default:null;column:input_cost_per_image" json:"input_cost_per_image,omitempty"`
@@ -138,6 +164,22 @@ type TableModelPricing struct {
 	OutputCostPerVideoPerSecond *float64 `gorm:"default:null;column:output_cost_per_video_per_second" json:"output_cost_per_video_per_second,omitempty"`
 	OutputCostPerSecond         *float64 `gorm:"default:null;column:output_cost_per_second" json:"output_cost_per_second,omitempty"` // For both speech and video models
 
+	// Azure Voice Live rates, used on Voice Live turns in place of the matching rates above when set. The
+	// speech rates price the audio Azure Speech handled.
+	InputCostPerTokenVoiceLive                     *float64 `gorm:"default:null;column:input_cost_per_token_voice_live" json:"input_cost_per_token_voice_live,omitempty"`
+	OutputCostPerTokenVoiceLive                    *float64 `gorm:"default:null;column:output_cost_per_token_voice_live" json:"output_cost_per_token_voice_live,omitempty"`
+	CacheReadInputTokenCostVoiceLive               *float64 `gorm:"default:null;column:cache_read_input_token_cost_voice_live" json:"cache_read_input_token_cost_voice_live,omitempty"`
+	InputCostPerAudioTokenVoiceLive                *float64 `gorm:"default:null;column:input_cost_per_audio_token_voice_live" json:"input_cost_per_audio_token_voice_live,omitempty"`
+	OutputCostPerAudioTokenVoiceLive               *float64 `gorm:"default:null;column:output_cost_per_audio_token_voice_live" json:"output_cost_per_audio_token_voice_live,omitempty"`
+	InputCostPerStandardSpeechAudioTokenVoiceLive  *float64 `gorm:"default:null;column:input_cost_per_standard_speech_audio_token_voice_live" json:"input_cost_per_standard_speech_audio_token_voice_live,omitempty"`
+	OutputCostPerStandardSpeechAudioTokenVoiceLive *float64 `gorm:"default:null;column:output_cost_per_standard_speech_audio_token_voice_live" json:"output_cost_per_standard_speech_audio_token_voice_live,omitempty"`
+	InputCostPerCustomSpeechAudioTokenVoiceLive    *float64 `gorm:"default:null;column:input_cost_per_custom_speech_audio_token_voice_live" json:"input_cost_per_custom_speech_audio_token_voice_live,omitempty"`
+	OutputCostPerCustomSpeechAudioTokenVoiceLive   *float64 `gorm:"default:null;column:output_cost_per_custom_speech_audio_token_voice_live" json:"output_cost_per_custom_speech_audio_token_voice_live,omitempty"`
+
+	// Realtime avatar rates, per billable second an avatar runs.
+	OutputCostPerAvatarSecond       *float64 `gorm:"default:null;column:output_cost_per_avatar_second" json:"output_cost_per_avatar_second,omitempty"`
+	OutputCostPerCustomAvatarSecond *float64 `gorm:"default:null;column:output_cost_per_custom_avatar_second" json:"output_cost_per_custom_avatar_second,omitempty"` // Falls back to OutputCostPerAvatarSecond
+
 	// Resolution-banded video output rates, matched on the short edge of the generated
 	// video's size. Absent band falls back to OutputCostPerVideoPerSecond, then OutputCostPerSecond.
 	OutputCostPerVideoPerSecond480p  *float64 `gorm:"default:null;column:output_cost_per_video_per_second_480p" json:"output_cost_per_video_per_second_480p,omitempty"`
@@ -146,6 +188,9 @@ type TableModelPricing struct {
 	OutputCostPerVideoPerSecond1080p *float64 `gorm:"default:null;column:output_cost_per_video_per_second_1080p" json:"output_cost_per_video_per_second_1080p,omitempty"`
 	OutputCostPerVideoPerSecond4k    *float64 `gorm:"default:null;column:output_cost_per_video_per_second_4k" json:"output_cost_per_video_per_second_4k,omitempty"`
 
+	// Per-token video output rate, for providers that meter video in tokens (BytePlus Seedance).
+	OutputCostPerVideoToken *float64 `gorm:"default:null;column:output_cost_per_video_token" json:"output_cost_per_video_token,omitempty"`
+
 	// Costs - Other
 	SearchContextCostPerQuery     *float64 `gorm:"default:null;column:search_context_cost_per_query" json:"search_context_cost_per_query,omitempty"`
 	WebSearchCostPerRequest       *float64 `gorm:"default:null;column:web_search_cost_per_request" json:"web_search_cost_per_request,omitempty"`
@@ -153,6 +198,9 @@ type TableModelPricing struct {
 	CodeInterpreterCostPerSession *float64 `gorm:"default:null;column:code_interpreter_cost_per_session" json:"code_interpreter_cost_per_session,omitempty"`
 	// Data-residency multiplier scaling all token/cache costs when Anthropic serves inference_geo:"us" (1.1x); nil = no multiplier.
 	InferenceGeoUSMultiplier *float64 `gorm:"default:null;column:inference_geo_us_multiplier" json:"inference_geo_us_multiplier,omitempty"`
+	// Regional processing uplift scaling all usage-based costs (not flat fees) when the provider serves the request from its US or EU processing region; nil = no uplift.
+	RegionalProcessingUpliftMultiplierUS *float64 `gorm:"default:null;column:regional_processing_uplift_multiplier_us" json:"regional_processing_uplift_multiplier_us,omitempty"`
+	RegionalProcessingUpliftMultiplierEU *float64 `gorm:"default:null;column:regional_processing_uplift_multiplier_eu" json:"regional_processing_uplift_multiplier_eu,omitempty"`
 	// CostPerRequest is a flat fee added once per billed request, regardless of request type or usage.
 	CostPerRequest *float64 `gorm:"default:null;column:cost_per_request" json:"cost_per_request,omitempty"`
 

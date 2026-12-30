@@ -14,6 +14,8 @@ plugins-builtins:
     description: |
       Returns the canonical list of built-in plugin names available in this Bifrost build.
       Use this to discover which plugins can be enabled without supplying a custom binary.
+      Of these, `governance`, `routing`, `logging`, `prompts`, `compat` and `model-catalog-resolver` are configured by
+      Bifrost itself and cannot be created, changed or deleted through the plugins API.
     tags:
       - Plugins
     security:
@@ -30,6 +32,45 @@ plugins-builtins:
                 plugins:
                   type: array
                   description: Canonical names of built-in plugins
+                  items:
+                    type: string
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
+
+plugins-loaded:
+  get:
+    operationId: listLoadedPlugins
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Plugins:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: List loaded plugin names
+    description: |
+      Returns the names of all plugins currently loaded at runtime, whose spans an
+      observability connector can filter.
+    tags:
+      - Plugins
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Loaded plugin names retrieved successfully
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                plugins:
+                  type: array
+                  description: Names of the plugins loaded at runtime
                   items:
                     type: string
       '500':
@@ -67,6 +108,8 @@ plugins:
               $ref: '../../schemas/management/plugins.yaml#/ListPluginsResponse'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   post:
     operationId: createPlugin
@@ -81,7 +124,16 @@ plugins:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Create a new plugin
     description: |
-      Creates a new plugin with the specified configuration.
+      Creates a new plugin with the specified configuration, then loads it when it is enabled. An enabled
+      `semantic_cache` config is validated before it is stored, so one that fails answers 400 and stores
+      nothing. A plugin that is stored but then does not load (its `Init` fails, a vector store namespace
+      already holds another dimension), or that could not be loaded into memory, stays stored and answers
+      500 with error code `saved_not_applied`; nothing serves it until a later save or a restart loads it.
+      A restart loads the same stored configuration, so a plugin that refuses its configuration keeps
+      failing until the configuration is changed.
+      The built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,
+      `prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request
+      naming one is refused with 400.
       Setting `path` on a non-builtin plugin loads native code (a .so, via dlopen) into the
       gateway process and requires genuine admin authentication - it is refused with 403 if
       dashboard authentication is disabled or unconfigured, even though other management
@@ -121,7 +173,9 @@ plugins:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 /plugins/{name}:
   get:
@@ -170,6 +224,8 @@ plugins:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   put:
     operationId: updatePlugin
@@ -184,7 +240,15 @@ plugins:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Update a plugin
     description: |
-      Updates a plugin's configuration. Will reload or stop the plugin based on enabled status.
+      Updates a plugin's configuration, then reloads the plugin when it is enabled or stops it when it is
+      not. An enabled `semantic_cache` config is validated before it is stored, so one that fails answers
+      400 and changes nothing; a disabled one is not checked, so a cache that no longer passes can still be
+      disabled. When the new configuration is stored but does not load, or could not be loaded into
+      memory, it stays stored, the instance running before keeps serving, and the answer is 500 with error
+      code `saved_not_applied`.
+      The built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,
+      `prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request
+      naming one is refused with 400.
       The response `actualName` field shows the plugin name from GetName() (used as the map key),
       which may differ from the display name (`name`).
       Setting `path` on a non-builtin plugin loads native code (a .so, via dlopen) into the
@@ -233,7 +297,9 @@ plugins:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
   delete:
     operationId: deletePlugin
@@ -248,7 +314,11 @@ plugins:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Delete a plugin
     description: |
-      Removes a plugin from the configuration and stops it if running.
+      Removes a plugin from the configuration and stops it if running. A delete that is stored but that
+      memory or the running plugins did not follow answers 500 with error code `saved_not_applied`.
+      The built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,
+      `prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request
+      naming one is refused with 400.
     tags:
       - Plugins
     parameters:
@@ -277,4 +347,6 @@ plugins:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'

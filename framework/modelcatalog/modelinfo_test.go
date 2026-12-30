@@ -11,13 +11,11 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
-	"github.com/maximhq/bifrost/framework/modelcatalog/keyconfig"
-	"github.com/maximhq/bifrost/framework/modelcatalog/live"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func modelInfoCatalog(t *testing.T) *ModelCatalog {
+func modelInfoCatalog(t testing.TB) *ModelCatalog {
 	t.Helper()
 	pricingPath := filepath.Join(t.TempDir(), "pricing.json")
 	pricingJSON := []byte(`{
@@ -59,7 +57,7 @@ func modelInfoCatalog(t *testing.T) *ModelCatalog {
 
 	// Pricing resolution logs at debug level, so the store needs a real (no-op)
 	// logger once a test prices a response rather than only reading metadata.
-	ds := datasheet.New(nil, bifrost.NewNoOpLogger(), datasheet.Config{
+	ds := datasheetForTest(t, nil, bifrost.NewNoOpLogger(), datasheet.Config{
 		URL:                "file://" + pricingPath,
 		ModelParametersURL: "file://" + paramsPath,
 	})
@@ -69,13 +67,14 @@ func modelInfoCatalog(t *testing.T) *ModelCatalog {
 	if err := ds.LoadModelParamsFromURLIntoMemory(t.Context()); err != nil {
 		t.Fatalf("load model-parameters testdata: %v", err)
 	}
+	liveModels, keyconf := stateStoresForTest(t)
 	mc := &ModelCatalog{
 		datasheet: ds,
-		live:      live.New(nil),
-		keyconf:   keyconfig.New(nil),
+		live:      liveModels,
+		keyconf:   keyconf,
 		done:      make(chan struct{}),
 	}
-	mc.initCaches()
+	withTestCaches(t, mc)
 	return mc
 }
 
@@ -143,17 +142,14 @@ func TestGetModelInfoUnknownModel(t *testing.T) {
 // TestGetModelInfoIncludesTags pins that GetModelInfo carries a model's tags, including for a
 // tagged model that has no datasheet entry, while an unknown untagged model stays nil.
 func TestGetModelInfoIncludesTags(t *testing.T) {
+	ctx := context.Background()
 	mc := modelInfoCatalog(t)
-	mc.configStore = &fakeModelTagsStore{tags: map[string]map[string][]string{"anthropic": {"claude-opus-5": {"prod"}}}}
-	require.NoError(t, mc.ReloadModelTags(context.Background()))
-	info := mc.GetModelInfo(schemas.Anthropic, "claude-opus-5")
-	require.NotNil(t, info)
-	assert.Equal(t, []string{"prod"}, info.Tags)
+	cs := followTagStore(t, mc)
+	require.NoError(t, cs.SetModelTags(ctx, "openai", "my-finetune", []string{"internal"}))
+	require.NoError(t, mc.RefreshModelTags(ctx))
 
 	// A tagged model outside the datasheet still reports its tags; an untagged one stays nil.
-	mc.configStore = &fakeModelTagsStore{tags: map[string]map[string][]string{"openai": {"my-finetune": {"internal"}}}}
-	require.NoError(t, mc.ReloadModelTags(context.Background()))
-	info = mc.GetModelInfo(schemas.OpenAI, "my-finetune")
+	info := mc.GetModelInfo(schemas.OpenAI, "my-finetune")
 	require.NotNil(t, info, "a tagged model without a datasheet entry must still be returned")
 	assert.Equal(t, &schemas.Model{ID: "my-finetune", Tags: []string{"internal"}}, info)
 	assert.Nil(t, mc.GetModelInfo(schemas.OpenAI, "unknown-untagged-model"))
@@ -328,6 +324,50 @@ func TestApplyModelInfoNilSafe(t *testing.T) {
 	}
 }
 
+// Every models route enriches through these two methods, so they must resolve by
+// ID, fall back to the alias, keep provider-reported values and be nil-safe.
+func TestEnrichModelsResponsesFromCatalog(t *testing.T) {
+	mc := modelInfoCatalog(t)
+	providerLimit := 1000
+	resp := &schemas.BifrostListModelsResponse{Data: []schemas.Model{
+		{ID: "anthropic/claude-opus-5"},
+		{ID: "anthropic/my-deployment", Alias: schemas.Ptr("claude-opus-5")},
+		{ID: "anthropic/claude-opus-5", MaxInputTokens: &providerLimit},
+		{ID: "anthropic/retired-model"},
+		{ID: "anthropic/unknown-model"},
+	}}
+
+	mc.EnrichListModelsResponse(resp)
+
+	for i, want := range []int{200000, 200000, providerLimit} {
+		got := resp.Data[i].MaxInputTokens
+		if got == nil || *got != want {
+			t.Errorf("Data[%d].MaxInputTokens = %v, want %d", i, got, want)
+		}
+		if out := resp.Data[i].MaxOutputTokens; out == nil || *out != 64000 {
+			t.Errorf("Data[%d].MaxOutputTokens = %v, want 64000", i, out)
+		}
+	}
+	if !resp.Data[3].IsDeprecated {
+		t.Errorf("retired-model should be marked deprecated")
+	}
+	if resp.Data[4].MaxInputTokens != nil || resp.Data[4].Pricing != nil {
+		t.Errorf("unknown model must stay unenriched, got %#v", resp.Data[4])
+	}
+
+	retrieved := &schemas.BifrostModelRetrieveResponse{Model: schemas.Model{ID: "anthropic/claude-opus-5"}}
+	mc.EnrichModelRetrieveResponse(retrieved)
+	if retrieved.MaxInputTokens == nil || *retrieved.MaxInputTokens != 200000 {
+		t.Errorf("retrieve MaxInputTokens = %v, want 200000", retrieved.MaxInputTokens)
+	}
+
+	var nilCatalog *ModelCatalog
+	nilCatalog.EnrichListModelsResponse(resp)
+	nilCatalog.EnrichModelRetrieveResponse(retrieved)
+	mc.EnrichListModelsResponse(nil)
+	mc.EnrichModelRetrieveResponse(nil)
+}
+
 // cachedChatResponse is a chat completion whose prompt was partly served from
 // the prompt cache and partly written to it, so every input-side category the
 // seeded claude-opus-5 entry prices (text, cache read, cache write) is exercised.
@@ -436,4 +476,41 @@ func TestCalculateRequestCostBreakdownReturnsCallerOwnedCopy(t *testing.T) {
 	if got := resp.ChatResponse.Usage.Cost; got.TotalCost != 0.03 || got.InputCostDetails.CachedReadCost != 0.002 {
 		t.Fatalf("mutating the copy changed the response: total %v / cache read %v", got.TotalCost, got.InputCostDetails.CachedReadCost)
 	}
+}
+
+// BenchmarkEnrichListModelsResponse measures the per-listing cost the drop-in
+// models routes now pay. The "lookup-only" case is what they paid before: the
+// same catalog lookup, keeping only the deprecation flag.
+func BenchmarkEnrichListModelsResponse(b *testing.B) {
+	mc := modelInfoCatalog(b)
+	fresh := func() *schemas.BifrostListModelsResponse {
+		data := make([]schemas.Model, 0, 50)
+		for i := 0; i < 25; i++ {
+			data = append(data, schemas.Model{ID: "anthropic/claude-opus-5"}, schemas.Model{ID: "anthropic/unknown-model"})
+		}
+		return &schemas.BifrostListModelsResponse{Data: data}
+	}
+	b.Run("lookup-only", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			b.StopTimer()
+			resp := fresh()
+			b.StartTimer()
+			for i := range resp.Data {
+				provider, name := schemas.ParseModelString(resp.Data[i].ID, "")
+				if e := mc.GetPricingEntryForModel(name, provider); e != nil && e.IsDeprecated {
+					resp.Data[i].IsDeprecated = true
+				}
+			}
+		}
+	})
+	b.Run("enrich", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			b.StopTimer()
+			resp := fresh()
+			b.StartTimer()
+			mc.EnrichListModelsResponse(resp)
+		}
+	})
 }

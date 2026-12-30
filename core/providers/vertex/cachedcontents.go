@@ -172,6 +172,10 @@ func (provider *VertexProvider) CachedContentCreate(ctx *schemas.BifrostContext,
 			return nil, providerUtils.NewBifrostOperationError("failed to marshal cached content create body", err)
 		}
 	}
+	// Cached contents carry fileData.fileUri parts Vertex reads with the key's credentials.
+	if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+		return nil, refusal
+	}
 
 	req := fasthttp.AcquireRequest()
 	resp := fasthttp.AcquireResponse()
@@ -419,6 +423,9 @@ func (provider *VertexProvider) cachedContentUpdateByKey(ctx *schemas.BifrostCon
 			return nil, 0, providerUtils.NewBifrostOperationError("failed to marshal cached content update body", marshalErr)
 		}
 	}
+	if refusal := sentBodyGCSRefusal(key, jsonBody); refusal != nil {
+		return nil, 0, refusal
+	}
 
 	req := fasthttp.AcquireRequest()
 	resp := fasthttp.AcquireResponse()
@@ -582,5 +589,6 @@ func parseVertexCachedContentError(resp *fasthttp.Response) *schemas.BifrostErro
 	bifrostErr := providerUtils.NewProviderAPIError(message, nil, statusCode, nil, nil)
 	gemini.ApplyRetryInfo(bifrostErr, errorResp.Error.Details)
 	providerUtils.ApplyRetryAfter(bifrostErr, &resp.Header)
+	providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
 	return bifrostErr
 }

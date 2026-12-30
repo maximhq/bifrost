@@ -4,6 +4,24 @@ import (
 	"slices"
 )
 
+// ListedModelReasoning returns the reasoning flag and whether it was set,
+// without filling the inference cache with every model in a listing. SDKs
+// that only install a record resolver still use it.
+func ListedModelReasoning(provider ModelProvider, model string) (bool, bool) {
+	resolve := capabilityResolver.Load()
+	if resolve == nil || model == "" {
+		return false, false
+	}
+	model = normalizeCapabilityModel(provider, model)
+	if resolve.listReasoning != nil {
+		return resolve.listReasoning(provider, model)
+	}
+	if caps := resolve.record(provider, model); caps != nil && caps.SupportsReasoning != nil {
+		return *caps.SupportsReasoning, true
+	}
+	return false, false
+}
+
 // Reasoning effort labels, ascending. "none" disables reasoning entirely.
 const (
 	ReasoningEffortNone    = "none"
@@ -219,6 +237,16 @@ func (c ModelCaps) ReasoningBudgetRange(defaultMax int, fallback *BudgetControl)
 	return DefaultReasoningBudgetMin, defaultMax, false
 }
 
+// SupportsReasoningBudget reports whether the model accepts a token thinking
+// budget. Models that answer false take only an effort level, so a budget has to
+// be translated to the nearest level before it reaches the wire.
+func (c ModelCaps) SupportsReasoningBudget(fallback bool) bool {
+	if c.record != nil && c.record.SupportsReasoningBudget != nil {
+		return *c.record.SupportsReasoningBudget
+	}
+	return fallback
+}
+
 // CanDisableReasoning reports whether the model accepts an explicit "off".
 // Models that reject it need the thinking config omitted entirely.
 func (c ModelCaps) CanDisableReasoning(fallback bool) bool {
@@ -228,11 +256,29 @@ func (c ModelCaps) CanDisableReasoning(fallback bool) bool {
 	return fallback
 }
 
+// DefaultReasoningEffort returns the effort the model applies when a request omits
+// it. "none" means the model does not reason by default; "" means it never reasons.
+func (c ModelCaps) DefaultReasoningEffort(fallback string) string {
+	if c.record != nil && c.record.DefaultReasoningEffort != nil {
+		return *c.record.DefaultReasoningEffort
+	}
+	return fallback
+}
+
 // SupportsBetweenToolsThinking reports whether the model accepts
 // thinking:{type:"between_tools"}, which turns off up-front thinking.
 func (c ModelCaps) SupportsBetweenToolsThinking(fallback bool) bool {
 	if c.record != nil && c.record.SupportsBetweenToolsThinking != nil {
 		return *c.record.SupportsBetweenToolsThinking
+	}
+	return fallback
+}
+
+// SupportsThinkingDisplayUpdates reports whether the model accepts
+// thinking.display:"updates", which needs the thinking-display-updates beta.
+func (c ModelCaps) SupportsThinkingDisplayUpdates(fallback bool) bool {
+	if c.record != nil && c.record.SupportsThinkingDisplayUpdates != nil {
+		return *c.record.SupportsThinkingDisplayUpdates
 	}
 	return fallback
 }

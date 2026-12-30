@@ -48,6 +48,56 @@ func (mc *ModelCatalog) GetModelInfo(provider schemas.ModelProvider, model strin
 	return info
 }
 
+// EnrichListModelsResponse backfills every listed model from the catalog through
+// ApplyModelInfo, resolving each entry by its ID and then by its alias, and sets each model's
+// operator-assigned tags. Tags are owned by the gateway: whatever an upstream body carried is
+// replaced, and cleared when the model has none (or there is no catalog). The tag records are only
+// consulted when some model has tags, and each ID is parsed once for the tag and pricing lookups.
+// Every models route (native and SDK drop-in) calls this so they report the same limits, pricing,
+// deprecation and tags for the same model.
+func (mc *ModelCatalog) EnrichListModelsResponse(resp *schemas.BifrostListModelsResponse) {
+	if resp == nil {
+		return
+	}
+	if mc == nil {
+		for i := range resp.Data {
+			resp.Data[i].Tags = nil
+		}
+		return
+	}
+	applyTags := mc.HasModelTags()
+	for i := range resp.Data {
+		mc.enrichModel(&resp.Data[i], applyTags)
+	}
+}
+
+// EnrichModelRetrieveResponse applies the same backfill to a single retrieved
+// model, so one model reads the same whether it was listed or retrieved.
+func (mc *ModelCatalog) EnrichModelRetrieveResponse(resp *schemas.BifrostModelRetrieveResponse) {
+	if resp == nil {
+		return
+	}
+	if mc == nil {
+		resp.Tags = nil
+		return
+	}
+	mc.enrichModel(&resp.Model, mc.HasModelTags())
+}
+
+func (mc *ModelCatalog) enrichModel(model *schemas.Model, applyTags bool) {
+	provider, modelName := schemas.ParseModelString(model.ID, "")
+	if applyTags {
+		model.Tags = mc.ModelTagsFor(provider, modelName, model.Alias)
+	} else {
+		model.Tags = nil
+	}
+	entry := mc.GetPricingEntryForModel(modelName, provider)
+	if entry == nil && model.Alias != nil {
+		entry = mc.GetPricingEntryForModel(*model.Alias, provider)
+	}
+	ApplyModelInfo(model, entry)
+}
+
 // ApplyModelInfo merges catalog metadata from entry into model, filling only
 // fields the caller has not already populated. Provider-reported values always
 // win: the catalog is a backfill for what a provider's list-models response

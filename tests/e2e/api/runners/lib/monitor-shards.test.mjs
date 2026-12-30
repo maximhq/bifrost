@@ -359,5 +359,37 @@ console.log("harness-monitor shard accounting");
   });
 }
 
+// ---------------------------------------------------------------------------
+// Sequential log: a [PROVIDER:x] tag decides attribution, as it does for the denominator. A folder
+// tagged for an untracked provider credits no one (not a URL keyword, not the previous folder's
+// provider), and a row's own tag outranks its folder's.
+// ---------------------------------------------------------------------------
+{
+  const dir = mkdtempSync(join(tmpdir(), "monitor-seq-tags-"));
+  const tmp = join(dir, "tmp");
+  mkdirSync(tmp);
+  const log = join(tmp, "newman-cli.log");
+  writeFileSync(log, "");
+  const proc = spawn(process.execPath, [MONITOR, "--ci", "--mode", "sequential", "--providers", "openai bedrock", "--tmp-dir", tmp, "--log", log], { stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  proc.stdout.on("data", (d) => (out += d.toString()));
+  proc.stderr.on("data", (d) => (out += d.toString()));
+  await sleep(300);
+  const req = (url) => `POST ${url} [200 OK, 1.2kB, 340ms]\n`;
+  appendFileSync(log,
+    "❏ bedrock converse rows\n↳ converse row\n" + req("http://h/bedrock/model/m/converse") +
+    "❏ 455.D bedrock_mantle (disable store) [SERIAL] [PROVIDER:bedrock_mantle]\n↳ mantle row\n" + req("http://h/bedrock/v1/responses") +
+    "❏ mixed [PROVIDER:openai]\n↳ bedrock row [PROVIDER:bedrock]\n" + req("http://h/v1/responses") +
+    "↳ plain row\n" + req("http://h/v1/responses") + "↳ last row\n" + req("http://h/v1/responses"));
+  await sleep(1500);
+  proc.kill("SIGTERM");
+  await new Promise((r) => proc.on("close", r));
+
+  check("an untracked folder tag credits no provider, and a row tag outranks its folder", () => {
+    assert.strictEqual(row(out, "bedrock").pass, 2, "the mantle-tagged row must not fall to bedrock by URL or by the previous folder");
+    assert.strictEqual(row(out, "openai").pass, 2);
+  });
+}
+
 for (const name of results) console.log(`  ok - ${name}`);
 console.log(`\n${passed} test(s) passed`);

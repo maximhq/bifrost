@@ -1,6 +1,7 @@
 package schemas
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -216,6 +217,45 @@ func TestHTTPRequest_CaseInsensitiveQueryLookup(t *testing.T) {
 			result := req.CaseInsensitiveQueryLookup(tt.key)
 			assert.Equal(t, tt.expected, result)
 		})
+	}
+}
+
+func TestHTTPRequestCombinedHeadersResetOnRelease(t *testing.T) {
+	req := AcquireHTTPRequest()
+	req.MarkHeaderCombined("X-Repeated-Header")
+	assert.True(t, req.HeaderWasCombined("x-repeated-header"))
+	ReleaseHTTPRequest(req)
+
+	reused := AcquireHTTPRequest()
+	defer ReleaseHTTPRequest(reused)
+	assert.False(t, reused.HeaderWasCombined("X-Repeated-Header"))
+}
+
+func BenchmarkHTTPRequestHeaderWasCombinedMixed(b *testing.B) {
+	const headerCount = 500
+
+	req := &HTTPRequest{}
+	keys := make([]string, 0, 2*headerCount)
+	for i := range headerCount {
+		key := fmt.Sprintf("X-Repeated-%d", i)
+		req.MarkHeaderCombined(key)
+		keys = append(keys, key)
+	}
+	for i := range headerCount {
+		keys = append(keys, fmt.Sprintf("X-Single-%d", i))
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		found := 0
+		for _, key := range keys {
+			if req.HeaderWasCombined(key) {
+				found++
+			}
+		}
+		if found != headerCount {
+			b.Fatalf("found %d combined headers, want %d", found, headerCount)
+		}
 	}
 }
 
