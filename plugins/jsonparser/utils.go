@@ -56,28 +56,28 @@ func (p *JsonParserPlugin) shouldRun(ctx *schemas.BifrostContext, requestType sc
 	}
 }
 
-// accumulateContent adds new content to the accumulated content for a specific request
-func (p *JsonParserPlugin) accumulateContent(requestID, newContent string) string {
+// accumulateContent adds new content to the accumulated content for one choice of a request
+func (p *JsonParserPlugin) accumulateContent(requestID string, choiceIndex int, newContent string) string {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 
 	// Get existing accumulated content
 	existing := p.accumulatedContent[requestID]
-
-	if existing != nil {
-		// Append to existing builder
-		existing.Content.WriteString(newContent)
-		return existing.Content.String()
-	} else {
-		// Create new builder
-		builder := &strings.Builder{}
-		builder.WriteString(newContent)
-		p.accumulatedContent[requestID] = &AccumulatedContent{
-			Content:   builder,
+	if existing == nil {
+		existing = &AccumulatedContent{
+			Content:   make(map[int]*strings.Builder),
 			Timestamp: time.Now(),
 		}
-		return builder.String()
+		p.accumulatedContent[requestID] = existing
 	}
+
+	builder := existing.Content[choiceIndex]
+	if builder == nil {
+		builder = &strings.Builder{}
+		existing.Content[choiceIndex] = builder
+	}
+	builder.WriteString(newContent)
+	return builder.String()
 }
 
 // parsePartialJSON parses a JSON string that may be missing closing braces

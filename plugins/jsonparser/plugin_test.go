@@ -3,6 +3,7 @@ package jsonparser
 import (
 	"context"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -640,5 +641,89 @@ func TestDeepCopyChoiceKeepsStopMetadata(t *testing.T) {
 	}
 	if string(got.ContentFilterResults) != string(original.ContentFilterResults) {
 		t.Errorf("content_filter_results = %s, want %s", got.ContentFilterResults, original.ContentFilterResults)
+	}
+}
+
+// TestPostLLMHookKeepsChoicesApart verifies that the choices of one request (n > 1) are each
+// repaired on their own, whether they arrive in separate chunks or bundled in one.
+func TestPostLLMHookKeepsChoicesApart(t *testing.T) {
+	type text struct {
+		index int
+		text  string
+	}
+	tests := []struct {
+		name   string
+		chunks [][]text
+		want   []map[int]string // usable content per chunk, nil when the chunk is skipped
+	}{
+		{
+			name: "one choice per chunk",
+			chunks: [][]text{
+				{{0, `{"a": `}}, {{1, `{"b": `}}, {{0, `1`}}, {{1, `2`}}, {{0, `}`}}, {{1, `}`}},
+			},
+			want: []map[int]string{
+				nil, nil, {0: `{"a": 1}`}, {1: `{"b": 2}`}, {0: `{"a": 1}`}, {1: `{"b": 2}`},
+			},
+		},
+		{
+			name: "several choices per chunk",
+			chunks: [][]text{
+				{{0, `{"a": `}, {1, `{"b"`}}, {{0, `1`}, {1, `: `}}, {{0, `}`}, {1, `2}`}},
+			},
+			want: []map[int]string{
+				nil, {0: `{"a": 1}`}, {0: `{"a": 1}`, 1: `{"b": 2}`},
+			},
+		},
+		{
+			name:   "unusable text beside a choice without text",
+			chunks: [][]text{{{0, `{"a": `}, {1, ``}}},
+			want:   []map[int]string{{}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plugin, err := Init(PluginConfig{Usage: AllRequests})
+			if err != nil {
+				t.Fatalf("failed to init plugin: %v", err)
+			}
+			defer plugin.Cleanup()
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			for i, chunk := range tt.chunks {
+				response := &schemas.BifrostChatResponse{
+					ID:          "chat-choices",
+					ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ChatCompletionStreamRequest},
+				}
+				for _, c := range chunk {
+					response.Choices = append(response.Choices, schemas.BifrostResponseChoice{
+						Index: c.index,
+						ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{
+							Delta: &schemas.ChatStreamResponseChoiceDelta{Content: &c.text},
+						},
+					})
+				}
+
+				result, bifrostErr, hookErr := plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ChatResponse: response}, nil)
+				if hookErr != nil {
+					t.Fatalf("chunk %d: unexpected error: %v", i, hookErr)
+				}
+				if skipped := bifrostErr != nil; skipped != (tt.want[i] == nil) {
+					t.Fatalf("chunk %d: skipped = %v, want content %v", i, skipped, tt.want[i])
+				}
+				if bifrostErr != nil {
+					continue
+				}
+				got := map[int]string{}
+				for _, choice := range result.ChatResponse.Choices {
+					if content := choice.ChatStreamResponseChoice.Delta.Content; content != nil && *content != "" {
+						got[choice.Index] = *content
+					}
+				}
+				if !reflect.DeepEqual(got, tt.want[i]) {
+					t.Errorf("chunk %d: content = %v, want %v", i, got, tt.want[i])
+				}
+			}
+		})
 	}
 }

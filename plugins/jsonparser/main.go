@@ -22,7 +22,7 @@ const (
 
 // AccumulatedContent holds both the content and timestamp for a request
 type AccumulatedContent struct {
-	Content   *strings.Builder
+	Content   map[int]*strings.Builder // choice index -> accumulated text, as each choice is its own JSON document
 	Timestamp time.Time
 }
 
@@ -177,41 +177,48 @@ func (p *JsonParserPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 			return result, err, nil
 		}
 
-		// Process only streaming choices to accumulate and fix partial JSON
-		if len(resultCopy.ChatResponse.Choices) > 0 {
-			for i := range resultCopy.ChatResponse.Choices {
-				choice := &resultCopy.ChatResponse.Choices[i]
+		// Process only streaming choices to accumulate and fix partial JSON. One chunk can carry
+		// several choices, so it is skipped only when every one of them is still unparseable.
+		unparsed := 0
+		for i := range resultCopy.ChatResponse.Choices {
+			choice := &resultCopy.ChatResponse.Choices[i]
 
-				// Handle only streaming response
-				if choice.ChatStreamResponseChoice != nil {
-					if choice.ChatStreamResponseChoice.Delta != nil && choice.ChatStreamResponseChoice.Delta.Content != nil {
-						content := *choice.ChatStreamResponseChoice.Delta.Content
-						if content != "" {
-							// Accumulate the content
-							accumulated := p.accumulateContent(requestID, content)
-
-							// Process the accumulated content to make it valid JSON
-							fixedContent := p.parsePartialJSON(accumulated)
-
-							if !p.isValidJSON(fixedContent) {
-								err = &schemas.BifrostError{
-									Error: &schemas.ErrorField{
-										Message: "Invalid JSON in streaming response",
-									},
-									StreamControl: &schemas.StreamControl{
-										SkipStream: bifrost.Ptr(true),
-									},
-								}
-
-								return nil, err, nil
-							}
-
-							// Replace the delta content with the complete valid JSON
-							choice.ChatStreamResponseChoice.Delta.Content = &fixedContent
-						}
-					}
-				}
+			// Handle only streaming response
+			if choice.ChatStreamResponseChoice == nil || choice.ChatStreamResponseChoice.Delta == nil {
+				continue
 			}
+			delta := choice.ChatStreamResponseChoice.Delta
+			if delta.Content == nil || *delta.Content == "" {
+				continue
+			}
+
+			// Accumulate the content
+			accumulated := p.accumulateContent(requestID, choice.Index, *delta.Content)
+
+			// Process the accumulated content to make it valid JSON
+			fixedContent := p.parsePartialJSON(accumulated)
+
+			if !p.isValidJSON(fixedContent) {
+				unparsed++
+				delta.Content = nil
+				continue
+			}
+
+			// Replace the delta content with the complete valid JSON
+			delta.Content = &fixedContent
+		}
+
+		if unparsed > 0 && unparsed == len(resultCopy.ChatResponse.Choices) {
+			err = &schemas.BifrostError{
+				Error: &schemas.ErrorField{
+					Message: "Invalid JSON in streaming response",
+				},
+				StreamControl: &schemas.StreamControl{
+					SkipStream: bifrost.Ptr(true),
+				},
+			}
+
+			return nil, err, nil
 		}
 	} else if extraFields.RequestType == schemas.ResponsesStreamRequest {
 		if resultCopy.ResponsesStreamResponse == nil {
@@ -222,7 +229,7 @@ func (p *JsonParserPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 
 		// Only process output text delta events
 		if resp.Type == schemas.ResponsesStreamResponseTypeOutputTextDelta && resp.Delta != nil && *resp.Delta != "" {
-			accumulated := p.accumulateContent(requestID, *resp.Delta)
+			accumulated := p.accumulateContent(requestID, 0, *resp.Delta)
 
 			fixedContent := p.parsePartialJSON(accumulated)
 
