@@ -256,6 +256,9 @@ func TestSidehopRequestPathsAndHeaders(t *testing.T) {
 				if resp == nil || len(resp.Output) == 0 {
 					t.Fatalf("expected responses output, got %#v", resp)
 				}
+				if resp.ExtraFields.ConvertedRequestType != schemas.ChatCompletionRequest {
+					t.Fatalf("ConvertedRequestType = %q, want %q", resp.ExtraFields.ConvertedRequestType, schemas.ChatCompletionRequest)
+				}
 			},
 		},
 		{
@@ -267,10 +270,33 @@ func TestSidehopRequestPathsAndHeaders(t *testing.T) {
 				if err != nil {
 					t.Fatalf("ResponsesStream: %v", llmtests.GetErrorMessage(err))
 				}
+				var text strings.Builder
+				completed := false
 				for chunk := range stream {
 					if chunk.BifrostError != nil {
 						t.Fatalf("stream error: %v", llmtests.GetErrorMessage(chunk.BifrostError))
 					}
+					if chunk.BifrostChatResponse != nil {
+						t.Fatalf("got a chat chunk on a Responses stream: %#v", chunk.BifrostChatResponse)
+					}
+					event := chunk.BifrostResponsesStreamResponse
+					if event == nil {
+						continue
+					}
+					switch event.Type {
+					case schemas.ResponsesStreamResponseTypeOutputTextDelta:
+						if event.Delta != nil {
+							text.WriteString(*event.Delta)
+						}
+					case schemas.ResponsesStreamResponseTypeCompleted:
+						completed = true
+					}
+				}
+				if text.String() != "ok" {
+					t.Fatalf("streamed text = %q, want %q", text.String(), "ok")
+				}
+				if !completed {
+					t.Fatal("stream ended without a response.completed event")
 				}
 			},
 		},

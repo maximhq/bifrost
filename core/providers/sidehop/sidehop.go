@@ -148,7 +148,10 @@ func (provider *SidehopProvider) Responses(ctx *schemas.BifrostContext, key sche
 		return nil, err
 	}
 
-	return chatResponse.ToBifrostResponsesResponse(), nil
+	responsesResponse := chatResponse.ToBifrostResponsesResponse()
+	// RawResponse is still the chat body; integrations must not echo it as Responses.
+	responsesResponse.ExtraFields.ConvertedRequestType = schemas.ChatCompletionRequest
+	return responsesResponse, nil
 }
 
 // ResponsesStream performs a streaming responses request to the Sidehop API through chat completions.

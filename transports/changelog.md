@@ -57,6 +57,9 @@
 - **Baseten Provider** - New `baseten` provider for Model APIs and dedicated deployments: chat, Responses, embeddings and transcription, `/v1/decisions` through System One, image generation on dedicated deployments (including the dashboard's `/predict` URL), and rerank on dedicated BEI deployments
 - **Kimchi Provider** - New `kimchi` provider for chat, Responses, embeddings and list models (thanks [@arnasnn](https://github.com/arnasnn)!)
 - **Sidehop Provider** - New `sidehop` provider for chat, Responses and list models
+  <Warning>
+  The provider name `sidehop` is now reserved. This affects gateways that already have a custom provider named `sidehop`: its `config.json` entry logs a validation warning at startup (and is skipped unless `config.json` is the source of truth), and an update that keeps its `custom_provider_config` is refused. Remove `custom_provider_config` from the provider to turn it into the built-in one, or recreate it under another name.
+  </Warning>
 - **MachGen Provider** - New `machgen` provider for MachGen's image and video models: text-to-image, image edit, and async video generation with retrieve and download, settled and priced by the video job sweeper. `/v1/models` lists the models each key can use, with their task types. Set up from the UI or `providers.machgen` in config.json (thanks [@nishkarsh-machgen](https://github.com/nishkarsh-machgen)!)
 - **Sarvam Token Factory v2** - Sarvam chat and model listing move to Token Factory v2, and Sarvam Prism serves `/v1/decisions` (thanks [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam)!)
   <Warning>
