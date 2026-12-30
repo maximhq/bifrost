@@ -21,6 +21,19 @@ func (a *Accumulator) buildCompleteMessageFromAudioStreamChunks(chunks []*AudioS
 		if chunk.Delta != nil {
 			completeMessage.Audio = append(completeMessage.Audio, chunk.Delta.Audio...)
 		}
+		// Keep the full usage of the highest-index chunk that carries one
+		// (normally the final chunk). The rebuilt response is re-priced for
+		// the llm.call span, and speech pricing reads fields such as
+		// InputChars that the accumulated token summary does not carry;
+		// dropping usage here made streamed speech spans report cost 0.
+		// Copied so the rebuilt response does not alias the chunk's usage.
+		if chunk.TokenUsage != nil {
+			usage := *chunk.TokenUsage
+			completeMessage.Usage = &usage
+		} else if chunk.Delta != nil && chunk.Delta.Usage != nil {
+			usage := *chunk.Delta.Usage
+			completeMessage.Usage = &usage
+		}
 	}
 	return completeMessage
 }
