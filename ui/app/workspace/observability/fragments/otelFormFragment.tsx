@@ -39,8 +39,11 @@ interface StoredOtelProfile {
 	insecure?: boolean;
 	metrics_enabled?: boolean;
 	overhead_breakdown_enabled?: boolean;
+	virtual_key_labels_enabled?: boolean;
+	user_labels_enabled?: boolean;
 	metrics_endpoint?: string | SecretVar;
 	metrics_push_interval?: number;
+	metrics_max_export_batch_size?: number;
 	custom_labels?: string[];
 	export_timeout?: number;
 	request_headers?: string[];
@@ -113,10 +116,12 @@ const emptyProfile = (): ProfileForm => ({
 	insecure: true,
 	metrics_enabled: false,
 	overhead_breakdown_enabled: false,
+	virtual_key_labels_enabled: false,
+	user_labels_enabled: false,
 	metrics_endpoint: emptySecretVar(),
 	metrics_push_interval: 15,
+	metrics_max_export_batch_size: 0,
 	custom_labels: [],
-	export_timeout: 5,
 	request_headers: [],
 	disable_content_logging: false,
 	apply_trace_dimensions_to_child_spans: false,
@@ -140,10 +145,13 @@ const toProfileForm = (p?: StoredOtelProfile): ProfileForm => ({
 	insecure: p?.insecure ?? true,
 	metrics_enabled: p?.metrics_enabled ?? false,
 	overhead_breakdown_enabled: p?.overhead_breakdown_enabled ?? false,
+	virtual_key_labels_enabled: p?.virtual_key_labels_enabled ?? false,
+	user_labels_enabled: p?.user_labels_enabled ?? false,
 	metrics_endpoint: toSecretVarFormValue(p?.metrics_endpoint),
 	metrics_push_interval: p?.metrics_push_interval ?? 15,
+	metrics_max_export_batch_size: p?.metrics_max_export_batch_size ?? 0,
 	custom_labels: p?.custom_labels ?? [],
-	export_timeout: p?.export_timeout ?? 5,
+	export_timeout: p?.export_timeout || undefined,
 	request_headers: p?.request_headers ?? [],
 	disable_content_logging: p?.disable_content_logging ?? false,
 	apply_trace_dimensions_to_child_spans: p?.apply_trace_dimensions_to_child_spans ?? false,
@@ -357,8 +365,8 @@ function OtelProfileSection({ form, control, index, hasOtelAccess, canRemove, op
 	// Surface which tab holds a validation error so it's findable without expanding every section.
 	const profileErrors = form.formState.errors?.profiles?.[index];
 	const hasError = Boolean(profileErrors);
-	const tracesFields = ["traces_enabled", "collector_url", "trace_type", "export_timeout", "request_headers"] as const;
-	const metricsFields = ["metrics_endpoint", "metrics_push_interval"] as const;
+	const tracesFields = ["traces_enabled", "collector_url", "trace_type", "request_headers"] as const;
+	const metricsFields = ["metrics_endpoint", "metrics_push_interval", "metrics_max_export_batch_size"] as const;
 	const hasTracesError = tracesFields.some((f) => Boolean(profileErrors?.[f]));
 	const hasMetricsError = metricsFields.some((f) => Boolean(profileErrors?.[f]));
 
@@ -459,6 +467,29 @@ function OtelProfileSection({ form, control, index, hasOtelAccess, canRemove, op
 										))}
 									</SelectContent>
 								</Select>
+								<FormMessage />
+							</FormItem>
+						)}
+					/>
+					<FormField
+						control={control}
+						name={`${base}.export_timeout`}
+						render={({ field }) => (
+							<FormItem className="w-full max-w-xs">
+								<FormLabel>{t("connectors.otel.exportTimeout")}</FormLabel>
+								<FormControl>
+									<Input
+										type="number"
+										min={1}
+										max={60}
+										disabled={!hasOtelAccess}
+										{...field}
+										value={field.value ?? ""}
+										onChange={(e) => field.onChange(e.target.value === "" ? null : Number(e.target.value))}
+										data-testid={`otel-profile-${index}-export-timeout`}
+									/>
+								</FormControl>
+								<FormDescription>{t("connectors.otel.exportTimeoutHelp")}</FormDescription>
 								<FormMessage />
 							</FormItem>
 						)}
@@ -652,28 +683,6 @@ function OtelProfileSection({ form, control, index, hasOtelAccess, canRemove, op
 												</FormItem>
 											)}
 										/>
-										<FormField
-											control={control}
-											name={`${base}.export_timeout`}
-											render={({ field }) => (
-												<FormItem className="w-full sm:flex-1">
-													<FormLabel>{t("connectors.otel.exportTimeout")}</FormLabel>
-													<FormControl>
-														<Input
-															type="number"
-															min={1}
-															max={60}
-															disabled={!hasOtelAccess}
-															{...field}
-															value={field.value ?? ""}
-															onChange={(e) => field.onChange(e.target.value === "" ? null : Number(e.target.value))}
-														/>
-													</FormControl>
-													<FormDescription>{t("connectors.otel.exportTimeoutHelp")}</FormDescription>
-													<FormMessage />
-												</FormItem>
-											)}
-										/>
 									</div>
 									<FormField
 										control={control}
@@ -855,6 +864,54 @@ function OtelProfileSection({ form, control, index, hasOtelAccess, canRemove, op
 								)}
 							/>
 
+							<FormField
+								control={control}
+								name={`${base}.virtual_key_labels_enabled`}
+								render={({ field }) => (
+									<FormItem className="flex flex-row items-center gap-2">
+										<div className="flex w-full flex-row items-center gap-2">
+											<div className="flex flex-col gap-1">
+												<h3 className="text-sm font-medium">{t("connectors.prometheus.virtualKeyLabels")}</h3>
+												<p className="text-muted-foreground text-xs">{t("connectors.otel.virtualKeyLabelsHelp")}</p>
+											</div>
+											<div className="ml-auto">
+												<Switch
+													aria-label={t("connectors.otel.enableVirtualKeyLabels")}
+													data-testid={index === 0 ? "otel-virtual-key-labels-toggle" : `otel-profile-${index}-virtual-key-labels-toggle`}
+													checked={field.value}
+													onCheckedChange={field.onChange}
+													disabled={!hasOtelAccess}
+												/>
+											</div>
+										</div>
+									</FormItem>
+								)}
+							/>
+
+							<FormField
+								control={control}
+								name={`${base}.user_labels_enabled`}
+								render={({ field }) => (
+									<FormItem className="flex flex-row items-center gap-2">
+										<div className="flex w-full flex-row items-center gap-2">
+											<div className="flex flex-col gap-1">
+												<h3 className="text-sm font-medium">{t("connectors.prometheus.userLabels")}</h3>
+												<p className="text-muted-foreground text-xs">{t("connectors.otel.userLabelsHelp")}</p>
+											</div>
+											<div className="ml-auto">
+												<Switch
+													aria-label={t("connectors.otel.enableUserLabels")}
+													data-testid={index === 0 ? "otel-user-labels-toggle" : `otel-profile-${index}-user-labels-toggle`}
+													checked={field.value}
+													onCheckedChange={field.onChange}
+													disabled={!hasOtelAccess}
+												/>
+											</div>
+										</div>
+									</FormItem>
+								)}
+							/>
+
 							{metricsEnabled && (
 								<div className="border-muted flex flex-col gap-4">
 									<FormField
@@ -902,28 +959,53 @@ function OtelProfileSection({ form, control, index, hasOtelAccess, canRemove, op
 										)}
 									/>
 
-									<FormField
-										control={control}
-										name={`${base}.metrics_push_interval`}
-										render={({ field }) => (
-											<FormItem className="w-full max-w-xs">
-												<FormLabel>{t("connectors.otel.pushInterval")}</FormLabel>
-												<FormControl>
-													<Input
-														type="number"
-														min={1}
-														max={300}
-														disabled={!hasOtelAccess}
-														{...field}
-														value={field.value ?? ""}
-														onChange={(e) => field.onChange(e.target.value === "" ? null : Number(e.target.value))}
-													/>
-												</FormControl>
-												<FormDescription>{t("connectors.otel.pushIntervalHelp")}</FormDescription>
-												<FormMessage />
-											</FormItem>
-										)}
-									/>
+									<div className="grid grid-cols-1 items-start gap-4 md:grid-cols-2">
+										<FormField
+											control={control}
+											name={`${base}.metrics_push_interval`}
+											render={({ field }) => (
+												<FormItem className="w-full">
+													<FormLabel>{t("connectors.otel.pushInterval")}</FormLabel>
+													<FormControl>
+														<Input
+															type="number"
+															min={1}
+															max={300}
+															disabled={!hasOtelAccess}
+															{...field}
+															value={field.value ?? ""}
+															onChange={(e) => field.onChange(e.target.value === "" ? null : Number(e.target.value))}
+														/>
+													</FormControl>
+													<FormDescription>{t("connectors.otel.pushIntervalHelp")}</FormDescription>
+													<FormMessage />
+												</FormItem>
+											)}
+										/>
+
+										<FormField
+											control={control}
+											name={`${base}.metrics_max_export_batch_size`}
+											render={({ field }) => (
+												<FormItem className="w-full">
+													<FormLabel>{t("connectors.otel.maxExportBatchSize")}</FormLabel>
+													<FormControl>
+														<Input
+															type="number"
+															min={0}
+															disabled={!hasOtelAccess}
+															data-testid={`otel-metrics-max-export-batch-size-input-${index}`}
+															{...field}
+															value={field.value ?? ""}
+															onChange={(e) => field.onChange(e.target.value === "" ? 0 : Number(e.target.value))}
+														/>
+													</FormControl>
+													<FormDescription>{t("connectors.otel.maxExportBatchSizeHelp")}</FormDescription>
+													<FormMessage />
+												</FormItem>
+											)}
+										/>
+									</div>
 
 									<FormField
 										control={control}

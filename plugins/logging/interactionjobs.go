@@ -23,11 +23,20 @@ const interactionFirstPoll = time.Minute
 //
 // Callers check ProviderJob first, so a request that reports no run pays only that nil check.
 func (p *LoggerPlugin) handleInteractionJob(ctx *schemas.BifrostContext, entry *logstore.Log, result *schemas.BifrostResponse) {
-	if entry == nil || p.batchStore == nil {
+	if entry == nil {
 		return
 	}
 	run, servedModel := interactionJobOf(result)
-	if run == nil || run.ID == "" {
+	if run == nil {
+		return
+	}
+	// Governance charges no tokens for a read of a stored run, which repeats the usage its settlement
+	// charged once, so the usage sync must not count the tokens this row carries.
+	switch schemas.RequestType(entry.Object) {
+	case schemas.ResponsesRetrieveRequest, schemas.ResponsesCancelRequest, schemas.ResponsesRetrieveStreamRequest:
+		entry.GovernanceSkipTokens = true
+	}
+	if p.batchStore == nil || run.ID == "" {
 		return
 	}
 	stored, ok := p.recordInteractionJob(entry, run)
@@ -39,11 +48,19 @@ func (p *LoggerPlugin) handleInteractionJob(ctx *schemas.BifrostContext, entry *
 	}
 }
 
-// recordInterruptedJob records the run a failed stream left going, so the sweeper settles it.
-func (p *LoggerPlugin) recordInterruptedJob(entry *logstore.Log, bifrostErr *schemas.BifrostError) {
-	if run := bifrostErr.ExtraFields.ProviderJob; run != nil && run.ID != "" && p.batchStore != nil {
-		p.recordInteractionJob(entry, run)
+// recordInterruptedJob records the run a failed stream left going, so the sweeper settles it. A
+// background response is recorded as one (recordInterruptedResponse); any other run is an
+// interaction.
+func (p *LoggerPlugin) recordInterruptedJob(ctx *schemas.BifrostContext, entry *logstore.Log, bifrostErr *schemas.BifrostError) {
+	run := bifrostErr.ExtraFields.ProviderJob
+	if run == nil || run.ID == "" || p.batchStore == nil {
+		return
 	}
+	if jobaccounting.IsResponseRun(run) {
+		p.recordInterruptedResponse(ctx, entry, run, bifrostErr)
+		return
+	}
+	p.recordInteractionJob(entry, run)
 }
 
 // interactionJobOf returns the stored run a result reports on and the model or agent that ran it.

@@ -114,6 +114,8 @@ type ClientConfig struct {
 	EnforceAuthOnInference                  bool                                  `json:"enforce_auth_on_inference"`                   // Require auth (VK, API key, or user token) on inference endpoints
 	DualCredentialConflictBehavior          tables.DualCredentialConflictBehavior `json:"dual_credential_conflict_behavior,omitempty"` // Behavior when both an IDP token and a VK are present on an inference request
 	SafeguardsClassifier                    *schemas.SafeguardsClassifier         `json:"safeguards_classifier,omitempty"`
+	SafeguardsClassifierThreshold           *int                                  `json:"safeguards_classifier_threshold,omitempty"`     // Stage 1 severity (1-100) at or above which a call goes to the reviewer; nil means 50
+	SafeguardsReviewerThreshold             *int                                  `json:"safeguards_reviewer_threshold,omitempty"`       // Stage 2 severity (1-100) at or above which a call is flagged; nil means 50
 	ExtraFieldsPlacement                    tables.ExtraFieldsPlacement           `json:"extra_fields_placement,omitempty"`              // Where inference responses carry extra_fields: "body" (default) or "headers"
 	EnforceGovernanceHeader                 bool                                  `json:"enforce_governance_header,omitempty"`           // Deprecated: use EnforceAuthOnInference
 	EnforceSCIMAuth                         bool                                  `json:"enforce_scim_auth,omitempty"`                   // Deprecated: use EnforceAuthOnInference
@@ -130,6 +132,7 @@ type ClientConfig struct {
 	MCPCodeModeLimits                       *schemas.MCPCodeModeLimits            `json:"mcp_code_mode_limits,omitempty"`                // Per-execution code mode limits; nil or zero fields use the defaults
 	MCPOAuthPrivateAllowlist                []string                              `json:"mcp_oauth_private_allowlist,omitempty"`         // Private hosts, IPs and CIDRs the MCP OAuth chain may reach for clients registered with admin auth
 	A2APrivateAllowlist                     []string                              `json:"a2a_private_allowlist,omitempty"`               // Private hosts, IPs and CIDRs the Agent Gateway may reach for clients registered with admin auth
+	MCPOAuthReturnURLAllowlist              []string                              `json:"mcp_oauth_return_url_allowlist,omitempty"`      // Origins (scheme://host[:port]) an MCP OAuth callback may return the browser to
 	MCPToolExecutionTimeout                 int                                   `json:"mcp_tool_execution_timeout"`                    // The timeout for individual tool execution in seconds
 	MCPCodeModeBindingLevel                 string                                `json:"mcp_code_mode_binding_level"`                   // Code mode binding level: "server" or "tool"
 	MCPToolSyncInterval                     int                                   `json:"mcp_tool_sync_interval"`                        // Global tool sync interval in minutes (default: 10, 0 = built-in default)
@@ -137,6 +140,7 @@ type ClientConfig struct {
 	MCPServerMaxProtocolVersion             string                                `json:"mcp_server_max_protocol_version,omitempty"`     // Cap on the MCP protocol version Bifrost's /mcp serves ("" or "auto" = newest)
 	MCPDisableAutoToolInject                bool                                  `json:"mcp_disable_auto_tool_inject"`                  // When true, MCP tools are not injected into requests by default
 	MCPEnableTempTokenAuth                  bool                                  `json:"mcp_enable_temp_token_auth"`                    // When true, scoped temp tokens can authorize MCP per-user OAuth and per-user-headers auth pages. User-mode flows never mint regardless.
+	MCPLastUserCredential                   bool                                  `json:"mcp_last_user_credential"`                      // Default for per_user_oauth MCP clients' last_user_credential
 	HeaderFilterConfig                      *tables.GlobalHeaderFilterConfig      `json:"header_filter_config,omitempty"`                // Global header filtering configuration for x-bf-eh-* headers
 	AsyncJobResultTTL                       int                                   `json:"async_job_result_ttl"`                          // Default TTL for async job results in seconds (default: 3600 = 1 hour)
 	RequiredHeaders                         []string                              `json:"required_headers,omitempty"`                    // Headers that must be present on every request (case-insensitive)
@@ -150,7 +154,7 @@ type ClientConfig struct {
 	EntityAccessProfileMode                 tables.EntityAccessProfileMode        `json:"entity_access_profile_mode,omitempty"`          // Enterprise: "union" (default) or "intersect" combination of team, business unit and customer access profiles with a caller's own access
 	HiddenRequestTypes                      []string                              `json:"hidden_request_types,omitempty"`                // Request types excluded from dashboard and log API reads; logs are still written
 	UsageEstimationTokenizers               []string                              `json:"usage_estimation_tokenizers,omitempty"`         // Embedded tokenizer families ("anthropic", "deepseek", "llama2", "llama3", "all") used to estimate a cancelled stream's usage; empty uses only o200k_base/cl100k_base
-	RoutingChainMaxDepth                    int                                   `json:"routing_chain_max_depth"`                       // Maximum depth for routing rule chain evaluation (default: 10)
+	RoutingChainMaxDepth                    int                                   `json:"routing_chain_max_depth"`                       // Maximum depth for chained model router evaluation (default: 10)
 	MCPExternalClientURL                    *schemas.SecretVar                    `json:"mcp_external_client_url,omitempty"`             // Public base URL used as redirect_uri when Bifrost acts as an OAuth client to upstream MCP servers. Supports env var syntax ("env.MY_VAR")
 	MCPClientMetadataURL                    *schemas.SecretVar                    `json:"mcp_client_metadata_url,omitempty"`             // Full URL where Bifrost's Client ID Metadata Document is hosted; empty serves it under mcp_external_client_url
 	MCPOAuthClientName                      string                                `json:"mcp_oauth_client_name,omitempty"`               // client_name Bifrost presents to upstream MCP authorization servers; empty uses the default
@@ -163,6 +167,7 @@ type ClientConfig struct {
 	OAuth2ServerConfig                      *tables.OAuth2ServerConfig            `json:"oauth2_server_config,omitempty"`    // OAuth2 AS-specific settings (IssuerURL, token TTLs). Only relevant when MCPServerAuthMode is both or oauth.
 	ConfigHash                              string                                `json:"-"`                                 // Config hash for reconciliation (not serialized)
 	DumpErrorsInConsoleLogs                 bool                                  `json:"dump_errors_in_console_logs"`       // Dump error details in console logs
+	DisableBifrostUserAgent                 bool                                  `json:"disable_bifrost_user_agent"`        // Send the HTTP library's default User-Agent to providers instead of bifrost/<version>; takes a restart
 	WebhookConfig                           *tables.WebhookConfig                 `json:"webhook_config,omitempty"`          // Global webhook delivery settings; nil means all defaults
 }
 
@@ -251,6 +256,8 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 		writeLengthPrefixed(hash, "safeguardsClassifier:", c.SafeguardsClassifier.Classifier.QualifiedName())
 		writeLengthPrefixed(hash, "safeguardsReviewer:", c.SafeguardsClassifier.Reviewer.QualifiedName())
 	}
+	writeSafeguardThreshold(hash, "safeguardsClassifierThreshold:", c.SafeguardsClassifierThreshold)
+	writeSafeguardThreshold(hash, "safeguardsReviewerThreshold:", c.SafeguardsReviewerThreshold)
 	if c.ExtraFieldsPlacement != "" && c.ExtraFieldsPlacement != tables.ExtraFieldsPlacementBody {
 		hash.Write([]byte("extraFieldsPlacement:" + string(c.ExtraFieldsPlacement)))
 	}
@@ -353,6 +360,11 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 	}
 
 	// Only hash non-default value to avoid legacy config hash churn on upgrade.
+	if c.MCPLastUserCredential {
+		hash.Write([]byte("mcpLastUserCredential:true"))
+	}
+
+	// Only hash non-default value to avoid legacy config hash churn on upgrade.
 	if c.AllowPerRequestContentStorageOverride {
 		hash.Write([]byte("allowPerRequestContentStorageOverride:true"))
 	}
@@ -386,6 +398,10 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 	if c.DumpErrorsInConsoleLogs {
 		hash.Write([]byte("dumpErrorsInConsoleLogs:true"))
 	}
+	// Only hash non-default value to avoid legacy config hash churn on upgrade.
+	if c.DisableBifrostUserAgent {
+		hash.Write([]byte("disableBifrostUserAgent:true"))
+	}
 
 	// Only hash when present to avoid legacy config hash churn on upgrade.
 	if c.MCPCodeModeLimits != nil {
@@ -405,6 +421,14 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 			return "", err
 		}
 		hash.Write([]byte("mcpOAuthPrivateAllowlist:"))
+		hash.Write(data)
+	}
+	if c.MCPOAuthReturnURLAllowlist != nil {
+		data, err := sortedStringsJSON(c.MCPOAuthReturnURLAllowlist)
+		if err != nil {
+			return "", err
+		}
+		hash.Write([]byte("mcpOAuthReturnURLAllowlist:"))
 		hash.Write(data)
 	}
 	if c.A2APrivateAllowlist != nil {
@@ -858,15 +882,16 @@ type ProviderConfig struct {
 	CustomProviderConfig     *schemas.CustomProviderConfig     `json:"custom_provider_config,omitempty"`      // Custom provider configuration
 	OpenAIConfig             *schemas.OpenAIConfig             `json:"openai_config,omitempty"`               // OpenAI-specific configuration
 	SafeguardsClassifier     *schemas.SafeguardsClassifier     `json:"safeguards_classifier,omitempty"`
-	PromptCache              *schemas.PromptCacheConfig        `json:"prompt_cache,omitempty"`   // Prompt-cache breakpoint injection
-	InjectedTools            []schemas.InjectedTool            `json:"injected_tools,omitempty"` // MCP tools injected and auto-executed server side
-	Passthrough              *schemas.PassthroughPolicy        `json:"passthrough,omitempty"`    // Routes the HTTP relays may forward
-	Metadata                 map[string]string                 `json:"metadata,omitempty"`       // Operator-defined key/value metadata
-	Tags                     []string                          `json:"tags,omitempty"`           // Operator-defined tags
-	ConfigHash               string                            `json:"config_hash,omitempty"`    // Hash of config.json version, used for change detection
-	Status                   string                            `json:"status,omitempty"`         // Model discovery status for keyless providers
-	Description              string                            `json:"description,omitempty"`    // Model discovery error message for keyless providers
-	Keys                     []schemas.Key                     `json:"keys,omitempty"`           // Provider keys; used for in-memory provider lookup and alias resolution
+	PromptCache              *schemas.PromptCacheConfig        `json:"prompt_cache,omitempty"`         // Prompt-cache breakpoint injection
+	InjectedTools            []schemas.InjectedTool            `json:"injected_tools,omitempty"`       // MCP tools injected and auto-executed server side
+	Passthrough              *schemas.PassthroughPolicy        `json:"passthrough,omitempty"`          // Routes the HTTP relays may forward
+	OnClientDisconnect       *schemas.ClientDisconnectPolicy   `json:"on_client_disconnect,omitempty"` // Whether upstream calls keep running after the client disconnects
+	Metadata                 map[string]string                 `json:"metadata,omitempty"`
+	Tags                     []string                          `json:"tags,omitempty"`
+	ConfigHash               string                            `json:"config_hash,omitempty"` // Hash of config.json version, used for change detection
+	Status                   string                            `json:"status,omitempty"`      // Model discovery status for keyless providers
+	Description              string                            `json:"description,omitempty"` // Model discovery error message for keyless providers
+	Keys                     []schemas.Key                     `json:"keys,omitempty"`        // Provider keys; used for in-memory provider lookup and alias resolution
 }
 
 // Redacted returns a redacted copy of the provider configuration: network and proxy secrets
@@ -892,6 +917,7 @@ func (p *ProviderConfig) Redacted() *ProviderConfig {
 		Passthrough:              p.Passthrough,
 		Metadata:                 maps.Clone(p.Metadata),
 		Tags:                     slices.Clone(p.Tags),
+		OnClientDisconnect:       p.OnClientDisconnect,
 		ConfigHash:               p.ConfigHash,
 		Status:                   p.Status,
 		Description:              p.Description,
@@ -991,6 +1017,7 @@ func RedactedKey(key schemas.Key) schemas.Key {
 		vertexConfig.AuthCredentials = *key.VertexKeyConfig.AuthCredentials.Redacted()
 		vertexConfig.ForceSingleRegion = key.VertexKeyConfig.ForceSingleRegion
 		vertexConfig.UseSessionRouting = key.VertexKeyConfig.UseSessionRouting
+		vertexConfig.UseNativeStructuredOutput = key.VertexKeyConfig.UseNativeStructuredOutput
 		vertexConfig.AWSWorkloadIdentity = key.VertexKeyConfig.AWSWorkloadIdentity.Redacted()
 		// Add back gcs config
 		if key.VertexKeyConfig.BatchGCSConfig != nil {
@@ -1126,6 +1153,12 @@ func RedactedKey(key schemas.Key) schemas.Key {
 		// The account ID is an identifier, not a credential: surface it in plaintext.
 		cloudflareConfig.AccountID = *key.CloudflareKeyConfig.AccountID.RedactedIfSecret()
 		redacted.CloudflareKeyConfig = cloudflareConfig
+	}
+
+	if key.CoreWeaveForgeKeyConfig != nil {
+		redacted.CoreWeaveForgeKeyConfig = &schemas.CoreWeaveForgeKeyConfig{
+			Project: key.CoreWeaveForgeKeyConfig.Project,
+		}
 	}
 
 	if key.AnthropicKeyConfig != nil {
@@ -1382,6 +1415,15 @@ func (p *ProviderConfig) generateConfigHash(providerName string, customProviderC
 	// Hash Metadata and Tags only when set, so every provider that predates them keeps its hash.
 	if err := hashLabels(hash, p.Metadata, p.Tags); err != nil {
 		return "", err
+	}
+
+	// Hash OnClientDisconnect
+	if p.OnClientDisconnect != nil {
+		data, err := sonic.Marshal(p.OnClientDisconnect)
+		if err != nil {
+			return "", err
+		}
+		hash.Write(data)
 	}
 
 	// Hash SendBackRawRequest
@@ -1713,6 +1755,14 @@ func generateKeyHash(key schemas.Key, aliases []byte) (string, error) {
 	// Hash CloudflareKeyConfig
 	if key.CloudflareKeyConfig != nil {
 		data, err := sonic.Marshal(key.CloudflareKeyConfig)
+		if err != nil {
+			return "", err
+		}
+		hash.Write(data)
+	}
+	// Hash CoreWeaveForgeKeyConfig
+	if key.CoreWeaveForgeKeyConfig != nil && key.CoreWeaveForgeKeyConfig.Project != "" {
+		data, err := sonic.Marshal(key.CoreWeaveForgeKeyConfig)
 		if err != nil {
 			return "", err
 		}
@@ -2246,10 +2296,6 @@ func GenerateComplexityAnalyzerConfigHashes(config *ComplexityAnalyzerConfig) (C
 		return ComplexityAnalyzerConfigHashes{}, err
 	}
 
-	tierHash, err := hashComplexityValue(normalized.TierBoundaries)
-	if err != nil {
-		return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("failed to hash tier boundaries: %w", err)
-	}
 	simpleHash, err := hashComplexityValue(normalized.Keywords.SimpleKeywords)
 	if err != nil {
 		return ComplexityAnalyzerConfigHashes{}, fmt.Errorf("failed to hash simple keywords: %w", err)
@@ -2264,7 +2310,6 @@ func GenerateComplexityAnalyzerConfigHashes(config *ComplexityAnalyzerConfig) (C
 	}
 
 	hashes := ComplexityAnalyzerConfigHashes{
-		TierBoundaries:  tierHash,
 		SimpleKeywords:  simpleHash,
 		MediumKeywords:  mediumHash,
 		ComplexKeywords: complexHash,
@@ -2783,6 +2828,10 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 	if m.PerUserDiscovery != nil && *m.PerUserDiscovery {
 		hash.Write([]byte("per_user_discovery:true"))
 	}
+	// Inherit contributes nothing, so existing hashes are unchanged.
+	if m.LastUserCredential != schemas.MCPLastUserCredentialInherit {
+		hash.Write([]byte("last_user_credential:" + m.LastUserCredential.String()))
+	}
 
 	// Hash tool_pricing in tool order, so a price edited in config.json drifts the hash and syncs like any
 	// other field. Each entry is length-framed. An empty map contributes nothing, so a client without prices
@@ -2944,6 +2993,13 @@ func hashAgentUpstreamAuth(h hash.Hash, label string, auth *schemas.UpstreamAuth
 		for _, scope := range scopes {
 			writeHashField(h, label+":oauth:scope", scope)
 		}
+	}
+	if auth.AWSSigV4 != nil {
+		writeHashField(h, label+":aws_sigv4:service", auth.AWSSigV4.SigningService())
+		hashAgentSecretVar(h, label+":aws_sigv4:region", auth.AWSSigV4.Region)
+		hashAgentSecretVar(h, label+":aws_sigv4:role_arn", auth.AWSSigV4.RoleARN)
+		hashAgentSecretVar(h, label+":aws_sigv4:external_id", auth.AWSSigV4.ExternalID)
+		hashAgentSecretVar(h, label+":aws_sigv4:session_name", auth.AWSSigV4.SessionName)
 	}
 	if auth.TLS != nil {
 		writeHashField(h, label+":tls:insecure_skip_verify", strconv.FormatBool(auth.TLS.InsecureSkipVerify))
@@ -3300,10 +3356,10 @@ type GovernanceConfig struct {
 	RateLimits               []tables.TableRateLimit       `json:"rate_limits"`
 	ModelConfigs             []tables.TableModelConfig     `json:"model_configs"`
 	Providers                []tables.TableProvider        `json:"providers"`
-	RoutingRules             []tables.TableRoutingRule     `json:"routing_rules"`
+	RoutingRules             []tables.TableRoutingRule     `json:"routing_rules,omitempty"` // read from config.json only so the loader can drop it with a warning (ignoreRemovedRoutingConfig)
 	PricingOverrides         []tables.TablePricingOverride `json:"pricing_overrides,omitempty"`
 	AuthConfig               *AuthConfig                   `json:"auth_config,omitempty"`
-	ComplexityAnalyzerConfig *ComplexityAnalyzerConfig     `json:"complexity_analyzer_config,omitempty"`
+	ComplexityAnalyzerConfig *ComplexityAnalyzerConfig     `json:"complexity_analyzer_config,omitempty"` // read from config.json only so the loader can drop it with a warning
 }
 
 // MaxOpenAPIURLLength bounds the framework config's openapi_url, matching config.schema.json.
@@ -3436,6 +3492,28 @@ func ValidateOAuth2BrowserBaseURL(oc *tables.OAuth2ServerConfig) error {
 		return fmt.Errorf("oauth2_server_config.browser_base_url %w", err)
 	}
 	return nil
+}
+
+// ValidateSafeguardThresholds checks the two safeguard thresholds: each, when set, is a whole
+// number from 1 to 100.
+func ValidateSafeguardThresholds(c *ClientConfig) error {
+	for _, t := range []struct {
+		name  string
+		value *int
+	}{{"safeguards_classifier_threshold", c.SafeguardsClassifierThreshold}, {"safeguards_reviewer_threshold", c.SafeguardsReviewerThreshold}} {
+		if t.value != nil && !schemas.ValidSafeguardThreshold(*t.value) {
+			return fmt.Errorf("%s must be a whole number from 1 to %d", t.name, schemas.MaxSafeguardThreshold)
+		}
+	}
+	return nil
+}
+
+// writeSafeguardThreshold hashes a safeguard threshold under prefix. An unset one writes
+// nothing, so a config with no threshold set hashes as one without the fields.
+func writeSafeguardThreshold(h hash.Hash, prefix string, threshold *int) {
+	if threshold != nil {
+		writeLengthPrefixed(h, prefix, strconv.Itoa(*threshold))
+	}
 }
 
 // writeLengthPrefixed writes prefix, then value preceded by its byte length, so

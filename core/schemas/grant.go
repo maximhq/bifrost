@@ -58,7 +58,7 @@ type Grant interface {
 // It is settled in two steps by two layers. The transport records what was presented, which is all
 // it can know. Resolving the request's access then fills in what that resolves to: the key row, the
 // user it belongs to, and the teams, business units and customers above them. Everything downstream
-// that attributes the request, whether to a log row, a routing rule or a budget, reads it from here
+// that attributes the request, whether to a log row, a model router or a budget, reads it from here
 // rather than looking any of it up again.
 //
 // Teams, Customers and BusinessUnits are every one the identity reaches, for attribution that fans
@@ -104,8 +104,13 @@ type Identity interface {
 // is gathered by whoever holds the budgets, keyed by the permit's identity, once the provider and
 // model an attempt will use are known (see Access.PermitsForModel).
 //
-// The slices a permit hands out are its own and must be read, not modified. Permits are told apart
-// by identity, so an implementation has to be comparable: a pointer, as the one that ships is.
+// A permit is immutable, down to the lists it hands out and whatever those point to (an entry's
+// models, keys, tools and routes, its weight): they are the source's own, shared by every request on
+// the same grant at once, so a write through one changes what other requests may reach. Read them;
+// to change one, copy it first.
+//
+// Permits are told apart by identity, so an implementation has to be comparable: a pointer, as the
+// one that ships is.
 type Permit interface {
 	// Type is the kind of source the permit comes from, as the resolver that built it names kinds.
 	Type() string
@@ -328,7 +333,7 @@ type ProviderCandidate struct {
 //
 // Which requests a limit applies to is not recorded on it. It is settled by where the limit comes
 // from and by when it is gathered, since a request can fail over to another provider or have its
-// model re-resolved by a routing rule. So a limit that has been gathered for an attempt is one to
+// model re-resolved by a model router. So a limit that has been gathered for an attempt is one to
 // enforce; there is nothing further to match it against.
 type Limit struct {
 	ID string

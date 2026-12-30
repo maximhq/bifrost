@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -11,6 +12,8 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/featureflags"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -184,7 +187,7 @@ func TestEveryPartialUpdateMergesOntoTheDatabase(t *testing.T) {
 	})
 }
 
-// flagWriteLog records, in order, a feature flag's database writes and its announcements to peers.
+// flagWriteLog records, in order, a feature flag's database writes and the loads that follow them.
 type flagWriteLog struct {
 	mu     sync.Mutex
 	events []string
@@ -221,49 +224,61 @@ func (s flagWriteStore) UpsertFeatureFlag(ctx context.Context, id string, enable
 	return s.ConfigStore.UpsertFeatureFlag(ctx, id, enabled, updatedAt)
 }
 
-// flagAnnouncements logs each toggle the flag store hands to its sync delegate.
-type flagAnnouncements struct{ log *flagWriteLog }
+// flagManager logs each load of a flag's override, then fails or runs it.
+type flagManager struct {
+	live *livestore.Store
+	log  *flagWriteLog
+	fail bool
+}
 
-// OnSet logs the announcement.
-func (d flagAnnouncements) OnSet(string, bool, int64) { d.log.add("announce") }
+// ReloadFeatureFlag logs the load, then fails or re-reads the override.
+func (m flagManager) ReloadFeatureFlag(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	m.log.add("load")
+	if m.fail {
+		return &lib.SavedNotAppliedError{Err: errors.New("feature flag table unavailable")}
+	}
+	return m.live.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindFeatureFlag, ID: id}}, opts...)
+}
 
-// TestFeatureFlagToggleWritesTheDatabaseBeforeMemoryAndPeers: a toggle reaches the database first;
-// only then does memory take it and the sync delegate announce it, so a failed database write
-// leaves memory unchanged and announces nothing.
-func TestFeatureFlagToggleWritesTheDatabaseBeforeMemoryAndPeers(t *testing.T) {
+// TestFeatureFlagToggleWritesTheDatabaseBeforeMemory: a toggle reaches the database first and memory
+// takes it by reading it back, so a failed database write changes nothing and loads nothing, and a
+// failed load answers that the toggle was saved and leaves memory as it was.
+func TestFeatureFlagToggleWritesTheDatabaseBeforeMemory(t *testing.T) {
 	SetLogger(&mockLogger{})
 	const flagID = "contract.merge-base"
 	if err := featureflags.Register(featureflags.FlagDef{ID: flagID, Default: false}); err != nil && !errors.Is(err, featureflags.ErrFlagAlreadyRegistered) {
 		require.NoError(t, err)
 	}
-	toggle := func(t *testing.T, fail bool) (*featureflags.Store, *flagWriteLog, *fasthttp.RequestCtx) {
-		t.Helper()
-		flags, err := featureflags.New(liveStoreForTest(t), featureflags.Config{})
-		require.NoError(t, err)
-		log := &flagWriteLog{}
-		flags.SetDelegate(flagAnnouncements{log: log})
-		h, err := NewFeatureFlagsHandler(flags, flagWriteStore{ConfigStore: newRealOAuth2Store(t), log: log, fail: fail})
-		require.NoError(t, err)
-		ctx := putConfigCtx(`{"enabled":true}`)
-		ctx.SetUserValue("id", flagID)
-		h.updateFlag(ctx)
-		return flags, log, ctx
+	for _, tc := range []struct {
+		name                string
+		failWrite, failLoad bool
+		status              int
+		events              []string
+		source              featureflags.Source
+	}{
+		{"failed database write", true, false, fasthttp.StatusInternalServerError, []string{"database write failed"}, featureflags.SourceDefault},
+		{"failed load", false, true, fasthttp.StatusInternalServerError, []string{"database write", "load"}, featureflags.SourceDefault},
+		{"successful write", false, false, fasthttp.StatusOK, []string{"database write", "load"}, featureflags.SourceDB},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, live, log := newRealOAuth2Store(t), liveStoreForTest(t), &flagWriteLog{}
+			flags, err := featureflags.New(live, featureflags.Config{})
+			require.NoError(t, err)
+			require.NoError(t, live.LoadAll(context.Background(), store.DB()))
+			h, err := NewFeatureFlagsHandler(flagManager{live: live, log: log, fail: tc.failLoad}, flags, flagWriteStore{ConfigStore: store, log: log, fail: tc.failWrite})
+			require.NoError(t, err)
+			ctx := putConfigCtx(`{"enabled":true}`)
+			ctx.SetUserValue("id", flagID)
+			h.updateFlag(ctx)
+
+			body := string(ctx.Response.Body())
+			require.Equal(t, tc.status, ctx.Response.StatusCode(), body)
+			assert.Equal(t, tc.failLoad, strings.Contains(body, "saved_not_applied"), body)
+			assert.Equal(t, tc.events, log.list())
+			assert.Equal(t, tc.source == featureflags.SourceDB, flags.IsEnabled(flagID))
+			status, err := flags.Status(flagID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.source, status.Source)
+		})
 	}
-
-	t.Run("failed database write", func(t *testing.T) {
-		flags, log, ctx := toggle(t, true)
-		require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode(), string(ctx.Response.Body()))
-		assert.False(t, flags.IsEnabled(flagID), "memory keeps the flag's value")
-		status, err := flags.Status(flagID)
-		require.NoError(t, err)
-		assert.Equal(t, featureflags.SourceDefault, status.Source, "memory holds no override")
-		assert.Equal(t, []string{"database write failed"}, log.list(), "nothing is announced")
-	})
-
-	t.Run("successful write", func(t *testing.T) {
-		flags, log, ctx := toggle(t, false)
-		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
-		assert.True(t, flags.IsEnabled(flagID))
-		assert.Equal(t, []string{"database write", "announce"}, log.list(), "the announcement follows the database write")
-	})
 }

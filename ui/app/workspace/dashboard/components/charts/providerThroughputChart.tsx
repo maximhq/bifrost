@@ -4,6 +4,7 @@ import type { ProviderThroughputHistogramResponse } from "@/lib/types/logs";
 import { memo, useMemo } from "react";
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import {
+	formatBucketRange,
 	formatFullTimestamp,
 	formatTimestamp,
 	formatTokensPerSecond,
@@ -34,7 +35,7 @@ function AllProvidersTooltip({ active, payload, displayProviders: providers }: a
 
 	return (
 		<div className="rounded-sm border border-zinc-200 bg-white px-3 py-2 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
-			<div className="mb-1 text-xs text-zinc-500">{formatFullTimestamp(data.timestamp)}</div>
+			<div className="mb-1 text-xs text-zinc-500">{data.rangeLabel ?? formatFullTimestamp(data.timestamp)}</div>
 			<div className="space-y-1 text-sm">
 				{providers.map((provider: string, idx: number) => {
 					const stats = data.by_provider?.[provider];
@@ -63,7 +64,7 @@ function SingleProviderTooltip({ active, payload }: any) {
 
 	return (
 		<div className="rounded-sm border border-zinc-200 bg-white px-3 py-2 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
-			<div className="mb-1 text-xs text-zinc-500">{formatFullTimestamp(data.timestamp)}</div>
+			<div className="mb-1 text-xs text-zinc-500">{data.rangeLabel ?? formatFullTimestamp(data.timestamp)}</div>
 			<div className="space-y-1 text-sm">
 				<div className="flex items-center justify-between gap-4">
 					<span className="flex items-center gap-1.5">
@@ -86,7 +87,7 @@ function SingleProviderTooltip({ active, payload }: any) {
 }
 
 function ProviderThroughputChartImpl({ data, chartType, startTime, endTime, selectedProvider }: ProviderThroughputChartProps) {
-	useLocale();
+	const locale = useLocale();
 	const { chartData, mode, displayProviders } = useMemo(() => {
 		if (!data?.buckets || !data.bucket_size_seconds) {
 			return { chartData: [], mode: "all" as const, displayProviders: [] };
@@ -103,6 +104,11 @@ function ProviderThroughputChartImpl({ data, chartType, startTime, endTime, sele
 				...bucket,
 				index,
 				formattedTime: formatTimestamp(bucket.timestamp, data.bucket_size_seconds),
+				rangeLabel: formatBucketRange(data.buckets, index, data.bucket_size_seconds, {
+					windowStart: startTime,
+					windowEnd: endTime,
+					locale,
+				}),
 			};
 
 			if (isSingleProvider) {
@@ -120,7 +126,7 @@ function ProviderThroughputChartImpl({ data, chartType, startTime, endTime, sele
 		});
 
 		return { chartData: processed, mode: isSingleProvider ? ("single" as const) : ("all" as const), displayProviders: providers };
-	}, [data, selectedProvider]);
+	}, [data, selectedProvider, startTime, endTime, locale]);
 
 	if (!data?.buckets || chartData.length === 0) {
 		return <NoChartData />;

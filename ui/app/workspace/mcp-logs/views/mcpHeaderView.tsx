@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { DateTimePickerWithRange } from "@/components/ui/datePickerWithRange";
 import { Input } from "@/components/ui/input";
 import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
+import { cn } from "@/lib/utils";
 import type { MCPToolLogFilters } from "@/lib/types/logs";
 import { getRangeForPeriod, TIME_PERIODS } from "@/lib/utils/timeRange";
 import { Radio, RefreshCw, Search } from "lucide-react";
@@ -18,6 +19,7 @@ interface McpHeaderViewProps {
 	onPollToggle: (enabled: boolean) => void;
 	onRefresh: () => void;
 	loading?: boolean;
+	canSearchContent?: boolean; // false hides the search box, which only searches tool content
 	/** Column config for the ColumnConfigDropdown */
 	columnEntries: ColumnConfigEntry[];
 	columnLabels: Record<string, string>;
@@ -34,6 +36,7 @@ export function McpHeaderView({
 	onPollToggle,
 	onRefresh,
 	loading = false,
+	canSearchContent = true,
 	columnEntries,
 	columnLabels,
 	onToggleColumnVisibility,
@@ -99,7 +102,12 @@ export function McpHeaderView({
 				{polling ? <Radio className="h-4 w-4 animate-pulse" /> : <Radio className="h-4 w-4" />}
 				{t("labels.live")}
 			</Button>
-			<div className="border-input flex h-7.5 min-w-[12rem] flex-1 basis-full items-center gap-2 rounded-sm border @4xl/mcp-logs-header:basis-auto">
+			<div
+				className={cn(
+					"border-input flex h-7.5 min-w-[12rem] flex-1 basis-full items-center gap-2 rounded-sm border @4xl/mcp-logs-header:basis-auto",
+					!canSearchContent && "hidden",
+				)}
+			>
 				<Search className="mr-0.5 ml-2 size-4" />
 				<Input
 					type="text"

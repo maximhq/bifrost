@@ -1,9 +1,11 @@
 import { validatePatternAlias } from "@/components/modelAccess/utils";
 import { KnownProvidersNames } from "@/lib/constants/logs";
-import { MCP_AWS_SIGV4_SERVICES, MCP_MAX_PROTOCOL_VERSIONS } from "@/lib/constants/mcp";
+import { AWS_SIGV4_SERVICES } from "@/lib/constants/awsSigV4";
+import { MCP_MAX_PROTOCOL_VERSIONS } from "@/lib/constants/mcp";
 import i18n from "@/lib/i18n";
 import { msg } from "@/lib/i18n/validationMessage";
 import { JOB_ID_PLACEHOLDER } from "@/lib/types/relays";
+import { exactJSONNumbers, parseJSONExact, roundsWholeNumber } from "@/lib/utils/jsonExact";
 import { isRedacted } from "@/lib/utils/validation";
 import { z } from "zod";
 
@@ -308,6 +310,7 @@ export const vertexKeyConfigSchema = z
 		auth_credentials: secretVarSchema.optional(),
 		force_single_region: z.boolean().optional(),
 		use_session_routing: z.boolean().optional(),
+		use_native_structured_output: z.boolean().optional(),
 		aws_workload_identity: vertexAWSWorkloadIdentitySchema.optional(),
 		batch_gcs_config: batchGCSConfigSchema.optional(),
 	})
@@ -891,6 +894,16 @@ export const cloudflareKeyConfigSchema = z
 		path: ["account_id"],
 	});
 
+// CoreWeave Forge key config schema
+export const coreweaveForgeKeyConfigSchema = z
+	.object({
+		project: z.string().optional(),
+	})
+	.transform((data) => {
+		const project = data.project?.trim();
+		return project ? { project } : undefined;
+	});
+
 // Databricks key config schema
 export const databricksKeyConfigSchema = z
 	.object({
@@ -1029,6 +1042,7 @@ export const modelProviderKeySchema = z
 		sgl_key_config: sglKeyConfigSchema.optional(),
 		databricks_key_config: databricksKeyConfigSchema.optional(),
 		cloudflare_key_config: cloudflareKeyConfigSchema.optional(),
+		coreweave_forge_key_config: coreweaveForgeKeyConfigSchema.optional(),
 		oauth_key_config: oauthKeyConfigSchema.optional(),
 		anthropic_key_config: anthropicKeyConfigSchema.optional(),
 		use_for_batch_api: z.boolean().optional(),
@@ -1352,6 +1366,7 @@ export const proxyFormConfigSchema = z
 // OpenAI Config tab
 export const openaiConfigFormSchema = z.object({
 	disable_store: z.boolean(),
+	exclude_chatgpt_passthrough_from_limits: z.boolean(),
 });
 
 export type OpenAIConfigFormSchema = z.infer<typeof openaiConfigFormSchema>;
@@ -1797,6 +1812,8 @@ export const openAPIUrlSchema = z.string().superRefine((value, ctx) => {
 	if (error) ctx.addIssue({ code: "custom", message: error });
 });
 
+const safeguardThresholdSchema = z.number().int().min(1).max(100);
+
 const safeguardModelSchema = z.object({
 	provider: z.string().regex(/^[^/\s]+$/),
 	model: z.string().regex(/^\S+$/),
@@ -1816,12 +1833,14 @@ export const coreConfigSchema = z.object({
 	skip_access_profile_user_virtual_key_deletion: z.boolean().default(false),
 	entity_access_profile_mode: z.enum(["union", "intersect"]).default("union"),
 	safeguards_classifier: z.object({ classifier: safeguardModelSchema, reviewer: safeguardModelSchema }).nullish(),
+	safeguards_classifier_threshold: safeguardThresholdSchema.nullish(),
+	safeguards_reviewer_threshold: safeguardThresholdSchema.nullish(),
 	extra_fields_placement: z.enum(["body", "headers"]).default("body"),
 	hidden_request_types: z.array(z.string()).default([]),
 	allowed_origins: z.array(z.string()).default(["*"]),
 	max_request_body_size_mb: z.number().min(1).default(100),
 	mcp_agent_depth: z.number().min(1).default(10),
-	mcp_tool_execution_timeout: z.number().min(1).default(30),
+	mcp_tool_execution_timeout: z.number().min(1).default(180),
 	mcp_code_mode_binding_level: z.enum(["server", "tool"]).default("server"),
 	mcp_disable_auto_tool_inject: z.boolean().default(false),
 	mcp_max_instructions_per_client: z.number().int().min(0).default(0),
@@ -1845,7 +1864,9 @@ export const coreConfigSchema = z.object({
 		})
 		.optional(),
 	mcp_enable_temp_token_auth: z.boolean().default(false),
+	mcp_last_user_credential: z.boolean().default(false),
 	mcp_oauth_private_allowlist: z.array(z.string()).optional(),
+	mcp_oauth_return_url_allowlist: z.array(z.string()).optional(),
 	a2a_private_allowlist: z.array(z.string()).optional(),
 	skills_external_client_url: secretVarSchema.optional(),
 	object_storage_tags: z
@@ -1909,8 +1930,12 @@ export const debuggingFormSchema = z.object({
 export type DebuggingFormSchema = z.infer<typeof debuggingFormSchema>;
 
 // Pricing tab (provider-reported cost handling)
+export const clientDisconnectModeSchema = z.enum(["cancel", "complete", "complete_if_billed"]);
+
 export const pricingFormSchema = z.object({
 	ignore_provider_cost: z.boolean(),
+	on_client_disconnect_unary: clientDisconnectModeSchema,
+	on_client_disconnect_stream: clientDisconnectModeSchema,
 });
 
 export type PricingFormSchema = z.infer<typeof pricingFormSchema>;
@@ -1948,16 +1973,25 @@ export const otelConfigSchema = z
 		// TLS configuration
 		tls_ca_cert: z.string().optional(),
 		insecure: z.boolean().default(true),
-		// Bounds a single trace export. gRPC exports have no other timeout, so an
-		// endpoint that accepts the connection but never replies would otherwise block
-		// an export goroutine indefinitely.
-		export_timeout: z.number().int().min(1).max(60).default(5),
+		// A blank input is sent as omission so traces and HTTP metrics keep their own defaults.
+		export_timeout: z
+			.number()
+			.int()
+			.min(1)
+			.max(60)
+			.nullable()
+			.transform((value) => value ?? undefined)
+			.optional(),
 		// Metrics push configuration
 		metrics_enabled: z.boolean().default(false),
 		// Export per-component Bifrost overhead latency as a histogram.
 		overhead_breakdown_enabled: z.boolean().default(false),
+		virtual_key_labels_enabled: z.boolean().default(false),
+		user_labels_enabled: z.boolean().default(false),
 		metrics_endpoint: secretVarSchema.optional(),
 		metrics_push_interval: z.number().int().min(1).max(300).default(15),
+		// Data points per metrics export request; 0 sets no profile limit.
+		metrics_max_export_batch_size: z.number().int().min(0).default(0),
 		// Extra metric labels, resolved per request from x-bf-dim-* or a plugin-set value.
 		custom_labels: z.array(z.string()).default([]),
 		request_headers: z.array(z.string()).default([]),
@@ -2152,6 +2186,7 @@ export const prometheusFormSchema = z
 		metrics_enabled: z.boolean().default(true),
 		overhead_breakdown_enabled: z.boolean().default(false),
 		user_labels_enabled: z.boolean().default(false),
+		virtual_key_labels_enabled: z.boolean().default(false),
 		push_gateway_enabled: z.boolean().default(false),
 		prometheus_config: prometheusConfigSchema,
 	})
@@ -2244,6 +2279,7 @@ export const mcpClientUpdateSchema = z
 		is_ping_available: z.boolean().optional(),
 		needs_session_stickiness: z.boolean().optional(),
 		per_user_discovery: z.boolean().optional(),
+		last_user_credential: z.enum(["inherit", "enabled", "disabled"]).optional(),
 		allow_by_default: z.boolean().optional(),
 		disabled: z.boolean().optional(),
 		// openapi clients only; undefined = leave the stored document alone.
@@ -2435,7 +2471,7 @@ export const mcpClientUpdateSchema = z
 		aws_sigv4: z
 			.object({
 				region: secretVarSchema.optional(),
-				service: z.enum(MCP_AWS_SIGV4_SERVICES).optional(),
+				service: z.enum(AWS_SIGV4_SERVICES).optional(),
 				role_arn: secretVarSchema.optional(),
 				external_id: secretVarSchema.optional(),
 				session_name: secretVarSchema.optional(),
@@ -2567,26 +2603,6 @@ export const globalHeaderFilterFormSchema = z.object({
 	header_filter_config: globalHeaderFilterConfigSchema,
 });
 
-// Routing rule creation schema
-export const routingRuleSchema = z
-	.object({
-		name: z.string().min(1, msg("validation.ruleNameIsRequired")).max(255, msg("validation.ruleNameMustBeLessThan255Characters")),
-		description: z.string().max(1000, msg("validation.descriptionMustBeLessThan1000Characters")).optional(),
-		cel_expression: z.string().optional(),
-		provider: z.string().min(1, msg("validation.providerIsRequired")),
-		model: z.string().optional(),
-		fallbacks: z.array(z.string()).optional().default([]),
-		scope: z.enum(["global", "team", "customer", "virtual_key"]),
-		scope_id: z.string().optional(),
-		priority: z.number().min(0, msg("validation.priorityMustBe0OrGreater")).max(1000, msg("validation.priorityMustBe1000OrLess")),
-		enabled: z.boolean().default(true),
-		chain_rule: z.boolean().default(false),
-	})
-	.refine((data) => data.scope === "global" || (data.scope_id != null && data.scope_id.trim() !== ""), {
-		error: () => i18n.t("validation.scopeIdIsRequiredWhenScopeIsNotGlobal"),
-		path: ["scope_id"],
-	});
-
 // Budget override form schema (BudgetOverrideDialog)
 export const budgetOverrideFormSchema = z
 	.object({
@@ -2644,7 +2660,6 @@ export type GlobalProxyConfigSchema = z.infer<typeof globalProxyConfigSchema>;
 export type GlobalProxyFormSchema = z.infer<typeof globalProxyFormSchema>;
 export type GlobalHeaderFilterConfigSchema = z.infer<typeof globalHeaderFilterConfigSchema>;
 export type GlobalHeaderFilterFormSchema = z.infer<typeof globalHeaderFilterFormSchema>;
-export type RoutingRuleSchema = z.infer<typeof routingRuleSchema>;
 export type BudgetOverrideFormSchema = z.infer<typeof budgetOverrideFormSchema>;
 // OSS setup lock: the operator's setup token entered on the login setup view.
 export const setupTokenFormSchema = z.object({
@@ -2889,54 +2904,7 @@ export function bodyOverrideMergeClash(relayPaths: string[], routePaths: string[
 }
 
 /** Whether JSON text holds a whole number JavaScript cannot keep exactly, which a save would round. */
-type RawJSON = { readonly rawJSON: string };
-const jsonWithRaw = JSON as unknown as { rawJSON?: (text: string) => RawJSON };
-
-/** Whether this browser can send a number's exact digits (JSON.rawJSON and the reviver's source text). */
-export const exactJSONNumbers = typeof jsonWithRaw.rawJSON === "function";
-
-/**
- * JSON.parse that keeps a number JSON would round (past 2^53, or written in more digits than a double
- * holds) as its exact digits; JSON.stringify writes them back unchanged. Without browser support it is
- * plain JSON.parse.
- */
-export function parseJSONExact(text: string): unknown {
-	if (!exactJSONNumbers) return JSON.parse(text);
-	const reviver = (_key: string, value: unknown, context?: { source?: string }) =>
-		typeof value === "number" && context?.source !== undefined && roundsWholeNumber(context.source)
-			? jsonWithRaw.rawJSON!(context.source)
-			: value;
-	return JSON.parse(text, reviver as (key: string, value: unknown) => unknown);
-}
-
-/**
- * Whether a JSON number denotes a whole number that JSON.parse cannot hold exactly, in any spelling
- * (1.0, 1e3). Past 1e21 a number is written as a float anyway (1e300), so it is left alone.
- */
-export function roundsWholeNumber(token: string): boolean {
-	const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(token);
-	if (!m) return false;
-	const [, sign, whole, frac = "", exp = "0"] = m;
-	const digits = whole + frac;
-	const shift = Number(exp) - frac.length;
-	let exact: string;
-	if (shift >= 0) {
-		// A number typed in exponent form past 21 digits (1e300) is a float on purpose; one typed in full is checked.
-		if (m[4] !== undefined && digits.replace(/^0+/, "").length + shift > 21) return false;
-		exact = digits + "0".repeat(shift);
-	} else {
-		if (digits.length + shift <= 0) return false; // the point moves past every digit: below 1 (100e-4)
-		if (!/^0*$/.test(digits.slice(digits.length + shift))) return false; // a fraction, not a whole number
-		exact = digits.slice(0, digits.length + shift) || "0";
-	}
-	// Compared with the digits JSON writes out, not the double: 1000000000000000128 is exact but is sent as ...100.
-	const sent = String(Number(token));
-	// One that overflows to Infinity cannot be sent as typed either (a key written twice still reaches here).
-	if (!Number.isFinite(Number(token))) return true;
-	// A whole number that rounds to 1e21 or more is sent in exponent form (1e+21), so it changes too.
-	if (/e/i.test(sent)) return true;
-	return BigInt(sent) !== BigInt(sign + exact);
-}
+export { exactJSONNumbers, parseJSONExact, roundsWholeNumber };
 
 export function hasUnsafeInteger(text: string): boolean {
 	return someNumberToken(text, roundsWholeNumber);
@@ -3348,6 +3316,8 @@ function modelRouterScopeNoun(scope: string): string {
 export const modelRouterSheetSchema = modelRouterIdentitySchema
 	.extend({
 		enabled: z.boolean(),
+		chain: z.boolean(),
+		empty_target: z.enum(["original_model", "next_router"]),
 		scope: z.string(),
 		scope_id: z.string(),
 		priority: z.string(),
@@ -3361,7 +3331,7 @@ export const modelRouterSheetSchema = modelRouterIdentitySchema
 			});
 		}
 		const priority = Number(data.priority);
-		if (data.priority.trim() === "" || !Number.isInteger(priority) || priority < 0 || priority > 1000) {
+		if (data.priority.trim() === "" || !Number.isInteger(priority) || priority < 0) {
 			ctx.addIssue({
 				code: "custom",
 				path: ["priority"],

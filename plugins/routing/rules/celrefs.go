@@ -21,8 +21,7 @@ import (
 // complexity_tier path.
 
 // celExpressionReferencesIdentifier reports whether expr reads identifier. It parses expr on every
-// call: a routing rule's answer is computed once when its program is compiled and kept with it,
-// and model router conditions are checked when they are saved and compiled.
+// call, so it serves where a condition is checked, when it is saved and compiled, never per request.
 func celExpressionReferencesIdentifier(expr string, identifier string) bool {
 	if expr == "" || identifier == "" {
 		return false

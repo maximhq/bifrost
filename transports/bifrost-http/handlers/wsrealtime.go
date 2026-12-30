@@ -220,7 +220,7 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	routedProvider, routedModel, _ := preReq.GetRequestFields()
 	if routedProvider == "" {
 		// Mirror the empty-provider check in core handleRequest. No routing layer
-		// (governance routing rules / LB / modelcatalogresolver) could pick a provider
+		// (model routers / LB / modelcatalogresolver) could pick a provider
 		// for this model — caller's input is unresolvable.
 		upgrader := h.websocketUpgrader("")
 		upgradeErr := upgrader.Upgrade(ctx, func(conn *ws.Conn) {
@@ -242,11 +242,17 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	// Third admission question, on the routed target: a key not granted this provider or model is
 	// refused on the HTTP request, before the upgrade and before an upstream session opens on the
 	// operator's key that every turn would then refuse.
-	if modelErr := refuseUngrantedRealtimeModel(preReqCtx, providerKey, model); modelErr != nil {
+	if modelErr := refuseUngrantedRealtimeModel(preReqCtx, h.config, providerKey, model); modelErr != nil {
 		preReqCancel()
 		SendBifrostError(ctx, modelErr)
 		return
 	}
+	// Capture governance/routing values for the session: those the transport middleware copied to
+	// fasthttp UserValue slots, and those the pre-request hooks set on preReqCtx, the selected
+	// model router among them, as the bootstrapped path takes them. We snapshot them now because
+	// preReqCtx is cancelled next and the fasthttp RequestCtx is recycled after the handler
+	// returns, while the WebSocket session outlives both.
+	middlewareContextValues := snapshotRealtimeMiddlewareValuesWithContext(ctx, preReqCtx)
 	preReqCancel()
 
 	provider := h.client.GetProviderByKey(providerKey)
@@ -264,13 +270,6 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		}
 		return
 	}
-
-	// Capture governance/routing values set by the transport middleware.
-	// TransportInterceptorMiddleware copies BifrostContext user values to individual
-	// fasthttp UserValue slots after HTTPTransportPreHook runs. We snapshot them now
-	// because the fasthttp RequestCtx is recycled after the handler returns — the
-	// WebSocket session outlives it.
-	middlewareContextValues := snapshotRealtimeMiddlewareValues(ctx)
 
 	upgrader := h.websocketUpgrader(realtimeClientProtocol(rtProvider, model, "").RealtimeWebSocketSubprotocol())
 	err = upgrader.Upgrade(ctx, func(conn *ws.Conn) {
@@ -393,7 +392,7 @@ func (h *WSRealtimeHandler) runBootstrappedRealtimeSession(
 	}
 	// Third admission question, on the routed target, still before the session slot and the
 	// upstream connection: a key not granted this provider or model spends nothing beyond the socket.
-	if modelErr := refuseUngrantedRealtimeModel(preReqCtx, providerKey, model); modelErr != nil {
+	if modelErr := refuseUngrantedRealtimeModel(preReqCtx, h.config, providerKey, model); modelErr != nil {
 		clientConn.writeRealtimeError(modelErr)
 		preReqCancel()
 		return
@@ -506,13 +505,12 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 	defer cancel()
 
 	// Restore governance and routing values from the transport middleware context.
-	// These include routing rule ID/name, virtual key ID/name, routing engines,
+	// These include model router ID/name, virtual key ID/name, routing engines,
 	// routing engine logs, raw-storage header overrides, and other values set by
 	// HTTPTransportPreHook plugins (governance, prompts, etc.).
 	applyRealtimeMiddlewareValues(bifrostCtx, middlewareValues)
-	// The middleware values are where the user the upgrade authenticated arrives, after the
-	// session context settled its identity from the headers alone, so it is settled again now
-	// that everything the connection presented is on it.
+	// The middleware values may replace identity values the session context settled from the
+	// captured setup, so the identity is settled again from what is on it now.
 	lib.SettleIdentity(bifrostCtx)
 
 	token := extractRealtimeTokenFromAuth(setupHeaders)
@@ -589,6 +587,8 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 
 	// Tag the session context with transport type for downstream logging/metadata.
 	bifrostCtx.SetValue(schemas.BifrostContextKeyRealtimeTransport, "websocket")
+	// The session dials its upstream from rtProvider, and every turn context copies this one.
+	recordUpstreamProcessingRegion(bifrostCtx, rtProvider)
 
 	var translator schemas.RealtimeTranslator
 	if clientConn.native == nil {
@@ -1544,7 +1544,7 @@ func newRealtimeWireBifrostError(status int, code, message string) *schemas.Bifr
 // applyRealtimeMiddlewareValues copies governance and routing values from the transport
 // middleware BifrostContext (populated by HTTPTransportPreHook plugins) to the long-lived
 // WebSocket session context. Without this, values set by the governance plugin during
-// the HTTP upgrade (routing rule ID/name, VK ID/name, routing engines, routing engine
+// the HTTP upgrade (model router ID/name, VK ID/name, routing engines, routing engine
 // logs, raw-storage overrides) would be lost because the WebSocket handler creates a
 // fresh BifrostContext that outlives the fasthttp request.
 //
@@ -1575,13 +1575,13 @@ const governanceVirtualKeyMetadataContextKey schemas.BifrostContextKey = "bifros
 // realtimeMiddlewareKeys lists the BifrostContext keys that TransportInterceptorMiddleware
 // copies from the governance plugin's context onto individual fasthttp UserValue slots.
 // We snapshot exactly these keys before the WebSocket upgrade so the long-lived session
-// has access to routing rule info, virtual key resolution, routing engine logs, etc.
+// has access to model router info, virtual key resolution, routing engine logs, etc.
 var realtimeMiddlewareKeys = []any{
 	schemas.BifrostContextKeyGovernanceVirtualKeyID,
 	schemas.BifrostContextKeyGovernanceVirtualKeyName,
 	governanceVirtualKeyMetadataContextKey,
-	schemas.BifrostContextKeyGovernanceRoutingRuleID,
-	schemas.BifrostContextKeyGovernanceRoutingRuleName,
+	schemas.BifrostContextKeyModelRouterID,
+	schemas.BifrostContextKeyModelRouterName,
 	schemas.BifrostContextKeyGovernanceCustomerID,
 	schemas.BifrostContextKeyGovernanceCustomerName,
 	schemas.BifrostContextKeyGovernanceTeamID,
@@ -1617,7 +1617,7 @@ var realtimeMiddlewareKeys = []any{
 // snapshotRealtimeMiddlewareValues reads governance/routing values from the fasthttp
 // context's UserValue store. TransportInterceptorMiddleware copies them there as
 // individual key-value pairs (not inside a BifrostContext). Routing engine logs
-// emitted by PreRequestHook (governance routing rules, LB, modelcatalogresolver)
+// emitted by PreRequestHook (model routers, LB, modelcatalogresolver)
 // are surfaced through the same mechanism — the hooks write them onto preReqCtx
 // and handleUpgrade mirrors that ctx's user values onto the fasthttp ctx before
 // this function is called.

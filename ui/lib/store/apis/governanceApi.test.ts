@@ -1,4 +1,4 @@
-import type { AnalyzerConfig, ModelRouterRouting, ModelRouterTarget } from "@/lib/types/complexityRouter";
+import type { AnalyzerConfig, ModelRouterRouting, ModelRouterTarget } from "@/lib/types/modelRouters";
 import { configureStore } from "@reduxjs/toolkit";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { baseApi, getErrorMessage } from "./baseApi";

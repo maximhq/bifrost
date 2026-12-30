@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -76,8 +77,7 @@ type complexityGenerationRegistry struct {
 	nodeID      string
 	generations generationLister
 
-	mu      sync.Mutex
-	current string
+	mu sync.Mutex
 	// targets are namespaces this node claimed ahead of activating them: a
 	// warm in progress. A claim made once would expire under a warm slower than
 	// complexityGenerationExpiry, so each heartbeat restates these until the
@@ -140,47 +140,47 @@ func (r *complexityGenerationRegistry) Run(ctx context.Context) {
 		case <-heartbeat.C:
 			r.heartbeatOnce(ctx)
 		case <-sweep.C:
-			r.heartbeatOnce(ctx)
-			r.sweepOnce(ctx)
+			r.sweepOnce(ctx, r.heartbeatOnce(ctx))
 		}
 	}
 }
 
-// heartbeatOnce records the generation this node is using now.
-func (r *complexityGenerationRegistry) heartbeatOnce(ctx context.Context) {
+// heartbeatOnce records every generation this node is using now, and the ones it is building,
+// and returns the ones it is using: one per classifier with distinct settings, so several when
+// several routers classify differently. Each served generation is claimed, not only one: a claim
+// that is not restated expires, and a peer's sweep would then delete a generation one of this
+// node's routers still serves.
+func (r *complexityGenerationRegistry) heartbeatOnce(ctx context.Context) (serving []string) {
 	generations, err := r.generations.ListComplexityGenerations(ctx)
 	if err != nil {
 		// An unreadable store says nothing about what this node is serving, and
 		// dropping the claim would invite a sweep to collect it.
-		return
+		return nil
 	}
-	var active string
+	var active []string
 	for _, generation := range generations {
 		if generation.Active {
-			active = generation.Namespace
-			break
+			active = append(active, generation.Namespace)
 		}
 	}
 
 	r.mu.Lock()
-	r.current = active
-	held := make([]string, 0, len(r.targets)+1)
-	if active != "" {
-		held = append(held, active)
-	}
+	held := make([]string, 0, len(active)+len(r.targets))
+	held = append(held, active...)
 	for namespace := range r.targets {
-		if namespace != active {
+		if !slices.Contains(active, namespace) {
 			held = append(held, namespace)
 		}
 	}
 	r.mu.Unlock()
 
 	if len(held) == 0 {
-		return
+		return active
 	}
 	if err := r.recordClaims(ctx, held...); err != nil && r.logger != nil {
 		r.logger.Debug("[Governance] Failed to register semantic complexity generation: %v", err)
 	}
+	return active
 }
 
 // recordClaims stamps this node's claim on each namespace, under the lock.
@@ -202,8 +202,9 @@ func (r *complexityGenerationRegistry) recordClaims(ctx context.Context, namespa
 	})
 }
 
-// sweepOnce deletes every generation no node has claimed.
-func (r *complexityGenerationRegistry) sweepOnce(ctx context.Context) {
+// sweepOnce deletes every generation no node has claimed. serving is what the
+// heartbeat that runs just before it found this node using.
+func (r *complexityGenerationRegistry) sweepOnce(ctx context.Context, serving []string) {
 	if err := r.withLock(ctx, func(lock *configstore.DistributedLock) error {
 		claims, err := r.readClaims(ctx)
 		if err != nil {
@@ -215,12 +216,12 @@ func (r *complexityGenerationRegistry) sweepOnce(ctx context.Context) {
 		for _, claim := range claims {
 			inUse[claim.Namespace] = struct{}{}
 		}
-		// This node's own generation may not have reached the row yet on a first
-		// pass, so it is protected directly as well as by its claim.
-		r.mu.Lock()
-		if r.current != "" {
-			inUse[r.current] = struct{}{}
+		// This node's own generations may not have reached the row yet on a first
+		// pass, so they are protected directly as well as by their claims.
+		for _, namespace := range serving {
+			inUse[namespace] = struct{}{}
 		}
+		r.mu.Lock()
 		for namespace := range r.targets {
 			inUse[namespace] = struct{}{}
 		}

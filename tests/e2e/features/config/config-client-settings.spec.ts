@@ -4,6 +4,7 @@ import type { Page, WebSocketRoute } from '@playwright/test'
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { ConfigSettingsState } from './pages/config-settings.page'
+import { waitForNetworkIdle } from '../../core/utils/test-helpers'
 import { DefaultCoreConfig } from '../../../../ui/lib/types/coreConfigDefaults'
 
 test.describe('Skills marketplace URL settings', () => {
@@ -252,6 +253,31 @@ test.describe('Client Settings', () => {
     )
   })
 
+  // The switch shows the User-Agent as on; the stored field is its opposite, disable_bifrost_user_agent.
+  test('should save and persist the Bifrost User-Agent switch', async ({ configSettingsPage, request }) => {
+    const original = (await coreConfigApi.get(request)).client_config.disable_bifrost_user_agent ?? false
+    try {
+      const uaSwitch = configSettingsPage.bifrostUserAgentSwitch
+      await expect(uaSwitch).toBeVisible()
+      await expect(configSettingsPage.page.getByText('bifrost/<version>')).toBeVisible()
+
+      for (const sendUserAgent of [!(await configSettingsPage.getSwitchState(uaSwitch)), true]) {
+        if ((await configSettingsPage.getSwitchState(uaSwitch)) !== sendUserAgent) {
+          await uaSwitch.click()
+          await configSettingsPage.saveSettings()
+        }
+        await expect
+          .poll(async () => (await coreConfigApi.get(request)).client_config.disable_bifrost_user_agent ?? false)
+          .toBe(!sendUserAgent)
+
+        await configSettingsPage.goto('client-settings')
+        await expect(uaSwitch).toHaveAttribute('data-state', sendUserAgent ? 'checked' : 'unchecked')
+      }
+    } finally {
+      await coreConfigApi.updateClientConfig(request, { disable_bifrost_user_agent: original })
+    }
+  })
+
   test('should save and persist extra fields placement', async ({ configSettingsPage, page }) => {
     await expect(configSettingsPage.extraFieldsPlacementSelect).toBeVisible()
 
@@ -420,5 +446,44 @@ test.describe('Auto mode classifier model picker', () => {
       classifier: { provider: 'openrouter', model },
       reviewer: { provider: 'openrouter', model },
     })
+  })
+
+  test('saves a typed threshold beside the pair, leaves an empty one unset and holds save outside 1 to 100', async ({ page }) => {
+    await mockUnconfiguredInstance(page, { disableOnboarding: true })
+    await page.route('**/api/providers', route => route.fulfill({ json: { providers: [{ name: 'openrouter' }] } }))
+    const model = 'anthropic/claude-sonnet-4'
+    await page.route('**/api/models?**', route => {
+      const provider = new URL(route.request().url()).searchParams.get('provider')
+      return route.fulfill({ json: { models: provider === 'openrouter' ? [{ provider, name: model }] : [], total: provider === 'openrouter' ? 1 : 0 } })
+    })
+    await page.goto('/workspace/config/client-settings')
+    await waitForNetworkIdle(page)
+    for (const field of ['classifier', 'reviewer']) {
+      const picker = page.getByTestId('client-settings-' + field)
+      await page.getByTestId('client-settings-' + field + '-provider').click()
+      await page.getByRole('option', { name: /openrouter/i }).click()
+      await picker.click()
+      await page.getByRole('option').filter({ hasText: model }).first().click()
+    }
+    const classifierThreshold = page.getByTestId('client-settings-classifier-threshold')
+    const reviewerThreshold = page.getByTestId('client-settings-reviewer-threshold')
+    await expect(classifierThreshold).toHaveAttribute('placeholder', '50')
+    await expect(reviewerThreshold).toHaveAttribute('placeholder', '50')
+    const save = page.getByTestId('client-settings-save-btn')
+    for (const outside of ['0', '101', '20.5']) {
+      await classifierThreshold.fill(outside)
+      await expect(save, 'classifier threshold ' + outside).toBeDisabled()
+    }
+    await classifierThreshold.fill('20')
+    await expect(save).toBeEnabled()
+    const saving = page.waitForRequest(req => req.method() === 'PUT' && new URL(req.url()).pathname === '/api/config')
+    await save.click()
+    const saved = (await saving).postDataJSON().client_config
+    expect(saved.safeguards_classifier).toEqual({
+      classifier: { provider: 'openrouter', model },
+      reviewer: { provider: 'openrouter', model },
+    })
+    expect(saved.safeguards_classifier_threshold).toBe(20)
+    expect(saved.safeguards_reviewer_threshold ?? null).toBeNull()
   })
 })

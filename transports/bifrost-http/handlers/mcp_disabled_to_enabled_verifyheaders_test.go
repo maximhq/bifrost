@@ -17,25 +17,28 @@ import (
 )
 
 // fakeMCPManagerVerifyOnly is a minimal MCPManager test double for this path.
-// It records VerifyHeadersConnection and UpdateMCPClient calls so the test can
-// assert pre-flight verification ran and no live update happened on failure.
+// It records VerifyMCPClient and ReloadMCPClient calls so the test can assert
+// the check before the write ran and memory was not asked to follow on failure.
 // The embedded MCPManager is nil, so a cache eviction this path never makes panics.
 type fakeMCPManagerVerifyOnly struct {
 	MCPManager
 	verifyCalls int
-	updateCalls int
+	reloadCalls int
+	// verified is the config the last VerifyMCPClient checked.
+	verified *schemas.MCPClientConfig
 }
 
-func (m *fakeMCPManagerVerifyOnly) AddMCPClient(_ context.Context, _ *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
-	return nil
-}
 func (m *fakeMCPManagerVerifyOnly) RemoveMCPClient(_ context.Context, _ string) error { return nil }
-func (m *fakeMCPManagerVerifyOnly) UpdateMCPClient(_ context.Context, _ string, _ *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
-	m.updateCalls++
+func (m *fakeMCPManagerVerifyOnly) ReloadMCPClientCredentials(_ context.Context, _ string, _ ...livestore.RefreshOption) error {
 	return nil
 }
-func (m *fakeMCPManagerVerifyOnly) UpdateMCPClientCredentials(_ context.Context, _ string, _ *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
-	return nil
+
+// VerifyMCPClient counts the check, keeps the config it checked and answers as an upstream that
+// refuses the client.
+func (m *fakeMCPManagerVerifyOnly) VerifyMCPClient(_ context.Context, config *schemas.MCPClientConfig) (*schemas.MCPDiscovery, error) {
+	m.verifyCalls++
+	m.verified = config
+	return nil, errors.New("rejected by upstream")
 }
 func (m *fakeMCPManagerVerifyOnly) ReconnectMCPClient(_ context.Context, _ string) error { return nil }
 func (m *fakeMCPManagerVerifyOnly) RefreshMCPClientTools(_ context.Context, _ string) (int, error) {
@@ -44,14 +47,17 @@ func (m *fakeMCPManagerVerifyOnly) RefreshMCPClientTools(_ context.Context, _ st
 func (m *fakeMCPManagerVerifyOnly) CloseAndMarkNeedsReauth(_ context.Context, _ string) error {
 	return nil
 }
-func (m *fakeMCPManagerVerifyOnly) DisableMCPClient(_ context.Context, _ string) error { return nil }
-func (m *fakeMCPManagerVerifyOnly) EnableMCPClient(_ context.Context, _ string) error  { return nil }
+
+// ReloadMCPClient counts the call and leaves memory as it is.
+func (m *fakeMCPManagerVerifyOnly) ReloadMCPClient(_ context.Context, _ string, _ ...livestore.RefreshOption) error {
+	m.reloadCalls++
+	return nil
+}
 func (m *fakeMCPManagerVerifyOnly) VerifyPerUserOAuthConnection(_ context.Context, _ *schemas.MCPClientConfig, _ string) (*schemas.MCPDiscovery, error) {
 	return &schemas.MCPDiscovery{}, nil
 }
 func (m *fakeMCPManagerVerifyOnly) VerifyHeadersConnection(_ context.Context, _ *schemas.MCPClientConfig, _ map[string]string) (*schemas.MCPDiscovery, error) {
-	m.verifyCalls++
-	return nil, errors.New("rejected by upstream")
+	return nil, errors.New("must not be reached: a shared client is checked with VerifyMCPClient")
 }
 func (m *fakeMCPManagerVerifyOnly) SetClientDiscovery(_ string, _ *schemas.MCPDiscovery) {
 }
@@ -150,6 +156,7 @@ func TestUpdateMCPClient_DisabledToEnabled_WithInvalidReplacementHeaders_Preflig
 		ID:                "client-1",
 		Name:              "Test",
 		ConnectionType:    schemas.MCPConnectionTypeHTTP,
+		ConnectionString:  schemas.NewSecretVar("https://upstream.example/mcp"),
 		AuthType:          schemas.MCPAuthTypeHeaders,
 		Disabled:          true,
 		Headers:           map[string]schemas.SecretVar{"Authorization": plain("Bearer old")},
@@ -182,10 +189,13 @@ func TestUpdateMCPClient_DisabledToEnabled_WithInvalidReplacementHeaders_Preflig
 		t.Fatalf("expected 422, got %d: %s", code, string(ctx.Response.Body()))
 	}
 	if mgr.verifyCalls != 1 {
-		t.Fatalf("expected VerifyHeadersConnection to run once, got %d", mgr.verifyCalls)
+		t.Fatalf("expected VerifyMCPClient to run once, got %d", mgr.verifyCalls)
 	}
-	if mgr.updateCalls != 0 {
-		t.Fatalf("expected no live UpdateMCPClient on pre-flight failure, got %d", mgr.updateCalls)
+	if auth, ok := mgr.verified.Headers["Authorization"]; !ok || auth.GetValue() != "Bearer new-invalid" || mgr.verified.Disabled {
+		t.Fatalf("the check ran on %+v, want the enabled client with the replacement headers", mgr.verified)
+	}
+	if mgr.reloadCalls != 0 {
+		t.Fatalf("expected no ReloadMCPClient when the check fails, got %d", mgr.reloadCalls)
 	}
 	if cfgStore.updates != 0 {
 		t.Fatalf("expected no DB UpdateMCPClientConfig on pre-flight failure, got %d", cfgStore.updates)

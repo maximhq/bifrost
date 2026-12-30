@@ -975,7 +975,6 @@ func (s *semanticLifecycleProbeStore) CreateNamespace(ctx context.Context, names
 // one distinct shared phrase per routing tier.
 func testSemanticClassifierConfig(vectorStore string) AnalyzerConfig {
 	return AnalyzerConfig{
-		TierBoundaries: DefaultTierBoundaries(),
 		Keywords: EditableKeywordConfig{
 			SimpleKeywords:  []string{"simple exemplar"},
 			MediumKeywords:  []string{"medium exemplar"},

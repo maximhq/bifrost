@@ -25,6 +25,7 @@ type TableProvider struct {
 	PromptCacheJSON          string                        `gorm:"type:text" json:"-"`                                // JSON serialized schemas.PromptCacheConfig
 	InjectedToolsJSON        string                        `gorm:"type:text" json:"-"`                                // JSON serialized schemas.InjectedToolsConfig
 	PassthroughJSON          string                        `gorm:"type:text" json:"-"`                                // JSON serialized schemas.PassthroughPolicy
+	OnClientDisconnectJSON   string                        `gorm:"type:text" json:"-"`                                // JSON serialized schemas.ClientDisconnectPolicy
 	SendBackRawRequest       bool                          `json:"send_back_raw_request"`
 	SendBackRawResponse      bool                          `json:"send_back_raw_response"`
 	StoreRawRequestResponse  bool                          `json:"store_raw_request_response"`
@@ -43,11 +44,12 @@ type TableProvider struct {
 	ProxyConfig              *schemas.ProxyConfig              `gorm:"-" json:"proxy_config,omitempty"`
 
 	// Custom provider fields
-	CustomProviderConfig *schemas.CustomProviderConfig `gorm:"-" json:"custom_provider_config,omitempty"`
-	OpenAIConfig         *schemas.OpenAIConfig         `gorm:"-" json:"openai_config,omitempty"`
-	PromptCache          *schemas.PromptCacheConfig    `gorm:"-" json:"prompt_cache,omitempty"`
-	InjectedTools        []schemas.InjectedTool        `gorm:"-" json:"injected_tools,omitempty"`
-	Passthrough          *schemas.PassthroughPolicy    `gorm:"-" json:"passthrough,omitempty"`
+	CustomProviderConfig *schemas.CustomProviderConfig   `gorm:"-" json:"custom_provider_config,omitempty"`
+	OpenAIConfig         *schemas.OpenAIConfig           `gorm:"-" json:"openai_config,omitempty"`
+	PromptCache          *schemas.PromptCacheConfig      `gorm:"-" json:"prompt_cache,omitempty"`
+	InjectedTools        []schemas.InjectedTool          `gorm:"-" json:"injected_tools,omitempty"`
+	Passthrough          *schemas.PassthroughPolicy      `gorm:"-" json:"passthrough,omitempty"`
+	OnClientDisconnect   *schemas.ClientDisconnectPolicy `gorm:"-" json:"on_client_disconnect,omitempty"`
 
 	// Metadata is free-form key/value data the operator attaches to the provider (owner, region,
 	// cost center, ...). Validated by ValidateMetadata; an empty map is stored as NULL.
@@ -166,6 +168,15 @@ func (p *TableProvider) BeforeSave(tx *gorm.DB) error {
 		return err
 	}
 	p.Tags = tags
+	if p.OnClientDisconnect != nil {
+		data, err := json.Marshal(p.OnClientDisconnect)
+		if err != nil {
+			return err
+		}
+		p.OnClientDisconnectJSON = string(data)
+	} else {
+		p.OnClientDisconnectJSON = ""
+	}
 	// Validate governance fields
 	if p.BudgetID != nil && strings.TrimSpace(*p.BudgetID) == "" {
 		return fmt.Errorf("budget_id cannot be an empty string")
@@ -259,6 +270,14 @@ func (p *TableProvider) AfterFind(tx *gorm.DB) error {
 			return err
 		}
 		p.Passthrough = &passthrough
+	}
+
+	if p.OnClientDisconnectJSON != "" {
+		var onClientDisconnect schemas.ClientDisconnectPolicy
+		if err := json.Unmarshal([]byte(p.OnClientDisconnectJSON), &onClientDisconnect); err != nil {
+			return err
+		}
+		p.OnClientDisconnect = &onClientDisconnect
 	}
 
 	return nil

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,7 +28,7 @@ func TestIntegration_FullChatWorkflow(t *testing.T) {
 	require.NoError(t, RegisterCalculatorTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// 2. Add HTTP client if available (in addition to InProcess)
 	config := GetTestConfig(t)
@@ -99,7 +100,7 @@ func TestIntegration_FullResponsesWorkflow(t *testing.T) {
 	require.NoError(t, RegisterCalculatorTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	// 2. Execute tools in Responses format
 	ctx := createTestContext()
@@ -211,7 +212,7 @@ func TestIntegration_MultiClientMultiTool(t *testing.T) {
 	require.NoError(t, RegisterWeatherTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -275,7 +276,7 @@ func TestIntegration_ToolConflictResolution(t *testing.T) {
 	require.NoError(t, RegisterWeatherTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -349,7 +350,7 @@ func TestIntegration_ReconnectDuringExecution(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -475,7 +476,7 @@ func TestIntegration_ErrorRecovery(t *testing.T) {
 	require.NoError(t, RegisterCalculatorTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -534,7 +535,7 @@ func TestIntegration_PartialFailure(t *testing.T) {
 	require.NoError(t, RegisterCalculatorTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -597,7 +598,7 @@ func TestIntegration_HighLoadScenario(t *testing.T) {
 	require.NoError(t, RegisterWeatherTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 

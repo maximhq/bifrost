@@ -768,6 +768,28 @@ func TestValidateConfigSchema_ProviderKey_MissingWeight(t *testing.T) {
 	}
 }
 
+// providers allows unknown keys, so the alchemy entry only shows when an invalid alchemy
+// block is rejected: without it, any object would pass under "alchemy".
+func TestValidateConfigSchema_AlchemyProvider(t *testing.T) {
+	valid := `{
+		"providers": {
+			"alchemy": {
+				"keys": [{"name": "alchemy-key", "value": "env.ALCHEMY_API_KEY", "weight": 1.0, "models": ["zai-org/GLM-5.3"]}],
+				"network_config": {"default_request_timeout_in_seconds": 300, "max_retries": 2},
+				"concurrency_and_buffer_size": {"concurrency": 10, "buffer_size": 100}
+			}
+		}
+	}`
+	if err := ValidateConfigSchema([]byte(valid), loadLocalSchema(t)); err != nil {
+		t.Errorf("expected alchemy with the shared provider settings to pass validation, got error: %v", err)
+	}
+
+	missingWeight := `{"providers": {"alchemy": {"keys": [{"name": "alchemy-key", "value": "env.ALCHEMY_API_KEY"}]}}}`
+	if err := ValidateConfigSchema([]byte(missingWeight), loadLocalSchema(t)); err == nil {
+		t.Error("expected an alchemy key missing 'weight' to fail validation")
+	}
+}
+
 // =============================================================================
 // Governance Budget Required Fields Tests
 // =============================================================================
@@ -1410,6 +1432,48 @@ func TestValidateConfigSchema_MCPClientConfig_PerUserDiscovery(t *testing.T) {
 	off := `{"mcp": {"client_configs": [{"name": "notes", "connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "headers", "per_user_discovery": false}]}}`
 	if err := ValidateConfigSchema([]byte(off), schema); err != nil {
 		t.Errorf("expected per_user_discovery false to be accepted on any auth type, got: %v", err)
+	}
+}
+
+// last_user_credential "enabled" is accepted by the config schema only on
+// per_user_oauth, the one auth type that keeps an admin discovery credential.
+func TestValidateConfigSchema_MCPClientConfig_LastUserCredential(t *testing.T) {
+	schema := loadLocalSchema(t)
+	for _, tc := range []struct {
+		name   string
+		client string
+		valid  bool
+	}{
+		{"oauth", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "oauth"`, false},
+		{"per_user_oauth", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "per_user_oauth"`, true},
+		{"headers", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "headers"`, false},
+		{"per_user_headers", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "per_user_headers", "per_user_header_keys": ["x-api-key"]`, false},
+		{"token_exchange", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "token_exchange", "token_exchange": {"audience": "api://notes", "client_id": "exchange-app"}`, false},
+		{"no auth_type", `"connection_type": "http", "connection_string": "http://localhost:3001/mcp"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := `{"mcp": {"client_configs": [{"name": "notes", ` + tc.client + `, "last_user_credential": "enabled"}]}}`
+			err := ValidateConfigSchema([]byte(config), schema)
+			if tc.valid && err != nil {
+				t.Errorf("expected last_user_credential to be accepted, got: %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Error("expected last_user_credential to be rejected")
+			}
+		})
+	}
+
+	for value, valid := range map[string]bool{`"inherit"`: true, `"disabled"`: true, `"on"`: false, `true`: false} {
+		config := `{"mcp": {"client_configs": [{"name": "notes", "connection_type": "http", "connection_string": "http://localhost:3001/mcp", "auth_type": "headers", "last_user_credential": ` + value + `}]}}`
+		if err := ValidateConfigSchema([]byte(config), schema); valid != (err == nil) {
+			t.Errorf("last_user_credential %s on a headers client: valid = %v, got: %v", value, valid, err)
+		}
+	}
+	for value, valid := range map[string]bool{`true`: true, `false`: true, `"enabled"`: false} {
+		config := `{"client": {"mcp_last_user_credential": ` + value + `}}`
+		if err := ValidateConfigSchema([]byte(config), schema); valid != (err == nil) {
+			t.Errorf("client.mcp_last_user_credential %s: valid = %v, got: %v", value, valid, err)
+		}
 	}
 }
 
@@ -2866,6 +2930,8 @@ func validateConfig(t *testing.T, schema *jsonschema.Schema, configJSON string) 
 	return schema.Validate(v)
 }
 
+// TestSchemaComplexityAnalyzerDependencies checks the classifier settings' dependencies on a
+// classifier model router, which carries them.
 func TestSchemaComplexityAnalyzerDependencies(t *testing.T) {
 	compiled := compileSchema(t)
 
@@ -3119,7 +3185,7 @@ func TestSchemaComplexityAnalyzerDependencies(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			config := fmt.Sprintf(`{"governance":{"complexity_analyzer_config":%s}}`, tt.analyzer)
+			config := fmt.Sprintf(`{"model_routers":[%s]}`, modelRouterSchemaConfig(tt.analyzer))
 			// Suggestions are a model router's; their rules are checked there.
 			if strings.Contains(tt.analyzer, `"suggestions"`) {
 				config = fmt.Sprintf(`{"model_routers":[%s]}`, modelRouterSchemaConfig(tt.analyzer))
@@ -3177,23 +3243,86 @@ func complexityAnalyzerSchemaConfig(fields ...string) string {
 }
 
 // modelRouterSchemaConfig turns a complexityAnalyzerSchemaConfig into a
-// model_routers entry with the same settings.
+// model_routers entry with the same classifier settings.
 func modelRouterSchemaConfig(analyzer string) string {
-	return `{"id":"suggestions-router","name":"Suggestions router",` + strings.TrimPrefix(analyzer, "{")
+	return `{"id":"router","name":"Router",` + strings.TrimPrefix(analyzer, "{")
 }
 
-// The complexity analyzer config makes no phrase suggestions: only model
-// routers do, so config.json refuses a suggestions block on it, enabled or
-// not, and takes the same block on a router.
-func TestSchemaComplexityAnalyzerConfigRefusesSuggestions(t *testing.T) {
+// A classifier model router carries its own phrase suggestions block, enabled or not.
+func TestSchemaModelRouterTakesSuggestions(t *testing.T) {
 	compiled := compileSchema(t)
 	for _, block := range []string{`{"enabled":true,"provider":"openai","model":"gpt-5"}`, `{"enabled":false}`} {
 		analyzer := complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":`+block)
-		if err := validateConfig(t, compiled, fmt.Sprintf(`{"governance":{"complexity_analyzer_config":%s}}`, analyzer)); err == nil {
-			t.Fatalf("the complexity config must refuse suggestions %s", block)
-		}
 		if err := validateConfig(t, compiled, fmt.Sprintf(`{"model_routers":[%s]}`, modelRouterSchemaConfig(analyzer))); err != nil {
 			t.Fatalf("a model router must take suggestions %s: %v", block, err)
+		}
+	}
+}
+
+// A classifier model router takes its three tier phrase lists only: the schema declares no tier
+// score thresholds, which no classifier reads, and no other keyword lists. Each refused config is
+// a router the schema takes with one retired field added, so it is refused for that field alone.
+func TestSchemaModelRouterRefusesRetiredClassifierFields(t *testing.T) {
+	compiled := compileSchema(t)
+	router := func(analyzer string) string {
+		return fmt.Sprintf(`{"model_routers":[%s]}`, modelRouterSchemaConfig(analyzer))
+	}
+	base := complexityAnalyzerSchemaConfig()
+	if err := validateConfig(t, compiled, router(base)); err != nil {
+		t.Fatalf("the schema must take a model router with the three tier phrase lists: %v", err)
+	}
+	configs := map[string]string{
+		"tier_boundaries": router(complexityAnalyzerSchemaConfig(`,"tier_boundaries":{"simple_medium":0.15,"medium_complex":0.35}`)),
+	}
+	for _, list := range []string{"code_keywords", "reasoning_keywords", "technical_keywords"} {
+		configs[list] = router(strings.Replace(base, `"keywords":{`, `"keywords":{"`+list+`":["func"],`, 1))
+	}
+	for name, config := range configs {
+		if err := validateConfig(t, compiled, config); err == nil {
+			t.Errorf("the schema must refuse a model router with %s", name)
+		}
+	}
+}
+
+// A conditional router classifies nothing, and the loader drops any classifier settings it writes
+// (fileModelRouter), so the rules that tie classifier settings together apply to classifier
+// routers only. Each setting below is taken on a conditional router and refused on a classifier
+// router with the same settings.
+func TestSchemaClassifierRulesApplyToClassifierRoutersOnly(t *testing.T) {
+	compiled := compileSchema(t)
+	const semantic = `"semantic":{"provider":"openai","embedding_model":"text-embedding-3-small"}`
+	settings := map[string]string{
+		"the llm classifier without an llm block":    `"classifier":"llm"`,
+		"session retention without a semantic block": `"session":{"enabled":true}`,
+		"the llm fallback without an llm block":      `"semantic":{"provider":"openai","embedding_model":"text-embedding-3-small","fallback":"llm"}`,
+		"suggestions without a semantic block":       `"suggestions":{"enabled":true,"provider":"openai","model":"gpt-5"}`,
+		"suggestions with no model and no llm block": semantic + `,"suggestions":{"enabled":true}`,
+	}
+	for name, setting := range settings {
+		conditional := `{"model_routers":[{"id":"router","name":"Router","mode":"conditional","targets":[{"provider":"openai","weight":1}],` + setting + `}]}`
+		if err := validateConfig(t, compiled, conditional); err != nil {
+			t.Errorf("a conditional router must be taken with %s, which the loader drops: %v", name, err)
+		}
+		classifier := `{"model_routers":[{"id":"router","name":"Router","keywords":{"simple_keywords":["hi"],"medium_keywords":["build"],"complex_keywords":["design a system"]},` + setting + `}]}`
+		if err := validateConfig(t, compiled, classifier); err == nil {
+			t.Errorf("a classifier router must be refused with %s", name)
+		}
+	}
+}
+
+// The schema refuses governance.routing_rules and governance.complexity_analyzer_config, which
+// v3.0.0 removed: the loader refuses a file that declares either (validateRoutingConfig), so
+// the schema does not declare them. A model router's tier_boundaries is refused with the other
+// retired classifier fields (TestSchemaModelRouterRefusesRetiredClassifierFields).
+func TestSchemaRefusesRemovedRoutingKeys(t *testing.T) {
+	compiled := compileSchema(t)
+	configs := map[string]string{
+		"governance.routing_rules":              `{"governance":{"routing_rules":[{"id":"r1","name":"Rule","cel_expression":"true","targets":[{"provider":"openai","model":"gpt-4o-mini","weight":1}]}]}}`,
+		"governance.complexity_analyzer_config": fmt.Sprintf(`{"governance":{"complexity_analyzer_config":%s}}`, complexityAnalyzerSchemaConfig()),
+	}
+	for key, config := range configs {
+		if err := validateConfig(t, compiled, config); err == nil {
+			t.Errorf("the schema must refuse %s", key)
 		}
 	}
 }
@@ -3419,12 +3548,12 @@ func workloadIssuer(fields string) string {
 	return `,"workloadIdentity":{"additionalTrustedIssuers":[{"name":"IdP","issuerUrl":"https://idp.example","audiences":["a"],` + fields + `}]}`
 }
 
-// TestSchemaSCIMSharedProvisioningFields pins the fields every identity provider inherits from
-// the enterprise mapping.ProvisioningConfig: Cross App Access (crossAppAccess), workload
+// TestSchemaSCIMSharedProvisioningFields pins the fields every identity provider shares:
+// Cross App Access (crossAppAccess), workload
 // identity (workloadIdentity), the token exchange host allowlist (tokenExchangeHosts),
-// accessProfileResolutionStrategy and the minimum session lifetime (minSessionDuration). Each
-// provider's config refuses unknown keys, so a provider missing one of them rejects a config
-// the loader accepts.
+// accessProfileResolutionStrategy, the minimum session lifetime (minSessionDuration),
+// disableClaimMerge and skipUsersWithoutRole. Each provider's config refuses unknown keys, so a provider missing one of
+// them rejects a config the loader accepts.
 func TestSchemaSCIMSharedProvisioningFields(t *testing.T) {
 	compiled := compileSchema(t)
 
@@ -3447,7 +3576,9 @@ func TestSchemaSCIMSharedProvisioningFields(t *testing.T) {
 				`"workloadIdentity":{"additionalTrustedIssuers":[{"name":"AWS prod","kind":"aws","issuerUrl":"https://abc.tokens.sts.global.api.aws","audiences":["https://bifrost.example"]}]},` +
 				`"tokenExchangeHosts":["auth.example.com","login.example.com:8443"],` +
 				`"accessProfileResolutionStrategy":"order",` +
-				`"minSessionDuration":"8h"`
+				`"minSessionDuration":"8h",` +
+				`"disableClaimMerge":true,` +
+				`"skipUsersWithoutRole":true`
 			if err := validateConfig(t, compiled, scimConfig(provider, extra)); err != nil {
 				t.Fatalf("expected config to validate, got: %v", err)
 			}
@@ -3487,6 +3618,10 @@ func TestSchemaSCIMSharedProvisioningFields(t *testing.T) {
 		{name: "tokenExchangeHosts rejects a URL", extra: `,"tokenExchangeHosts":["https://auth.example.com"]`, wantError: true},
 		{name: "tokenExchangeHosts rejects a path", extra: `,"tokenExchangeHosts":["auth.example.com/oauth2"]`, wantError: true},
 		{name: "accessProfileResolutionStrategy rejects unknown values", extra: `,"accessProfileResolutionStrategy":"first"`, wantError: true},
+		{name: "disableClaimMerge false is valid", extra: `,"disableClaimMerge":false`},
+		{name: "disableClaimMerge rejects a string", extra: `,"disableClaimMerge":"true"`, wantError: true},
+		{name: "skipUsersWithoutRole false is valid", extra: `,"skipUsersWithoutRole":false`},
+		{name: "skipUsersWithoutRole rejects a string", extra: `,"skipUsersWithoutRole":"true"`, wantError: true},
 		{name: "minSessionDuration accepts whole days", extra: `,"minSessionDuration":"1d"`},
 		{name: "minSessionDuration accepts compound h/m/s pairs", extra: `,"minSessionDuration":"1h30m"`},
 		{name: "minSessionDuration rejects a number", extra: `,"minSessionDuration":1800`, wantError: true},
@@ -4288,10 +4423,10 @@ func TestSchemaLiveModelsSyncInterval(t *testing.T) {
 func TestSchemaComplexitySemanticTimeout(t *testing.T) {
 	compiled := compileSchema(t)
 	semantic := func(timeout string) string {
-		return `{"governance": {"complexity_analyzer_config": {
+		return `{"model_routers": [{"id": "router", "name": "Router",
 			"keywords": {"simple_keywords": ["hi"], "medium_keywords": ["build"], "complex_keywords": ["design a system"]},
 			"semantic": {"provider": "openai", "embedding_model": "text-embedding-3-small", "timeout": ` + timeout + `}
-		}}}`
+		}]}`
 	}
 
 	for name, timeout := range map[string]string{
@@ -4327,11 +4462,11 @@ func TestSchemaComplexitySemanticTimeout(t *testing.T) {
 func TestSchemaComplexityLLMTimeout(t *testing.T) {
 	compiled := compileSchema(t)
 	llm := func(timeout string) string {
-		return `{"governance": {"complexity_analyzer_config": {
+		return `{"model_routers": [{"id": "router", "name": "Router",
 			"keywords": {"simple_keywords": ["hi"], "medium_keywords": ["build"], "complex_keywords": ["design a system"]},
 			"semantic": {"provider": "openai", "embedding_model": "text-embedding-3-small", "fallback": "llm"},
 			"llm": {"provider": "openai", "model": "gpt-4.1-mini", "timeout": ` + timeout + `}
-		}}}`
+		}]}`
 	}
 
 	for name, timeout := range map[string]string{
@@ -4370,7 +4505,7 @@ func TestSchemaComplexityLLMFallbackRequiresLLMBlock(t *testing.T) {
 		if body != "" {
 			fields += ", " + body
 		}
-		return `{"governance": {"complexity_analyzer_config": {` + fields + `}}}`
+		return `{"model_routers": [{"id": "router", "name": "Router", ` + fields + `}]}`
 	}
 	const semanticBase = `"provider": "openai", "embedding_model": "text-embedding-3-small"`
 	const llmBlock = `"llm": {"provider": "openai", "model": "gpt-4.1-mini"}`
@@ -5604,7 +5739,19 @@ func TestValidateConfigSchema_AuditLogConnectors(t *testing.T) {
 		{"securitylake bad account", `{"type": "securitylake", "enabled": true, "config": {` + strings.Replace(lake, "123456789012\"", "1234\"", 1) + `}}`, false},
 		{"securitylake half a key pair", `{"type": "securitylake", "enabled": true, "config": {` + lake + `, "access_key_id": "AKIA"}}`, false},
 		{"securitylake flush too short", `{"type": "securitylake", "enabled": true, "config": {` + lake + `, "flush_interval_seconds": 10}}`, false},
-		{"unknown type", `{"type": "datadog", "enabled": true, "config": {}}`, false},
+		{"unknown type", `{"type": "elastic", "enabled": true, "config": {}}`, false},
+		{"datadog default site", `{"type": "datadog", "enabled": true, "config": {"api_key": "env.DD_API_KEY", "service": "bifrost-prod", "ddtags": "env:prod", "hostname": "gw-1", "high_severity_only": true}}`, true},
+		{"datadog eu site with env object", `{"type": "datadog", "enabled": true, "config": {"site": "datadoghq.eu", "api_key": {"env_var": "DD_API_KEY", "from_env": true}}}`, true},
+		{"datadog vault ref", `{"type": "datadog", "enabled": true, "config": {"site": "us5.datadoghq.com", "api_key": {"ref": "vault.audit/dd", "type": "vault"}}}`, true},
+		{"datadog invalid site", `{"type": "datadog", "enabled": true, "config": {"site": "invalid.datadoghq.com", "api_key": "env.DD_API_KEY"}}`, false},
+		{"datadog enabled without api_key", `{"type": "datadog", "enabled": true, "config": {"site": "datadoghq.com"}}`, false},
+		{"datadog disabled may omit api_key", `{"type": "datadog", "enabled": false, "config": {"site": "datadoghq.com"}}`, true},
+		{"datadog https intake_url", `{"type": "datadog", "enabled": true, "config": {"api_key": "env.DD_API_KEY", "intake_url": "https://opw.internal:8282/api/v2/logs"}}`, true},
+		{"datadog http intake_url with allow_http", `{"type": "datadog", "enabled": true, "config": {"api_key": "env.DD_API_KEY", "intake_url": "http://opw.internal:8282/api/v2/logs", "allow_http": true}}`, true},
+		{"datadog http intake_url without allow_http", `{"type": "datadog", "enabled": true, "config": {"api_key": "env.DD_API_KEY", "intake_url": "http://opw.internal:8282/api/v2/logs"}}`, false},
+		{"datadog disabled http intake_url without allow_http", `{"type": "datadog", "enabled": false, "config": {"api_key": "env.DD_API_KEY", "intake_url": "http://opw.internal:8282/api/v2/logs"}}`, true},
+		{"datadog relative intake_url", `{"type": "datadog", "enabled": true, "config": {"api_key": "env.DD_API_KEY", "intake_url": "opw.internal:8282/api/v2/logs"}}`, false},
+		{"datadog unknown field", `{"type": "datadog", "enabled": true, "config": {"api_key": "env.DD_API_KEY", "token": "t"}}`, false},
 		{"splunk indexer_ack", `{"type": "splunk", "enabled": true, "config": {"endpoint": "https://hec:8088", "token": "t", "indexer_ack": true}}`, true},
 		{"splunk relative endpoint", `{"type": "splunk", "enabled": true, "config": {"endpoint": "hec.example.com:8088", "token": "t"}}`, false},
 		{"splunk endpoint without host", `{"type": "splunk", "enabled": true, "config": {"endpoint": "https:///services/collector", "token": "t"}}`, false},

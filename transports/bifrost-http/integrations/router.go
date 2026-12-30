@@ -55,6 +55,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -66,9 +67,11 @@ import (
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/providers/bedrock"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/passthroughparse"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
@@ -573,6 +576,16 @@ type PassthroughConfig struct {
 	// AllowedRoutes, when non-empty, restricts the passthrough catch-all to exactly
 	// these method+path pairs instead of forwarding every request under StripPrefix.
 	AllowedRoutes []PassthroughRoute
+	// ExternalRoutes are method+path pairs under StripPrefix that another handler registers (a
+	// WebSocket upgrade). They are never forwarded here; they only complete the Allow header a
+	// restricted router answers a wrong method with.
+	ExternalRoutes []PassthroughRoute
+	// NestedModelPath reports requests whose body names the model where governance does not read it
+	// (a Codex realtime call names it at session.model). Such a request may not also name a model
+	// where governance does read it (a top-level "model" or a model form field): governance would
+	// admit it on that name while the upstream runs the nested one, so it is refused with a 400.
+	NestedModelPath func(method, path string) bool
+
 	StreamingPath func(method, path string) bool   // optional: decides which requests stream, replacing the generic markers
 	ModelFreePath func(method, path string) bool   // optional: requests that run no model, so model allowlists are skipped
 	PathModel     func(path string) string         // optional: the model a provider-shaped path addresses, used for key selection and governance
@@ -582,6 +595,10 @@ type PassthroughConfig struct {
 	BodyModelKeyOnly bool // the BodyModelKey is the only body field that names the model, for an upstream that ignores "model"
 	// ModelList, when it returns a filter, is a model-list request whose response governance trims to the caller's access.
 	ModelList func(method, path string) schemas.PassthroughModelListFilter
+	// UsageNotCharged, when it reports true, marks a request that runs on the caller's own forwarded
+	// credential as paid outside the gateway: governance neither checks nor charges budgets and rate
+	// limits for it, and its log row records the cost anyway. A request the stored key serves is charged.
+	UsageNotCharged func(store lib.HandlerStore) bool
 }
 
 // streams reports whether a passthrough request is served by the streaming handler. When the provider
@@ -597,7 +614,8 @@ func (c *PassthroughConfig) streams(method, path string, bodyStream bool) bool {
 
 // PassthroughRoute is an exact method+path pair a restricted passthrough router
 // (see PassthroughConfig.AllowedRoutes) will forward; any other request under
-// StripPrefix gets no route match (404) instead of being forwarded upstream.
+// StripPrefix gets a JSON 404 (405 for an allowed path called with another method)
+// instead of being forwarded upstream.
 type PassthroughRoute struct {
 	Method string
 	Path   string // full path including the StripPrefix, matched exactly — no wildcard
@@ -640,6 +658,12 @@ type GenericRouter struct {
 
 type modelCatalogProvider interface {
 	GetModelCatalog() *modelcatalog.ModelCatalog
+}
+
+// clientSettingsProvider is implemented by lib.Config; the models listing reads whether auth is
+// enforced on inference from it.
+type clientSettingsProvider interface {
+	ClientSettings() *configstore.ClientConfig
 }
 
 // SetLargePayloadHook sets the hook for large payload detection and streaming.
@@ -746,6 +770,15 @@ func (g *GenericRouter) RegisterRoutes(r *router.Router, middlewares ...schemas.
 			// Restricted mode: only the explicitly allowed method+path pairs are forwarded.
 			for _, allowed := range g.passthroughCfg.AllowedRoutes {
 				r.Handle(strings.ToUpper(allowed.Method), allowed.Path, catchAll)
+			}
+			// Without this, a path outside the list falls through to the dashboard's GET catch-all,
+			// which answers a GET with the HTML shell and any other method with a plain-text 405.
+			// Exact routes, including ones registered elsewhere under the prefix, take precedence.
+			for _, method := range []string{fasthttp.MethodGet, fasthttp.MethodPost, fasthttp.MethodPut, fasthttp.MethodDelete, fasthttp.MethodPatch, fasthttp.MethodHead} {
+				for _, prefix := range g.passthroughCfg.StripPrefix {
+					r.Handle(method, prefix, g.handleUnmatchedPassthroughRoute)
+					r.Handle(method, prefix+"/{path:*}", g.handleUnmatchedPassthroughRoute)
+				}
 			}
 		} else {
 			// Register for all methods that need forwarding
@@ -1090,6 +1123,16 @@ func (g *GenericRouter) handleNonStreamingRequest(ctx *fasthttp.RequestCtx, conf
 			bifrostReq.ListModelsRequest.Provider = ""
 		default:
 			bifrostReq.ListModelsRequest.Provider = schemas.ModelProvider(listModelsProvider)
+		}
+
+		// Refuse an anonymous listing once, as the native models route does: past this point
+		// governance refuses it again for every configured provider and core logs one warning
+		// per provider.
+		if settings, ok := g.handlerStore.(clientSettingsProvider); ok {
+			if refusal := governance.AnonymousListingRefusal(bifrostCtx, settings.ClientSettings().EnforceAuthOnInference); refusal != nil {
+				g.sendError(ctx, bifrostCtx, config.ErrorConverter, refusal)
+				return
+			}
 		}
 
 		var listModelsResponse *schemas.BifrostListModelsResponse
@@ -3099,7 +3142,7 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 			sendHeartbeat := func() bool {
 				return reader.SendHeartbeatWithFraming(heartbeatFraming)
 			}
-			heartbeatDone, heartbeatExited = lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, sendHeartbeat, cancel)
+			heartbeatDone, heartbeatExited = lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, sendHeartbeat, func() { lib.CancelOnClientDisconnect(bifrostCtx, cancel) })
 		}
 
 		defer func() {
@@ -3231,6 +3274,14 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 			shouldSendDoneMarker = false
 		}
 
+		// Drain before trace completion and the deferred review cleanup, which
+		// cancels the context. A kept generation still needs to report final usage.
+		drainDisconnected := func() {
+			lib.CancelOnClientDisconnect(bifrostCtx, cancel)
+			for range streamChan {
+			}
+		}
+
 		// Process streaming responses
 		var reviewStream *safeguardStream
 		reviewChecked := false
@@ -3251,11 +3302,15 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 				case <-bifrostCtx.Done():
 					return
 				case <-reader.Closed():
-					cancel()
+					drainDisconnected()
 					return
 				case verdicts := <-completed:
 					if err := reviewStream.settled(verdicts); err != nil {
-						cancel()
+						if errors.Is(err, context.Canceled) {
+							drainDisconnected()
+						} else {
+							cancel()
+						}
 						return
 					}
 					completed = reviewStream.complete
@@ -3418,6 +3473,10 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 				}
 				if reviewStream != nil {
 					if err := reviewStream.converted(eventType, convertedResponse, stripExtraFields); err != nil {
+						if errors.Is(err, context.Canceled) {
+							drainDisconnected()
+							return
+						}
 						sendConvertedStreamError(newBifrostError(err, "safeguard stream failed"))
 						cancel()
 						return
@@ -3431,7 +3490,12 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 					// We need to cast to BedrockStreamEvent to determine event type and structure
 					if bedrockEvent, ok := convertedResponse.(*bedrock.BedrockStreamEvent); ok {
 						if !sendBedrockEventStream(reader, eventStreamEncoder, bedrockEvent, g.logger) {
-							cancel()
+							select {
+							case <-reader.Closed():
+								drainDisconnected()
+							default:
+								cancel() // encoder failure
+							}
 							return
 						}
 					}
@@ -3480,13 +3544,7 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 				}
 
 				if !sent {
-					cancel() // Client disconnected, cancel upstream stream
-					// Drain remaining chunks so the provider goroutine's defer
-					// (HandleStreamCancellation -> PostLLMHook -> storeOrEnqueueEntry) finishes
-					// before our own defer fires traceCompleter. Without this, Inject runs
-					// against an empty pendingLogsToInject and the cancellation log is orphaned.
-					for range streamChan {
-					}
+					drainDisconnected()
 					return
 				}
 				clientWriteNs += time.Since(writeStart).Nanoseconds()
@@ -3893,12 +3951,13 @@ func parseMultipartPassthroughBody(body []byte, boundary string) (model string, 
 // The token is only forwarded to a TLS upstream (RFC 6750 section 5.3): a non-https
 // UpstreamURL override never receives it. An empty override means the provider's
 // operator-configured BaseURL, which carries the same trust as its stored keys.
-func applyPassthroughCallerAuth(bifrostCtx *schemas.BifrostContext, safeHeaders map[string]string, provider schemas.ModelProvider, authHeader string, upstreamURL string) {
+// It reports whether the caller's token was forwarded, so the call runs on the caller's credential.
+func applyPassthroughCallerAuth(bifrostCtx *schemas.BifrostContext, safeHeaders map[string]string, provider schemas.ModelProvider, authHeader string, upstreamURL string) bool {
 	if authHeader == "" {
-		return
+		return false
 	}
 	if upstreamURL != "" && !strings.HasPrefix(strings.ToLower(upstreamURL), "https://") {
-		return
+		return false
 	}
 	forward := false
 	switch provider {
@@ -3909,10 +3968,11 @@ func applyPassthroughCallerAuth(bifrostCtx *schemas.BifrostContext, safeHeaders 
 		forward = upstreamURL == chatGPTUpstreamURL && isChatGPTBearer(authHeader)
 	}
 	if !forward {
-		return
+		return false
 	}
 	safeHeaders["authorization"] = authHeader
 	bifrostCtx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
+	return true
 }
 
 // PassthroughSafeHeaders returns the client headers a passthrough call may send upstream, lowercased,
@@ -3949,6 +4009,34 @@ func PassthroughSafeHeaders(ctx *fasthttp.RequestCtx) (map[string]string, string
 		safeHeaders[key] += ", " + strings.Join(values, ", ")
 	}
 	return safeHeaders, callerAuth
+}
+
+// handleUnmatchedPassthroughRoute answers a request under a restricted passthrough prefix
+// that matches none of its AllowedRoutes. Nothing is forwarded. The path is compared as the router
+// matched it (the raw path), so a non-canonical spelling of a listed path gets the 404, not a 405
+// naming the method it was sent with. The request's own method is never advertised: it reached this
+// handler, so nothing serves it on this server.
+func (g *GenericRouter) handleUnmatchedPassthroughRoute(ctx *fasthttp.RequestCtx) {
+	passthroughErr := func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
+		return err
+	}
+	path := string(ctx.Request.URI().PathOriginal())
+	method := string(ctx.Method())
+	var allow []string
+	for _, routes := range [][]PassthroughRoute{g.passthroughCfg.AllowedRoutes, g.passthroughCfg.ExternalRoutes} {
+		for _, route := range routes {
+			routeMethod := strings.ToUpper(route.Method)
+			if route.Path == path && routeMethod != method && !slices.Contains(allow, routeMethod) {
+				allow = append(allow, routeMethod)
+			}
+		}
+	}
+	if len(allow) > 0 {
+		ctx.Response.Header.Set(fasthttp.HeaderAllow, strings.Join(allow, ", "))
+		g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(nil, "method "+method+" is not allowed on this passthrough route", fasthttp.StatusMethodNotAllowed))
+		return
+	}
+	g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(nil, "no passthrough route matches the request path", fasthttp.StatusNotFound))
 }
 
 func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
@@ -4000,6 +4088,11 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 			return
 		}
 	}
+	if bodyModel != "" && cfg.NestedModelPath != nil && cfg.NestedModelPath(string(ctx.Method()), path) {
+		err := fmt.Errorf("passthrough request body for %s names the model it runs inside the body, where it is not checked against a top-level model; remove the top-level model", path)
+		g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
+		return
+	}
 	if cfg.BodyModelKey != nil {
 		if key := cfg.BodyModelKey(string(ctx.Method()), path); key != "" {
 			keyModel, err := passthroughBodyKeyModel(body, key)
@@ -4040,7 +4133,12 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	}
 
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, g.handlerStore)
-	applyPassthroughCallerAuth(bifrostCtx, safeHeaders, provider, callerAuth, cfg.UpstreamURL)
+	callerPays := applyPassthroughCallerAuth(bifrostCtx, safeHeaders, provider, callerAuth, cfg.UpstreamURL)
+	// Only a call that runs on the caller's own credential can be left out of limits: without one the
+	// gateway's stored key serves it, and that spend is the gateway's.
+	if callerPays && cfg.UsageNotCharged != nil && cfg.UsageNotCharged(g.handlerStore) {
+		markUsageNotCharged(bifrostCtx)
+	}
 	if cfg.ModelFreePath != nil && cfg.ModelFreePath(string(ctx.Method()), path) {
 		bifrostCtx.SetValue(schemas.BifrostContextKeySkipModelCheck, true)
 	}
@@ -4057,7 +4155,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 		Method:       string(ctx.Method()),
 		Path:         path,
 		APIVersion:   apiVersion,
-		RawQuery:     string(ctx.URI().QueryString()),
+		RawQuery:     passthroughSafeQuery(baseProvider, string(ctx.URI().QueryString())),
 		UpstreamURL:  cfg.UpstreamURL,
 		Body:         body,
 		BodySource:   bodySource,

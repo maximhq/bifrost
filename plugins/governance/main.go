@@ -21,6 +21,8 @@ import (
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/mcpcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/usageticket"
+	"gorm.io/gorm"
 )
 
 // PluginName is the name of the governance plugin
@@ -48,8 +50,10 @@ const (
 )
 
 // LegacyLimitGuard names what already governs an entity's spend, or "" when nothing does. An error
-// means the question could not be answered; callers fail closed rather than write a second cap.
-type LegacyLimitGuard func(ctx context.Context, holderKind, holderID string) (governedBy string, err error)
+// means the question could not be answered; callers fail closed rather than write a second cap. tx is
+// the caller's transaction, so rows it wrote are seen; nil means the guard reads through its own
+// connection.
+type LegacyLimitGuard func(ctx context.Context, tx *gorm.DB, holderKind, holderID string) (governedBy string, err error)
 
 var (
 	legacyLimitGuardMu sync.RWMutex
@@ -65,15 +69,25 @@ func RegisterLegacyLimitGuard(guard LegacyLimitGuard) {
 }
 
 // LegacyLimitsGovernedBy names what already governs this entity's spend, or "" when nothing does -
-// including every build where no guard is registered.
-func LegacyLimitsGovernedBy(ctx context.Context, holderKind, holderID string) (string, error) {
+// including every build where no guard is registered. With a tx the guard runs in a savepoint, so a
+// failed lookup is returned without aborting the caller's transaction on Postgres.
+func LegacyLimitsGovernedBy(ctx context.Context, tx *gorm.DB, holderKind, holderID string) (string, error) {
 	legacyLimitGuardMu.RLock()
 	guard := legacyLimitGuard
 	legacyLimitGuardMu.RUnlock()
 	if guard == nil || holderID == "" {
 		return "", nil
 	}
-	return guard(ctx, holderKind, holderID)
+	var governedBy string
+	err := configstore.RunInSavepoint(ctx, tx, "bifrost_legacy_limit_guard", func() error {
+		var err error
+		governedBy, err = guard(ctx, tx, holderKind, holderID)
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	return governedBy, nil
 }
 
 // Config is the configuration for the governance plugin. Whether a request must present a
@@ -99,8 +113,8 @@ type BaseGovernancePlugin interface {
 	PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.BifrostMCPResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostMCPResponse, *schemas.BifrostError, error)
 	Cleanup() error
 	GetGovernanceStore() GovernanceStore
-	// Routing collaboration: the routing plugin calls these after evaluating routing rules,
-	// so the allowlist and the load balancer both act on the post-rule provider/model.
+	// Routing collaboration: the routing plugin calls these after walking the model routers,
+	// so the allowlist and the load balancer both act on the provider/model the routers chose.
 	// ResolveAccess answers what a request may reach, resolving it once and recording it on the
 	// request's grant so every later reader sees the same answer. A request context that carries no
 	// grant is a wiring fault, and is reported as one.
@@ -108,6 +122,8 @@ type BaseGovernancePlugin interface {
 	// request context concretely because resolution reads request-scoped values off it, which a
 	// plain context.Context carrying the same request cannot provide.
 	ResolveAccess(ctx *schemas.BifrostContext) (schemas.Access, error)
+	// ResolveFallbackAccess is the access a fallback on provider will be matched against.
+	ResolveFallbackAccess(ctx *schemas.BifrostContext, provider schemas.ModelProvider, requestType schemas.RequestType) (schemas.Access, error)
 	GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, budgetBaselines map[string]float64, tokenBaselines map[string]int64, requestBaselines map[string]int64) *BudgetAndRateLimitStatus
 	PublishRoutingAllowlist(ctx *schemas.BifrostContext, modelStr string)
 	LoadBalanceProvider(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error
@@ -126,10 +142,11 @@ type AttributeRoutingEmbeddingCostPlugin interface {
 type GovernancePlugin struct {
 	ctx              context.Context
 	cancelFunc       context.CancelFunc
-	wg               sync.WaitGroup // Track active goroutines
-	cleanupOnce      sync.Once      // Ensure cleanup happens only once
-	resetWorkersOnce sync.Once      // Ensure reset processing starts only once
-	lifecycleMutex   sync.Mutex     // Prevent reset startup and cleanup from overlapping
+	wg               sync.WaitGroup    // Track active goroutines
+	tickets          *usageticket.Book // Charges in flight and the freeze gate of a usage sync; see Tickets
+	cleanupOnce      sync.Once         // Ensure cleanup happens only once
+	resetWorkersOnce sync.Once         // Ensure reset processing starts only once
+	lifecycleMutex   sync.Mutex        // Prevent reset startup and cleanup from overlapping
 	cleanedUp        bool
 
 	// Core components with clear separation of concerns
@@ -228,6 +245,7 @@ func Init(
 
 	ctx, cancelFunc := context.WithCancel(ctx)
 	plugin := &GovernancePlugin{
+		tickets:      usageticket.NewBook(),
 		ctx:          ctx,
 		cancelFunc:   cancelFunc,
 		store:        governanceStore,
@@ -306,6 +324,7 @@ func InitFromStore(
 	tracker := NewUsageTracker(ctx, governanceStore, resolver, configStore, logger)
 	ctx, cancelFunc := context.WithCancel(ctx)
 	plugin := &GovernancePlugin{
+		tickets:      usageticket.NewBook(),
 		ctx:          ctx,
 		cancelFunc:   cancelFunc,
 		store:        governanceStore,
@@ -403,8 +422,8 @@ func (p *GovernancePlugin) HTTPTransportStreamChunkHook(ctx *schemas.BifrostCont
 }
 
 // GetBudgetAndRateLimitStatus reports how close a request is to the limits it answers to, for a
-// provider and model pair. Exposed so routing rules can test budget_used, tokens_used and request
-// counts.
+// provider and model pair. Exposed so a model router's condition can test budget_used,
+// tokens_used and request counts.
 //
 // It reads the request's access off its grant rather than taking a credential: what governs a
 // request is what granted it, and a rule asking "how much room is left" wants the answer for every
@@ -673,7 +692,7 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 		}
 		access := g.Access()
 		if access != nil && runsAsWritten(ctx) {
-			access = literalAccessFor(access, p.modelCatalog, p.live)
+			access = literalAccessFor(access, p.modelCatalog, p.live, isCallerCredentialUsed(ctx, p.live, evaluationRequest.Provider, evaluationRequest.RequestType))
 		}
 		return resolveLimitsWith(ctx, p.store, access, evaluationRequest.Provider, evaluationRequest.Model)
 	}()
@@ -703,20 +722,7 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 	// grant nothing is a different answer, reported by the identity step below; telling a caller who
 	// supplied a key to supply one is not a useful refusal.
 	if !presentedCredentialFor(ctx, evaluationRequest) && p.vkMandatory() {
-		message := "virtual key is required. Provide a virtual key via the x-bf-vk header."
-		if p.isEnterprise {
-			message = "authentication is required. Provide a virtual key (x-bf-vk), API key, or user token."
-		}
-		return nil, &schemas.BifrostError{
-			Type:       new("virtual_key_required"),
-			StatusCode: new(401),
-			Error: &schemas.ErrorField{
-				Message: message,
-			},
-			// Declared, like every other refusal here: left to ClassifyErrorType, a bare 401 reads
-			// as the provider rejecting Bifrost's key.
-			ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypePolicyAccessDenied},
-		}
+		return nil, virtualKeyRequiredError(p.isEnterprise)
 	}
 
 	// Step 2: the access itself: may it be used at all? Whether a credential is real, active and
@@ -918,14 +924,35 @@ func (p *GovernancePlugin) ResolveAccess(ctx *schemas.BifrostContext) (schemas.A
 	return access, nil
 }
 
+// ResolveFallbackAccess is the access a fallback on provider will be matched against, asked before
+// the chain runs. Core drops the first attempt's direct key and key pins before any fallback, so none
+// of them counts; a token that skips key selection stays (see isCallerCredentialUsed). A key the fallback
+// itself pins is not known here, so an alias is judged over every key the permit allows.
+func (p *GovernancePlugin) ResolveFallbackAccess(ctx *schemas.BifrostContext, provider schemas.ModelProvider, requestType schemas.RequestType) (schemas.Access, error) {
+	access, err := p.ResolveAccess(ctx)
+	if err != nil || access == nil {
+		return access, err
+	}
+	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipKeySelection) {
+		return literalAccessFor(access, p.modelCatalog, p.live, bifrost.IsKeySkippingAllowed(configuredBaseProvider(p.live, provider), requestType)), nil
+	}
+	full, ok := access.(*grant.Access)
+	if !ok {
+		return access, nil
+	}
+	// WithModelMatcher copies, so the request's own access is left as it is. Without a context the
+	// matcher and the alias targets see no direct key and no pin.
+	return full.WithModelMatcher(nil).WithKeyScopedMatcher(p.modelMatcher(nil)).WithAliasTargets(p.aliasTargets(nil)), nil
+}
+
 // PreRequestHook is the per-request governance phase: it resolves the request's access, completes
 // its identity on the grant for downstream plugins, and narrows the MCP tool list to what the
 // access allows.
 //
-// It deliberately runs before the routing plugin so a routing rule evaluates against a fully
-// stamped context. The provider allowlist and load balancing that used to live here now run
-// from the routing plugin after rule evaluation, through PublishRoutingAllowlist and
-// LoadBalanceProvider, because both must act on the post-rule model.
+// It deliberately runs before the routing plugin so a model router's condition evaluates against
+// a fully stamped context. The provider allowlist and load balancing run from the routing plugin
+// after the routers, through PublishRoutingAllowlist and LoadBalanceProvider, because both must act
+// on the model the routers chose.
 //
 // Realtime + generic streaming bypass handleRequest (see core/bifrost.go
 // RunRealtimeTurnPreHooks / RunStreamPreHooks) and are still handled at HTTPTransportPreHook.
@@ -1142,6 +1169,9 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	// call that has already happened, and resolving now would answer for whatever configuration has
 	// become in the meantime.
 	access := ctx.Grant().Access()
+	if access != nil && (requestType == schemas.ListModelsRequest || requestType == schemas.PassthroughRequest) && runsAsWritten(ctx) {
+		access = literalAccessFor(access, p.modelCatalog, p.live, isCallerCredentialUsed(ctx, p.live, provider, requestType))
+	}
 
 	// A request that presented something sees only the models it may use, and a credential that
 	// resolved to nothing lists nothing. A request that presented nothing is unrestricted and its
@@ -1172,7 +1202,12 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	// would make polling consume a caller's request allowance for nothing. Charging what was measured
 	// keeps the two apart without this having to know one provider's route shapes from another's.
 	chargeablePassthrough := result != nil && result.PassthroughResponse != nil && result.PassthroughResponse.PassthroughUsage != nil
-	if requestedModel != "" || chargeablePassthrough {
+	// A request the transport marked as paid outside the gateway (a ChatGPT sign-in passthrough call
+	// on a deployment that leaves those out of limits) is charged to nothing, and no budget or rate
+	// limit id is recorded for it, so the usage sync never rebuilds a counter from its log row. Its
+	// cost is still logged: the logging plugin prices it on its own.
+	usageNotCharged := bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeyUsageNotCharged)
+	if (requestedModel != "" || chargeablePassthrough) && !usageNotCharged {
 		// Collect the affected budget and rate-limit IDs synchronously (fast in-memory
 		// lookups) and attach them to the context. The logging plugin reads these keys
 		// when building the log entry, enabling ghost-node usage reconciliation to
@@ -1195,10 +1230,12 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 			accountedBudgets = grant.LimitsFrom(accountedBudgets, untrackedHolderKinds...)
 			accountedRateLimits = grant.LimitsFrom(accountedRateLimits, untrackedHolderKinds...)
 		}
-		if budgetIDs := limitIDsOf(accountedBudgets); len(budgetIDs) > 0 {
+		// The usage sync rebuilds counters from these IDs, so they must match what is billed below.
+		budgetIDs, rateLimitIDs := limitIDsOf(accountedBudgets), limitIDsOf(accountedRateLimits)
+		if len(budgetIDs) > 0 {
 			ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, budgetIDs)
 		}
-		if rateLimitIDs := limitIDsOf(accountedRateLimits); len(rateLimitIDs) > 0 {
+		if len(rateLimitIDs) > 0 {
 			ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, rateLimitIDs)
 		}
 
@@ -1214,9 +1251,16 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 		sessionContinuation := isLiveSessionContinuation(ctx)
 		requestStartedAt, _ := ctx.Value(schemas.BifrostContextKeyRequestStartTime).(time.Time)
 
+		// A streamed request charges only on its final chunk, so only that chunk takes a ticket.
+		var ticket *usageticket.Ticket
+		if !bifrost.IsStreamRequestType(requestType) || isFinalChunk {
+			ticket = p.tickets.Enter(usageticket.ClaimOf(ctx), budgetIDs, rateLimitIDs)
+			usageticket.Attach(ctx, ticket)
+		}
 		p.wg.Add(1)
 		go func() {
 			defer p.wg.Done()
+			defer ticket.Charged()
 			// Recover so a billing panic (e.g. an unexpected nil deref) can never
 			// crash the process and lose in-memory counters.
 			defer func() {
@@ -1384,13 +1428,16 @@ func (p *GovernancePlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 	// Record what the call answered to, the way PostLLMHook does for inference. The logging plugin
 	// reads these keys when it completes the tool log, so a tool call is attributable to the same
 	// budgets and rate limits it was billed against.
-	if budgetIDs := limitIDsOf(budgets); len(budgetIDs) > 0 {
+	budgetIDs, rateLimitIDs := limitIDsOf(budgets), limitIDsOf(rateLimits)
+	if len(budgetIDs) > 0 {
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, budgetIDs)
 	}
-	if rateLimitIDs := limitIDsOf(rateLimits); len(rateLimitIDs) > 0 {
+	if len(rateLimitIDs) > 0 {
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, rateLimitIDs)
 	}
 	requestStartedAt, _ := ctx.Value(schemas.BifrostContextKeyMCPRequestStartTime).(time.Time)
+	ticket := p.tickets.Enter(usageticket.ClaimOf(ctx), budgetIDs, rateLimitIDs)
+	usageticket.Attach(ctx, ticket)
 	usageUpdate := &UsageUpdate{
 		RequestStartedAt: requestStartedAt,
 		Success:          success,
@@ -1408,6 +1455,7 @@ func (p *GovernancePlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
+		defer ticket.Charged()
 		p.tracker.UpdateUsage(p.ctx, usageUpdate)
 	}()
 
@@ -1669,7 +1717,14 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifro
 			tokensUsed, cachedReadTokens = llmUsageTokens(billedUsage)
 			billedReason = "partial_usage_on_error"
 			if p.modelCatalog != nil {
-				cost = p.modelCatalog.CalculateCostForUsage(billedUsage, provider, model, requestType, pricingScopes)
+				routingInfo := bifrostErr.ExtraFields.RoutingInfo
+				if routingInfo.Provider == "" {
+					routingInfo.Provider = provider
+				}
+				if routingInfo.Model == "" {
+					routingInfo.Model = model
+				}
+				cost = p.modelCatalog.CalculateCostForUsage(billedUsage, routingInfo, requestType, pricingScopes)
 			}
 		}
 		if result != nil {
@@ -1720,9 +1775,22 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifro
 	}
 }
 
+// Tickets returns the node's usage ticket book. A usage sync enables it and freezes counters through it.
+func (p *GovernancePlugin) Tickets() *usageticket.Book {
+	return p.tickets
+}
+
 // GetGovernanceStore returns the governance store
 func (p *GovernancePlugin) GetGovernanceStore() GovernanceStore {
 	return p.store
+}
+
+// BeginUsage implements jobaccounting.UsageGate: a job settlement holds its counters through the aggregate
+// row's write and its charge. Both bypass the log writer queue, so the ticket has no log part.
+func (p *GovernancePlugin) BeginUsage(ctx context.Context, budgetIDs, rateLimitIDs []string) (context.Context, func()) {
+	ticket := p.tickets.Enter(nil, budgetIDs, rateLimitIDs)
+	ticket.Logged()
+	return usageticket.ContextWith(ctx, ticket), ticket.Charged
 }
 
 // ReportUsage charges a settled job to the budgets and rate limits its request named, then
@@ -1805,6 +1873,9 @@ func (p *GovernancePlugin) reportBatchModelUsage(ctx context.Context, usage joba
 	ctx = context.WithValue(ctx, literalLimitsContextKey, true)
 	for _, modelUsage := range usage.ModelUsage {
 		budgetIDs, rateLimitIDs := p.store.CollectModelScopedGovernanceIDs(ctx, usage.VirtualKeyID, usage.UserID, usage.Provider, modelUsage.Model)
+		// These limits are known only now, so the ticket takes them in before they are charged. A job
+		// settlement runs outside any request, so it has no claim.
+		usageticket.From(ctx).Extend(nil, append(append([]string(nil), budgetIDs...), rateLimitIDs...))
 		if modelUsage.Cost > 0 {
 			for _, budgetID := range budgetIDs {
 				if alreadyCharged["budget:"+budgetID] {

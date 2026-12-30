@@ -287,8 +287,8 @@ func (c *SemanticClassifier) SetRequestCapture(capture *RequestCapture) {
 }
 
 // SetCaptureRouter names the model router this classifier serves, which its
-// capture namespaces are keyed by; with none (the Complexity Router page's
-// classifier) nothing is captured. Set before the first Configure: a
+// capture namespaces are keyed by; with none nothing is captured. Set before
+// the first Configure: a
 // generation takes its namespace when it starts serving.
 func (c *SemanticClassifier) SetCaptureRouter(routerID string) {
 	c.mu.Lock()

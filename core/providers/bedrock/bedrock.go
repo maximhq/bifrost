@@ -43,6 +43,7 @@ type BedrockProvider struct {
 	customProviderConfig  *schemas.CustomProviderConfig // Custom provider config
 	sendBackRawRequest    bool                          // Whether to include raw request in BifrostResponse
 	sendBackRawResponse   bool                          // Whether to include raw response in BifrostResponse
+	disableStore          bool                          // Whether to force store=false on OpenAI-compatible requests
 }
 
 // bedrockChatResponsePool provides a pool for Bedrock response objects.
@@ -155,6 +156,7 @@ func NewBedrockProvider(config *schemas.ProviderConfig, logger schemas.Logger) (
 		customProviderConfig:  config.CustomProviderConfig,
 		sendBackRawRequest:    config.SendBackRawRequest,
 		sendBackRawResponse:   config.SendBackRawResponse,
+		disableStore:          config.OpenAIConfig != nil && config.OpenAIConfig.DisableStore,
 	}, nil
 }
 
@@ -894,7 +896,7 @@ func (provider *BedrockProvider) listModelsByKey(ctx *schemas.BifrostContext, ke
 	providerName := provider.GetProviderKey()
 	config := key.BedrockKeyConfig
 	region := DefaultBedrockRegion
-	if config.Region != nil && config.Region.GetValue() != "" {
+	if config != nil && config.Region != nil && config.Region.GetValue() != "" {
 		region = config.Region.GetValue()
 	}
 
@@ -1340,7 +1342,8 @@ func (provider *BedrockProvider) ChatCompletion(ctx *schemas.BifrostContext, key
 
 	// Convert using the new response converter
 	convTracer, convHandle := providerUtils.StartResponseConvertorSpan(ctx)
-	bifrostResponse, err := bedrockResponse.ToBifrostChatResponse(ctx, request.Model)
+	// Labelling reads the model an alias resolves to: the alias name itself matches no family.
+	bifrostResponse, err := bedrockResponse.ToBifrostChatResponse(ctx, schemas.ResolveCanonicalModel(ctx, request.Model))
 	if err != nil {
 		if convTracer != nil {
 			convTracer.EndSpan(convHandle, schemas.SpanStatusError, err.Error())
@@ -1350,6 +1353,9 @@ func (provider *BedrockProvider) ChatCompletion(ctx *schemas.BifrostContext, key
 	if convTracer != nil {
 		convTracer.EndSpan(convHandle, schemas.SpanStatusOk, "")
 	}
+
+	// The converter wrote the resolved model; the reply names the model the request did, as Responses does.
+	bifrostResponse.Model = request.Model
 
 	// Override finish reason for structured output (Converse API only)
 	if _, ok := ctx.Value(schemas.BifrostContextKeyStructuredOutputToolName).(string); ok {
@@ -1573,6 +1579,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 			}
 		}()
 		var finishReason *string
+		var stopSequence *string // matched sequence from messageStop's additionalModelResponseFields
 		var progress converseStreamProgress
 		dsml := NewDSMLStreamFilter(ctx, request.Model)
 		chunkIndex := 0
@@ -1593,6 +1600,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 		}
 
 		streamState := NewBedrockStreamStateWithContext(ctx)
+		streamState.model = schemas.ResolveCanonicalModel(ctx, request.Model) // the model an alias resolves to, for labelling
 		var isAccumulatingStructuredOutput, sawCallerToolUse, usedStructuredOutputTool bool
 		var structuredOutputBuilder strings.Builder
 		var heldSO []heldConverseEvent      // events held from the first text until the turn shows whether bf_so_* answered
@@ -1753,6 +1761,9 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 
 				if streamEvent.StopReason != nil {
 					finishReason = schemas.Ptr(anthropic.ConvertAnthropicFinishReasonToBifrost(anthropic.AnthropicStopReason(*streamEvent.StopReason)))
+					if bedrockStopReasonIsLossy(*streamEvent.StopReason) {
+						stopSequence = bedrockMatchedStopSequence(streamEvent.AdditionalModelResponseFields)
+					}
 
 					// Override finish reason for structured output
 					// When structured output is used, tool_use stop reason should appear as "stop" to the client
@@ -1862,6 +1873,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 
 		// Send final chunk with accumulated usage
 		response := providerUtils.CreateBifrostChatCompletionChunkResponse(id, usage, finishReason, chunkIndex, request.Model, 0)
+		response.Choices[0].StopSequence = stopSequence
 		if sendRaw {
 			held.Attach(&response.ExtraFields, true)
 		}
@@ -1941,7 +1953,8 @@ func (provider *BedrockProvider) Responses(ctx *schemas.BifrostContext, key sche
 
 	// Convert using the new response converter
 	convTracer, convHandle := providerUtils.StartResponseConvertorSpan(ctx)
-	bifrostResponse, err := bedrockResponse.ToBifrostResponsesResponse(ctx)
+	// Labelling reads the model an alias resolves to: the alias name itself matches no family.
+	bifrostResponse, err := bedrockResponse.ToBifrostResponsesResponse(ctx, schemas.ResolveCanonicalModel(ctx, request.Model))
 	if err != nil {
 		if convTracer != nil {
 			convTracer.EndSpan(convHandle, schemas.SpanStatusError, err.Error())
@@ -3562,7 +3575,7 @@ func (provider *BedrockProvider) BatchCreate(ctx *schemas.BifrostContext, key sc
 	// Build request
 	bedrockReq := &BedrockBatchJobRequest{
 		JobName: jobName,
-		ModelID: request.Model,
+		ModelID: resolveBedrockBatchModelID(ctx, key, request.Model),
 		RoleArn: roleArn,
 		InputDataConfig: BedrockInputDataConfig{
 			S3InputDataConfig: BedrockS3InputDataConfig{
@@ -4017,11 +4030,7 @@ func (provider *BedrockProvider) BatchRetrieve(ctx *schemas.BifrostContext, keys
 			// Fetch manifest to get record counts (only available after job starts processing)
 			manifest := provider.fetchBatchManifest(ctx, key, region, outputURI)
 			if manifest != nil {
-				result.RequestCounts = schemas.BatchRequestCounts{
-					Total:     manifest.TotalRecordCount,
-					Completed: manifest.ProcessedRecordCount - manifest.ErrorRecordCount,
-					Failed:    manifest.ErrorRecordCount,
-				}
+				result.RequestCounts = toBifrostBatchRequestCounts(bedrockResp.Status, manifest)
 			}
 		}
 
@@ -4319,7 +4328,8 @@ func (provider *BedrockProvider) getModelPathAndRegion(ctx *schemas.BifrostConte
 // search) is counted with that same native Anthropic body under "invokeModel",
 // so the count matches what the model will be billed for and the Converse
 // converter never sees features it cannot express. Everything else keeps the
-// Converse shape.
+// Converse shape. Fields CountTokens refuses but the inference APIs accept are
+// dropped (dropCountTokensRefusedFields).
 func (provider *BedrockProvider) buildCountTokensBody(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) ([]byte, error) {
 	countTokensReq := &BedrockCountTokensRequest{}
 	if responsesUsesAnthropicInvokePath(ctx, request) {
@@ -4331,6 +4341,9 @@ func (provider *BedrockProvider) buildCountTokensBody(ctx *schemas.BifrostContex
 		if bifrostErr != nil {
 			return nil, fmt.Errorf("build InvokeModel body for count-tokens: %s", bifrostErr.Error.Message)
 		}
+		if body, err = dropCountTokensRefusedFields(body, "output_config"); err != nil {
+			return nil, err
+		}
 		countTokensReq.Input.InvokeModel = &BedrockCountTokensInvokeModelInput{Body: body}
 		return providerUtils.MarshalSorted(countTokensReq)
 	}
@@ -4339,7 +4352,11 @@ func (provider *BedrockProvider) buildCountTokensBody(ctx *schemas.BifrostContex
 		return nil, err
 	}
 	countTokensReq.Input.Converse = converseReq
-	return providerUtils.MarshalSorted(countTokensReq)
+	body, err := providerUtils.MarshalSorted(countTokensReq)
+	if err != nil {
+		return nil, err
+	}
+	return dropCountTokensRefusedFields(body, "input.converse.additionalModelRequestFields.output_config")
 }
 
 func (provider *BedrockProvider) CountTokens(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostCountTokensResponse, *schemas.BifrostError) {
@@ -4357,8 +4374,14 @@ func (provider *BedrockProvider) CountTokens(ctx *schemas.BifrostContext, key sc
 		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderRequestMarshal, err)
 	}
 
-	// Format the path with proper model identifier
-	path, _ := provider.getModelPathAndRegion(ctx, "count-tokens", request.Model, key)
+	// AWS counts only under a foundation-model id and refuses every inference profile
+	// ("doesn't support counting tokens"), so a cross-region id is counted as the model it
+	// routes to. An ARN hides its model, so it keeps its own path.
+	countModel := request.Model
+	if resolveBedrockARN(ctx, key) == "" {
+		countModel = bedrockFoundationModelID(request.Model)
+	}
+	path, _ := provider.getModelPathAndRegion(ctx, "count-tokens", countModel, key)
 
 	// Send the request
 	responseBody, latency, providerResponseHeaders, bifrostErr := provider.completeRequest(ctx, jsonData, path, key, request.Model)

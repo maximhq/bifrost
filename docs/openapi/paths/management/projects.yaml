@@ -110,7 +110,7 @@ projects:
       '409':
         description: A project with the same name already exists.
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 projects-by-id:
   get:
@@ -218,7 +218,7 @@ projects-by-id:
       '409':
         description: A project with the same name already exists.
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
   delete:
     operationId: deleteProject
@@ -264,7 +264,7 @@ projects-by-id:
       '404':
         description: Project not found
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 projects-members:
   get:
@@ -367,7 +367,7 @@ projects-members:
       '404':
         description: Project not found
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 projects-member-by-id:
   put:
@@ -431,7 +431,7 @@ projects-member-by-id:
       '404':
         description: Project or member not found
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
   delete:
     operationId: removeProjectMember
@@ -484,7 +484,7 @@ projects-member-by-id:
       '404':
         description: Project or member not found
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
 
 users-projects:
   get:

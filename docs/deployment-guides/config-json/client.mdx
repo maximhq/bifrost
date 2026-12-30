@@ -73,6 +73,7 @@ When Bifrost acts as an OAuth client to upstream MCP servers, the `redirect_uri`
 | `mcp_oauth_client_name` | string | `Bifrost MCP Gateway` | Name upstream MCP servers show for Bifrost on their consent screens. See [client name, website and logo](/mcp/auth/oauth#client-name-website-and-logo) |
 | `mcp_oauth_client_uri` | string | - | HTTPS URL of the website shown next to that name. When unset, Bifrost's own public URL is used |
 | `mcp_oauth_logo_uri` | string | - | HTTPS URL of the logo shown next to that name. When unset, no logo is sent |
+| `mcp_oauth_return_url_allowlist` | array of strings | `[]` | Origins of your own pages an MCP OAuth sign-in may return the browser to. See [returning to your own page after sign-in](/mcp/auth/oauth#returning-to-your-own-page-after-sign-in) |
 
 `mcp_external_client_url` supports env var syntax (`"env.MY_VAR"`). When unset, it falls back to the incoming `Host` header. The name, website and logo are plain strings.
 
@@ -111,7 +112,7 @@ This setting is also configurable via the UI (**MCP Gateway → MCP Settings**) 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `allowed_origins` | array | `["*"]` | CORS allowed origins: exact URIs, wildcard-host patterns such as `https://*.example.com`, or `"*"`. While dashboard auth is disabled, browser requests to the management API are accepted only from localhost origins, the gateway's own origin, and origins listed here explicitly; while `enforce_auth_on_inference` is off, the same holds for the MCP gateway, except that its own origin is not exempt. See the note below |
-| `enforce_auth_on_inference` | boolean | `false` | Require auth (virtual key, API key, or user token) on `/v1/*` inference routes. Realtime connections (`/v1/realtime`, `/v1/realtime/calls`) are refused with `401` at connect time unless they present one of those, or an ephemeral client secret from `POST /v1/realtime/client_secrets` |
+| `enforce_auth_on_inference` | boolean | `false` | Require auth (virtual key, API key, or user token) on `/v1/*` inference routes. Realtime connections (`/v1/realtime`, `/v1/realtime/calls`) are refused with `401` at connect time unless they present one of those, or an ephemeral client secret from `POST /v1/realtime/client_secrets`. WebSocket connections to `/v1/responses` are refused the same way, but do not accept an ephemeral client secret |
 | `max_request_body_size_mb` | integer | `100` | Maximum allowed request body size in MB. It also caps what a compressed request body (`Content-Encoding: gzip`, `deflate`, `br` or `zstd`) may decompress to. Within that cap a body may expand to at most 100 times its compressed size, with a 1 MiB floor, and the gateway keeps at most four times this cap of decompressed request bytes in flight at once; a body past the ratio is refused with `413`, and a request whose decompressed bytes would push the in-flight total past that budget with `503`. Each body counts what it actually inflates to, so concurrent multi-MB gzipped requests are not refused for the cap they could have reached |
 | `dual_credential_conflict_behavior` | string | `prefer_idp` | **Enterprise.** What to do when an inference request carries both an IdP token (`Authorization: Bearer <jwt>`) and a virtual key. `prefer_idp` uses the IdP token's user and drops the virtual key once the token validates, `prefer_vk` ignores the IdP token and uses the virtual key, `error` rejects the request with `400` |
 | `whitelisted_routes` | array of strings | `[]` | Routes that bypass auth middleware. Matched after any `server.base_path` prefix is stripped, so list them without the prefix. |
@@ -250,7 +251,7 @@ Network permission does not authorize runtime calls to another service. Set `age
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `mcp_agent_depth` | integer | `10` | Maximum tool-call recursion depth for MCP agent mode |
-| `mcp_tool_execution_timeout` | integer | `30` | Timeout per MCP tool execution in seconds |
+| `mcp_tool_execution_timeout` | integer | `180` | Timeout per MCP tool execution in seconds |
 | `mcp_code_mode_binding_level` | string | - | Code mode binding level: `"server"` or `"tool"` |
 | `mcp_tool_sync_interval` | integer | `10` | Global tool sync interval in minutes (`0` = default of 10 minutes) |
 | `mcp_disable_auto_tool_inject` | boolean | `false` | When `true`, MCP tools are not automatically injected into requests |
@@ -278,6 +279,18 @@ The max MCP protocol version is set under `mcp`, not `client`: use `mcp.max_prot
 |-------|------|---------|-------------|
 | `async_job_result_ttl` | integer | `3600` | TTL (seconds) for async job results |
 | `disable_db_pings_in_health` | boolean | `false` | Exclude database connectivity from `/health` endpoint checks |
+
+---
+
+## Bifrost User-Agent
+
+HTTP requests to provider APIs and [relay](/relays/configuration) requests (`/relay/*`) carry a `bifrost/<version>` User-Agent, so a provider can tell the traffic comes from Bifrost. A User-Agent the request already has is kept, for example one a provider sets itself, one from `extra_headers`, or one the caller sends. The exception is Go's default `Go-http-client/1.1` on relay requests and most Bedrock requests, which Bifrost sends with Go's own HTTP client: there it counts as no User-Agent and is replaced.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `disable_bifrost_user_agent` | boolean | `false` | Send the HTTP library's default User-Agent to providers and relays instead of `bifrost/<version>` |
+
+Bifrost reads this setting at startup, so a change takes effect after a restart. It covers HTTP requests to provider APIs and relay requests only. Remote files Bifrost downloads to pass inline to a provider are sent with their own `bifrost-fetch/1` User-Agent, which this setting does not change. Provider sign-in token requests (OAuth and workload identity exchanges) and WebSocket connections to providers (realtime over WebSocket, Gemini Live and speech sessions) do not carry `bifrost/<version>`, and MCP connections, webhooks, OAuth discovery, pricing sync and OTel export use their own clients.
 
 ---
 

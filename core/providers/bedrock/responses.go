@@ -3,6 +3,7 @@ package bedrock
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -37,6 +38,7 @@ type BedrockResponsesStreamState struct {
 	TextBuffers               map[int]*strings.Builder                                       // Maps output_index to accumulated text content for done events
 	ReasoningTextBuffers      map[int]*strings.Builder                                       // Maps output_index to accumulated reasoning text for reasoning done events
 	ReasoningSignatures       map[int]string                                                 // Maps output_index to the reasoning block's replay token (signature or redacted blob)
+	ReasoningSummaryParts     map[int]bool                                                   // Output indexes whose reasoning summary part is open; created on first use
 	OutputItems               map[int]*schemas.ResponsesMessage                              // Maps output_index to the completed output item, for response.completed's Output array
 	CurrentOutputIndex        int                                                            // Current output index counter
 	MessageID                 *string                                                        // Message ID (generated)
@@ -153,6 +155,7 @@ func acquireBedrockResponsesStreamState() *BedrockResponsesStreamState {
 	} else {
 		clear(state.ReasoningSignatures)
 	}
+	clear(state.ReasoningSummaryParts)
 	if state.OutputItems == nil {
 		state.OutputItems = make(map[int]*schemas.ResponsesMessage)
 	} else {
@@ -260,6 +263,7 @@ func (state *BedrockResponsesStreamState) flush() {
 	} else {
 		clear(state.ReasoningSignatures)
 	}
+	clear(state.ReasoningSummaryParts)
 	if state.OutputItems == nil {
 		state.OutputItems = make(map[int]*schemas.ResponsesMessage)
 	} else {
@@ -306,10 +310,36 @@ func recordBedrockReasoningSignature(state *BedrockResponsesStreamState, outputI
 		state.ReasoningSignatures = make(map[int]string)
 	}
 	if delta.Signature != nil && *delta.Signature != "" {
-		state.ReasoningSignatures[outputIndex] = *delta.Signature
+		state.ReasoningSignatures[outputIndex] = converseStreamSignatureToken(state, *delta.Signature)
 	} else if delta.RedactedContent != nil && *delta.RedactedContent != "" {
-		state.ReasoningSignatures[outputIndex] = *delta.RedactedContent
+		state.ReasoningSignatures[outputIndex] = converseStreamRedactedThinkingToken(state, *delta.RedactedContent)
 	}
+}
+
+// converseStreamRedactedThinkingToken is converseRedactedThinkingToken for the stream's model.
+func converseStreamRedactedThinkingToken(state *BedrockResponsesStreamState, blob string) string {
+	if state == nil || state.Model == nil {
+		return blob
+	}
+	return converseRedactedThinkingToken(converseStreamLabelModel(state), blob)
+}
+
+// converseStreamSignatureToken is converseSignatureToken for the stream's model.
+func converseStreamSignatureToken(state *BedrockResponsesStreamState, signature string) string {
+	if state == nil || state.Model == nil {
+		return signature
+	}
+	return converseSignatureToken(converseStreamLabelModel(state), signature)
+}
+
+// converseStreamLabelModel is the model the stream's model name resolves to. state.Model
+// stays the requested name, which the stream reports to the client; an alias matches no
+// family, so labelling reads what it resolves to. Called only for a reasoning token.
+func converseStreamLabelModel(state *BedrockResponsesStreamState) string {
+	if ctx, ok := state.Ctx.(*schemas.BifrostContext); ok {
+		return schemas.ResolveCanonicalModel(ctx, *state.Model)
+	}
+	return *state.Model
 }
 
 // sortedReasoningContentIndices appends the stream's reasoning content indices to dst in the order
@@ -357,6 +387,110 @@ func takeBedrockReasoningText(state *BedrockResponsesStreamState, outputIndex in
 	text := buf.String()
 	delete(state.ReasoningTextBuffers, outputIndex)
 	return text
+}
+
+// openBedrockReasoningSummaryPart returns the reasoning_summary_part.added that opens the
+// summary part of the reasoning item at outputIndex, or nil when it is already open. The
+// OpenAI SDKs' stream accumulators reject a summary delta whose part was never added. The
+// event carries the block's index, which the InvokeModel stream egress opens the thinking
+// block at.
+func openBedrockReasoningSummaryPart(state *BedrockResponsesStreamState, outputIndex, contentIndex, sequenceNumber int) *schemas.BifrostResponsesStreamResponse {
+	if state.ReasoningSummaryParts[outputIndex] {
+		return nil
+	}
+	if state.ReasoningSummaryParts == nil {
+		state.ReasoningSummaryParts = make(map[int]bool)
+	}
+	state.ReasoningSummaryParts[outputIndex] = true
+	response := &schemas.BifrostResponsesStreamResponse{
+		Type:           schemas.ResponsesStreamResponseTypeReasoningSummaryPartAdded,
+		SequenceNumber: sequenceNumber,
+		OutputIndex:    schemas.Ptr(outputIndex),
+		ContentIndex:   schemas.Ptr(contentIndex),
+		SummaryIndex:   schemas.Ptr(bedrockReasoningSummaryIndex),
+		Part:           &schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesOutputMessageContentTypeSummaryText, Text: schemas.Ptr("")},
+	}
+	if itemID := state.ItemIDs[outputIndex]; itemID != "" {
+		response.ItemID = &itemID
+	}
+	return response
+}
+
+// closeBedrockReasoningItem ends the reasoning item at outputIndex, which the block at
+// contentIndex opened: the done events of its summary part when one was opened, then
+// output_item.done with the text accumulated as its summary and its replay token. A Claude
+// signature gives the item the shape every Claude path returns (ClaudeThinkingItem).
+func closeBedrockReasoningItem(state *BedrockResponsesStreamState, outputIndex, contentIndex, sequenceNumber int) []*schemas.BifrostResponsesStreamResponse {
+	responses := make([]*schemas.BifrostResponsesStreamResponse, 0, 3)
+	itemID := state.ItemIDs[outputIndex]
+	var itemIDPtr *string
+	if itemID != "" {
+		itemIDPtr = &itemID
+	}
+	reasoningText := takeBedrockReasoningText(state, outputIndex)
+	if state.ReasoningSummaryParts[outputIndex] {
+		delete(state.ReasoningSummaryParts, outputIndex)
+		// For reasoning items, content_index is always 0
+		reasoningContentIndex := 0
+		responses = append(responses,
+			&schemas.BifrostResponsesStreamResponse{
+				Type:           schemas.ResponsesStreamResponseTypeReasoningSummaryTextDone,
+				SequenceNumber: sequenceNumber,
+				OutputIndex:    schemas.Ptr(outputIndex),
+				ContentIndex:   &reasoningContentIndex,
+				SummaryIndex:   schemas.Ptr(bedrockReasoningSummaryIndex),
+				ItemID:         itemIDPtr,
+				Text:           &reasoningText,
+			},
+			&schemas.BifrostResponsesStreamResponse{
+				Type:           schemas.ResponsesStreamResponseTypeReasoningSummaryPartDone,
+				SequenceNumber: sequenceNumber + 1,
+				OutputIndex:    schemas.Ptr(outputIndex),
+				ContentIndex:   &reasoningContentIndex,
+				SummaryIndex:   schemas.Ptr(bedrockReasoningSummaryIndex),
+				ItemID:         itemIDPtr,
+				Part:           &schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesOutputMessageContentTypeSummaryText, Text: &reasoningText},
+			})
+	}
+
+	reasoningSummary, reasoningReplayToken := takeBedrockReasoningSummary(state, outputIndex)
+	doneItem := &schemas.ResponsesMessage{
+		ID:     itemIDPtr,
+		Type:   schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+		Role:   schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Status: schemas.Ptr("completed"),
+	}
+	claudeSignature, isClaudeSignature := "", false
+	if reasoningReplayToken != nil {
+		kind, signature, ok := schemas.ClaudeReasoningToken(*reasoningReplayToken)
+		claudeSignature, isClaudeSignature = signature, ok && kind == schemas.ReasoningTokenKindSignature
+	}
+	if isClaudeSignature {
+		// A Claude signature gives the item the shape every Claude path returns.
+		providerUtils.ClaudeThinkingItem(doneItem, reasoningText, claudeSignature)
+	} else {
+		if reasoningText != "" {
+			reasoningSummary = append(reasoningSummary, schemas.ResponsesReasoningSummary{
+				Type: schemas.ResponsesReasoningContentBlockTypeSummaryText,
+				Text: reasoningText,
+			})
+		}
+		doneItem.ResponsesReasoning = &schemas.ResponsesReasoning{
+			Summary:          reasoningSummary,
+			EncryptedContent: reasoningReplayToken,
+		}
+	}
+	// The item closes the block it opened: a Converse- or InvokeModel-stream client stops
+	// a content block by the item's ContentIndex, which its other events already carry.
+	responses = append(responses, &schemas.BifrostResponsesStreamResponse{
+		Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
+		SequenceNumber: sequenceNumber + len(responses),
+		OutputIndex:    schemas.Ptr(outputIndex),
+		ContentIndex:   new(contentIndex),
+		Item:           doneItem,
+	})
+	state.CompletedOutputIndices[outputIndex] = true
+	return responses
 }
 
 // ToBifrostResponsesStream converts a Bedrock stream event to a Bifrost Responses Stream response
@@ -497,76 +631,7 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 					continue
 				}
 
-				itemID := state.ItemIDs[prevOutputIndex]
-
-				// For reasoning items, content_index is always 0
-				reasoningContentIndex := 0
-
-				// Emit reasoning_summary_text.done with the text accumulated for this block
-				reasoningText := takeBedrockReasoningText(state, prevOutputIndex)
-				reasoningDoneResponse := &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeReasoningSummaryTextDone,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(prevOutputIndex),
-					ContentIndex:   &reasoningContentIndex,
-					SummaryIndex:   schemas.Ptr(bedrockReasoningSummaryIndex),
-					Text:           &reasoningText,
-				}
-				if itemID != "" {
-					reasoningDoneResponse.ItemID = &itemID
-				}
-				responses = append(responses, reasoningDoneResponse)
-
-				// Emit content_part.done for reasoning
-				part := &schemas.ResponsesMessageContentBlock{
-					Type: schemas.ResponsesOutputMessageContentTypeReasoning,
-					Text: &reasoningText,
-				}
-				partDoneResponse := &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeContentPartDone,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(prevOutputIndex),
-					ContentIndex:   &reasoningContentIndex,
-					Part:           part,
-				}
-				if itemID != "" {
-					partDoneResponse.ItemID = &itemID
-				}
-				responses = append(responses, partDoneResponse)
-
-				// Emit output_item.done for reasoning
-				statusCompleted := "completed"
-				messageType := schemas.ResponsesMessageTypeReasoning
-				role := schemas.ResponsesInputMessageRoleAssistant
-				reasoningSummary, reasoningReplayToken := takeBedrockReasoningSummary(state, prevOutputIndex)
-				if reasoningText != "" {
-					reasoningSummary = append(reasoningSummary, schemas.ResponsesReasoningSummary{
-						Type: schemas.ResponsesReasoningContentBlockTypeSummaryText,
-						Text: reasoningText,
-					})
-				}
-				doneItem := &schemas.ResponsesMessage{
-					Type:   &messageType,
-					Role:   &role,
-					Status: &statusCompleted,
-					ResponsesReasoning: &schemas.ResponsesReasoning{
-						Summary:          reasoningSummary,
-						EncryptedContent: reasoningReplayToken,
-					},
-				}
-				if itemID != "" {
-					doneItem.ID = &itemID
-				}
-				responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(prevOutputIndex),
-					ContentIndex:   &reasoningContentIndex,
-					Item:           doneItem,
-				})
-
-				// Mark this output index as completed
-				state.CompletedOutputIndices[prevOutputIndex] = true
+				responses = append(responses, closeBedrockReasoningItem(state, prevOutputIndex, prevContentIndex, sequenceNumber+len(responses))...)
 			}
 			// Clear reasoning content indices after closing them
 			clear(state.ReasoningContentIndices)
@@ -817,79 +882,10 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 							continue
 						}
 
-						itemID := state.ItemIDs[prevOutputIndex]
-
-						// For reasoning items, content_index is always 0
-						reasoningContentIndex := 0
-
-						// Emit reasoning_summary_text.done with the text accumulated for this block
-						reasoningText := takeBedrockReasoningText(state, prevOutputIndex)
-						reasoningDoneResponse := &schemas.BifrostResponsesStreamResponse{
-							Type:           schemas.ResponsesStreamResponseTypeReasoningSummaryTextDone,
-							SequenceNumber: sequenceNumber + len(responses),
-							OutputIndex:    schemas.Ptr(prevOutputIndex),
-							ContentIndex:   &reasoningContentIndex,
-							SummaryIndex:   schemas.Ptr(bedrockReasoningSummaryIndex),
-							Text:           &reasoningText,
-						}
-						if itemID != "" {
-							reasoningDoneResponse.ItemID = &itemID
-						}
-						responses = append(responses, reasoningDoneResponse)
-
-						// Emit content_part.done for reasoning
-						part := &schemas.ResponsesMessageContentBlock{
-							Type: schemas.ResponsesOutputMessageContentTypeReasoning,
-							Text: &reasoningText,
-						}
-						partDoneResponse := &schemas.BifrostResponsesStreamResponse{
-							Type:           schemas.ResponsesStreamResponseTypeContentPartDone,
-							SequenceNumber: sequenceNumber + len(responses),
-							OutputIndex:    schemas.Ptr(prevOutputIndex),
-							ContentIndex:   &reasoningContentIndex,
-							Part:           part,
-						}
-						if itemID != "" {
-							partDoneResponse.ItemID = &itemID
-						}
-						responses = append(responses, partDoneResponse)
-
-						// Emit output_item.done for reasoning
-						statusCompleted := "completed"
-						messageType := schemas.ResponsesMessageTypeReasoning
-						role := schemas.ResponsesInputMessageRoleAssistant
-						reasoningSummary, reasoningReplayToken := takeBedrockReasoningSummary(state, prevOutputIndex)
-						if reasoningText != "" {
-							reasoningSummary = append(reasoningSummary, schemas.ResponsesReasoningSummary{
-								Type: schemas.ResponsesReasoningContentBlockTypeSummaryText,
-								Text: reasoningText,
-							})
-						}
-						doneItem := &schemas.ResponsesMessage{
-							Type:   &messageType,
-							Role:   &role,
-							Status: &statusCompleted,
-							ResponsesReasoning: &schemas.ResponsesReasoning{
-								Summary:          reasoningSummary,
-								EncryptedContent: reasoningReplayToken,
-							},
-						}
-						if itemID != "" {
-							doneItem.ID = &itemID
-						}
-						responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-							Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
-							SequenceNumber: sequenceNumber + len(responses),
-							OutputIndex:    schemas.Ptr(prevOutputIndex),
-							ContentIndex:   &reasoningContentIndex,
-							Item:           doneItem,
-						})
+						responses = append(responses, closeBedrockReasoningItem(state, prevOutputIndex, prevContentIndex, sequenceNumber+len(responses))...)
 
 						// Clear the reasoning content index tracking
 						delete(state.ReasoningContentIndices, prevContentIndex)
-
-						// Mark this output index as completed
-						state.CompletedOutputIndices[prevOutputIndex] = true
 					}
 				}
 			}
@@ -1072,11 +1068,11 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 
 				// Preserve the replay token if present. Anthropic sends a signature,
 				// OpenAI and xAI send an opaque redactedContent blob; both ride on
-				// EncryptedContent and the shape decides how it is emitted back.
+				// EncryptedContent, Claude's labelled with what they are.
 				if reasoningDelta.Signature != nil {
-					item.ResponsesReasoning.EncryptedContent = reasoningDelta.Signature
+					item.ResponsesReasoning.EncryptedContent = new(converseStreamSignatureToken(state, *reasoningDelta.Signature))
 				} else if reasoningDelta.RedactedContent != nil {
-					item.ResponsesReasoning.EncryptedContent = reasoningDelta.RedactedContent
+					item.ResponsesReasoning.EncryptedContent = new(converseStreamRedactedThinkingToken(state, *reasoningDelta.RedactedContent))
 				}
 				recordBedrockReasoningSignature(state, outputIndex, reasoningDelta)
 
@@ -1092,24 +1088,16 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 					Item:           item,
 				})
 
-				// Emit content_part.added with empty reasoning_text part
-				emptyText := ""
-				part := &schemas.ResponsesMessageContentBlock{
-					Type: schemas.ResponsesOutputMessageContentTypeReasoning,
-					Text: &emptyText,
+				// Open the summary part the text streams into, unless the block is Claude's
+				// redacted thinking, which has none. Another model's blob may be followed by text.
+				claudeRedacted := false
+				if enc := item.ResponsesReasoning.EncryptedContent; enc != nil {
+					kind, _, ok := schemas.ClaudeReasoningToken(*enc)
+					claudeRedacted = ok && kind == schemas.ReasoningTokenKindRedacted
 				}
-				// Preserve signature in the content part if present
-				if reasoningDelta.Signature != nil {
-					part.Signature = reasoningDelta.Signature
+				if !claudeRedacted {
+					responses = append(responses, openBedrockReasoningSummaryPart(state, outputIndex, contentBlockIndex, sequenceNumber+len(responses)))
 				}
-				responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeContentPartAdded,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(outputIndex),
-					ContentIndex:   &contentBlockIndex,
-					ItemID:         &itemID,
-					Part:           part,
-				})
 
 				// If there's text content, also emit the delta
 				if reasoningDelta.Text != nil && *reasoningDelta.Text != "" {
@@ -1125,16 +1113,40 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 					}
 					responses = append(responses, deltaResponse)
 				}
+				// A signature on the first delta (thinking display "omitted") goes out as its
+				// own event too, which the /anthropic and InvokeModel egresses render as signature_delta.
+				if reasoningDelta.Signature != nil {
+					responses = append(responses, &schemas.BifrostResponsesStreamResponse{
+						Type:           schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta,
+						SequenceNumber: sequenceNumber + len(responses),
+						OutputIndex:    schemas.Ptr(outputIndex),
+						ContentIndex:   &contentBlockIndex,
+						SummaryIndex:   schemas.Ptr(bedrockReasoningSummaryIndex),
+						Signature:      reasoningDelta.Signature,
+						ItemID:         &itemID,
+					})
+				}
 
 				return responses, nil, false
 			} else {
-				// Subsequent reasoning deltas - just emit the delta
+				// Subsequent reasoning deltas. Record the block's replay token first: a delta
+				// can carry its signature alongside text, or a redacted blob alone, and the
+				// item that closes the block takes whatever was recorded.
+				recordBedrockReasoningSignature(state, outputIndex, reasoningDelta)
+				if (reasoningDelta.Text == nil || *reasoningDelta.Text == "") && reasoningDelta.Signature == nil {
+					return nil, nil, false
+				}
+				// A block that opened as a redacted blob has no summary part yet.
+				var responses []*schemas.BifrostResponsesStreamResponse
+				if opened := openBedrockReasoningSummaryPart(state, outputIndex, contentBlockIndex, sequenceNumber); opened != nil {
+					responses = append(responses, opened)
+				}
+				itemID := state.ItemIDs[outputIndex]
 				if reasoningDelta.Text != nil && *reasoningDelta.Text != "" {
 					accumulateBedrockReasoningText(state, outputIndex, *reasoningDelta.Text)
-					itemID := state.ItemIDs[outputIndex]
 					response := &schemas.BifrostResponsesStreamResponse{
 						Type:           schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta,
-						SequenceNumber: sequenceNumber,
+						SequenceNumber: sequenceNumber + len(responses),
 						OutputIndex:    schemas.Ptr(outputIndex),
 						ContentIndex:   &contentBlockIndex,
 						SummaryIndex:   schemas.Ptr(bedrockReasoningSummaryIndex),
@@ -1143,26 +1155,24 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 					if itemID != "" {
 						response.ItemID = &itemID
 					}
-					return []*schemas.BifrostResponsesStreamResponse{response}, nil, false
+					responses = append(responses, response)
 				}
-
-				// Handle signature deltas
+				// The signature goes out as its own event, with text or alone.
 				if reasoningDelta.Signature != nil {
-					recordBedrockReasoningSignature(state, outputIndex, reasoningDelta)
-					itemID := state.ItemIDs[outputIndex]
-					response := &schemas.BifrostResponsesStreamResponse{
+					signatureResponse := &schemas.BifrostResponsesStreamResponse{
 						Type:           schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta,
-						SequenceNumber: sequenceNumber,
+						SequenceNumber: sequenceNumber + len(responses),
 						OutputIndex:    schemas.Ptr(outputIndex),
 						ContentIndex:   &contentBlockIndex,
 						SummaryIndex:   schemas.Ptr(bedrockReasoningSummaryIndex),
 						Signature:      reasoningDelta.Signature, // Use signature field instead of delta
 					}
 					if itemID != "" {
-						response.ItemID = &itemID
+						signatureResponse.ItemID = &itemID
 					}
-					return []*schemas.BifrostResponsesStreamResponse{response}, nil, false
+					responses = append(responses, signatureResponse)
 				}
+				return responses, nil, false
 			}
 		}
 
@@ -1508,76 +1518,7 @@ func FinalizeBedrockStream(state *BedrockResponsesStreamState, sequenceNumber in
 			continue
 		}
 
-		itemID := state.ItemIDs[outputIndex]
-
-		// For reasoning items, content_index is always 0 (reasoning content is the first and only content part)
-		reasoningContentIndex := 0
-
-		// Emit reasoning_summary_text.done with the text accumulated for this block
-		reasoningText := takeBedrockReasoningText(state, outputIndex)
-		reasoningDoneResponse := &schemas.BifrostResponsesStreamResponse{
-			Type:           schemas.ResponsesStreamResponseTypeReasoningSummaryTextDone,
-			SequenceNumber: sequenceNumber + len(responses),
-			OutputIndex:    schemas.Ptr(outputIndex),
-			ContentIndex:   &reasoningContentIndex,
-			SummaryIndex:   schemas.Ptr(bedrockReasoningSummaryIndex),
-			Text:           &reasoningText,
-		}
-		if itemID != "" {
-			reasoningDoneResponse.ItemID = &itemID
-		}
-		responses = append(responses, reasoningDoneResponse)
-
-		// Emit content_part.done for reasoning
-		part := &schemas.ResponsesMessageContentBlock{
-			Type: schemas.ResponsesOutputMessageContentTypeReasoning,
-			Text: &reasoningText,
-		}
-		partDoneResponse := &schemas.BifrostResponsesStreamResponse{
-			Type:           schemas.ResponsesStreamResponseTypeContentPartDone,
-			SequenceNumber: sequenceNumber + len(responses),
-			OutputIndex:    schemas.Ptr(outputIndex),
-			ContentIndex:   &reasoningContentIndex,
-			Part:           part,
-		}
-		if itemID != "" {
-			partDoneResponse.ItemID = &itemID
-		}
-		responses = append(responses, partDoneResponse)
-
-		// Emit output_item.done for reasoning
-		statusCompleted := "completed"
-		messageType := schemas.ResponsesMessageTypeReasoning
-		role := schemas.ResponsesInputMessageRoleAssistant
-		reasoningSummary, reasoningReplayToken := takeBedrockReasoningSummary(state, outputIndex)
-		if reasoningText != "" {
-			reasoningSummary = append(reasoningSummary, schemas.ResponsesReasoningSummary{
-				Type: schemas.ResponsesReasoningContentBlockTypeSummaryText,
-				Text: reasoningText,
-			})
-		}
-		doneItem := &schemas.ResponsesMessage{
-			Type:   &messageType,
-			Role:   &role,
-			Status: &statusCompleted,
-			ResponsesReasoning: &schemas.ResponsesReasoning{
-				Summary:          reasoningSummary,
-				EncryptedContent: reasoningReplayToken,
-			},
-		}
-		if itemID != "" {
-			doneItem.ID = &itemID
-		}
-		responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-			Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
-			SequenceNumber: sequenceNumber + len(responses),
-			OutputIndex:    schemas.Ptr(outputIndex),
-			ContentIndex:   &reasoningContentIndex,
-			Item:           doneItem,
-		})
-
-		// Mark this output index as completed
-		state.CompletedOutputIndices[outputIndex] = true
+		responses = append(responses, closeBedrockReasoningItem(state, outputIndex, contentIndex, sequenceNumber+len(responses))...)
 	}
 
 	// Note: Tool calls are already closed in the first loop above.
@@ -1726,6 +1667,34 @@ func buildBedrockTokenUsage(usage *schemas.ResponsesResponseUsage) *BedrockToken
 	return out
 }
 
+// isTextlessReasoningItem reports a reasoning item with no text (e.g. Gemini's signature-only item), which opens no Converse block.
+func isTextlessReasoningItem(item *schemas.ResponsesMessage) bool {
+	if item == nil || item.Type == nil || *item.Type != schemas.ResponsesMessageTypeReasoning {
+		return false
+	}
+	if r := item.ResponsesReasoning; r != nil {
+		if len(r.Summary) > 0 && r.EncryptedContent != nil && *r.EncryptedContent != "" {
+			return false
+		}
+		for _, s := range r.Summary {
+			if s.Text != "" {
+				return false
+			}
+		}
+	}
+	if item.Content != nil {
+		if item.Content.ContentStr != nil && *item.Content.ContentStr != "" {
+			return false
+		}
+		for _, b := range item.Content.ContentBlocks {
+			if b.Text != nil && *b.Text != "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // ToBedrockConverseStreamResponse converts a Bifrost Responses stream response to Bedrock streaming format
 // Returns a BedrockStreamEvent that represents the streaming event in Bedrock's format
 func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStreamResponse) (*BedrockStreamEvent, error) {
@@ -1775,6 +1744,16 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 				}
 			} else {
 				return nil, nil
+			}
+		} else if blob, ok := converseRedactedThinkingItemBlob(bifrostResp.Item); ok {
+			// Redacted thinking has no deltas: the whole blob is its block, as Converse streams it.
+			contentBlockIndex := 0
+			if bifrostResp.ContentIndex != nil {
+				contentBlockIndex = *bifrostResp.ContentIndex
+			}
+			event.ContentBlockIndex = &contentBlockIndex
+			event.Delta = &BedrockContentBlockDelta{
+				ReasoningContent: &BedrockReasoningContentText{RedactedContent: new(blob)},
 			}
 		} else if bifrostResp.Item != nil {
 			// Text item added - Bedrock doesn't have an explicit text start event, so we skip it
@@ -1926,6 +1905,9 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 		// Item done - emit contentBlockStop. Bedrock terminates every content block
 		// with a contentBlockStop event carrying the block's index; consumers that
 		// assemble the message on block boundaries never finalize a block without it.
+		if bifrostResp.ContentIndex == nil && isTextlessReasoningItem(bifrostResp.Item) {
+			return nil, nil
+		}
 		contentBlockIndex := 0
 		if bifrostResp.ContentIndex != nil {
 			contentBlockIndex = *bifrostResp.ContentIndex
@@ -2124,7 +2106,7 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 	if err := validateBedrockToolResultContent(request.Messages); err != nil {
 		return nil, err
 	}
-	convertedMessages := ConvertBedrockMessagesToBifrostMessages(ctx, request.Messages, request.System, false)
+	convertedMessages := ConvertBedrockMessagesToBifrostMessages(ctx, model, request.Messages, request.System, false)
 	bifrostReq.Input = convertedMessages
 
 	// Convert inference config to parameters
@@ -2532,6 +2514,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 	if bifrostReq == nil {
 		return nil, fmt.Errorf("bifrost request is nil")
 	}
+	bifrostReq = bifrostReq.HoistPerMessageEffort()
 
 	// capModel is the canonical model used only for Anthropic capability gating
 	capModel := schemas.ResolveCanonicalModel(ctx, bifrostReq.Model)
@@ -2672,7 +2655,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 						// Preserve a co-present effort — these models support effort,
 						// and the budget is otherwise dropped.
 						if bifrostReq.Params.Reasoning.Effort != nil && *bifrostReq.Params.Reasoning.Effort != "none" {
-							setOutputConfigField(bedrockReq.AdditionalModelRequestFields, "effort", anthropic.MapBifrostEffortToAnthropic(*bifrostReq.Params.Reasoning.Effort))
+							setOutputConfigField(bedrockReq.AdditionalModelRequestFields, "effort", caps.NormalizeReasoningEffort(anthropic.MapBifrostEffortToAnthropic(*bifrostReq.Params.Reasoning.Effort), anthropic.DefaultEffortControl(caps.Model())))
 						}
 					} else {
 						if tokenBudget < anthropic.MinimumReasoningMaxTokens {
@@ -2760,8 +2743,9 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 						bedrockReq.AdditionalModelRequestFields.Set("reasoningConfig", config)
 					} else if schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
 						if caps.SupportsAdaptiveThinking(anthropic.DefaultSupportsAdaptiveThinking(caps.Model())) {
-							// Opus 4.6+: adaptive thinking + output_config.effort
-							effort := anthropic.MapBifrostEffortToAnthropic(*bifrostReq.Params.Reasoning.Effort)
+							// Opus 4.6+: adaptive thinking + output_config.effort, snapped onto the model's ladder
+							// (Opus 4.6 has no xhigh) as the Anthropic wire does in stripUnsupportedAnthropicFields.
+							effort := caps.NormalizeReasoningEffort(anthropic.MapBifrostEffortToAnthropic(*bifrostReq.Params.Reasoning.Effort), anthropic.DefaultEffortControl(caps.Model()))
 							thinkingConfig := map[string]any{
 								"type": "adaptive",
 							}
@@ -2918,9 +2902,10 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 				name := *tool.Name
 				toolSpecName := bedrockAliasToolName(ctx, name)
 
-				// Use the tool description if available, otherwise use a generic description
+				// Use the tool description if available, otherwise use a generic description.
+				// Converse rejects an empty one, so "" counts as missing.
 				description := "Function tool"
-				if tool.Description != nil {
+				if tool.Description != nil && *tool.Description != "" {
 					description = *tool.Description
 				}
 
@@ -3039,8 +3024,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 				(bifrostReq.Params.Reasoning.Effort != nil && *bifrostReq.Params.Reasoning.Effort != "none"))
 		// Fable 5.1+ rejects a forced tool_choice outright, so the synthetic tool
 		// is left unpinned there too and reached under Converse's default "auto".
-		if !caps.SyntheticSOToolChoiceOmitted(schemas.IsLlamaModelFamily(ctx, bifrostReq.Model)) && !thinkingEnabled &&
-			caps.SupportsForcedToolChoice(schemas.DefaultSupportsForcedToolChoice(caps.Model())) {
+		if shouldPinStructuredOutput(ctx, caps, bifrostReq.Model, thinkingEnabled, responsesChoiceNone(bifrostReq.Params.ToolChoice)) {
 			bedrockReq.ToolConfig.ToolChoice = &BedrockToolChoice{
 				Tool: &BedrockToolChoiceTool{
 					Name: responsesStructuredOutputTool.ToolSpec.Name,
@@ -3050,18 +3034,22 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 	}
 
 	// Ensure tool config is present when tool content exists (similar to Chat Completions)
+	hadConfig := bedrockReq.ToolConfig != nil
 	ensureResponsesToolConfigForConversation(ctx, bifrostReq, bedrockReq)
 
-	// After the history rebuild, so the flag also covers tools rebuilt from it.
-	if bifrostReq.Params != nil && bifrostReq.Params.ParallelToolCalls != nil && !*bifrostReq.Params.ParallelToolCalls &&
-		schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
-		tc := bifrostReq.Params.ToolChoice
-		none := tc != nil && ((tc.ResponsesToolChoiceStr != nil && *tc.ResponsesToolChoiceStr == string(schemas.ResponsesToolChoiceTypeNone)) ||
-			(tc.ResponsesToolChoiceStruct != nil && tc.ResponsesToolChoiceStruct.Type == schemas.ResponsesToolChoiceTypeNone))
-		if !none {
-			applyBedrockParallelToolUse(bedrockReq)
-		}
+	// Bedrock Converse has no typed toolChoice "none", and dropping toolConfig outright
+	// would also drop the tool definitions that replaying earlier toolUse/toolResult
+	// blocks needs. Claude on Converse reads Anthropic's native tool_choice through
+	// additionalModelRequestFields, so carry the explicit "none" there and leave the
+	// typed field unset. A synthetic structured-output tool is a forced choice of its
+	// own, so that path is left alone.
+	if bifrostReq.Params != nil && responsesStructuredOutputTool == nil &&
+		toolChoiceIsNone(bifrostReq.Params.ToolChoice) && schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
+		applyBedrockToolChoiceNone(bedrockReq)
 	}
+
+	// After the history rebuild, so the controls also cover tools rebuilt from it.
+	applyConverseToolControls(ctx, bedrockReq, !hadConfig, nil, bifrostReq.Params)
 
 	if !caps.SupportsConverseToolResultImages(schemas.BedrockModelSupportsToolResultImages(capModel)) {
 		hoistToolResultImages(bedrockReq)
@@ -3093,7 +3081,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 }
 
 // ToBifrostResponsesResponse converts BedrockConverseResponse to BifrostResponsesResponse
-func (response *BedrockConverseResponse) ToBifrostResponsesResponse(ctx *schemas.BifrostContext) (*schemas.BifrostResponsesResponse, error) {
+func (response *BedrockConverseResponse) ToBifrostResponsesResponse(ctx *schemas.BifrostContext, model string) (*schemas.BifrostResponsesResponse, error) {
 	if response == nil {
 		return nil, fmt.Errorf("bedrock response is nil")
 	}
@@ -3105,7 +3093,10 @@ func (response *BedrockConverseResponse) ToBifrostResponsesResponse(ctx *schemas
 
 	// Convert output message to Responses format using the new conversion method
 	if response.Output != nil && response.Output.Message != nil {
-		outputMessages := ConvertBedrockMessagesToBifrostMessages(ctx, []BedrockMessage{*response.Output.Message}, []BedrockSystemMessage{}, true)
+		outputMessages := ConvertBedrockMessagesToBifrostMessages(ctx, model, []BedrockMessage{*response.Output.Message}, []BedrockSystemMessage{}, true)
+		if converseLabelsReasoningTokens(model) {
+			outputMessages = providerUtils.ClaudeThinkingOutputItems(outputMessages)
+		}
 		bifrostResp.Output = outputMessages
 	}
 
@@ -4322,8 +4313,8 @@ func ConvertBifrostMessagesToBedrockMessages(ctx context.Context, model string, 
 			if isConverseResponseRendering(ctx) {
 				reasoningBlocks = convertBifrostReasoningToConverseResponseReasoning(&msg, isConverseForeignReasoning(ctx), embedsConverseReasoningItemID(ctx))
 			} else {
-				requireSigned := converseRequiresSignedReasoning(model)
-				reasoningBlocks = dropNonBlobRedactedContent(convertBifrostReasoningToBedrockReasoning(&msg, converseReasoningShape(model), requireSigned, !requireSigned))
+				requireSigned := converseRequiresSignedReasoning(ctx, model)
+				reasoningBlocks = dropNonBlobRedactedContent(convertBifrostReasoningToBedrockReasoning(&msg, converseReasoningShape(model), requireSigned, !converseKeepsReasoningSignature(ctx, model, requireSigned)))
 			}
 			if len(reasoningBlocks) > 0 {
 				pendingReasoningContentBlocks = append(pendingReasoningContentBlocks, reasoningBlocks...)
@@ -4566,8 +4557,10 @@ func validateBedrockToolResultContent(messages []BedrockMessage) error {
 }
 
 // ConvertBedrockMessagesToBifrostMessages converts an array of Bedrock messages to Bifrost ResponsesMessage format
-// This is the main conversion method from Bedrock to Bifrost - handles all message types and content blocks
-func ConvertBedrockMessagesToBifrostMessages(ctx *schemas.BifrostContext, bedrockMessages []BedrockMessage, systemMessages []BedrockSystemMessage, isOutputMessage bool) []schemas.ResponsesMessage {
+// This is the main conversion method from Bedrock to Bifrost - handles all message types and content blocks.
+// model is the Bedrock model the messages belong to; it decides how a redactedContent block is carried
+// (see converseLabelsReasoningTokens).
+func ConvertBedrockMessagesToBifrostMessages(ctx *schemas.BifrostContext, model string, bedrockMessages []BedrockMessage, systemMessages []BedrockSystemMessage, isOutputMessage bool) []schemas.ResponsesMessage {
 	var bifrostMessages []schemas.ResponsesMessage
 
 	// Convert system messages first
@@ -4578,7 +4571,7 @@ func ConvertBedrockMessagesToBifrostMessages(ctx *schemas.BifrostContext, bedroc
 
 	// Convert regular messages
 	for _, msg := range bedrockMessages {
-		convertedMessages := convertSingleBedrockMessageToBifrostMessages(ctx, &msg, isOutputMessage)
+		convertedMessages := convertSingleBedrockMessageToBifrostMessages(ctx, model, &msg, isOutputMessage)
 		bifrostMessages = append(bifrostMessages, convertedMessages...)
 	}
 
@@ -4976,6 +4969,7 @@ type converseReasoningItem struct {
 	blocks         []schemas.ResponsesMessageContentBlock
 	redacted       *string // decoded redactedContent token
 	signatureToken *string // token recovered from a marked signature
+	closed         bool    // a tagged redacted-thinking item: the next block opens a new item
 }
 
 // converseReasoningItemFor returns items with the one a block recovering id
@@ -4987,7 +4981,7 @@ type converseReasoningItem struct {
 // block) stays with the current item, and the current item adopts the first id it
 // sees, since its text blocks precede its redactedContent blob.
 func converseReasoningItemFor(items []converseReasoningItem, id *string) []converseReasoningItem {
-	if len(items) == 0 {
+	if len(items) == 0 || items[len(items)-1].closed {
 		return append(items, converseReasoningItem{id: id})
 	}
 	current := &items[len(items)-1]
@@ -5002,7 +4996,7 @@ func converseReasoningItemFor(items []converseReasoningItem, id *string) []conve
 }
 
 // convertSingleBedrockMessageToBifrostMessages converts a single Bedrock message to Bifrost messages
-func convertSingleBedrockMessageToBifrostMessages(ctx *schemas.BifrostContext, msg *BedrockMessage, isOutputMessage bool) []schemas.ResponsesMessage {
+func convertSingleBedrockMessageToBifrostMessages(ctx *schemas.BifrostContext, model string, msg *BedrockMessage, isOutputMessage bool) []schemas.ResponsesMessage {
 	var outputMessages []schemas.ResponsesMessage
 	var reasoningItems []converseReasoningItem
 
@@ -5226,9 +5220,21 @@ func convertSingleBedrockMessageToBifrostMessages(ctx *schemas.BifrostContext, m
 				// Bifrost wrapped for a Converse client unwraps to the upstream's
 				// own token and the item id it was bound to; native Bedrock blobs
 				// pass through.
-				id, token := decodeRedactedContentFromConverse(*block.ReasoningContent.RedactedContent)
-				reasoningItems = converseReasoningItemFor(reasoningItems, id)
-				reasoningItems[len(reasoningItems)-1].redacted = &token
+				blob := *block.ReasoningContent.RedactedContent
+				id, token := decodeRedactedContentFromConverse(blob)
+				labelled := blob
+				if id == nil && token == blob {
+					labelled = converseRedactedThinkingToken(model, blob)
+				}
+				if labelled != blob {
+					// Claude's redacted thinking is a block of its own, which Claude
+					// accepts back only in its own place among the turn's thinking
+					// blocks: one item per block, typed by its label.
+					reasoningItems = append(reasoningItems, converseReasoningItem{redacted: &labelled, closed: true})
+				} else {
+					reasoningItems = converseReasoningItemFor(reasoningItems, id)
+					reasoningItems[len(reasoningItems)-1].redacted = &token
+				}
 			}
 		} else if block.ToolUse != nil {
 			// Tool use content
@@ -5578,12 +5584,19 @@ func convertSingleBedrockMessageToBifrostMessages(ctx *schemas.BifrostContext, m
 	// Handle reasoning blocks - prepend the reasoning messages, in order, if we collected any
 	if len(reasoningItems) > 0 {
 		reasoningMessages := make([]schemas.ResponsesMessage, 0, len(reasoningItems)+len(outputMessages))
-		for _, item := range reasoningItems {
+		mintedAt := time.Now().UnixNano()
+		for i, item := range reasoningItems {
 			// The upstream binds encrypted content to the id it issued, so a recovered
-			// id must win over a fresh one (#7729).
+			// id must win over a fresh one (#7729). Minted ids share one timestamp and
+			// count past the first: a Claude turn's redacted blocks are an item each,
+			// more of them than the clock ticks.
 			id := item.id
 			if id == nil {
-				id = new("rs_" + fmt.Sprintf("%d", time.Now().UnixNano()))
+				if i == 0 {
+					id = new("rs_" + fmt.Sprintf("%d", mintedAt))
+				} else {
+					id = new(fmt.Sprintf("rs_%d_%d", mintedAt, i))
+				}
 			}
 			// A redactedContent blob is the item's encrypted content proper; a token
 			// recovered from a marked signature fills in when there is none.
@@ -5591,17 +5604,20 @@ func convertSingleBedrockMessageToBifrostMessages(ctx *schemas.BifrostContext, m
 			if encryptedContent == nil {
 				encryptedContent = item.signatureToken
 			}
-			reasoningMessages = append(reasoningMessages, schemas.ResponsesMessage{
-				ID:   id,
-				Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+			reasoning := schemas.ResponsesMessage{
+				ID:          id,
+				RecoveredID: item.id != nil,
+				Type:        schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
 				ResponsesReasoning: &schemas.ResponsesReasoning{
 					Summary:          []schemas.ResponsesReasoningSummary{},
 					EncryptedContent: encryptedContent,
 				},
-				Content: &schemas.ResponsesMessageContent{
-					ContentBlocks: item.blocks,
-				},
-			})
+			}
+			// A redacted item has no blocks, and empty content serialises as "".
+			if len(item.blocks) > 0 {
+				reasoning.Content = &schemas.ResponsesMessageContent{ContentBlocks: item.blocks}
+			}
+			reasoningMessages = append(reasoningMessages, reasoning)
 		}
 		outputMessages = append(reasoningMessages, outputMessages...)
 	}
@@ -5716,6 +5732,13 @@ func convertBifrostReasoningToConverseResponseReasoning(msg *schemas.ResponsesMe
 	if msg == nil {
 		return nil
 	}
+	if foreign && msg.ResponsesReasoning != nil && msg.ResponsesReasoning.EncryptedContent != nil {
+		// A labelled Claude token is Claude's on every host, and renders as Converse's own
+		// block: nothing to wrap.
+		if _, _, ok := schemas.ClaudeReasoningToken(*msg.ResponsesReasoning.EncryptedContent); ok {
+			foreign = false
+		}
+	}
 	blocks := encodeConverseRedactedBlocks(msg.ID, foreign, renderConverseResponseReasoning(msg))
 	if embedID {
 		embedReasoningItemIDInConverseSignatures(msg.ID, blocks)
@@ -5745,6 +5768,9 @@ func renderConverseResponseReasoning(msg *schemas.ResponsesMessage) []BedrockCon
 	if msg == nil {
 		return nil
 	}
+	if _, ok := claudeItemSignature(msg); ok {
+		return convertBifrostReasoningToBedrockReasoning(msg, schemas.BedrockReasoningShapeText, false, false)
+	}
 	if msg.Content != nil {
 		// Converse ingress stores text blocks (with their own signatures) on
 		// Content and a separate opaque block on EncryptedContent. Render both.
@@ -5758,6 +5784,59 @@ func renderConverseResponseReasoning(msg *schemas.ResponsesMessage) []BedrockCon
 		return convertBifrostReasoningToBedrockReasoning(msg, schemas.BedrockReasoningShapeText, false, false)
 	}
 	return convertBifrostReasoningToBedrockReasoning(msg, schemas.BedrockReasoningShapeRedacted, false, false)
+}
+
+// claudeItemSignature returns the Claude signature a reasoning item carries in its label,
+// when none of its reasoning_text blocks carries a signature of its own.
+func claudeItemSignature(msg *schemas.ResponsesMessage) (string, bool) {
+	if msg == nil || msg.ResponsesReasoning == nil || msg.ResponsesReasoning.EncryptedContent == nil {
+		return "", false
+	}
+	kind, signature, ok := schemas.ClaudeReasoningToken(*msg.ResponsesReasoning.EncryptedContent)
+	if !ok || kind != schemas.ReasoningTokenKindSignature || signature == "" {
+		return "", false
+	}
+	if msg.Content != nil {
+		for _, block := range msg.Content.ContentBlocks {
+			if block.Type == schemas.ResponsesOutputMessageContentTypeReasoning && reasoningSignatureForBedrock(block.Signature) != nil {
+				return "", false
+			}
+		}
+	}
+	return signature, true
+}
+
+// claudeItemThinkingText is the thinking text a Claude item's signature signs: its
+// reasoning_text blocks, or its summary when it has none, each joined by a blank line.
+// The one block a Claude item holds is returned as it is, without a copy.
+func claudeItemThinkingText(msg *schemas.ResponsesMessage) string {
+	if msg.Content != nil {
+		text, count := "", 0
+		for _, block := range msg.Content.ContentBlocks {
+			if block.Type != schemas.ResponsesOutputMessageContentTypeReasoning || block.Text == nil {
+				continue
+			}
+			if count > 0 {
+				text += "\n\n"
+			}
+			text += *block.Text
+			count++
+		}
+		if count > 0 {
+			return text
+		}
+	}
+	if msg.ResponsesReasoning == nil {
+		return ""
+	}
+	text := ""
+	for i, summary := range msg.ResponsesReasoning.Summary {
+		if i > 0 {
+			text += "\n\n"
+		}
+		text += summary.Text
+	}
+	return text
 }
 
 func reasoningMessageHasText(msg *schemas.ResponsesMessage) bool {
@@ -5805,6 +5884,13 @@ func convertBifrostReasoningToBedrockReasoning(msg *schemas.ResponsesMessage, sh
 		var encrypted *string
 		if msg.ResponsesReasoning != nil && msg.ResponsesReasoning.EncryptedContent != nil && *msg.ResponsesReasoning.EncryptedContent != "" {
 			encrypted = msg.ResponsesReasoning.EncryptedContent
+			if kind, _, ok := schemas.ClaudeReasoningToken(*encrypted); ok && kind == schemas.ReasoningTokenKindSignature {
+				// A Claude signature signs the item's text (read by the text path below);
+				// it is never a redactedContent blob.
+				encrypted = nil
+			} else if wire, _ := converseWireToken(*encrypted); wire != *encrypted {
+				encrypted = new(wire)
+			}
 		}
 		isBlob := encrypted != nil && isConverseBlob(*encrypted)
 		var reasoningBlocks []BedrockContentBlock
@@ -5826,6 +5912,19 @@ func convertBifrostReasoningToBedrockReasoning(msg *schemas.ResponsesMessage, sh
 			})
 		}
 		return reasoningBlocks
+	}
+
+	// A Claude signature in the item's label signs the item's thinking text when no content
+	// block carries a signature of its own: Bifrost's items (ClaudeThinkingItem), and what
+	// clients that keep spec fields rebuild from them.
+	if !stripBlockSignatures {
+		if signature, ok := claudeItemSignature(msg); ok {
+			return []BedrockContentBlock{{
+				ReasoningContent: &BedrockReasoningContent{
+					ReasoningText: &BedrockReasoningContentText{Text: new(claudeItemThinkingText(msg)), Signature: new(signature)},
+				},
+			}}
+		}
 	}
 
 	var reasoningBlocks []BedrockContentBlock
@@ -5862,13 +5961,34 @@ func convertBifrostReasoningToBedrockReasoning(msg *schemas.ResponsesMessage, sh
 			}
 		}
 	}
+	// A labelled token says which block it is. Redacted thinking goes back as the
+	// redactedContent block it arrived as, after any text blocks of the same item; a
+	// signature signs the item's summary below, as an unlabelled token always has.
+	var itemToken *string
+	if msg.ResponsesReasoning != nil && msg.ResponsesReasoning.EncryptedContent != nil {
+		itemToken = msg.ResponsesReasoning.EncryptedContent
+		wire, redacted := converseWireToken(*itemToken)
+		if redacted {
+			return append(reasoningBlocks, BedrockContentBlock{
+				ReasoningContent: &BedrockReasoningContent{RedactedContent: new(wire)},
+			})
+		}
+		if wire != *itemToken {
+			itemToken = new(wire)
+		}
+	}
+
 	if emittedFromContentBlocks || msg.ResponsesReasoning == nil {
 		return reasoningBlocks
 	}
 
 	// Routed through the helper rather than read directly, so the empty-string
 	// guard matches every other signature site (see reasoningSignatureForBedrock).
-	signature := reasoningSignatureForBedrock(msg.ResponsesReasoning.EncryptedContent)
+	signature := reasoningSignatureForBedrock(itemToken)
+	if stripBlockSignatures {
+		// A model that takes no signature gets none, as on the content-block path above.
+		signature = nil
+	}
 	if signature == nil && requireSigned {
 		// No signature anywhere on this item; nothing here can be replayed to
 		// a model that verifies it (#6624).
@@ -5911,11 +6031,24 @@ func convertBifrostReasoningToBedrockReasoning(msg *schemas.ResponsesMessage, sh
 		// received the prose to replay -- but an ABSENT one is not an option: it
 		// is the difference between a request Bedrock evaluates and one it
 		// rejects outright before reading a token.
-		emptyText := ""
+		//
+		// Unsigned content blocks skipped above hold the text the signature signs, when a
+		// client kept a block's text but not its signature (Codex, pydantic-ai).
+		text := ""
+		if msg.Content != nil {
+			for _, block := range msg.Content.ContentBlocks {
+				if block.Type == schemas.ResponsesOutputMessageContentTypeReasoning && block.Text != nil && *block.Text != "" {
+					if text != "" {
+						text += "\n\n"
+					}
+					text += *block.Text
+				}
+			}
+		}
 		reasoningBlocks = append(reasoningBlocks, BedrockContentBlock{
 			ReasoningContent: &BedrockReasoningContent{
 				ReasoningText: &BedrockReasoningContentText{
-					Text:      &emptyText,
+					Text:      &text,
 					Signature: signature,
 				},
 			},
@@ -5998,14 +6131,14 @@ func convertBifrostResponsesMessageContentBlocksToBedrockContentBlocks(ctx conte
 				// content block replays only to one that also verifies signatures (Grok),
 				// through the signed-text handling below.
 				if !isConverseResponseRendering(ctx) && converseReasoningShape(model) == schemas.BedrockReasoningShapeRedacted &&
-					!converseRequiresSignedReasoning(model) {
+					!converseRequiresSignedReasoning(ctx, model) {
 					continue
 				}
 				if block.Text != nil {
 					signature := reasoningSignatureForBedrock(block.Signature)
 					if !isConverseResponseRendering(ctx) {
-						requireSigned := converseRequiresSignedReasoning(model)
-						if !requireSigned {
+						requireSigned := converseRequiresSignedReasoning(ctx, model)
+						if !converseKeepsReasoningSignature(ctx, model, requireSigned) {
 							// Only models that verify signatures accept the field.
 							signature = nil
 						}
@@ -6166,8 +6299,18 @@ func bedrockDocumentToFileBlock(doc *BedrockDocumentSource) schemas.ResponsesMes
 			// An Anthropic url source from the invoke ingress; the Converse egress fetches it.
 			fileBlock.ResponsesInputMessageContentBlockFile.FileURL = doc.Source.URL
 		} else if doc.Source.Text != nil {
-			// Plain text content
-			fileBlock.ResponsesInputMessageContentBlockFile.FileData = doc.Source.Text
+			// Encode literal text so a leading "data:" is not parsed as a data URL.
+			textMediaType := "text/plain"
+			if doc.Format != "" {
+				textMediaType = fileType
+			}
+			// Encoded into one buffer: the text can be large.
+			prefix := "data:" + textMediaType + ";base64,"
+			buf := make([]byte, len(prefix)+base64.StdEncoding.EncodedLen(len(*doc.Source.Text)))
+			copy(buf, prefix)
+			base64.StdEncoding.Encode(buf[len(prefix):], []byte(*doc.Source.Text))
+			textDataURL := string(buf)
+			fileBlock.ResponsesInputMessageContentBlockFile.FileData = &textDataURL
 		} else if doc.Source.Bytes != nil {
 			// Base64 encoded bytes (PDF)
 			fileDataURL := *doc.Source.Bytes

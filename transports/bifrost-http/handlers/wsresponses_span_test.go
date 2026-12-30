@@ -24,7 +24,9 @@ import (
 // wsSpanTestAccount is a minimal offline Account exposing OpenAI with one keyed
 // entry, so GetProviderByKey / SelectKeyForProviderRequestType resolve without
 // any network call.
-type wsSpanTestAccount struct{}
+type wsSpanTestAccount struct {
+	baseURL string // the fake upstream the provider is configured for
+}
 
 func (wsSpanTestAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
 	return []schemas.ModelProvider{schemas.OpenAI}, nil
@@ -42,12 +44,14 @@ func (wsSpanTestAccount) GetKeysForProvider(_ context.Context, p schemas.ModelPr
 	}}, nil
 }
 
-func (wsSpanTestAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+func (a wsSpanTestAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
 	if p != schemas.OpenAI {
 		return nil, fmt.Errorf("unsupported provider %s", p)
 	}
+	networkConfig := schemas.DefaultNetworkConfig
+	networkConfig.BaseURL = a.baseURL
 	return &schemas.ProviderConfig{
-		NetworkConfig:            schemas.DefaultNetworkConfig,
+		NetworkConfig:            networkConfig,
 		ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize,
 	}, nil
 }
@@ -64,6 +68,26 @@ func (wsSpanTestAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig
 
 // GetConfigForMCPClientByName finds no MCP client: this account configures none.
 func (wsSpanTestAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredRelays lists no relays: this account configures none.
+func (wsSpanTestAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (wsSpanTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (wsSpanTestAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (wsSpanTestAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
 	return nil, nil
 }
 
@@ -164,7 +188,7 @@ func TestNativeWSUpstreamProducesLLMCallSpan(t *testing.T) {
 	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{capture}, nil)
 
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: wsSpanTestAccount{},
+		Account: wsSpanTestAccount{baseURL: upstreamSrv.URL},
 		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
 		Tracer:  tracer,
 	})
@@ -175,16 +199,18 @@ func TestNativeWSUpstreamProducesLLMCallSpan(t *testing.T) {
 	defer pool.Close()
 
 	h := &WSResponsesHandler{
-		client:       client,
-		config:       libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil),
-		handlerStore: testWSHandlerStore{},
-		pool:         pool,
-		sessions:     bfws.NewSessionManager(10),
+		client:        client,
+		config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil),
+		handlerStore:  testWSHandlerStore{},
+		pool:          pool,
+		sessions:      bfws.NewSessionManager(10),
+		resolveAccess: func(*schemas.BifrostContext) (schemas.Access, error) { return nil, nil },
 	}
 
 	// Pre-pin the upstream to the session so the native path reuses it (matching
 	// provider + key) instead of dialing through the pool.
-	upstreamURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http")
+	// The URL the OpenAI provider builds for its configured base URL, so the pinned upstream matches.
+	upstreamURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http") + "/v1/responses"
 	upConn, err := bfws.DialUpstream(upstreamURL, nil, schemas.OpenAI, "test-key-1", nil)
 	require.NoError(t, err)
 
@@ -207,7 +233,7 @@ func TestNativeWSUpstreamProducesLLMCallSpan(t *testing.T) {
 	}
 	rawEvent := []byte(`{"type":"response.create","model":"gpt-realtime","input":"hello"}`)
 
-	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent)
+	handled := h.tryNativeWSUpstream(session, nil, ctx, req, rawEvent)
 	require.True(t, handled, "native WS path should have handled the turn")
 
 	select {
@@ -272,7 +298,7 @@ func TestNativeWSUpstreamFailedResponseProducesErroredLLMCallSpan(t *testing.T) 
 	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{capture}, nil)
 
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: wsSpanTestAccount{},
+		Account: wsSpanTestAccount{baseURL: upstreamSrv.URL},
 		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
 		Tracer:  tracer,
 	})
@@ -283,14 +309,16 @@ func TestNativeWSUpstreamFailedResponseProducesErroredLLMCallSpan(t *testing.T) 
 	defer pool.Close()
 
 	h := &WSResponsesHandler{
-		client:       client,
-		config:       libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil),
-		handlerStore: testWSHandlerStore{},
-		pool:         pool,
-		sessions:     bfws.NewSessionManager(10),
+		client:        client,
+		config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil),
+		handlerStore:  testWSHandlerStore{},
+		pool:          pool,
+		sessions:      bfws.NewSessionManager(10),
+		resolveAccess: func(*schemas.BifrostContext) (schemas.Access, error) { return nil, nil },
 	}
 
-	upstreamURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http")
+	// The URL the OpenAI provider builds for its configured base URL, so the pinned upstream matches.
+	upstreamURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http") + "/v1/responses"
 	upConn, err := bfws.DialUpstream(upstreamURL, nil, schemas.OpenAI, "test-key-1", nil)
 	require.NoError(t, err)
 
@@ -313,7 +341,7 @@ func TestNativeWSUpstreamFailedResponseProducesErroredLLMCallSpan(t *testing.T) 
 	}
 	rawEvent := []byte(`{"type":"response.create","model":"gpt-realtime","input":"hello"}`)
 
-	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent)
+	handled := h.tryNativeWSUpstream(session, nil, ctx, req, rawEvent)
 	require.True(t, handled, "native WS path should have handled the failed turn")
 
 	select {
@@ -376,7 +404,7 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{capture}, nil)
 
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: wsSpanTestAccount{},
+		Account: wsSpanTestAccount{baseURL: upstreamSrv.URL},
 		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
 		Tracer:  tracer,
 	})
@@ -392,12 +420,14 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 		config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI: {NetworkConfig: &schemas.NetworkConfig{StreamIdleTimeoutInSeconds: 1}},
 		}, nil),
-		handlerStore: testWSHandlerStore{},
-		pool:         pool,
-		sessions:     bfws.NewSessionManager(10),
+		handlerStore:  testWSHandlerStore{},
+		pool:          pool,
+		sessions:      bfws.NewSessionManager(10),
+		resolveAccess: func(*schemas.BifrostContext) (schemas.Access, error) { return nil, nil },
 	}
 
-	upstreamURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http")
+	// The URL the OpenAI provider builds for its configured base URL, so the pinned upstream matches.
+	upstreamURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http") + "/v1/responses"
 	upConn, err := bfws.DialUpstream(upstreamURL, nil, schemas.OpenAI, "test-key-1", nil)
 	require.NoError(t, err)
 
@@ -420,7 +450,7 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 	}
 	rawEvent := []byte(`{"type":"response.create","model":"gpt-realtime","input":"hello"}`)
 
-	handled := h.tryNativeWSUpstream(session, ctx, req, rawEvent)
+	handled := h.tryNativeWSUpstream(session, nil, ctx, req, rawEvent)
 	require.True(t, handled, "native WS path should have handled the stalled turn")
 
 	select {
@@ -434,4 +464,20 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 	assert.Equal(t, "gpt-realtime", capture.model, "errored llm.call span must carry the request model")
 	assert.Equal(t, schemas.SpanStatusError, capture.status, "stalled turn must end the llm.call span with error status")
 	assert.Equal(t, 504, capture.statusCode, "errored llm.call span must carry the upstream status code")
+}
+
+// TestWSTurnSpanResponseCarriesProcessingRegion pins that the response the llm.call span of a
+// native WebSocket turn is priced from carries the region of the upstream connection, so the
+// span's cost includes the regional uplift the billed cost applies.
+func TestWSTurnSpanResponseCarriesProcessingRegion(t *testing.T) {
+	req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-5.4"}
+	for _, region := range []schemas.ProcessingRegion{schemas.ProcessingRegionNone, schemas.ProcessingRegionUS, schemas.ProcessingRegionEU} {
+		streamResp := &schemas.BifrostResponsesStreamResponse{
+			Type:     schemas.ResponsesStreamResponseTypeCompleted,
+			Response: &schemas.BifrostResponsesResponse{},
+		}
+		resp := buildWSTurnSpanResponse(streamResp, req, region)
+		require.NotNil(t, resp)
+		require.Equal(t, region, resp.GetExtraFields().RoutingInfo.ProcessingRegion, "region %q", region.InferenceGeo())
+	}
 }

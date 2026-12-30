@@ -100,11 +100,11 @@ type ConfigManager interface {
 	// ValidateConfiguredSetupToken checks a token against the operator-configured setup
 	// token regardless of whether an admin account exists; false when none is configured.
 	ValidateConfiguredSetupToken(token string) bool
-	// ReloadClientConfigFromConfigStore re-reads the client settings record, the MCP settings and
+	// ReloadClientConfig re-reads the client settings record, the MCP settings and
 	// the header filter among its columns, and applies it to the running server.
-	ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error
-	// UpdateSyncConfig re-reads the framework settings record and restarts the refreshers from it.
-	UpdateSyncConfig(ctx context.Context, opts ...livestore.RefreshOption) error
+	ReloadClientConfig(ctx context.Context, opts ...livestore.RefreshOption) error
+	// ReloadFrameworkConfig re-reads the framework settings record and restarts the refreshers from it.
+	ReloadFrameworkConfig(ctx context.Context, opts ...livestore.RefreshOption) error
 	ForceReloadPricing(ctx context.Context) error
 	// ReloadProxyConfig re-reads the global proxy settings record and rebuilds the outbound
 	// clients, providers and relays from it.
@@ -374,12 +374,30 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	clientConfigFields := requestFields.ClientConfig
 
 	// Validate MCP external URL overrides up front, before anything is saved.
+	if err := configstore.ValidateSafeguardThresholds(&payload.ClientConfig); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	if _, present := clientConfigFields["safeguards_classifier"]; present {
+		if !payload.ClientConfig.SafeguardsClassifier.Valid() {
+			SendError(ctx, fasthttp.StatusBadRequest, "classifier and reviewer each require a provider and model")
+			return
+		}
+		if err := h.store.ValidateSafeguardModels(payload.ClientConfig.SafeguardsClassifier); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	if err := configstore.ValidatePublicBaseURL(payload.ClientConfig.MCPExternalClientURL.GetValue()); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_external_client_url %v", err))
 		return
 	}
 	if err := lib.ValidateClientMetadataURL(payload.ClientConfig.MCPClientMetadataURL.GetValue()); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_client_metadata_url %v", err))
+		return
+	}
+	if err := lib.ValidateMCPOAuthReturnURLAllowlist(payload.ClientConfig.MCPOAuthReturnURLAllowlist); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_oauth_return_url_allowlist: %v", err))
 		return
 	}
 	payload.ClientConfig.MCPOAuthClientName = strings.TrimSpace(payload.ClientConfig.MCPOAuthClientName)
@@ -439,6 +457,13 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, field+" must be true or false")
 			return
 		}
+	}
+	// disable_bifrost_user_agent is a plain bool that defaults to false, so a JSON null would decode
+	// as false and silently turn the Bifrost User-Agent back on. Refuse it; omit the field to keep
+	// the stored value.
+	if raw, present := clientConfigFields["disable_bifrost_user_agent"]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		SendError(ctx, fasthttp.StatusBadRequest, "disable_bifrost_user_agent must be true or false")
+		return
 	}
 	// A JSON null would decode as 0 and silently reset the limit; an explicit 0 is the reset.
 	if raw, present := clientConfigFields["mcp_openapi_max_spec_mb"]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
@@ -827,6 +852,13 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
+	// It decides where a browser lands after an MCP sign-in, so only an authenticated admin may change it.
+	if _, sent := clientConfigFields["mcp_oauth_return_url_allowlist"]; sent && isAuthBypassed(ctx) &&
+		!slices.Equal(payload.ClientConfig.MCPOAuthReturnURLAllowlist, currentConfig.MCPOAuthReturnURLAllowlist) {
+		SendError(ctx, fasthttp.StatusForbidden, "changing mcp_oauth_return_url_allowlist requires an authenticated admin session; enable dashboard authentication first")
+		return
+	}
+
 	// Omitted keeps the stored tokenizer families. Validated here, before any live
 	// mutation below, so a rejected name never leaves the runtime changed.
 	_, tokenizersSent := clientConfigFields["usage_estimation_tokenizers"]
@@ -909,12 +941,17 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
+	// Omitted keeps the current list; [] clears it, which refuses every return_url.
+	if _, present := clientConfigFields["mcp_oauth_return_url_allowlist"]; present {
+		updatedConfig.MCPOAuthReturnURLAllowlist = slices.Clone(payload.ClientConfig.MCPOAuthReturnURLAllowlist)
+	}
 	// 0 means the built-in default, so compare against the current value
 	// instead of the > 0 guard used by other numeric fields.
 	if payload.ClientConfig.MCPToolSyncInterval != currentConfig.MCPToolSyncInterval {
 		updatedConfig.MCPToolSyncInterval = payload.ClientConfig.MCPToolSyncInterval
 	}
 	updatedConfig.MCPEnableTempTokenAuth = payload.ClientConfig.MCPEnableTempTokenAuth
+	updatedConfig.MCPLastUserCredential = payload.ClientConfig.MCPLastUserCredential
 	if allowlistChanged {
 		updatedConfig.MCPOAuthPrivateAllowlist = payload.ClientConfig.MCPOAuthPrivateAllowlist
 	}
@@ -958,9 +995,17 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	updatedConfig.DisableContentLogging = payload.ClientConfig.DisableContentLogging
 	updatedConfig.RetainContentInObjectStorage = payload.ClientConfig.RetainContentInObjectStorage
 	updatedConfig.DisableDBPingsInHealth = payload.ClientConfig.DisableDBPingsInHealth
-	// No restart needed - ReloadClientConfigFromConfigStore calls CorsMiddleware.UpdateConfig,
+	// No restart needed - ReloadClientConfig calls CorsMiddleware.UpdateConfig,
 	// which atomically swaps in a fresh immutable snapshot carrying the new value.
 	updatedConfig.DumpErrorsInConsoleLogs = payload.ClientConfig.DumpErrorsInConsoleLogs
+	// Copied only when sent, so a partial save keeps a stored opt-out. The provider
+	// User-Agent is set once at startup, so a change takes a restart.
+	if _, present := clientConfigFields["disable_bifrost_user_agent"]; present {
+		if payload.ClientConfig.DisableBifrostUserAgent != currentConfig.DisableBifrostUserAgent {
+			restartReasons = append(restartReasons, "Bifrost User-Agent")
+		}
+		updatedConfig.DisableBifrostUserAgent = payload.ClientConfig.DisableBifrostUserAgent
+	}
 
 	enforceAuthOnInference := currentConfig.EnforceAuthOnInference
 	if payload.ClientConfig.HasInferenceAuthSetting() {
@@ -981,12 +1026,14 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 
 	// Copied only when sent (validated up front), so an omitted field keeps the stored placement.
 	if _, present := clientConfigFields["safeguards_classifier"]; present {
-		model := payload.ClientConfig.SafeguardsClassifier
-		if !model.Valid() {
-			SendError(ctx, fasthttp.StatusBadRequest, "classifier and reviewer each require a provider and model")
-			return
-		}
-		updatedConfig.SafeguardsClassifier = model
+		updatedConfig.SafeguardsClassifier = payload.ClientConfig.SafeguardsClassifier
+	}
+	// Each threshold is copied only when sent, so an omitted one keeps its stored value and null clears it.
+	if _, present := clientConfigFields["safeguards_classifier_threshold"]; present {
+		updatedConfig.SafeguardsClassifierThreshold = payload.ClientConfig.SafeguardsClassifierThreshold
+	}
+	if _, present := clientConfigFields["safeguards_reviewer_threshold"]; present {
+		updatedConfig.SafeguardsReviewerThreshold = payload.ClientConfig.SafeguardsReviewerThreshold
 	}
 	if _, present := clientConfigFields["extra_fields_placement"]; present {
 		updatedConfig.ExtraFieldsPlacement = payload.ClientConfig.ExtraFieldsPlacement
@@ -1177,7 +1224,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// recorded.
 	var failures []string
 	notLoaded := false
-	if err := h.manager.ReloadClientConfigFromConfigStore(ctx); err != nil {
+	if err := h.manager.ReloadClientConfig(ctx); err != nil {
 		logger.Warn("failed to reload client config from config store: %v", err)
 		failures, notLoaded = append(failures, reloadFailure("Client config updated")), true
 	}
@@ -1295,7 +1342,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// Re-reads the framework settings record, then restarts the refreshers from it. What this process
 	// runs decides it, not only the stored row, which a save whose re-read failed left ahead of it.
 	if shouldReloadFrameworkConfig || !h.store.RunsFrameworkSettings(frameworkConfig) {
-		if err := h.manager.UpdateSyncConfig(ctx); err != nil {
+		if err := h.manager.ReloadFrameworkConfig(ctx); err != nil {
 			logger.Warn("failed to apply framework configuration: %v", err)
 			failures, notLoaded = append(failures, reloadFailure("Framework config updated")), true
 		}

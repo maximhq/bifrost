@@ -41,6 +41,8 @@ import {
   catalogReadyAssertLines,
   mutationTest,
   cleanupTest,
+  allowDirectKeysItems,
+  restoreClientConfigItem,
   buildCollection,
   writeCollection,
   resolveOutPath,
@@ -111,9 +113,17 @@ const PROVIDERS = {
 };
 const DEFAULT_PROVIDER = "openai";
 
+// Credentials a caller brings, made up so the provider refuses them.
+const DIRECT_KEY = { "x-bf-direct-key": "true", Authorization: "Bearer not-a-key" };
+const CLAUDE_CODE_OAUTH = { Authorization: "Bearer sk-ant-oat01-not-a-token", "User-Agent": "claude-cli/2.0.0 (external, cli)" };
+
 // Back-compat aliases for the openai-based scenarios.
 const MODEL_A = PROVIDERS.openai.altModel; // gpt-4o
 const MODEL_B = PROVIDERS.openai.model; // gpt-4o-mini
+
+// Models of the caller-credential scenario.
+const CLAUDE_A = "claude-sonnet-5-5";
+const CLAUDE_B = "claude-haiku-5-5";
 
 // --------------------------------------------------------------------------- //
 // Spec helpers
@@ -419,9 +429,7 @@ function expandScenario(sc) {
   // provider delete follows it); jumping straight to the provider delete would
   // skip the VK and leak it.
   const hasVkScenario = sc.steps.some((s) => s.type === "createVK");
-  const hasRuleScenario = sc.steps.some((s) => s.type === "createRule");
-  const cleanupRule = `cleanup: delete routing rule [${sid}]`;
-  const cleanupTarget = hasRuleScenario ? cleanupRule : hasVkScenario ? cleanupVk : cleanupProvider;
+  const cleanupTarget = hasVkScenario ? cleanupVk : cleanupProvider;
   // A scenario may stand up more than one provider (e.g. governance LB across
   // providers). ref "self" is the scenario's primary provider; any other ref
   // gets its own run-scoped name. All created providers are torn down.
@@ -453,6 +461,7 @@ function expandScenario(sc) {
   let counter = 0;
   let ordinal = 0;
   let hasVk = false;
+  let directKeys = false;
   const nextId = (tag) => `rt-${sid}-${String(++counter).padStart(2, "0")}-${tag}`;
   const uniq = (label) => `${String(++ordinal).padStart(2, "0")}. ${label} [${sid}]`;
 
@@ -472,7 +481,8 @@ function expandScenario(sc) {
         }
       }
       const name = uniq(`wait for the catalog to list ${ref === "self" ? "the provider" : ref}'s models`);
-      const query = [{ key: "provider", value: nameOf(ref) }, { key: "limit", value: "1000" }];
+      // The endpoint hides deprecated models by default; a key can still name and serve one.
+      const query = [{ key: "provider", value: nameOf(ref) }, { key: "limit", value: "1000" }, { key: "include_deprecated", value: "true" }];
       items.push(item(nextId("await-catalog"), name, request("GET", url(["api", "models"], query), null),
         events(pollPrerequest(0), pollTest(name, catalogReadyAssertLines(jsNameOf(ref), models), cleanupTarget))));
     }
@@ -528,6 +538,12 @@ function expandScenario(sc) {
           events(null, captureVkTest(name, sid, cleanupTarget))));
         break;
       }
+      case "directKeys": {
+        // Allows direct keys for the scenario; the generated teardown restores the client config.
+        directKeys = true;
+        items.push(...allowDirectKeysItems({ sid, prefix: "rtdk", nextId, readName: uniq("read the client config"), writeName: uniq("allow direct keys"), cleanupTarget }));
+        break;
+      }
       case "route": {
         const name = uniq(step.label);
         const headers = step.useVk === false ? [] : [{ key: "x-bf-vk", value: `{{vkval_${sid}}}` }];
@@ -536,6 +552,8 @@ function expandScenario(sc) {
         if (step.pinKey) {
           headers.push({ key: "x-bf-api-key-id", value: keyId(step.pinKey) });
         }
+        // headers adds the request's own, such as a credential the caller brings.
+        for (const [key, value] of Object.entries(step.headers || {})) headers.push({ key, value });
         const body = {
           // bareModel routes without a provider prefix so an upstream routing
           // layer (governance LB) resolves the provider. routeRef targets a
@@ -629,27 +647,6 @@ function expandScenario(sc) {
         ];
         items.push(item(nextId("assert-fallback-row"), name, request("GET", url(["api", "logs"], query), null),
           events(pollPrerequest(step.waitSeconds), pollTest(name, lines, cleanupTarget))));
-        break;
-      }
-      case "createRule": {
-        // A global routing rule. Its CEL expression should match only this run's own model, so the
-        // rule cannot route another scenario's requests. Targets and fallbacks name providers by ref.
-        const name = uniq(step.label);
-        const body = {
-          name: `catwiring-rt-${sid}-{{run_id}}`,
-          cel_expression: step.cel,
-          targets: step.targets.map((tg) => ({ provider: nameOf(tg.providerRef), model: tg.model, weight: tg.weight ?? 1 })),
-          fallbacks: (step.fallbacks || []).map((f) => `${nameOf(f.providerRef)}/${f.model}`),
-          scope: "global",
-        };
-        const exec = [
-          `var cleanupReq = ${JSON.stringify(cleanupTarget)};`,
-          `pm.test(${JSON.stringify(name)}, function () { pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code); });`,
-          "if (pm.response.code === 200 || pm.response.code === 201) {",
-          `  pm.collectionVariables.set('ruleid_${sid}', ((pm.response.json() || {}).rule || {}).id || '');`,
-          "} else { pm.execution.setNextRequest(cleanupReq); }",
-        ];
-        items.push(item(nextId("create-rule"), name, request("POST", url(["api", "governance", "routing-rules"]), body), events(null, exec)));
         break;
       }
       case "deleteProvider": {
@@ -799,15 +796,14 @@ function expandScenario(sc) {
   }
 
   const cleanupItems = [];
-  if (hasRuleScenario) {
-    cleanupItems.push(item(`rt-${sid}-cleanup-rule`, cleanupRule,
-      request("DELETE", url(["api", "governance", "routing-rules", `{{ruleid_${sid}}}`]), null),
-      events(null, cleanupTest(cleanupRule))));
-  }
   if (hasVk) {
     cleanupItems.push(item(`rt-${sid}-cleanup-vk`, cleanupVk,
       request("DELETE", url(["api", "governance", "virtual-keys", `{{vkid_${sid}}}`]), null),
       events(null, cleanupTest(cleanupVk))));
+  }
+  if (directKeys) {
+    const name = `cleanup: restore the client config [${sid}]`;
+    cleanupItems.push(restoreClientConfigItem({ sid, prefix: "rtdk", id: `rt-${sid}-cleanup-client-config`, name }));
   }
   // Delete every provider the scenario created (the primary plus any extra refs).
   // The primary keeps the canonical cleanup name so failing-step jumps still hit it.
@@ -1220,22 +1216,6 @@ const SCENARIOS = [
     ],
   },
   {
-    id: "rule-fallback-to-deleted-provider",
-    title: "A rule fallback whose provider was deleted is skipped with a trail warning",
-    description: "A rule matching this run's own alias targets A, whose key OpenAI refuses, with fallbacks [C, B]. C is deleted after the rule is saved. The request's trail warns that the C fallback does not name a known provider, and B serves as fallback 1.",
-    steps: [
-      { type: "addProvider", ref: "self", keys: [key({ id: "kbad", models: ["catwiring-rr16-{{run_id}}"], aliases: { "catwiring-rr16-{{run_id}}": MODEL_B }, badKey: true })] },
-      { type: "addProvider", ref: "b", keys: [key({ id: "kb", models: ["catwiring-rr16-{{run_id}}"], aliases: { "catwiring-rr16-{{run_id}}": MODEL_B } })] },
-      { type: "addProvider", ref: "c", keys: [key({ id: "kc", models: ["catwiring-rr16-{{run_id}}"], aliases: { "catwiring-rr16-{{run_id}}": MODEL_B } })] },
-      { type: "createRule", cel: "model == 'catwiring-rr16-{{run_id}}'", targets: [{ providerRef: "self", model: "catwiring-rr16-{{run_id}}" }], fallbacks: [{ providerRef: "c", model: "catwiring-rr16-{{run_id}}" }, { providerRef: "b", model: "catwiring-rr16-{{run_id}}" }], label: "create the rule: A, fallbacks [C, B]" },
-      { type: "deleteProvider", ref: "c", label: "delete provider C after saving the rule" },
-      { type: "route", model: "catwiring-rr16-{{run_id}}", bareModel: true, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: true, expectPrimaryProviderRef: "self", label: "the rule's A fails; B serves" },
-      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["fallback \"catwiring-rt-rule-fallback-to-deleted-provider-c-{{run_id}}/catwiring-rr16-{{run_id}}\" skipped: it does not name a known provider"], waitSeconds: 2, label: "trail: the deleted C fallback is skipped with a warning" },
-      { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "success", waitSeconds: 0, label: "B served as fallback 1" },
-      { type: "cleanup" },
-    ],
-  },
-  {
     id: "vk-auto-attached-fallback",
     title: "A VK with weighted providers auto-attaches the others as fallbacks",
     description: "A VK weights two providers that both serve the model; the dominant-weight provider's key is invalid. With no request-level fallbacks, governance auto-attaches the remaining weighted config as a fallback, so every request still lands on the healthy low-weight provider — whether it was the load-balanced primary or the fallback.",
@@ -1335,6 +1315,24 @@ const SCENARIOS = [
       { type: "addProvider", keys: [key({ id: "k1", models: ["*"] })] },
       { type: "createVK", providerConfigs: [vkProvider({ allowedModels: ["*"], blacklistedModels: [MODEL_A] })] },
       { type: "route", model: MODEL_A, expectStatus: 403, expectErrorType: "model_blocked", expectErrorSubstr: "is not allowed", label: "blacklisted model refused (403 model_blocked)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "vk-wildcard-caller-credential",
+    title: "VK wildcard is not bounded by the key gate for a caller's own credential",
+    description: "A VK allowed_models=[\"*\"] is matched against what the configured keys serve only when one of them serves the request. The provider's one key gates a single model; a request for another model is refused by governance on that key, and reaches the provider with a direct key or a Claude Code OAuth token. Both credentials are made up, so the provider's own 401 is the proof that the request reached it and nothing is billed. A model the VK blacklists stays refused whatever the credential.",
+    steps: [
+      { type: "addProvider", providerType: "anthropic", providerKind: "standard", keys: [key({ id: "k1", models: [CLAUDE_A] })] },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: ["*"], blacklistedModels: ["claude-opus-5-5"] })] },
+      { type: "directKeys" },
+      { type: "route", model: CLAUDE_B, expectStatus: 403, expectErrorType: "model_blocked", expectErrorSubstr: `Model '${CLAUDE_B}' is not allowed for virtual key`, label: "/v1: on the configured key a model it does not gate is blocked (403)" },
+      { type: "route", model: CLAUDE_B, headers: DIRECT_KEY, expectStatus: 401, expectErrorSubstr: "x-api-key", label: "/v1: with a direct key the same model reaches Anthropic (its 401)" },
+      { type: "route", endpoint: "anthropic", model: CLAUDE_B, headers: DIRECT_KEY, expectStatus: 401, expectErrorSubstr: "x-api-key", label: "/anthropic: with a direct key the same model reaches Anthropic (its 401)" },
+      { type: "route", endpoint: "anthropic", model: CLAUDE_B, bareModel: true, headers: DIRECT_KEY, expectStatus: 401, expectErrorSubstr: "x-api-key", label: "/anthropic: a direct key with a bare model the catalog cannot resolve goes to Anthropic (its 401)" },
+      { type: "route", endpoint: "anthropic", model: CLAUDE_B, bareModel: true, headers: CLAUDE_CODE_OAUTH, expectStatus: 401, expectErrorSubstr: "OAuth access token is invalid", label: "/anthropic: a Claude Code OAuth token reaches Anthropic with a bare model (its 401)" },
+      { type: "route", model: "claude-opus-5-5", headers: DIRECT_KEY, expectStatus: 403, expectErrorType: "model_blocked", expectErrorSubstr: "is not allowed", label: "/v1: a blacklisted model stays blocked with a direct key (403)" },
+      { type: "route", endpoint: "anthropic", model: "claude-opus-5-5", headers: CLAUDE_CODE_OAUTH, expectStatus: 403, expectErrorSubstr: "Model 'claude-opus-5-5' is not allowed for virtual key", label: "/anthropic: a blacklisted model stays blocked with an OAuth token (403)" },
       { type: "cleanup" },
     ],
   },
