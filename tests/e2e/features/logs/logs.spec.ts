@@ -174,17 +174,19 @@ test.describe("LLM Logs", () => {
       await page.mouse.wheel(0, 2000);
       await expect(logsPage.paginationControls).toBeInViewport({ ratio: 1 });
 
-      const visibleRows = () =>
-        logsPage.logsTable.evaluate((table) => {
+      // tableRows leaves out the live status row, so only logs are counted.
+      const visibleLogs = () =>
+        logsPage.tableRows.evaluateAll((rows) => {
+          const table = rows[0].closest("table")!;
           const box = table.closest('[data-slot="table-container"]')!.getBoundingClientRect();
           const top = table.querySelector("thead")!.getBoundingClientRect().bottom;
           const bottom = Math.min(box.bottom, window.innerHeight);
-          return Array.from(table.querySelectorAll("tbody tr")).filter((row) => {
+          return rows.filter((row) => {
             const rect = row.getBoundingClientRect();
             return rect.top >= top - 1 && rect.bottom <= bottom + 1;
           }).length;
         });
-      await expect.poll(visibleRows).toBeGreaterThanOrEqual(8);
+      await expect.poll(visibleLogs).toBeGreaterThanOrEqual(8);
     });
 
     test("should display filters section", async ({ logsPage }) => {
