@@ -175,6 +175,7 @@ func TestTimbreSessionCancelBeforeFlush(t *testing.T) {
 
 func TestTimbreSessionFailures(t *testing.T) {
 	for name, frame := range map[string]string{
+		"empty completion":   `{"type":"complete","data":{"chunk_index":1,"is_final":true}}`,
 		"base64":             `{"type":"audio","data":{"chunk_index":0,"audio":"?"}}`,
 		"data after padding": `{"type":"audio","data":{"chunk_index":0,"audio":"` + strings.Repeat("A", 1020) + `AQI=AAAA"}}`,
 		"newlines only":      `{"type":"audio","data":{"chunk_index":0,"audio":"\r\n"}}`,
@@ -439,5 +440,31 @@ func TestTimbreRetiresPendingReconnect(t *testing.T) {
 				require.Nil(t, s.Err())
 			})
 		})
+	}
+}
+
+func BenchmarkTimbreSession(b *testing.B) {
+	p := providerFor(b, "https://example.org")
+	ctx, cancel := schemas.NewBifrostContextWithCancel(b.Context())
+	defer cancel()
+	req := &schemas.BifrostSpeechRequest{Model: "timbre-v3.0", Params: &schemas.SpeechParameters{
+		VoiceConfig: &schemas.SpeechVoiceInput{Voice: new("Avinash")},
+	}}
+	for b.Loop() {
+		socket := newTimbreSocket()
+		session, err := p.OpenSpeechSession(ctx, schemas.Key{}, req, func(*schemas.BifrostContext, string, map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+			return socket, nil
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := session.SendText("Hello"); err != nil {
+			b.Fatal(err)
+		}
+		if err := session.Flush(); err != nil {
+			b.Fatal(err)
+		}
+		<-socket.writes
+		_ = session.Close()
 	}
 }
