@@ -73,6 +73,21 @@ func TestParseOpenAIError_PreservesFastAPIStringDetail(t *testing.T) {
 	}
 }
 
+func TestParseOpenAIError_PreservesFastAPIDetailWhenNestedMessageIsWhitespace(t *testing.T) {
+	var resp fasthttp.Response
+	resp.SetStatusCode(fasthttp.StatusBadRequest)
+	resp.SetBodyString(`{"detail":"request too large","error":{"message":"   "}}`)
+
+	errResp := ParseOpenAIError(&resp)
+	if errResp == nil || errResp.Error == nil {
+		t.Fatal("expected non-nil error response")
+	}
+	expected := "request too large"
+	if errResp.Error.Message != expected {
+		t.Fatalf("expected detail message %q, got %q", expected, errResp.Error.Message)
+	}
+}
+
 func TestParseOpenAIError_FallbackMessageWhenBodyIsEmpty(t *testing.T) {
 	var resp fasthttp.Response
 	resp.SetStatusCode(fasthttp.StatusBadRequest)
