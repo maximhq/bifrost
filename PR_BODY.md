@@ -13,13 +13,20 @@ Bedrock and Bedrock Mantle keys carry a `region` that is used to sign the AWS re
 - `resolvePricing` tries the regional row for every candidate (`serverSideFallbackModel`, `aliasModelName`, `aliasModelID`, `routingInfo.Model`) **before** the bare loop, so a regional row from a later candidate beats a bare row from an earlier one.
 - `getBasePricing` preserves the region prefix when inferring the vendor namespace (`us-gov-west-1/anthropic.claude-sonnet-5` is reached as `us-gov-west-1/anthropic.<model>`).
 - `invokeURL`/`makeStreamingRequest` stamp the resolved region onto the request context (`schemas.BifrostContextKeyBedrockRegion`) so the pricing path resolves the same region the request went to. An explicitly configured default region is stamped too (the request was made with an explicit region); only an unconfigured default region leaves the context unstamped so a non-default run cannot leak into a later default-region one.
+- `Tracer.ProcessStreamingChunk` forwards the region stamp into the streaming accumulator's context, so a stream's final-chunk cost is priced with the same region scopes as the request's own cost breakdown instead of silently falling back to the bare row.
 - Bedrock Mantle (`resolveRegion`) now honors the resolved-alias region like Bedrock, and stamps the region the same way.
-- New tests: regional row precedence (later candidate wins over earlier bare row), vendor-prefix inference with region preserved, `invokeURL`/`makeStreamingRequest` region stamp, stale-stamp clearing for the default region, already-prefixed `ModelName` probe in the regional pass, and provider-harness regression tests for the non-GovCloud region stamp (Bedrock `invokeURL` and Bedrock Mantle `resolveRegion`).
+- The regional pass probes an already-region-prefixed candidate only when its prefix equals the request's region; a candidate pinned to some other region is left to the bare fallback so it cannot hijack a regional run's price.
+- New tests: regional row precedence (later candidate wins over earlier bare row), vendor-prefix inference with region preserved (anthropic, openai, google, xai, plus the bare-row fallback), region stamp forwarded through `ProcessStreamingChunk` into the streamed cost (regional vs. bare rows at distinct rates), other-region candidate skipped in the regional pass, `invokeURL`/`makeStreamingRequest` region stamp, stale-stamp clearing for the default region, already-prefixed `ModelName` probe in the regional pass, and provider-harness regression tests for the non-GovCloud region stamp (Bedrock `invokeURL` and Bedrock Mantle `resolveRegion`).
 
 ### Test plan
 
 - `go test ./core/providers/bedrock/... ./core/providers/bedrockmantle/... ./framework/modelcatalog/datasheet/ -count=1` — bedrock and bedrockmantle pass; datasheet passes except a pre-existing, environment-dependent failure in `TestFeedHTTPClientDoesNotLeaveAnAPISavedNameToTheProxy` (the local resolver on this machine answers `.invalid` names, so the unresolved-name refusal does not trigger). That test does not touch this change's code paths and is unrelated to it.
 - `go test ./framework/modelcatalog/datasheet/ -run 'TestResolvePricing' -count=1` — all regional-row tests pass.
+- `go test ./framework/tracing/ -count=1` — full tracing suite passes, including the new `TestProcessStreamingChunk_PricesWithRequestRegion`.
+
+### Provider-harness note
+
+The regional pricing rows this change prices from (`<region>/<model>`) do not exist in the production datasheet feed (`https://getbifrost.ai/datasheet` — no region-prefixed models), so a live `make run-provider-harness-test` case cannot observe the regional-row behavior without serving a custom pricing sheet. The Go regressions cover the same chain instead: `invokeURL`/`makeStreamingRequest`/`resolveRegion` pin the request path stamping the region, `TestProcessStreamingChunk_PricesWithRequestRegion` pins the request context → accumulator → pricing → streamed-cost connection, and the datasheet tests pin the row selection. A hermetic fixture-based harness folder (à la folder 447) would be the way to pin it over HTTP; happy to add one if the maintainers want that here.
 
 ## Benchmark (base commit a2d3797 vs. this PR, `-benchmem -count=3`, Apple M6)
 
