@@ -405488,6 +405488,157 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "605. Gemini model pagination across API keys (#7967) [PROVIDER:gemini]",
+      "description": "Local fixture only. Two keys return overlapping models across different page boundaries. See the Gemini model pagination section in tests/e2e/api/README.md.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.variables.get('geminiModelsFixture') !== '1') pm.execution.skipRequest();"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var path = pm.request.url.getPath();",
+              "var native = path === '/genai/v1beta/models';",
+              "var partial = pm.request.headers.get('x-bf-eh-fixture-scenario') === 'fail-a';",
+              "var paged = native || pm.request.url.query.has('page_size');",
+              "var names = partial ? ['beta', 'gamma', 'shared'] : ['alpha', 'beta', 'delta', 'gamma', 'shared'];",
+              "var prefix = native ? 'models/' : (path === '/v1/models' || path === '/openai/v1/models' ? 'gemini/' : '');",
+              "var expected = names.map(function (n) { return prefix + n; });",
+              "function checkPage(res, offset) {",
+              "  var token;",
+              "  pm.test('exact model IDs and continuation at offset ' + offset, function () {",
+              "    pm.expect(res.code, res.text()).to.equal(200);",
+              "    var body = res.json();",
+              "    var rows = body.data || body.models || body;",
+              "    var ids = rows.map(function (m) { return m.id || m.model_id || m.name; });",
+              "    var end = paged ? offset + 2 : expected.length;",
+              "    pm.expect(ids, res.text()).to.eql(expected.slice(offset, end));",
+              "    if (path === '/v1/models') {",
+              "      var statuses = body.key_statuses;",
+              "      pm.expect(statuses.map(function (s) { return s.status; }).sort(), res.text()).to.eql(",
+              "        partial ? ['list_models_failed', 'success'] : ['success', 'success']);",
+              "      if (partial) pm.expect(statuses.filter(function (s) { return s.error; })[0].error.status_code, res.text()).to.equal(503);",
+              "    }",
+              "    token = native ? body.nextPageToken : body.next_page_token;",
+              "    pm.expect(!!token, res.text()).to.equal(end < expected.length);",
+              "  });",
+              "  if (token && offset + 2 < expected.length) {",
+              "    var url = pm.variables.replaceIn(pm.request.url.toString()) + (native ? '&pageToken=' : '&page_token=') + encodeURIComponent(token);",
+              "    pm.sendRequest({url: url, method: 'GET', header: native ? {'x-bf-model-provider': 'gemini'} : {}}, function (err, next) {",
+              "      if (err) return pm.test('continuation request succeeded', function () { pm.expect.fail(String(err)); });",
+              "      checkPage(next, offset + 2);",
+              "    });",
+              "  }",
+              "}",
+              "checkPage(pm.response, 0);"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "gemini/delta /v1/models walks merged pages - #7967",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/v1/models?provider=gemini&page_size=2"
+          }
+        },
+        {
+          "name": "gemini/delta /v1/models aggregate includes later pages - #7967",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/v1/models"
+          }
+        },
+        {
+          "name": "gemini/delta /v1/models drops a failed key - #7967",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/v1/models?provider=gemini",
+            "header": [
+              {
+                "key": "x-bf-eh-fixture-scenario",
+                "value": "fail-a"
+              }
+            ]
+          }
+        },
+        {
+          "name": "gemini/delta /genai/v1beta/models includes later pages - #7967",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/genai/v1beta/models?pageSize=2",
+            "header": [
+              {
+                "key": "x-bf-model-provider",
+                "value": "gemini"
+              }
+            ]
+          }
+        },
+        {
+          "name": "gemini/delta /openai/v1/models includes later pages - #7967",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/openai/v1/models",
+            "header": [
+              {
+                "key": "x-bf-model-provider",
+                "value": "gemini"
+              }
+            ]
+          }
+        },
+        {
+          "name": "gemini/delta /anthropic/v1/models includes later pages - #7967",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/anthropic/v1/models",
+            "header": [
+              {
+                "key": "x-bf-model-provider",
+                "value": "gemini"
+              }
+            ]
+          }
+        },
+        {
+          "name": "[NO-CONTENT] gemini/delta /elevenlabs/v1/models includes later pages - #7967",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/elevenlabs/v1/models",
+            "header": [
+              {
+                "key": "x-bf-model-provider",
+                "value": "gemini"
+              }
+            ]
+          }
+        },
+        {
+          "name": "gemini/delta /typesafe/v1/models includes later pages - #7967",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/typesafe/v1/models",
+            "header": [
+              {
+                "key": "x-bf-model-provider",
+                "value": "gemini"
+              }
+            ]
+          }
+        }
+      ]
     }
   ]
 }

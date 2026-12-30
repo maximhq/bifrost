@@ -1,0 +1,19 @@
+{
+  "client": { "enforce_auth_on_inference": false },
+  "framework": {
+    "pricing": {
+      "pricing_url": "http://127.0.0.1:18088/pricing.json",
+      "model_parameters_url": "http://127.0.0.1:18088/model-parameters.json",
+      "mcp_library_sync_interval": 0
+    }
+  },
+  "providers": {
+    "gemini": {
+      "keys": [
+        { "name": "A", "value": "A", "weight": 1, "models": ["*"] },
+        { "name": "B", "value": "B", "weight": 1, "models": ["*"] }
+      ],
+      "network_config": { "base_url": "http://127.0.0.1:18088", "max_retries": 0 }
+    }
+  }
+}
