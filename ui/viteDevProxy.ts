@@ -19,6 +19,13 @@ export function devServerProxy(port: string): Record<string, ProxyOptions> {
 			target: `http://localhost:${port}`,
 			changeOrigin: false,
 		},
+		// Live session signaling is same-origin in development too; media follows the negotiated ICE path.
+		// 开发环境也使用同源会话信令，媒体则沿协商后的 ICE 路径传输。
+		"^/openai/v1/live/sessions$": {
+			target: `http://localhost:${port}`,
+			changeOrigin: false,
+			bypass: (req: IncomingMessage) => (req.method === "POST" ? undefined : req.url),
+		},
 		// The device sign-in page posts the user code here (app/oauth/device/page.tsx); a GET is a
 		// page navigation and stays on Vite.
 		"^/oauth2/device/verify$": {

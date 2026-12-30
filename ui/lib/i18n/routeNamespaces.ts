@@ -25,6 +25,7 @@ const ROUTE_NAMESPACE_RULES: ReadonlyArray<readonly [string, readonly I18nNamesp
 	["/workspace/webhooks", ["governance", "models", "observability"]],
 
 	// Models / providers / routing / pricing routes
+	["/workspace/live", ["governance", "models", "live"]],
 	["/workspace/providers", ["config", "governance", "models", "observability"]],
 	["/workspace/model-catalog", ["governance", "models", "observability"]],
 	["/workspace/model-limits", ["governance", "models", "observability"]],

@@ -3,6 +3,7 @@
 	"languageEnglish": "English",
 	"languageChinese": "简体中文",
 	"nav": {
+		"livePlayground": "GPT-Live プレイグラウンド",
 		"home": "ホーム",
 		"observability": "オブザーバビリティ",
 		"dashboard": "ダッシュボード",
@@ -93,6 +94,7 @@
 		"skillsSettings": "スキル設定"
 	},
 	"navDesc": {
+		"livePlayground": "Bifrost ゲートウェイ経由で GPT-Live と会話します。",
 		"relayLogs": "リレー呼び出しとそのコスト",
 		"relays": "ルートごとの料金で LLM 以外の API をリレー",
 		"home": "自分の利用量、キー、予算、アクセス",

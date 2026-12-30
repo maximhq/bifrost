@@ -7,6 +7,7 @@ import type modelsEn from "@/locales/en/models.json";
 import type mcpEn from "@/locales/en/mcp.json";
 import type governanceEn from "@/locales/en/governance.json";
 import type configEn from "@/locales/en/config.json";
+import type liveEn from "@/locales/en/live.json";
 
 // Namespaces needed before any route renders (shell chrome, error screens, common verbs/errors).
 export const EAGER_NAMESPACES = ["common", "shell", ...ENTERPRISE_NAMESPACES] as const;
@@ -20,6 +21,7 @@ export const NAMESPACES = [
 	"mcp",
 	"governance",
 	"config",
+	"live",
 	...ENTERPRISE_NAMESPACES,
 ] as const;
 
@@ -35,6 +37,7 @@ export type EnglishResources = (typeof enterpriseResources)["en"] & {
 	mcp: typeof mcpEn;
 	governance: typeof governanceEn;
 	config: typeof configEn;
+	live: typeof liveEn;
 };
 
 // Only common and shell English catalogs ship in the entry bundle; other namespaces load on demand.

@@ -3,6 +3,7 @@
 	"languageEnglish": "English",
 	"languageChinese": "简体中文",
 	"nav": {
+		"livePlayground": "Espace d’essai GPT-Live",
 		"home": "Accueil",
 		"observability": "Observabilité",
 		"dashboard": "Tableau de bord",
@@ -93,6 +94,7 @@
 		"relays": "Relais"
 	},
 	"navDesc": {
+		"livePlayground": "Parlez à GPT-Live via votre passerelle Bifrost.",
 		"home": "Votre utilisation, vos clés, budgets et accès",
 		"observability": "Journaux de requêtes et monitoring",
 		"dashboard": "Tableau de bord",
