@@ -19,6 +19,20 @@ func (a *Accumulator) buildCompleteMessageFromTranscriptionStreamChunks(chunks [
 		return chunks[i].ChunkIndex < chunks[j].ChunkIndex
 	})
 	for _, chunk := range chunks {
+		// Keep the full usage of the highest-index chunk that carries one
+		// (normally the final chunk). The rebuilt response is re-priced for
+		// the llm.call span, and duration-billed transcription pricing reads
+		// Usage.Seconds, which the accumulated token summary does not carry;
+		// dropping usage here made streamed transcription spans report
+		// cost 0. Copied so the rebuilt response does not alias the chunk's
+		// usage.
+		if chunk.TokenUsage != nil {
+			usage := *chunk.TokenUsage
+			completeMessage.Usage = &usage
+		} else if chunk.Delta != nil && chunk.Delta.Usage != nil {
+			usage := *chunk.Delta.Usage
+			completeMessage.Usage = &usage
+		}
 		if chunk.Delta == nil {
 			continue
 		}
@@ -28,6 +42,10 @@ func (a *Accumulator) buildCompleteMessageFromTranscriptionStreamChunks(chunks [
 	}
 	// Add final content to the message
 	completeMessage.Text = finalContent
+	if completeMessage.Duration == nil && completeMessage.Usage != nil && completeMessage.Usage.Seconds != nil {
+		duration := *completeMessage.Usage.Seconds
+		completeMessage.Duration = &duration
+	}
 	return completeMessage
 }
 
