@@ -428,8 +428,8 @@ With `wait_for_usage` the stream ends on whichever comes first: the usage chunk,
 
 Set `realtime_call_passthrough` on a custom provider with base type `openai` whose upstream signals WebRTC calls itself, such as another gateway that holds the upstream credential. Bifrost then terminates neither the media nor the events:
 
-- `POST /v1/realtime/calls?model=<provider>/<model>` goes to the provider's `/v1/realtime/calls` as the caller sent it, on the provider's key, and the provider's status, SDP answer and `Location` come back unchanged. The model must be in the query; a `session.model` in the body that names another model is refused.
-- The call's sideband, `GET /v1/realtime?model=<provider>/<model>&call_id=<id>`, is relayed frame for frame. Only the caller that opened the call (the same virtual key, or the same user) may attach it, and it uses the provider key the call was opened with.
+- `POST /v1/realtime/calls?model=<provider>/<model>` goes to the provider's `/v1/realtime/calls` as the caller sent it, on the provider's key, and the provider's status, SDP answer and `Location` come back unchanged. The model must be in the query; a `session.model` that names another model is refused when the body is `multipart/form-data` or `application/json`. A body of any other content type is forwarded without that comparison.
+- The call's sideband, `GET /v1/realtime?model=<provider>/<model>&call_id=<id>`, is relayed frame for frame. Only the caller that opened the call may attach it, with the same model, and it uses the provider key the call was opened with. The caller is the first of these the request resolves to: its virtual key, its user, the provider key it presents itself, or its client IP address. The IP address applies when none of the others is known, as for a request without a credential when authentication is not enforced on inference; any client behind that address that knows the `call_id` can then attach. Bifrost keeps which caller opened a call in memory for two hours, so a sideband is refused after a restart, and on an instance that did not signal the call and does not share that memory.
 
 ```json
 {
@@ -441,7 +441,7 @@ Set `realtime_call_passthrough` on a custom provider with base type `openai` who
 ```
 
 <Note>
-Usage is metered from each `response.done` the sideband relays, so virtual key budgets and rate limits apply to the responses Bifrost relays. A call whose sideband is not attached through Bifrost is metered only for its signaling request.
+Usage is metered from each `response.done` the sideband relays, so virtual key budgets and rate limits apply to the responses Bifrost relays. A response that finds a limit already used up is still charged, and ends the sideband. A call whose sideband is not attached through Bifrost is metered only for its signaling request.
 </Note>
 
 
