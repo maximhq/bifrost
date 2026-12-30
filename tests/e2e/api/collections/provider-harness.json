@@ -66,7 +66,7 @@
           "// Management API (/api/...), OAuth (/oauth2/...) and client gateway sign-in, settings and telemetry (/gateway/<client>/... outside /v1/messages) responses carry no inference content, so the shape check does not apply to them; those rows assert their own bodies. So does a /metrics scrape, which answers Prometheus text.",
           "// Rows tagged [NO-CONTENT] expect an empty reply (a provider refusal) and assert their own bodies.",
           "var __skipShape = __rn.indexOf('[NO-CONTENT]') !== -1 || __u.indexOf('/health') !== -1 || __u.slice(-8) === '/metrics' || __u.indexOf('/.well-known/') !== -1 || __u.indexOf('/api/') !== -1 || __u.indexOf('/oauth2/') !== -1 || (__u.indexOf('/gateway/') !== -1 && __u.indexOf('/v1/messages') === -1) || (__u.indexOf('/files/') !== -1 && (__u.indexOf('/content?') !== -1 || __u.slice(-8) === '/content')) || __u.indexOf('storage.googleapis.com') !== -1 || __u.indexOf('batchPredictionJobs') !== -1 || (__u.indexOf('/genai/v1beta/batches/') !== -1 && __u.indexOf(':cancel') !== -1) || (__u.indexOf('cachedContents') !== -1 && (pm.request.method !== 'GET' || __u.indexOf('/cachedContents/') !== -1)) || __u.indexOf('/v1/containers') !== -1 || __u.indexOf('/upload/v1beta/files') !== -1 || (__u.indexOf('/genai/v1beta/files/') !== -1 && pm.request.method === 'DELETE') || (__u.indexOf('/model-invocation-job/') !== -1 && __u.slice(-5) === '/stop') || (__u.indexOf('/messages/batches/') !== -1 && __u.indexOf('/results') !== -1) || __u.indexOf('/bedrock_passthrough/') !== -1 || (__u.indexOf('/interactions/') !== -1 && pm.request.method === 'DELETE');",
-          "if (pm.response.code < 400 && !__skipShape && (pm.response.headers.get('content-type') || '').indexOf('text/event-stream') === -1 && (pm.response.headers.get('content-type') || '').indexOf('vnd.amazon.eventstream') === -1 && (pm.response.headers.get('content-type') || '').indexOf('audio/') === -1) {",
+          "if (pm.response.code < 400 && !__skipShape && (pm.response.headers.get('content-type') || '').indexOf('text/event-stream') === -1 && (pm.response.headers.get('content-type') || '').indexOf('vnd.amazon.eventstream') === -1 && (pm.response.headers.get('content-type') || '').indexOf('audio/') === -1 && (pm.response.headers.get('content-type') || '').indexOf('application/sdp') === -1) {",
           "  pm.test('Response has content (text or tool_use)', function () {",
           "    var j;",
           "    try { j = pm.response.json(); } catch (e) {",
@@ -405648,6 +405648,67 @@
             "body": {
               "mode": "raw",
               "raw": "v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\na=extmap-allow-mixed\r\na=msid-semantic: WMS\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=ice-ufrag:pXcB\r\na=ice-pwd:zSLR0wBNBUdLtJdu2yYq1T9H\r\na=ice-options:trickle\r\na=fingerprint:sha-256 3B:8E:21:9C:5A:07:F1:6D:44:A2:E8:0B:99:CD:71:2F:60:1E:B4:83:57:C9:0A:FD:26:38:E5:7B:12:D0:9F:4C\r\na=setup:actpass\r\na=mid:0\r\na=sendrecv\r\na=msid:- audio0\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:pXcB\r\na=ice-pwd:zSLR0wBNBUdLtJdu2yYq1T9H\r\na=ice-options:trickle\r\na=fingerprint:sha-256 3B:8E:21:9C:5A:07:F1:6D:44:A2:E8:0B:99:CD:71:2F:60:1E:B4:83:57:C9:0A:FD:26:38:E5:7B:12:D0:9F:4C\r\na=setup:actpass\r\na=mid:1\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/realtime/calls?model=openai_call_passthrough/gpt-realtime",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "calls"
+              ],
+              "query": [
+                {
+                  "key": "model",
+                  "value": "openai_call_passthrough/gpt-realtime"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] 605.4 openai_call_passthrough gpt-realtime POST /v1/realtime/calls refuses a transcription model that differs from the query (realtime call passthrough)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "// A session with no model of its own is routed on its transcription model by a receiving gateway, so a",
+                  "// body naming another model is refused before the provider is called.",
+                  "pm.test('realtime call passthrough transcription model: status is 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(400);",
+                  "});",
+                  "pm.test('realtime call passthrough transcription model: the 400 names the mismatch', function () {",
+                  "  var body = {};",
+                  "  try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "  pm.expect(body.error && body.error.message, 'unexpected 400 body: ' + txt.slice(0, 400)).to.include('does not match the model query parameter');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "sdp",
+                  "value": "v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\na=extmap-allow-mixed\r\na=msid-semantic: WMS\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=ice-ufrag:pXcB\r\na=ice-pwd:zSLR0wBNBUdLtJdu2yYq1T9H\r\na=ice-options:trickle\r\na=fingerprint:sha-256 3B:8E:21:9C:5A:07:F1:6D:44:A2:E8:0B:99:CD:71:2F:60:1E:B4:83:57:C9:0A:FD:26:38:E5:7B:12:D0:9F:4C\r\na=setup:actpass\r\na=mid:0\r\na=sendrecv\r\na=msid:- audio0\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:pXcB\r\na=ice-pwd:zSLR0wBNBUdLtJdu2yYq1T9H\r\na=ice-options:trickle\r\na=fingerprint:sha-256 3B:8E:21:9C:5A:07:F1:6D:44:A2:E8:0B:99:CD:71:2F:60:1E:B4:83:57:C9:0A:FD:26:38:E5:7B:12:D0:9F:4C\r\na=setup:actpass\r\na=mid:1\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n",
+                  "type": "text"
+                },
+                {
+                  "key": "session",
+                  "value": "{\"type\":\"transcription\",\"audio\":{\"input\":{\"transcription\":{\"model\":\"openai/gpt-realtime-mini\"}}}}",
+                  "type": "text"
+                }
+              ]
             },
             "url": {
               "raw": "{{baseUrl}}/v1/realtime/calls?model=openai_call_passthrough/gpt-realtime",

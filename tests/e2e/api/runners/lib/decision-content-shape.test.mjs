@@ -10,17 +10,18 @@ const contentScript = "var __rn = '';\n" + collectionScript.slice(
   collectionScript.indexOf('// Routed-identity response headers'),
 );
 
-function contentFailures(body) {
+function contentFailures(body, contentType = 'application/json') {
   const failures = [];
   new Function('pm', contentScript)({
     request: { url: { toString: () => 'http://localhost:8080/v1/decisions' } },
     response: {
       code: 200,
-      headers: { get: () => 'application/json' },
-      json: () => body,
+      headers: { get: () => contentType },
+      json: () => (typeof body === 'string' ? JSON.parse(body) : body),
+      text: () => (typeof body === 'string' ? body : JSON.stringify(body)),
     },
     test: (_name, fn) => { try { fn(); } catch (error) { failures.push(error); } },
-    expect: (value) => ({ to: { be: { get true() { assert.equal(value, true); } } } }),
+    expect: Object.assign((value) => ({ to: { be: { get true() { assert.equal(value, true); } } } }), { fail: (message) => assert.fail(message) }),
   });
   return failures;
 }
@@ -43,4 +44,9 @@ test('an MCP tool result in Responses spelling counts as response content', () =
 test('a live session create counts as response content', () => {
   assert.equal(contentFailures({ session: { id: 'live_1' }, transport: { type: 'webrtc', sdp: 'v=0' } }).length, 0);
   assert.equal(contentFailures({ session: { id: '' }, transport: { type: 'webrtc', sdp: 'v=0' } }).length, 1);
+});
+
+test('an SDP answer is not read as JSON', () => {
+  assert.equal(contentFailures('v=0\r\n', 'application/sdp').length, 0);
+  assert.equal(contentFailures('v=0\r\n').length, 1);
 });
