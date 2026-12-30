@@ -2,6 +2,16 @@
 # ECS Fargate Service Module
 # =============================================================================
 
+# Versions come from the parent module; this block only names each provider's
+# source, so it adds no constraint of its own.
+terraform {
+  required_providers {
+    aws = {
+      source = "hashicorp/aws"
+    }
+  }
+}
+
 # --- ECS Cluster (optional) ---
 
 resource "aws_ecs_cluster" "this" {
@@ -27,6 +37,15 @@ locals {
 }
 
 # --- ECS Task Definition ---
+
+locals {
+  # Plain environment of the container. The config hash is not read by Bifrost;
+  # it only makes the task definition change with config.json.
+  container_environment = concat(
+    var.extra_environment,
+    var.config_hash == null ? [] : [{ name = "BIFROST_CONFIG_HASH", value = var.config_hash }],
+  )
+}
 
 resource "aws_ecs_task_definition" "bifrost" {
   family                   = "${var.name_prefix}-task"
@@ -54,12 +73,17 @@ resource "aws_ecs_task_definition" "bifrost" {
         }
       ]
 
-      secrets = [
-        {
-          name      = "BIFROST_CONFIG"
-          valueFrom = var.secret_arn
-        }
-      ]
+      environment = local.container_environment
+
+      secrets = concat(
+        [
+          {
+            name      = "BIFROST_CONFIG"
+            valueFrom = var.secret_arn
+          }
+        ],
+        var.extra_secrets,
+      )
 
       healthCheck = {
         command     = ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:${var.container_port}${var.health_check_path} || exit 1"]
@@ -124,14 +148,17 @@ resource "aws_ecs_service" "bifrost" {
 # Application Load Balancer (optional)
 # =============================================================================
 
+# The ALB is the gateway's public entry point, so it is internet-facing.
+#trivy:ignore:AWS-0053
 resource "aws_lb" "bifrost" {
   count = var.create_load_balancer ? 1 : 0
 
-  name               = "${var.name_prefix}-alb"
-  internal           = false
-  load_balancer_type = "application"
-  security_groups    = var.security_group_ids
-  subnets            = var.subnet_ids
+  name                       = "${var.name_prefix}-alb"
+  internal                   = false
+  load_balancer_type         = "application"
+  security_groups            = var.load_balancer_security_group_ids != null ? var.load_balancer_security_group_ids : var.security_group_ids
+  subnets                    = var.subnet_ids
+  drop_invalid_header_fields = true
 
   tags = merge(var.tags, {
     Name = "${var.name_prefix}-alb"
@@ -164,6 +191,10 @@ resource "aws_lb_target_group" "bifrost" {
   })
 }
 
+# The port 80 listener always forwards to the tasks by default. With
+# enable_https on, aws_lb_listener_rule.http_redirect below answers every
+# request on it with a redirect instead.
+#trivy:ignore:AWS-0054
 resource "aws_lb_listener" "http" {
   count = var.create_load_balancer ? 1 : 0
 
@@ -177,6 +208,68 @@ resource "aws_lb_listener" "http" {
   }
 
   tags = var.tags
+}
+
+resource "aws_lb_listener" "https" {
+  count = var.create_load_balancer && var.enable_https ? 1 : 0
+
+  load_balancer_arn = aws_lb.bifrost[0].arn
+  port              = 443
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  certificate_arn   = var.certificate_arn
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.bifrost[0].arn
+  }
+
+  tags = var.tags
+
+  lifecycle {
+    # Reading the 443 ingress rules orders this listener after them, so port 80
+    # never redirects to a port the load balancer group does not admit.
+    precondition {
+      condition     = alltrue([for id in var.https_ingress_rule_ids : id != ""])
+      error_message = "The 443 ingress rule of the load balancer security group has no ID."
+    }
+  }
+}
+
+# Redirects every request on port 80 to https_hostname on 443. It names the
+# hostname because the certificate does not cover the ALB's own DNS name. The
+# redirect is a rule of its own that reads the HTTPS listener, so Terraform
+# orders both directions safely: it is created after the HTTPS listener (and
+# the 443 ingress that listener waits for), and when HTTPS is turned off it is
+# destroyed, which makes port 80 forward again, before that listener goes. If
+# either step fails, port 80 keeps the behavior it had.
+resource "aws_lb_listener_rule" "http_redirect" {
+  count = var.create_load_balancer && var.enable_https ? 1 : 0
+
+  listener_arn = aws_lb_listener.http[0].arn
+  priority     = 1
+
+  condition {
+    path_pattern {
+      values = ["/*"]
+    }
+  }
+
+  action {
+    type = "redirect"
+
+    redirect {
+      host        = var.https_hostname
+      port        = "443"
+      protocol    = "HTTPS"
+      status_code = "HTTP_301"
+    }
+  }
+
+  tags = var.tags
+
+  # The redirect needs the HTTPS listener but none of its attributes.
+  depends_on = [aws_lb_listener.https]
 }
 
 # =============================================================================

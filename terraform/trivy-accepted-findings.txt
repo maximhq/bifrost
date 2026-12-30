@@ -1,0 +1,33 @@
+# Accepted trivy misconfiguration findings (critical and high) that an inline
+# "#trivy:ignore" cannot scope narrowly enough. An ignore above a module call
+# accepts the rule for every resource of that module in that caller, so a
+# second open rule or a second vault would be accepted with it. These findings
+# stay reported by trivy; .github/workflows/scripts/trivy-acceptances.test.sh
+# compares the scan of each root below with this list: every reported finding
+# must match one line, and every line must match one finding.
+#
+# One finding per line:
+#   <scan root> | <ID> | <file> | <resource> | <argument> = <value> | <reason>
+# <scan root>   directory given to trivy, relative to the repository root
+# <file>        suffix of the file the finding is reported in
+# <resource>    address of the resource inside its module
+# <argument> = <value>  an argument the innermost block the finding points at
+#               must set, written as in the source: the NSG rule's own name,
+#               or the vault ACL's default_action. The same text in another
+#               argument (a description) or a comment does not match.
+# To check one root: TRIVY=<trivy> .github/workflows/scripts/trivy-acceptances.test.sh --root <scan root>
+# A finding accepted for every caller of a module is an inline ignore on the
+# resource instead, with its reason above it.
+
+# Key Vault network ACL set to Allow: Azure Cloud Shell writes the config
+# secret from outside the service subnet. The module defaults to Deny.
+terraform/examples/azure-aci-postgres | AZU-0013 | modules/bifrost/azure/main.tf | azurerm_key_vault.this | default_action = var.key_vault_network_default_action | Cloud Shell writes the config secret from outside the service subnet
+terraform/examples/azure-aks-postgres | AZU-0013 | modules/bifrost/azure/main.tf | azurerm_key_vault.this | default_action = var.key_vault_network_default_action | Cloud Shell writes the config secret from outside the service subnet
+
+# Subnet NSG rules that admit allowed_cidr, which these examples leave open to
+# any source: the gateway is the public entry point. Narrow allowed_cidr for
+# production.
+terraform/examples/azure-aci-postgres | AZU-0047 | modules/bifrost/azure/main.tf | azurerm_network_security_group.this | name = "allow-bifrost-inbound" | the gateway port is public by default; allowed_cidr narrows it
+terraform/examples/azure-aks-postgres | AZU-0047 | modules/bifrost/azure/main.tf | azurerm_network_security_group.this | name = "allow-bifrost-inbound" | the gateway port is public by default; allowed_cidr narrows it
+terraform/examples/azure-aks-postgres | AZU-0047 | modules/bifrost/azure/main.tf | azurerm_network_security_group.this | name = "allow-bifrost-service-inbound" | the LoadBalancer Service port is public by default; allowed_cidr narrows it
+terraform/examples/azure-aks | AZU-0047 | modules/bifrost/azure/main.tf | azurerm_network_security_group.this | name = "allow-bifrost-inbound" | the gateway port is public by default; allowed_cidr narrows it

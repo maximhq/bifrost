@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -107,12 +108,15 @@ func (r *BedrockInvokeRequest) UnmarshalJSON(data []byte) error {
 					var contentStr string
 					if err := sonic.Unmarshal(rm.Content, &contentStr); err == nil {
 						msg.Content = []BedrockContentBlock{{Text: &contentStr}}
-					} else {
-						// Fall back to standard content blocks
+					} else if len(rm.Content) > 0 {
+						// Fall back to standard content blocks. A block that fails to
+						// decode is the caller's error: dropping it here sent the message
+						// upstream with its content silently gone.
 						var blocks []BedrockContentBlock
-						if err := sonic.Unmarshal(rm.Content, &blocks); err == nil {
-							msg.Content = blocks
+						if err := sonic.Unmarshal(rm.Content, &blocks); err != nil {
+							return fmt.Errorf("invalid message content: %w", err)
 						}
+						msg.Content = blocks
 					}
 					r.Messages = append(r.Messages, msg)
 				}
@@ -165,9 +169,13 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 	aux := &struct {
 		Type   *string `json:"type,omitempty"`
 		Source *struct {
+			Type      string `json:"type,omitempty"`
 			MediaType string `json:"media_type,omitempty"`
 			Data      string `json:"data,omitempty"`
+			URL       string `json:"url,omitempty"`
 		} `json:"source,omitempty"`
+		Title     *string         `json:"title,omitempty"`
+		Citations json.RawMessage `json:"citations,omitempty"` // settings object on documents, citation array on replayed text
 		ID        *string         `json:"id,omitempty"`
 		Name      *string         `json:"name,omitempty"`
 		Input     json.RawMessage `json:"input,omitempty"`
@@ -176,6 +184,8 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 		IsError   *bool           `json:"is_error,omitempty"`
 		Thinking  *string         `json:"thinking,omitempty"`
 		Signature *string         `json:"signature,omitempty"`
+		Data      *string         `json:"data,omitempty"`
+		ToolName  *string         `json:"tool_name,omitempty"`
 		*Alias
 	}{
 		Alias: (*Alias)(b),
@@ -209,6 +219,32 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 			Format: format,
 			Source: BedrockImageSourceData{Bytes: &imgData},
 		}
+	case "document":
+		sourceType, mediaType, data, sourceURL := "", "", "", ""
+		if aux.Source != nil {
+			sourceType, mediaType, data, sourceURL = aux.Source.Type, aux.Source.MediaType, aux.Source.Data, aux.Source.URL
+		}
+		title := ""
+		if aux.Title != nil {
+			title = *aux.Title
+		}
+		document, err := anthropicDocumentToBedrock(sourceType, mediaType, data, sourceURL, title)
+		if err != nil {
+			return err
+		}
+		if len(aux.Citations) > 0 && string(aux.Citations) != "null" {
+			var citations struct {
+				Enabled *bool `json:"enabled"`
+			}
+			if err := sonic.Unmarshal(aux.Citations, &citations); err != nil {
+				return err
+			}
+			// An absent or null "enabled" stays unset instead of becoming false.
+			if citations.Enabled != nil {
+				document.Citations = &BedrockCitationsConfig{Enabled: *citations.Enabled}
+			}
+		}
+		b.Document = document
 	case "tool_use":
 		if aux.ID == nil || aux.Name == nil {
 			return nil
@@ -262,6 +298,11 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 			break
 		}
 		b.AnthropicToolSearchResult = res
+	case "tool_reference":
+		if aux.ToolName == nil {
+			return nil
+		}
+		b.AnthropicToolReference = aux.ToolName
 	case "thinking":
 		if aux.Thinking == nil {
 			return nil
@@ -272,15 +313,83 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 				Signature: aux.Signature,
 			},
 		}
+	case "redacted_thinking":
+		if aux.Data == nil || *aux.Data == "" {
+			return nil
+		}
+		// Converse carries the same block as a blob: Anthropic's data, base64-encoded once.
+		data := *aux.Data
+		if kind, payload, ok := schemas.ClaudeReasoningToken(data); ok && kind == schemas.ReasoningTokenKindRedacted {
+			data = payload
+		}
+		b.ReasoningContent = &BedrockReasoningContent{RedactedContent: new(providerUtils.ConverseRedactedContentFromClaudeData(data))}
 	}
 
 	return nil
 }
 
+// anthropicDocumentToBedrock maps an Anthropic-native document block's source onto a
+// Converse DocumentBlock. The base64 and text sources are inlined here. A url source is
+// carried on the block and fetched by the Converse egress (materializeBedrockDocument),
+// because the decoder has no request context and must not do I/O; that is the same
+// fetch-and-inline every other Bedrock file_url already gets. Any other source, or a
+// malformed one, is an error so the caller gets a 4xx rather than a request that reaches
+// the model without the document. The title becomes the document name; naming rules and
+// uniqueness are applied when the block is egressed. Errors never echo the URL: a
+// pre-signed URL's query is a bearer credential.
+func anthropicDocumentToBedrock(sourceType, mediaType, data, sourceURL, title string) (*BedrockDocumentSource, error) {
+	var format string
+	source := &BedrockDocumentSourceData{}
+	switch sourceType {
+	case "base64":
+		if data == "" {
+			return nil, fmt.Errorf("document block with a base64 source requires source.data")
+		}
+		var ok bool
+		if format, _, ok = bedrockDocumentFormat(mediaType); !ok {
+			return nil, fmt.Errorf("unsupported document media_type %q for a base64 source", mediaType)
+		}
+		source.Bytes = &data
+	case "text":
+		if data == "" {
+			return nil, fmt.Errorf("document block with a text source requires source.data")
+		}
+		format = "txt"
+		encoded := base64.StdEncoding.EncodeToString([]byte(data))
+		source.Bytes = &encoded
+	case "url":
+		if sourceURL == "" {
+			return nil, fmt.Errorf("document block with a url source requires source.url")
+		}
+		// Gate on the scheme before the egress fetches, as the other FetchAndEncodeURL
+		// callers do, so an unusable scheme is a 4xx naming the scheme rather than a
+		// low-level fetch failure.
+		parsed, err := url.Parse(sourceURL)
+		if err != nil {
+			return nil, fmt.Errorf("document block has an invalid source.url")
+		}
+		switch strings.ToLower(parsed.Scheme) {
+		case "http", "https":
+		default:
+			return nil, fmt.Errorf("unsupported document url scheme %q: only http and https are supported", parsed.Scheme)
+		}
+		if parsed.Hostname() == "" {
+			return nil, fmt.Errorf("document url has no host")
+		}
+		// The extension is only a fallback hint for a server that answers octet-stream;
+		// a recognised Content-Type from the fetch still wins.
+		format, _ = bedrockDocumentFormatFromPath(sourceURL)
+		source.URL = &sourceURL
+	default:
+		return nil, fmt.Errorf("unsupported document source type %q on the Bedrock invoke route: only base64, text and url sources are supported", sourceType)
+	}
+	return &BedrockDocumentSource{Format: format, Name: title, Source: source}, nil
+}
+
 // normalizeAnthropicToolResultContent decodes an Anthropic-native tool_result's
 // "content" field, which per Anthropic's API is either a plain string or an
 // array of content blocks. Array elements are decoded as []BedrockContentBlock,
-// so a nested image or tool_use inside a tool_result is normalized recursively
+// so a nested image, tool_use or tool_reference inside a tool_result is normalized recursively
 // via BedrockContentBlock.UnmarshalJSON above.
 func normalizeAnthropicToolResultContent(raw json.RawMessage) ([]BedrockContentBlock, error) {
 	if len(raw) == 0 {
@@ -581,6 +690,14 @@ func (r *BedrockInvokeRequest) ToBedrockConverseRequest() *BedrockConverseReques
 	if r.OutputConfig != nil {
 		additionalFields.Set("output_config", r.OutputConfig)
 		hasAdditional = true
+	}
+
+	// Anthropic disable_parallel_tool_use has no typed Converse slot; this is the spelling Converse takes.
+	if choice, ok := r.ToolChoice.(map[string]interface{}); ok && converseReq.ToolConfig != nil && choice["type"] != "none" {
+		if disable, ok := choice["disable_parallel_tool_use"].(bool); ok {
+			additionalFields.Set("tool_choice", schemas.NewOrderedMapFromPairs(schemas.Pair{Key: "disable_parallel_tool_use", Value: disable}))
+			hasAdditional = true
+		}
 	}
 
 	// AI21-specific fields
@@ -1361,6 +1478,9 @@ func (r *BedrockInvokeRequest) convertAnthropicTools() *BedrockToolConfig {
 			inputSchemaBytes, _ := providerUtils.MarshalSorted(inputSchema)
 			spec.InputSchema = BedrockToolInputSchema{JSON: json.RawMessage(inputSchemaBytes)}
 		}
+		if strict, ok := toolMap["strict"].(bool); ok {
+			spec.Strict = new(strict)
+		}
 		if deferLoading, ok := toolMap["defer_loading"].(bool); ok {
 			spec.DeferLoading = new(deferLoading)
 		}
@@ -1514,7 +1634,7 @@ func bedrockInvokeGuardrailFields(resp *schemas.BifrostResponsesResponse) (strin
 			rawTrace = raw
 		}
 	}
-	intervened := resp.StopReason != nil && *resp.StopReason == "guardrail_intervened"
+	intervened := invokeGuardrailIntervened(resp)
 	switch {
 	case intervened:
 		return "INTERVENED", rawTrace
@@ -1718,6 +1838,27 @@ func bedrockFloat32Vector(values []float64) []float32 {
 }
 
 // toBedrockInvokeAnthropicResponse converts BifrostResponsesResponse to Anthropic Messages API format.
+// invokeRedactedThinkingData returns the redacted_thinking data of a reasoning item that
+// carries encrypted content: the payload of a labelled Claude redacted token, or an
+// unlabelled token as it is. A labelled signature is not redacted thinking, and a
+// redactedContent model's token (OpenAI, xAI) is not Anthropic data and could not replay
+// through this route, so neither gets a block, as before.
+func invokeRedactedThinkingData(item *schemas.ResponsesMessage, model string) (string, bool) {
+	if item == nil || item.Type == nil || *item.Type != schemas.ResponsesMessageTypeReasoning ||
+		item.ResponsesReasoning == nil || item.ResponsesReasoning.EncryptedContent == nil ||
+		*item.ResponsesReasoning.EncryptedContent == "" {
+		return "", false
+	}
+	encrypted := *item.ResponsesReasoning.EncryptedContent
+	if kind, payload, ok := schemas.ClaudeReasoningToken(encrypted); ok {
+		return payload, kind == schemas.ReasoningTokenKindRedacted
+	}
+	if converseReasoningShape(model) == schemas.BedrockReasoningShapeRedacted {
+		return "", false
+	}
+	return encrypted, true
+}
+
 func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, model string) *BedrockInvokeMessagesResponse {
 	result := &BedrockInvokeMessagesResponse{
 		Type: "message",
@@ -1736,6 +1877,11 @@ func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, mo
 		result.Model = model
 	}
 	result.GuardrailAction, result.Trace = bedrockInvokeGuardrailFields(resp)
+	// InvokeModel reports Claude Code's auto-mode verdicts top-level; without them the
+	// client marks the session ineligible and bills its own classifier call.
+	if len(resp.SafeguardResults) > 0 {
+		result.SafeguardResults = resp.SafeguardResults
+	}
 
 	// Convert output items to Anthropic content blocks
 	for _, item := range resp.Output {
@@ -1828,6 +1974,12 @@ func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, mo
 		}
 		// Reasoning content
 		if item.ResponsesReasoning != nil {
+			// A Claude item's label signs its thinking text when no content block carries a
+			// signature of its own: the item every Claude host returns (ClaudeThinkingItem).
+			if signature, ok := claudeItemSignature(&item); ok {
+				result.Content = append(result.Content, BedrockInvokeMessagesContentBlock{Type: "thinking", Thinking: claudeItemThinkingText(&item), Signature: signature})
+				continue
+			}
 			// Bedrock-origin reasoning lives in Content.ContentBlocks (see
 			// convertSingleBedrockMessageToBifrostMessages); the streaming path instead
 			// closes its reasoning items with a Summary. Fall back
@@ -1860,6 +2012,19 @@ func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, mo
 				// Converse converter. An unsigned thinking block is rejected on replay, so
 				// it has to travel with the text rather than being left behind here.
 				signature := reasoningSignatureForBedrock(item.ResponsesReasoning.EncryptedContent)
+				signatureLabelled := false
+				if signature != nil {
+					if kind, payload, ok := schemas.ClaudeReasoningToken(*signature); ok {
+						// A labelled token says what it is: redacted thinking goes out below as
+						// its own block, and a signature signs the thinking.
+						signature = nil
+						if kind == schemas.ReasoningTokenKindSignature {
+							signature = new(payload)
+							signatureLabelled = true
+						}
+					}
+				}
+				emittedSummary := false
 				for _, summary := range item.ResponsesReasoning.Summary {
 					if summary.Text != "" {
 						blk := BedrockInvokeMessagesContentBlock{
@@ -1871,26 +2036,39 @@ func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, mo
 							signature = nil
 						}
 						result.Content = append(result.Content, blk)
+						emittedSummary = true
 					}
+				}
+				if signatureLabelled && signature != nil {
+					// A signature that signed no text is thinking under display "omitted".
+					result.Content = append(result.Content, BedrockInvokeMessagesContentBlock{Type: "thinking", Signature: *signature})
+				}
+				// Encrypted content alone is a redacted_thinking block, which the client
+				// must send back unchanged on the next turn.
+				if data, ok := invokeRedactedThinkingData(&item, model); ok && !emittedSummary {
+					result.Content = append(result.Content, BedrockInvokeMessagesContentBlock{
+						Type: "redacted_thinking",
+						Data: data,
+					})
 				}
 			}
 		}
 	}
 
-	// Stop reason
-	stopReason := "end_turn"
-	if resp.IncompleteDetails != nil {
-		stopReason = resp.IncompleteDetails.Reason
-	} else {
-		// Check for tool_use
-		for _, block := range result.Content {
-			if block.Type == "tool_use" {
-				stopReason = "tool_use"
-				break
-			}
+	hasToolUse := false
+	for _, block := range result.Content {
+		if block.Type == "tool_use" {
+			hasToolUse = true
+			break
 		}
 	}
+	stopReason := anthropicInvokeTerminalStopReason(resp, hasToolUse)
+	if stopReason == string(anthropic.AnthropicStopReasonEndTurn) && resp.StopSequence != nil && !invokeGuardrailIntervened(resp) {
+		stopReason = string(anthropic.AnthropicStopReasonStopSequence)
+		result.StopSequence = resp.StopSequence
+	}
 	result.StopReason = stopReason
+	result.StopDetails = resp.StopDetails
 
 	// Usage
 	if resp.Usage != nil {
@@ -1900,6 +2078,7 @@ func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, mo
 			OutputTokens:             usage.OutputTokens,
 			CacheReadInputTokens:     usage.CacheReadInputTokens,
 			CacheCreationInputTokens: usage.CacheWriteInputTokens,
+			CacheCreation:            invokeCacheCreation(resp.Usage),
 		}
 		// Thinking tokens are already inside OutputTokens on both sides, so only the
 		// breakdown is added; OutputTokens is left untouched (#7649).
@@ -1909,6 +2088,19 @@ func toBedrockInvokeAnthropicResponse(resp *schemas.BifrostResponsesResponse, mo
 	}
 
 	return result
+}
+
+// invokeCacheCreation preserves the provider's cache-write TTL breakdown. A missing
+// breakdown stays absent: the flat write count alone does not identify its TTL.
+func invokeCacheCreation(usage *schemas.ResponsesResponseUsage) *BedrockInvokeMessagesCacheCreation {
+	if usage == nil || usage.InputTokensDetails == nil || usage.InputTokensDetails.CachedWriteTokenDetails == nil {
+		return nil
+	}
+	details := usage.InputTokensDetails.CachedWriteTokenDetails
+	return &BedrockInvokeMessagesCacheCreation{
+		Ephemeral5mInputTokens: details.CachedWriteTokens5m,
+		Ephemeral1hInputTokens: details.CachedWriteTokens1h,
+	}
 }
 
 // invokeThinkingTokens returns the extended-thinking token count Bifrost holds for a
@@ -2050,13 +2242,18 @@ var bedrockInvokeStreamStateKey = bedrockInvokeStreamStateKeyType{}
 // index after it. Copying each event's ContentIndex straight through therefore opens
 // block N and closes block N+1, leaving N open for the rest of the stream. The Anthropic
 // egress keeps the same bookkeeping for the same reason (blockIndexFor / allocBlockIndex
-// in providers/anthropic/responses.go).
+// in providers/anthropic/responses.go). It also records whether a client tool_use block
+// was streamed, so the terminal message_delta can report tool_use like the non-streaming
+// converter does.
 //
 // Only the pointer lives on the context: the map is bounded by the number of content
 // blocks in the stream rather than by its content, and it is released with the request.
 type bedrockInvokeStreamState struct {
 	mu           sync.Mutex
 	openedBlocks map[string]int // item key -> content index its content_block_start used
+	sawToolUse   bool           // a client tool_use block was streamed
+	redacted     []int          // content indexes opened as redacted_thinking and still open
+	pending      []int          // content indexes whose untagged encrypted content waits for the item to close
 }
 
 func getOrCreateBedrockInvokeStreamState(ctx *schemas.BifrostContext) *bedrockInvokeStreamState {
@@ -2081,6 +2278,24 @@ func lookupBedrockInvokeStreamState(ctx *schemas.BifrostContext) *bedrockInvokeS
 	return state
 }
 
+func (s *bedrockInvokeStreamState) markToolUse() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sawToolUse = true
+}
+
+func (s *bedrockInvokeStreamState) hasToolUse() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sawToolUse
+}
+
 func (s *bedrockInvokeStreamState) rememberBlockIndex(key string, index int) {
 	if s == nil || key == "" {
 		return
@@ -2088,6 +2303,96 @@ func (s *bedrockInvokeStreamState) rememberBlockIndex(key string, index int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.openedBlocks[key] = index
+}
+
+// markRedacted records a content index opened as redacted_thinking.
+func (s *bedrockInvokeStreamState) markRedacted(index int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !slices.Contains(s.redacted, index) {
+		s.redacted = append(s.redacted, index)
+	}
+}
+
+// markPendingRedacted records an index whose untagged encrypted content is not yet known
+// to be redacted data.
+func (s *bedrockInvokeStreamState) markPendingRedacted(index int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !slices.Contains(s.pending, index) {
+		s.pending = append(s.pending, index)
+	}
+}
+
+// takePendingRedacted reports whether index was pending and forgets it.
+func (s *bedrockInvokeStreamState) takePendingRedacted(index int) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	at := slices.Index(s.pending, index)
+	if at < 0 {
+		return false
+	}
+	s.pending = slices.Delete(s.pending, at, at+1)
+	return true
+}
+
+// closeRedacted forgets that index was opened as redacted_thinking. Its block is closing,
+// so the state holds only blocks still open.
+func (s *bedrockInvokeStreamState) closeRedacted(index int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if at := slices.Index(s.redacted, index); at >= 0 {
+		s.redacted = slices.Delete(s.redacted, at, at+1)
+	}
+}
+
+func (s *bedrockInvokeStreamState) openedAsRedacted(index int) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Contains(s.redacted, index)
+}
+
+// invokeThinkingBlockStart is the content_block_start of a thinking block at idx, or nil
+// when the item already opened idx as redacted_thinking: a Converse-served item follows
+// its redacted block with a part too, and opening the index twice would leave the client
+// a block it never closes.
+func invokeThinkingBlockStart(ctx *schemas.BifrostContext, idx int) map[string]interface{} {
+	state := lookupBedrockInvokeStreamState(ctx)
+	if state.openedAsRedacted(idx) {
+		return nil
+	}
+	state.takePendingRedacted(idx) // a signature Converse served: the block is thinking, as before
+	return map[string]interface{}{
+		"type":  "content_block_start",
+		"index": idx,
+		"content_block": map[string]interface{}{
+			"type":     "thinking",
+			"thinking": "",
+		},
+	}
+}
+
+// invokeStreamModel is the model a stream chunk belongs to; core sets it on every chunk.
+func invokeStreamModel(resp *schemas.BifrostResponsesStreamResponse) string {
+	if resp.ExtraFields.ResolvedModelUsed != "" {
+		return resp.ExtraFields.ResolvedModelUsed
+	}
+	return resp.ExtraFields.OriginalModelRequested
 }
 
 // takeBlockIndex returns the index the item opened at and forgets it, so an id reused
@@ -2128,12 +2433,62 @@ func bedrockInvokeStreamItemKey(resp *schemas.BifrostResponsesStreamResponse) st
 	return ""
 }
 
+// anthropicInvokeStopReason derives the Anthropic stop_reason for an InvokeModel response,
+// shared by the streaming and non-streaming converters so both report the same reason.
+// StopReason wins over IncompleteDetails: the Converse conversion folds guardrail_intervened
+// and content_filtered into one content_filter incomplete reason, and only StopReason keeps
+// them apart (a guardrail block is end_turn on InvokeModel, a model filter is refusal).
+// IncompleteDetails covers providers that report no StopReason. Returns "" when neither
+// field is set, leaving the default to the caller. The shared converter reports a guardrail
+// block as refusal; InvokeModel reports it as end_turn and carries the signal in
+// amazon-bedrock-guardrailAction instead (bedrockInvokeGuardrailFields).
+func anthropicInvokeStopReason(resp *schemas.BifrostResponsesResponse) string {
+	if resp == nil {
+		return ""
+	}
+	if invokeGuardrailIntervened(resp) {
+		return string(anthropic.AnthropicStopReasonEndTurn)
+	}
+	if resp.StopReason != nil && *resp.StopReason != "" {
+		return string(anthropic.ConvertBifrostFinishReasonToAnthropic(*resp.StopReason))
+	}
+	return string(anthropic.AnthropicStopReasonFromIncompleteDetails(resp.IncompleteDetails))
+}
+
+// anthropicInvokeTerminalStopReason is the stop_reason both InvokeModel converters report:
+// anthropicInvokeStopReason, defaulting to end_turn, upgraded to tool_use when the turn
+// carried a client tool_use block. Some providers (e.g. Gemini) report a plain stop on a
+// function-call turn. The upgrade never overrides max_tokens, refusal or a guardrail block.
+func anthropicInvokeTerminalStopReason(resp *schemas.BifrostResponsesResponse, hasToolUse bool) string {
+	stopReason := anthropicInvokeStopReason(resp)
+	if stopReason != "" && stopReason != string(anthropic.AnthropicStopReasonEndTurn) {
+		return stopReason
+	}
+	if hasToolUse && !invokeGuardrailIntervened(resp) {
+		return string(anthropic.AnthropicStopReasonToolUse)
+	}
+	return string(anthropic.AnthropicStopReasonEndTurn)
+}
+
+// invokeGuardrailIntervened reports whether a Bedrock guardrail blocked the turn.
+func invokeGuardrailIntervened(resp *schemas.BifrostResponsesResponse) bool {
+	return resp != nil && resp.StopReason != nil && *resp.StopReason == bedrockStopReasonGuardrailIntervened
+}
+
 // toAnthropicInvokeStreamBytes converts a Bifrost stream event into raw bytes representing
 // the Anthropic Messages API streaming event JSON, suitable for wrapping in InvokeModelRawChunks.
 // Returns a slice of byte slices since some Bifrost events map to multiple Anthropic events
 // (e.g., Completed → message_delta + message_stop).
 func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesStreamResponse) ([][]byte, error) {
 	var event interface{}
+
+	// An InvokeModel stream numbers its blocks as Converse does, so an event that carries the
+	// native block index is written at it, not at its item-local content index.
+	if resp.BedrockContentBlockIndex != nil {
+		native := *resp
+		native.ContentIndex = resp.BedrockContentBlockIndex
+		resp = &native
+	}
 
 	switch resp.Type {
 	case schemas.ResponsesStreamResponseTypeCreated:
@@ -2180,13 +2535,29 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 				if usage.CacheWriteInputTokens > 0 {
 					usageMap["cache_creation_input_tokens"] = usage.CacheWriteInputTokens
 				}
+				if creation := invokeCacheCreation(resp.Response.Usage); creation != nil {
+					usageMap["cache_creation"] = creation
+				}
 				if thinking, ok := invokeThinkingTokens(resp.Response.Usage); ok {
 					usageMap["output_tokens_details"] = map[string]interface{}{"thinking_tokens": thinking}
 				}
 				msgStart["message"].(map[string]interface{})["usage"] = usageMap
 			}
+			if len(resp.Response.SafeguardResults) > 0 {
+				msgStart["message"].(map[string]interface{})["safeguard_results"] = resp.Response.SafeguardResults
+			}
 		}
 		event = msgStart
+
+	case schemas.ResponsesStreamResponseTypeSafeguardsUpdate:
+		// Intermediate Claude Code auto-mode verdicts; forwarded as the native event.
+		if len(resp.SafeguardResults) == 0 {
+			return nil, nil
+		}
+		event = map[string]interface{}{
+			"type":              "safeguards_update",
+			"safeguard_results": resp.SafeguardResults,
+		}
 
 	case schemas.ResponsesStreamResponseTypeInProgress:
 		// Skip — no Anthropic equivalent
@@ -2234,7 +2605,33 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 			}
 			// Remember where this item opened so its output_item.done closes this block
 			// and not whichever index the neutral stream happens to carry by then.
-			getOrCreateBedrockInvokeStreamState(ctx).rememberBlockIndex(bedrockInvokeStreamItemKey(resp), idx)
+			state := getOrCreateBedrockInvokeStreamState(ctx)
+			state.rememberBlockIndex(bedrockInvokeStreamItemKey(resp), idx)
+			if blockType == "tool_use" {
+				state.markToolUse()
+			}
+		} else if data, ok := invokeRedactedThinkingData(resp.Item, invokeStreamModel(resp)); ok {
+			idx := 0
+			if resp.ContentIndex != nil {
+				idx = *resp.ContentIndex
+			}
+			if _, labelled := converseRedactedThinkingItemBlob(resp.Item); !labelled {
+				// Unlabelled encrypted content is redacted data when InvokeModel served the item and a
+				// signature when Converse did, and only Converse follows with a content part: decide
+				// when the item closes (see OutputItemDone).
+				getOrCreateBedrockInvokeStreamState(ctx).markPendingRedacted(idx)
+				return nil, nil
+			}
+			// Converse redacted thinking arrives whole: its start carries the data.
+			getOrCreateBedrockInvokeStreamState(ctx).markRedacted(idx)
+			event = map[string]interface{}{
+				"type":  "content_block_start",
+				"index": idx,
+				"content_block": map[string]interface{}{
+					"type": "redacted_thinking",
+					"data": data,
+				},
+			}
 		} else {
 			// Skip — content_block_start is emitted on ContentPartAdded where we know the block type
 			return nil, nil
@@ -2248,14 +2645,11 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 		}
 		// Check if this is a reasoning/thinking block
 		if resp.Part != nil && resp.Part.Type == schemas.ResponsesOutputMessageContentTypeReasoning {
-			event = map[string]interface{}{
-				"type":  "content_block_start",
-				"index": idx,
-				"content_block": map[string]interface{}{
-					"type":     "thinking",
-					"thinking": "",
-				},
+			start := invokeThinkingBlockStart(ctx, idx)
+			if start == nil {
+				return nil, nil
 			}
+			event = start
 		} else {
 			// text content block
 			event = map[string]interface{}{
@@ -2267,6 +2661,18 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 				},
 			}
 		}
+
+	case schemas.ResponsesStreamResponseTypeReasoningSummaryPartAdded:
+		// The Anthropic and Converse converters open a thinking block with its summary part,
+		// carrying the block's index; a second summary part of the same item opens nothing.
+		if resp.ContentIndex == nil || (resp.SummaryIndex != nil && *resp.SummaryIndex != 0) {
+			return nil, nil
+		}
+		start := invokeThinkingBlockStart(ctx, *resp.ContentIndex)
+		if start == nil {
+			return nil, nil
+		}
+		event = start
 
 	case schemas.ResponsesStreamResponseTypeOutputTextDelta:
 		if resp.Delta != nil && *resp.Delta != "" {
@@ -2343,9 +2749,29 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 		if opened, ok := lookupBedrockInvokeStreamState(ctx).takeBlockIndex(bedrockInvokeStreamItemKey(resp)); ok {
 			idx = opened
 		}
+		lookupBedrockInvokeStreamState(ctx).closeRedacted(idx)
 		event = map[string]interface{}{
 			"type":  "content_block_stop",
 			"index": idx,
+		}
+		// No content part followed the item, so its encrypted content was redacted data, an
+		// atomic block: open it with its data and close it together.
+		if lookupBedrockInvokeStreamState(ctx).takePendingRedacted(idx) {
+			if data, ok := invokeRedactedThinkingData(resp.Item, invokeStreamModel(resp)); ok {
+				start, err := providerUtils.MarshalSorted(map[string]interface{}{
+					"type":          "content_block_start",
+					"index":         idx,
+					"content_block": map[string]interface{}{"type": "redacted_thinking", "data": data},
+				})
+				if err != nil {
+					return nil, fmt.Errorf("failed to marshal invoke stream event: %w", err)
+				}
+				stop, err := providerUtils.MarshalSorted(event)
+				if err != nil {
+					return nil, fmt.Errorf("failed to marshal invoke stream event: %w", err)
+				}
+				return [][]byte{start, stop}, nil
+			}
 		}
 
 	case schemas.ResponsesStreamResponseTypeContentPartDone,
@@ -2358,26 +2784,31 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 	// with message_delta + message_stop, or the client never sees the stop reason.
 	case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete:
 		// Emit message_delta + message_stop as two separate events
-		stopReason := "end_turn"
-		if resp.Response != nil && resp.Response.IncompleteDetails != nil {
-			// Translate the Responses vocabulary into Anthropic stop reasons.
-			switch resp.Response.IncompleteDetails.Reason {
-			case schemas.ResponsesResponseIncompleteReasonMaxOutputTokens:
-				stopReason = "max_tokens"
-			case schemas.ResponsesResponseIncompleteReasonContentFilter:
-				stopReason = "refusal"
-			default:
-				stopReason = resp.Response.IncompleteDetails.Reason
-			}
+		stopReason := anthropicInvokeTerminalStopReason(resp.Response, lookupBedrockInvokeStreamState(ctx).hasToolUse())
+
+		// A matched sequence turns end_turn into stop_sequence, as InvokeModel reports it.
+		var stopSequence interface{}
+		if stopReason == string(anthropic.AnthropicStopReasonEndTurn) && resp.Response != nil && resp.Response.StopSequence != nil &&
+			(resp.Response.StopReason == nil || *resp.Response.StopReason != bedrockStopReasonGuardrailIntervened) {
+			stopReason = string(anthropic.AnthropicStopReasonStopSequence)
+			stopSequence = *resp.Response.StopSequence
 		}
 
 		// Build message_delta event
+		delta := map[string]interface{}{
+			"stop_reason":   stopReason,
+			"stop_sequence": stopSequence,
+		}
+		if resp.Response != nil && resp.Response.StopDetails != nil {
+			delta["stop_details"] = resp.Response.StopDetails
+		}
 		messageDelta := map[string]interface{}{
-			"type": "message_delta",
-			"delta": map[string]interface{}{
-				"stop_reason":   stopReason,
-				"stop_sequence": nil,
-			},
+			"type":  "message_delta",
+			"delta": delta,
+		}
+		// Final auto-mode verdicts ride on message_delta.delta, as InvokeModel streams them.
+		if resp.Response != nil && len(resp.Response.SafeguardResults) > 0 {
+			messageDelta["delta"].(map[string]interface{})["safeguard_results"] = resp.Response.SafeguardResults
 		}
 		if resp.Response != nil && resp.Response.Usage != nil {
 			// Bedrock Converse only reports usage on the terminal event (unlike native
@@ -2395,6 +2826,9 @@ func toAnthropicInvokeStreamBytes(ctx *schemas.BifrostContext, resp *schemas.Bif
 			}
 			if usage.CacheWriteInputTokens > 0 {
 				usageMap["cache_creation_input_tokens"] = usage.CacheWriteInputTokens
+			}
+			if creation := invokeCacheCreation(resp.Response.Usage); creation != nil {
+				usageMap["cache_creation"] = creation
 			}
 			// Native Anthropic reports the thinking breakdown on message_delta (#7649).
 			if thinking, ok := invokeThinkingTokens(resp.Response.Usage); ok {

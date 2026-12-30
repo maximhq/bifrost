@@ -5,9 +5,6 @@
 package typesafe
 
 import (
-	"bytes"
-	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -27,7 +24,6 @@ type TypesafeProvider struct {
 	networkConfig        schemas.NetworkConfig         // Network configuration including extra headers
 	sendBackRawRequest   bool                          // Whether to include raw request in BifrostResponse
 	sendBackRawResponse  bool                          // Whether to include raw response in BifrostResponse
-	defaultBaseURL       bool                          // No base_url override: the built-in jev catalog applies alongside the live listing
 	customProviderConfig *schemas.CustomProviderConfig // Custom provider config
 }
 
@@ -52,8 +48,7 @@ func NewTypesafeProvider(config *schemas.ProviderConfig, logger schemas.Logger) 
 	client = providerUtils.ConfigureTLS(client, config.NetworkConfig, logger)
 	streamingClient := providerUtils.BuildStreamingClient(client)
 
-	defaultBaseURL := config.NetworkConfig.BaseURL == ""
-	if defaultBaseURL {
+	if config.NetworkConfig.BaseURL == "" {
 		config.NetworkConfig.BaseURL = typesafeDefaultBaseURL
 	}
 	config.NetworkConfig.BaseURL = strings.TrimRight(config.NetworkConfig.BaseURL, "/")
@@ -65,7 +60,6 @@ func NewTypesafeProvider(config *schemas.ProviderConfig, logger schemas.Logger) 
 		networkConfig:        config.NetworkConfig,
 		sendBackRawRequest:   config.SendBackRawRequest,
 		sendBackRawResponse:  config.SendBackRawResponse,
-		defaultBaseURL:       defaultBaseURL,
 		customProviderConfig: config.CustomProviderConfig,
 	}, nil
 }
@@ -86,12 +80,9 @@ func (provider *TypesafeProvider) buildRequestURL(ctx *schemas.BifrostContext, d
 	return provider.networkConfig.BaseURL + path
 }
 
-// ListModels serves the endpoint's native GET /v1/models catalog. Against
-// api.typesafe.ai the live listing carries the aliases only, so the pinned
-// versioned entries are merged in (versioned IDs are accepted whether or not
-// listed) and the pinned catalog stands in when the call fails. A custom
-// base_url is a different endpoint: its catalog is served as-is and a failure
-// is reported rather than answered with jev models it may not serve.
+// ListModels serves the endpoint's native GET /v1/models catalog as-is and
+// reports a failed call. api.typesafe.ai lists only its Jev aliases; versioned
+// IDs are still accepted, and the model catalog adds them from the datasheet.
 func (provider *TypesafeProvider) ListModels(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
 	if err := providerUtils.CheckOperationAllowed(schemas.Typesafe, provider.customProviderConfig, schemas.ListModelsRequest); err != nil {
 		return nil, err
@@ -135,14 +126,7 @@ func (provider *TypesafeProvider) listModelsByKey(ctx *schemas.BifrostContext, k
 
 	catalog, bifrostErr := provider.fetchNativeCatalog(ctx, key)
 	if bifrostErr != nil {
-		if !provider.defaultBaseURL {
-			return nil, bifrostErr
-		}
-		provider.logger.Warn(fmt.Sprintf("typesafe: live model listing failed, serving the pinned jev catalog: %s", bifrostErr.Error.Message))
-		catalog = nil
-	}
-	if provider.defaultBaseURL {
-		catalog = mergePinnedCatalog(catalog)
+		return nil, bifrostErr
 	}
 
 	included := make(map[string]bool)
@@ -208,113 +192,28 @@ func (provider *TypesafeProvider) fetchNativeCatalog(ctx *schemas.BifrostContext
 	return listing.Models, nil
 }
 
-// mergePinnedCatalog appends the pinned versioned jev entries the live
-// listing omits, keyed by name so live metadata wins.
-func mergePinnedCatalog(live []TypesafeNativeModel) []TypesafeNativeModel {
-	seen := make(map[string]bool, len(live))
-	merged := append([]TypesafeNativeModel(nil), live...)
-	for _, model := range live {
-		seen[model.Name] = true
-	}
-	for _, model := range typesafeModels {
-		if seen[model.ID] {
-			continue
-		}
-		merged = append(merged, TypesafeNativeModel{Name: model.ID, Description: model.Description, ReleaseDate: model.ReleaseDate})
-	}
-	return merged
-}
-
 // Decision performs a synchronous evaluation against POST /v1/systemone.
 func (provider *TypesafeProvider) Decision(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 	if err := providerUtils.CheckOperationAllowed(schemas.Typesafe, provider.customProviderConfig, schemas.DecisionRequest); err != nil {
 		return nil, err
 	}
-	jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
-		ctx,
-		request,
-		func() (providerUtils.RequestBodyWithExtraParams, error) {
-			return ToTypesafeDecisionRequest(request)
-		})
-	if bifrostErr != nil {
-		return nil, bifrostErr
-	}
-
-	sendBackRawRequest := providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest)
-	sendBackRawResponse := providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse)
-
-	req := fasthttp.AcquireRequest()
-	resp := fasthttp.AcquireResponse()
-	defer fasthttp.ReleaseRequest(req)
-	defer fasthttp.ReleaseResponse(resp)
-
-	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
-	req.SetRequestURI(provider.buildRequestURL(ctx, typesafeSystemOnePath, schemas.DecisionRequest))
-	req.Header.SetMethod(http.MethodPost)
-	req.Header.SetContentType("application/json")
+	headers := make(map[string]string, 2)
 	if key.Value.GetValue() != "" {
-		req.Header.Set("Authorization", "Bearer "+key.Value.GetValue())
+		headers["Authorization"] = "Bearer " + key.Value.GetValue()
 	}
-	req.SetBody(jsonData)
-
-	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
-	defer wait()
-	if bifrostErr != nil {
-		return nil, bifrostErr
-	}
-
-	// Captured before the status check so error responses forward them too
-	// (the SDKs read x-typesafe-request-id and Retry-After off every reply).
-	providerResponseHeaders := providerUtils.ExtractProviderResponseHeaders(resp)
-	ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, providerResponseHeaders)
-
-	if resp.StatusCode() != fasthttp.StatusOK {
-		return nil, providerUtils.EnrichError(ctx, parseTypesafeError(resp), jsonData, nil, sendBackRawRequest, sendBackRawResponse, latency)
-	}
-
-	ft, fh := providerUtils.StartPhaseSpan(ctx, "response-finalize")
-	respBody, err := providerUtils.CheckAndDecodeBody(resp)
-	if ft != nil {
-		if err != nil {
-			ft.EndSpan(fh, schemas.SpanStatusError, err.Error())
-		} else {
-			ft.EndSpan(fh, schemas.SpanStatusOk, "")
-		}
-	}
-	if err != nil {
-		rawErrBody := append([]byte(nil), resp.Body()...)
-		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseDecode, err), jsonData, rawErrBody, sendBackRawRequest, sendBackRawResponse, latency)
-	}
-	respBody, envelopeFailed := unwrapResultEnvelope(respBody)
-	if envelopeFailed {
-		return nil, providerUtils.EnrichError(ctx, parseTypesafeEnvelopeFailure(resp), jsonData, nil, sendBackRawRequest, sendBackRawResponse, latency)
-	}
-
-	var typesafeResp TypesafeDecisionResponse
-	rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, respBody, &typesafeResp, jsonData, sendBackRawRequest, sendBackRawResponse)
-	if bifrostErr != nil {
-		return nil, bifrostErr
-	}
-
-	bifrostResp, bifrostErr := ToBifrostDecisionResponse(&typesafeResp, request)
-	if bifrostErr != nil {
-		return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonData, respBody, sendBackRawRequest, sendBackRawResponse, latency)
-	}
-
-	bifrostResp.ExtraFields.Latency = latency.Milliseconds()
-	bifrostResp.ExtraFields.ProviderResponseHeaders = providerResponseHeaders
-	if sendBackRawRequest {
-		bifrostResp.ExtraFields.RawRequest = rawRequest
-	}
-	if sendBackRawResponse {
-		bifrostResp.ExtraFields.RawResponse = rawResponse
-	}
-	// The native /typesafe route relays this verbatim so answer and usage
-	// metadata outside the shared shape survive.
-	var compact bytes.Buffer
-	if err := json.Compact(&compact, respBody); err == nil {
-		bifrostResp.NativeResponse = json.RawMessage(compact.Bytes())
-	}
-
-	return bifrostResp, nil
+	SetImagesHeader(headers, request, provider.networkConfig.BetaHeaderOverrides)
+	return HandleTypesafeDecisionRequest(
+		ctx,
+		provider.client,
+		provider.buildRequestURL(ctx, typesafeSystemOnePath, schemas.DecisionRequest),
+		request,
+		ToTypesafeDecisionRequest,
+		headers,
+		provider.networkConfig.ExtraHeaders,
+		provider.GetProviderKey(),
+		parseTypesafeError,
+		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
+		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
+		true,
+	)
 }

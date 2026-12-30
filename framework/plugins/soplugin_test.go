@@ -861,6 +861,7 @@ func TestLoadPluginWithOptionalHooks(t *testing.T) {
 // private/loopback host for a URL-based plugin path - a useful zero value must default to
 // the secure behavior, not to "no SSRF protection".
 func TestSharedObjectPluginLoader_ZeroValueBlocksPrivateDownload(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "*")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -876,6 +877,7 @@ func TestSharedObjectPluginLoader_ZeroValueBlocksPrivateDownload(t *testing.T) {
 // with an allowlist covering the target host gets past the SSRF gate - the resulting error
 // (if any) comes from plugin.Open failing on non-plugin bytes, not from the SSRF guard.
 func TestNewSharedObjectPluginLoader_AllowlistPermitsConfiguredHost(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "*")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("not a real plugin binary"))
@@ -891,4 +893,35 @@ func TestNewSharedObjectPluginLoader_AllowlistPermitsConfiguredHost(t *testing.T
 	_, err = loader.VerifyBasePlugin(server.URL)
 	require.Error(t, err) // fails at plugin.Open - the bytes aren't a real .so
 	assert.NotContains(t, err.Error(), "non-public address")
+}
+
+// TestADownloadedPluginLeavesNoFileBehind checks that a plugin downloaded to be loaded or verified leaves
+// no file in the temporary directory, and that one that downloads but does not load says so with
+// ErrPluginUnusable, which one that cannot be downloaded does not.
+func TestADownloadedPluginLeavesNoFileBehind(t *testing.T) {
+	t.Setenv(PluginURLAllowlistEnv, "*")
+	t.Setenv("TMPDIR", t.TempDir())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/gone.so" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte("not a real plugin binary"))
+	}))
+	defer server.Close()
+	allow, err := network.NewAllowlist([]string{"127.0.0.1"})
+	require.NoError(t, err)
+	loader := NewSharedObjectPluginLoader(allow)
+
+	_, err = loader.LoadPlugin(server.URL+"/p.so", nil)
+	require.ErrorIs(t, err, ErrPluginUnusable)
+	_, err = loader.VerifyBasePlugin(server.URL + "/p.so")
+	require.ErrorIs(t, err, ErrPluginUnusable)
+	_, err = loader.LoadPlugin(server.URL+"/gone.so", nil)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrPluginUnusable)
+
+	left, err := os.ReadDir(os.TempDir())
+	require.NoError(t, err)
+	require.Empty(t, left)
 }

@@ -107,6 +107,41 @@ func TestSearchLogsSessionGrouping(t *testing.T) {
 		require.EqualValues(t, 20, s2.SessionTotalTokens)
 	})
 
+	// A classifier call has no session id but its cost belongs to the turn it reviewed,
+	// so the session total includes it; it is not a turn, so the count does not.
+	t.Run("session rollup includes session-less children of its turns", func(t *testing.T) {
+		parent := "s1-turn3"
+		cost := 16.0
+		require.NoError(t, s.db.Create(&Log{ID: "s1-turn3-review", Timestamp: time.Now(), Status: "success", Provider: "anthropic", ParentRequestID: &parent, Cost: &cost, TotalTokens: 160}).Error)
+		t.Cleanup(func() { s.db.Delete(&Log{}, "id = ?", "s1-turn3-review") })
+		result, err := s.SearchLogs(ctx, SearchFilters{RootsOnly: true, GroupSessions: true}, PaginationOptions{Limit: 50})
+		require.NoError(t, err)
+		require.Contains(t, logIDs(result.Logs), "s1-turn1")
+		for _, log := range result.Logs {
+			if log.ID == "s1-turn1" {
+				require.EqualValues(t, 3, log.SessionChildCount)
+				require.InDelta(t, 31, log.SessionTotalCost, 1e-9)
+				require.EqualValues(t, 310, log.SessionTotalTokens)
+			}
+		}
+	})
+
+	t.Run("session rollup skips children of turns the filter hides", func(t *testing.T) {
+		parent := "s1-turn2-retry" // anthropic, so hidden by the openai filter below
+		cost := 100.0
+		require.NoError(t, s.db.Create(&Log{ID: "s1-retry-review", Timestamp: time.Now(), Status: "success", Provider: "openai", ParentRequestID: &parent, Cost: &cost, TotalTokens: 1000}).Error)
+		t.Cleanup(func() { s.db.Delete(&Log{}, "id = ?", "s1-retry-review") })
+		result, err := s.SearchLogs(ctx, SearchFilters{RootsOnly: true, GroupSessions: true, Providers: []string{"openai"}}, PaginationOptions{Limit: 50})
+		require.NoError(t, err)
+		require.Contains(t, logIDs(result.Logs), "s1-turn1")
+		for _, log := range result.Logs {
+			if log.ID == "s1-turn1" {
+				require.InDelta(t, 11, log.SessionTotalCost, 1e-9, "only the listed openai turns count")
+				require.EqualValues(t, 110, log.SessionTotalTokens)
+			}
+		}
+	})
+
 	t.Run("single-row session and session-less rows stay ordinary", func(t *testing.T) {
 		result, err := s.SearchLogs(ctx, SearchFilters{RootsOnly: true, GroupSessions: true}, PaginationOptions{Limit: 50})
 		require.NoError(t, err)
@@ -197,6 +232,24 @@ func TestSearchLogsSessionGrouping(t *testing.T) {
 			}
 
 			require.ElementsMatch(t, logIDs(flat.Logs), seen, "grouped view lost or duplicated rows under %+v", f)
+		}
+	})
+
+	// Internal calls such as safeguard classifiers point at their turn but carry no session id,
+	// so the session filter must not hide them from the turn's child count.
+	t.Run("session member counts children outside the session", func(t *testing.T) {
+		parent := "s1-turn3"
+		require.NoError(t, s.db.Create(&Log{ID: "s1-turn3-classifier", Timestamp: time.Now(), Status: "success", Provider: "anthropic", ParentRequestID: &parent, TotalTokens: 9}).Error)
+		t.Cleanup(func() { s.db.Delete(&Log{}, "id = ?", "s1-turn3-classifier") })
+		members, err := s.SearchLogs(ctx, SearchFilters{RootsOnly: true, SessionID: "s1"}, PaginationOptions{Limit: 50})
+		require.NoError(t, err)
+		require.NotContains(t, logIDs(members.Logs), "s1-turn3-classifier")
+		require.Contains(t, logIDs(members.Logs), parent)
+		for _, member := range members.Logs {
+			if member.ID == parent {
+				require.EqualValues(t, 1, member.ChildCount)
+				require.EqualValues(t, 9, member.ChildrenTokens)
+			}
 		}
 	})
 }

@@ -14,6 +14,20 @@ func utcDate(year int, month time.Month, day, hour int) time.Time {
 	return time.Date(year, month, day, hour, 0, 0, 0, time.UTC)
 }
 
+func BenchmarkWindowStartCalendarDurations(b *testing.B) {
+	for _, duration := range []string{"1d", "7d", "1w", "2w", "1M", "3M"} {
+		b.Run(duration, func(b *testing.B) {
+			created := utcDate(2026, time.March, 10, 0)
+			budget := TableBudget{ResetDuration: duration, CreatedAt: created, LastReset: created, IsCalendarAligned: true}
+			now := created.Add(36 * time.Hour)
+			b.ReportAllocs()
+			for b.Loop() {
+				budget.WindowStart(now)
+			}
+		})
+	}
+}
+
 // TestCountCalendarPeriods verifies the override-cycle counter counts exactly the
 // boundaries GetCalendarPeriodStart produces.
 //
@@ -58,27 +72,24 @@ func TestCountCalendarPeriods(t *testing.T) {
 	}
 }
 
-// TestCountCalendarPeriodsIgnoresDurationMultiplier pins a surprising inherited
-// behaviour rather than silently diverging from it.
-//
-// GetCalendarPeriodStart ignores the numeric prefix: "7d" snaps to midnight today,
-// so a calendar-aligned "7d" budget actually resets daily, not weekly. This counter
-// must reproduce that exactly, because a mismatch would make a finite override count
-// windows at a different rate than the budget resets at. Changing either one without
-// the other is the bug this test exists to catch, so a deliberate fix to the
-// multiplier must update both and edit this test.
-func TestCountCalendarPeriodsIgnoresDurationMultiplier(t *testing.T) {
-	from := utcDate(2026, time.March, 10, 0)
-	to := utcDate(2026, time.March, 13, 0)
-
-	assert.Equal(t, 3, CountCalendarPeriods("7d", from, to, QuarterStartNotApplicable),
-		`"7d" must count days, matching GetCalendarPeriodStart which snaps "7d" to midnight today`)
-	assert.Equal(t, CountCalendarPeriods("1d", from, to, QuarterStartNotApplicable), CountCalendarPeriods("7d", from, to, QuarterStartNotApplicable),
-		`"1d" and "7d" must agree because GetCalendarPeriodStart treats them identically`)
-
-	// The reset path's view, asserted directly so the two cannot drift apart.
-	assert.True(t, GetCalendarPeriodStart("7d", to, QuarterStartNotApplicable).Equal(GetCalendarPeriodStart("1d", to, QuarterStartNotApplicable)),
-		`GetCalendarPeriodStart must treat "7d" and "1d" identically for this counter to be correct`)
+// Multi-unit calendar settings must follow the rolling duration for both resets
+// and finite override cycle accounting.
+func TestCalendarAlignedMultipliersUseRollingWindows(t *testing.T) {
+	created := utcDate(2026, time.March, 10, 0)
+	for _, duration := range []string{"7d", "2w", "3M", "2Q", "2Y"} {
+		t.Run(duration, func(t *testing.T) {
+			span, err := ParseDuration(duration)
+			require.NoError(t, err)
+			budget := TableBudget{ResetDuration: duration, CreatedAt: created, LastReset: created, IsCalendarAligned: true}
+			assert.False(t, IsCalendarAlignableDuration(duration))
+			assert.Equal(t, created, budget.WindowStart(created.Add(span-time.Second)))
+			assert.Equal(t, created.Add(span), budget.WindowStart(created.Add(span)))
+			assert.Equal(t, 0, CountCalendarPeriods(duration, created, created.Add(span), time.January))
+			budget.OverrideAnchorReset = &created
+			budget.LastReset = created.Add(2 * span)
+			assert.Equal(t, 2, budget.WindowsSinceAnchor())
+		})
+	}
 }
 
 // TestRollingWindowStart verifies the rolling lattice is a pure function of
@@ -202,7 +213,7 @@ func TestCalendarAlignedOverrideSurvivesConfigReload(t *testing.T) {
 	require.Equal(t, 1, budget.OverrideCyclesRemaining, "two midnights closed, so one period should remain")
 
 	// The reload replays the pristine grant onto the advanced boundary, exactly as
-	// UpsertBudgetConfig does: grant from config, LastReset preserved, then derive.
+	// a reload of the row does: grant from the row, LastReset preserved, then derive.
 	reloaded := pristine
 	reloaded.LastReset = budget.LastReset
 	reloaded.RefreshOverrideCyclesRemaining()
@@ -249,7 +260,7 @@ func TestCalendarAlignedOverrideToleratesWireJitter(t *testing.T) {
 // calendar boundary, alongside the day/week/month/year windows.
 func TestIsCalendarAlignableDurationIncludesQuarter(t *testing.T) {
 	assert.True(t, IsCalendarAlignableDuration("1Q"))
-	assert.True(t, IsCalendarAlignableDuration("2Q"))
+	assert.False(t, IsCalendarAlignableDuration("2Q"))
 	assert.False(t, IsCalendarAlignableDuration("1q"))
 	assert.False(t, IsCalendarAlignableDuration("1h"))
 	assert.False(t, IsCalendarAlignableDuration("30m"))
@@ -367,20 +378,11 @@ func TestGetCalendarPeriodStartQuarterWrapsAcrossTheYear(t *testing.T) {
 		GetCalendarPeriodStart("1Q", jan2026, time.November))
 }
 
-// TestGetCalendarPeriodStartQuarterIgnoresMultiplier pins the inherited
-// convention that calendar snapping ignores the numeric prefix, matching how
-// "7d" snaps to midnight today rather than to a seven-day block. It is the
-// reason a quarter needs its own suffix instead of reusing "3M".
-func TestGetCalendarPeriodStartQuarterIgnoresMultiplier(t *testing.T) {
-	probe := time.Date(2026, time.May, 20, 0, 0, 0, 0, time.UTC)
-	assert.Equal(t,
-		GetCalendarPeriodStart("1Q", probe, time.January),
-		GetCalendarPeriodStart("2Q", probe, time.January))
-
-	// "3M" is a month window, not a quarter: it snaps to the 1st of May.
-	assert.Equal(t,
-		time.Date(2026, time.May, 1, 0, 0, 0, 0, time.UTC),
-		GetCalendarPeriodStart("3M", probe, time.January))
+func TestGetCalendarPeriodStartMultiUnitDoesNotSnap(t *testing.T) {
+	probe := time.Date(2026, time.May, 20, 12, 30, 0, 0, time.UTC)
+	for _, duration := range []string{"7d", "2w", "3M", "2Q", "2Y"} {
+		assert.Equal(t, probe, GetCalendarPeriodStart(duration, probe, time.January), duration)
+	}
 }
 
 // TestCountCalendarPeriodsQuarter verifies the override-cycle counter counts
@@ -748,4 +750,94 @@ func TestAdoptCalendarAlignmentOnRateLimits(t *testing.T) {
 		assert.False(t, rl.AdoptCalendarAlignment(now))
 		assert.True(t, rl.TokenLastReset.Equal(stale))
 	})
+}
+
+// TestRollingResetDue pins that a row's creation is not a reset boundary: the database stamps
+// CreatedAt just after the caller set the opening LastReset, and that window must stay open until
+// the next lattice point. Creation does close a window that ended a full duration before it.
+func TestRollingResetDue(t *testing.T) {
+	hour := time.Hour
+	created := utcDate(2026, time.March, 10, 0)
+	opened := created.Add(-3 * time.Millisecond)
+
+	due := func(lastReset, now time.Time) bool {
+		return RollingResetDue(created, lastReset, RollingWindowStart(created, hour, now), hour)
+	}
+	assert.False(t, due(opened, created.Add(time.Minute)), "a new row's first window stays open")
+	assert.False(t, due(opened, created.Add(59*time.Minute)), "until its first lattice point")
+	assert.True(t, due(opened, created.Add(hour)), "the first lattice point resets it")
+	assert.False(t, due(created.Add(hour), created.Add(90*time.Minute)), "a reset onto the lattice stays put")
+	assert.True(t, due(created.Add(-2*hour), created.Add(time.Minute)), "a window that ended before creation resets at creation")
+	assert.True(t, due(created.Add(-hour), created.Add(time.Minute)), "exactly one window before creation has ended")
+	assert.False(t, RollingResetDue(created, created, created, hour), "a target equal to the last reset is never due")
+}
+
+// TestRollingWindowEnded: a budget's window has ended once its rolling schedule, anchored at its creation,
+// passes a boundary after the last reset, whatever its alignment flag says. A window still open, one whose
+// creation time is ahead of this clock, and one that never resets have not ended.
+func TestRollingWindowEnded(t *testing.T) {
+	now := time.Date(2026, time.December, 17, 12, 0, 0, 0, time.UTC)
+	nov16 := time.Date(2026, time.November, 16, 0, 0, 0, 0, time.UTC)
+	nov20 := time.Date(2026, time.November, 20, 0, 0, 0, 0, time.UTC)
+	dec1 := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name               string
+		duration           string
+		created, lastReset time.Time
+		want               bool
+	}{
+		{name: "a rolling month closed Dec 16", duration: "1M", created: nov16, lastReset: nov16, want: true},
+		{name: "a rolling month open to Dec 20", duration: "1M", created: nov20, lastReset: nov20},
+		{name: "the last reset is the rolling boundary", duration: "1d", created: nov20, lastReset: now.Truncate(24 * time.Hour)},
+		{name: "a creation stamped just after the opening reset is not a boundary", duration: "1M", created: nov20.Add(time.Second), lastReset: nov20},
+		{name: "a creation time ahead of this clock is not a window that ran out", duration: "1M", created: now.Add(time.Hour), lastReset: nov20},
+		{name: "a creation time a window after the last reset but ahead of this clock", duration: "1M", created: nov20.Add(30 * 24 * time.Hour), lastReset: nov20},
+		{name: "without a creation time the last reset is the anchor, open", duration: "1M", lastReset: dec1},
+		{name: "without a creation time the last reset is the anchor, ended", duration: "1w", lastReset: dec1, want: true},
+		{name: "a sub-day window", duration: "1h", created: nov16, lastReset: now.Add(-2 * time.Hour), want: true},
+		{name: "a window that never resets", duration: ResetDurationNever, created: nov16},
+		{name: "an unparseable duration", duration: "soon", created: nov16, lastReset: nov16},
+		{name: "a non-positive duration", duration: "0h", created: nov16, lastReset: nov16},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, aligned := range []bool{false, true} {
+				budget := &TableBudget{ID: "b", ResetDuration: tc.duration, IsCalendarAligned: aligned, CreatedAt: tc.created, LastReset: tc.lastReset}
+				assert.Equal(t, tc.want, budget.RollingWindowEnded(now), "aligned=%v", aligned)
+			}
+		})
+	}
+	assert.False(t, (*TableBudget)(nil).RollingWindowEnded(now))
+}
+
+// TestRollingWindowsEnded: a rate limit's token and request windows end apart, each on its own duration and
+// last reset, and a counter without a duration has no window to end.
+func TestRollingWindowsEnded(t *testing.T) {
+	now := time.Date(2026, time.December, 17, 12, 0, 0, 0, time.UTC)
+	monthEnded := time.Date(2026, time.November, 16, 0, 0, 0, 0, time.UTC)
+	monthOpen := time.Date(2026, time.November, 20, 0, 0, 0, 0, time.UTC)
+	month, week, day := "1M", "1w", "1d"
+	cases := []struct {
+		name                           string
+		tokenDuration, requestDuration *string
+		tokenReset, requestReset       time.Time
+		wantToken, wantRequest         bool
+	}{
+		{name: "token ended", tokenDuration: &month, tokenReset: monthEnded, requestDuration: &week, requestReset: time.Date(2026, time.December, 13, 12, 0, 0, 0, time.UTC), wantToken: true},
+		{name: "request ended", tokenDuration: &month, tokenReset: monthOpen, requestDuration: &day, requestReset: time.Date(2026, time.December, 15, 12, 0, 0, 0, time.UTC), wantRequest: true},
+		{name: "both ended", tokenDuration: &month, tokenReset: monthEnded, requestDuration: &day, requestReset: monthEnded, wantToken: true, wantRequest: true},
+		{name: "neither ended", tokenDuration: &month, tokenReset: monthOpen, requestDuration: &day, requestReset: now.Add(-time.Hour)},
+		{name: "no durations", tokenReset: monthEnded, requestReset: monthEnded},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rl := &TableRateLimit{ID: "rl", TokenResetDuration: tc.tokenDuration, TokenLastReset: tc.tokenReset,
+				RequestResetDuration: tc.requestDuration, RequestLastReset: tc.requestReset}
+			token, request := rl.RollingWindowsEnded(now)
+			assert.Equal(t, tc.wantToken, token, "token")
+			assert.Equal(t, tc.wantRequest, request, "request")
+		})
+	}
+	token, request := (*TableRateLimit)(nil).RollingWindowsEnded(now)
+	assert.False(t, token || request)
 }

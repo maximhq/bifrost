@@ -45,6 +45,8 @@ WebhookEndpointRequest:
       description: Delivery URL. HTTPS is required unless allow_private_network is set.
     events:
       type: array
+      minItems: 1
+      uniqueItems: true
       items:
         $ref: '#/WebhookEvent'
       description: Events this endpoint subscribes to.
@@ -194,15 +196,20 @@ WebhookEndpointWithSecret:
     secret:
       type: string
       description: The signing secret in whsec_ format. Store it now; it is never returned again.
+    loaded:
+      type: boolean
+      description: >-
+        Whether the gateway applied the change. `false` when the endpoint was saved but the
+        gateway could not apply it yet: the secret is still returned, but until the endpoint is
+        saved again or Bifrost restarts, a new endpoint receives no deliveries and a rotated
+        one keeps being signed with its previous secret.
 
 TestWebhookRequest:
   type: object
-  required:
-    - event
   properties:
     event:
       $ref: '#/WebhookEvent'
-      description: The event to render for the sample delivery. Must be one the endpoint subscribes to.
+      description: The event to render for the sample delivery. Must be one the endpoint subscribes to. Defaults to the endpoint's first subscribed event when omitted (the body may be empty).
 
 TestWebhookResponse:
   type: object

@@ -615,8 +615,8 @@ func appendJSONText(v any, out *strings.Builder) {
 // interactive TUI ("Resume a previous interactive session (picker by default
 // ...)" per `codex resume --help`), which aborts with "Error: stdin is not a
 // terminal" when its stdin is a pipe rather than a tty - as it always is here.
-// The resume path takes the same --json/--model/--skip-git-repo-check flags as
-// `exec` itself (confirmed via `codex exec resume --help`, codex-cli 0.147.0),
+// The resume path takes the same --json/--model/--skip-git-repo-check flags and
+// codexBypassSandboxFlag as `exec` itself (confirmed via `codex exec resume --help`, codex-cli 0.147.0),
 // so every turn emits the same JSONL the turn-1 parser already expects.
 
 type codexResume struct {
@@ -669,13 +669,13 @@ func (d *codexResume) Send(t *testing.T, prompt string, timeout time.Duration) (
 
 	var args []string
 	if d.turnIndex == 0 {
-		args = []string{"exec", "--json", "--skip-git-repo-check"}
+		args = []string{"exec", "--json", "--skip-git-repo-check", codexBypassSandboxFlag}
 		if d.model != "" {
 			args = append(args, "--model", d.model)
 		}
 		args = append(args, prompt)
 	} else {
-		args = []string{"exec", "resume", "--last", "--json", "--skip-git-repo-check"}
+		args = []string{"exec", "resume", "--last", "--json", "--skip-git-repo-check", codexBypassSandboxFlag}
 		if d.model != "" {
 			args = append(args, "--model", d.model)
 		}

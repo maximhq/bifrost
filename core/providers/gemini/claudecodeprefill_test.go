@@ -133,6 +133,7 @@ func TestGeminiResponses_TrailingReasoningTurnIsNotTrimmed(t *testing.T) {
 	reasoningType := schemas.ResponsesMessageTypeReasoning
 	assistantRole := schemas.ResponsesInputMessageRoleAssistant
 	userRole := schemas.ResponsesInputMessageRoleUser
+	sig := base64.StdEncoding.EncodeToString([]byte("thought-sig-trailing"))
 
 	bifrostReq := &schemas.BifrostResponsesRequest{
 		Provider: schemas.Gemini,
@@ -148,6 +149,7 @@ func TestGeminiResponses_TrailingReasoningTurnIsNotTrimmed(t *testing.T) {
 				Role: &assistantRole,
 				Type: &reasoningType,
 				ResponsesReasoning: &schemas.ResponsesReasoning{
+					EncryptedContent: &sig,
 					Summary: []schemas.ResponsesReasoningSummary{{
 						Type: "summary_text",
 						Text: "Working through it.",
@@ -162,13 +164,18 @@ func TestGeminiResponses_TrailingReasoningTurnIsNotTrimmed(t *testing.T) {
 	require.NotNil(t, out)
 
 	var reasoningText string
+	var hasSig bool
 	for _, c := range out.Contents {
 		for _, p := range c.Parts {
 			reasoningText += p.Text
+			if len(p.ThoughtSignature) > 0 {
+				hasSig = true
+			}
 		}
 	}
 	assert.Contains(t, reasoningText, "Working through it.",
-		"a trailing reasoning turn must survive the prefill trim; Gemini requires thought blocks to be replayed verbatim")
+		"a signed trailing reasoning turn must survive the prefill trim; Gemini requires signed thought blocks to be replayed verbatim")
+	assert.True(t, hasSig, "signed trailing reasoning turn must keep its thoughtSignature")
 }
 
 // A trailing assistant turn holding a function call is an unanswered tool round, not a prefill.
@@ -431,4 +438,443 @@ func TestGeminiResponses_TrailingToolUseKeepsModelFunctionCallTurn(t *testing.T)
 	}
 	require.NotNil(t, toolCall,
 		"the functionCall must survive; matching get_weather anywhere would also match the tool_result functionResponse")
+}
+
+func TestVertexResponses_OrphanedReasoningRetry(t *testing.T) {
+	const user = `{"role":"user","content":"Continue."}`
+	const reasoning = `{"type":"reasoning","summary":[{"type":"summary_text","text":"Interrupted thought"}],"encrypted_content":"c2lnbmF0dXJl"}`
+	const call = `{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}`
+	const result = `{"type":"function_call_output","call_id":"call_1","output":"found"}`
+	for _, tc := range []struct {
+		name, input, role string
+		wantThought       bool
+		wantToolResult    bool
+	}{
+		{"orphaned reasoning", user + "," + reasoning + "," + reasoning, "user", false, false},
+		{"reasoning followed by user", user + "," + reasoning + "," + user, "user", true, false},
+		{"tool result before orphaned reasoning", user + "," + call + "," + result + "," + reasoning, "user", false, true},
+		{"reasoning attached to completed call", user + "," + call + "," + reasoning + "," + result, "user", true, true},
+		{"reasoning after outstanding call", user + "," + call + "," + reasoning, "model", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var messages []schemas.ResponsesMessage
+			require.NoError(t, schemas.Unmarshal([]byte("["+tc.input+"]"), &messages))
+			out, _, err := convertResponsesMessagesToGeminiContents(messages, "gemini-4-carbon", schemas.Vertex)
+			require.NoError(t, err)
+			require.NotEmpty(t, out)
+			assert.Equal(t, tc.role, out[len(out)-1].Role)
+			hasThought, hasToolResult := false, false
+			for _, turn := range out {
+				for _, part := range turn.Parts {
+					hasThought = hasThought || part.Thought || string(part.ThoughtSignature) == "signature"
+					hasToolResult = hasToolResult || part.FunctionResponse != nil
+				}
+			}
+			assert.Equal(t, tc.wantThought, hasThought)
+			assert.Equal(t, tc.wantToolResult, hasToolResult)
+		})
+	}
+}
+
+// Interrupted mid-thought streams leave unsigned reasoning items at the end of a client's retry
+// history. Without trimming them, convertResponsesMessagesToGeminiContents appends role:"model"
+// thought parts at the end of contents and Vertex/Gemini rejects the request with 400
+// "Requests ending with a model turn are not supported."
+func TestGeminiResponses_TrailingUnsignedReasoningIsTrimmed(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	userRole := schemas.ResponsesInputMessageRoleUser
+	assistantRole := schemas.ResponsesInputMessageRoleAssistant
+	reasoningType := schemas.ResponsesMessageTypeReasoning
+	callType := schemas.ResponsesMessageTypeFunctionCall
+	outputType := schemas.ResponsesMessageTypeFunctionCallOutput
+
+	cases := []struct {
+		name  string
+		input []schemas.ResponsesMessage
+	}{
+		{
+			name: "roleless unsigned reasoning after user",
+			input: []schemas.ResponsesMessage{
+				{
+					Role:    &userRole,
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Solve this.")},
+				},
+				{
+					Type: &reasoningType,
+					ResponsesReasoning: &schemas.ResponsesReasoning{
+						Summary: []schemas.ResponsesReasoningSummary{{Type: "summary_text", Text: "Step 1."}},
+					},
+				},
+				{
+					Type: &reasoningType,
+					ResponsesReasoning: &schemas.ResponsesReasoning{
+						Summary: []schemas.ResponsesReasoningSummary{{Type: "summary_text", Text: "Step 2."}},
+					},
+				},
+			},
+		},
+		{
+			name: "assistant-role unsigned reasoning after function_call_output",
+			input: []schemas.ResponsesMessage{
+				{
+					Role:    &userRole,
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Check status.")},
+				},
+				{
+					Type: &callType,
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{
+						Name:      schemas.Ptr("check_status"),
+						CallID:    schemas.Ptr("call_1"),
+						Arguments: schemas.Ptr(`{}`),
+					},
+				},
+				{
+					Type: &outputType,
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{
+						CallID: schemas.Ptr("call_1"),
+						Output: &schemas.ResponsesToolMessageOutputStruct{
+							ResponsesToolCallOutputStr: schemas.Ptr(`{"ok":true}`),
+						},
+					},
+				},
+				{
+					Role: &assistantRole,
+					Type: &reasoningType,
+					ResponsesReasoning: &schemas.ResponsesReasoning{
+						Summary: []schemas.ResponsesReasoningSummary{{Type: "summary_text", Text: "Thinking..."}},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := ToGeminiResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+				Provider: schemas.Vertex,
+				Model:    "gemini-3.7-flash",
+				Input:    tc.input,
+			})
+			require.NoError(t, err)
+			require.NotEmpty(t, out.Contents)
+			assert.Equal(t, "user", out.Contents[len(out.Contents)-1].Role,
+				"contents must end on a user/functionResponse turn after trimming unsigned trailing reasoning")
+		})
+	}
+}
+
+func BenchmarkVertexResponsesOrphanedReasoningRetry(b *testing.B) {
+	var messages []schemas.ResponsesMessage
+	require.NoError(b, schemas.Unmarshal([]byte(`[{"role":"user","content":"Continue."},{"type":"reasoning","summary":[{"type":"summary_text","text":"Interrupted thought"}]}]`), &messages))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, err := convertResponsesMessagesToGeminiContents(messages, "gemini-4-carbon", schemas.Vertex); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// When a trailing unsigned assistant message follows unsigned reasoning, trimming the assistant
+// message alone leaves the reasoning turn exposed as the final role:"model" turn. Both must be
+// trimmed together.
+func TestGeminiResponses_TrailingUnsignedReasoningBeforeAssistantPrefillIsTrimmed(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	userRole := schemas.ResponsesInputMessageRoleUser
+	assistantRole := schemas.ResponsesInputMessageRoleAssistant
+	msgType := schemas.ResponsesMessageTypeMessage
+	reasoningType := schemas.ResponsesMessageTypeReasoning
+
+	out, err := ToGeminiResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+		Provider: schemas.Vertex,
+		Model:    "gemini-3.7-flash",
+		Input: []schemas.ResponsesMessage{
+			{
+				Role:    &userRole,
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")},
+			},
+			{
+				Type: &reasoningType,
+				ResponsesReasoning: &schemas.ResponsesReasoning{
+					Summary: []schemas.ResponsesReasoningSummary{{Type: "summary_text", Text: "Drafting reply."}},
+				},
+			},
+			{
+				Role:    &assistantRole,
+				Type:    &msgType,
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Partial text")},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, out.Contents, 1)
+	assert.Equal(t, "user", out.Contents[0].Role)
+}
+
+// Mid-conversation unsigned reasoning (followed by a subsequent user turn) must remain intact.
+func TestGeminiResponses_MidConversationUnsignedReasoningIsPreserved(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	userRole := schemas.ResponsesInputMessageRoleUser
+	reasoningType := schemas.ResponsesMessageTypeReasoning
+
+	out, err := ToGeminiResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+		Provider: schemas.Vertex,
+		Model:    "gemini-3.7-flash",
+		Input: []schemas.ResponsesMessage{
+			{
+				Role:    &userRole,
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("First question")},
+			},
+			{
+				Type: &reasoningType,
+				ResponsesReasoning: &schemas.ResponsesReasoning{
+					Summary: []schemas.ResponsesReasoningSummary{{Type: "summary_text", Text: "Prior thought."}},
+				},
+			},
+			{
+				Role:    &userRole,
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Continue")},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, out.Contents, 3)
+	assert.Equal(t, "user", out.Contents[0].Role)
+	assert.Equal(t, "model", out.Contents[1].Role)
+	assert.Equal(t, "user", out.Contents[2].Role)
+}
+
+// Pending function responses must flush even when the final function_call_output omits call_id.
+func TestGeminiResponses_TrailingFunctionCallOutputWithoutCallIDFlushesPending(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	userRole := schemas.ResponsesInputMessageRoleUser
+	callType := schemas.ResponsesMessageTypeFunctionCall
+	outputType := schemas.ResponsesMessageTypeFunctionCallOutput
+
+	out, err := ToGeminiResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+		Provider: schemas.Vertex,
+		Model:    "gemini-3.7-flash",
+		Input: []schemas.ResponsesMessage{
+			{
+				Role:    &userRole,
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Run tool")},
+			},
+			{
+				Type: &callType,
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					Name:      schemas.Ptr("echo"),
+					CallID:    schemas.Ptr("call_1"),
+					Arguments: schemas.Ptr(`{"x":"a"}`),
+				},
+			},
+			{
+				Type: &outputType,
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: schemas.Ptr("call_1"),
+					Output: &schemas.ResponsesToolMessageOutputStruct{
+						ResponsesToolCallOutputStr: schemas.Ptr("ok"),
+					},
+				},
+			},
+			{
+				Type: &outputType,
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					Name: schemas.Ptr("synthetic_output"),
+					Output: &schemas.ResponsesToolMessageOutputStruct{
+						ResponsesToolCallOutputStr: schemas.Ptr("extra"),
+					},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, out.Contents, 3)
+	last := out.Contents[len(out.Contents)-1]
+	assert.Equal(t, "user", last.Role, "pending function responses must flush even when a trailing function_call_output lacks call_id")
+	require.Len(t, last.Parts, 1)
+	require.NotNil(t, last.Parts[0].FunctionResponse)
+	assert.Equal(t, "echo", last.Parts[0].FunctionResponse.Name)
+}
+
+// Pending function responses must flush before a following standalone reasoning turn so the
+// functionResponse is not reordered behind the model turn.
+func TestGeminiResponses_FunctionCallOutputFlushesBeforeReasoning(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	userRole := schemas.ResponsesInputMessageRoleUser
+	callType := schemas.ResponsesMessageTypeFunctionCall
+	outputType := schemas.ResponsesMessageTypeFunctionCallOutput
+	reasoningType := schemas.ResponsesMessageTypeReasoning
+
+	out, err := ToGeminiResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+		Provider: schemas.Vertex,
+		Model:    "gemini-3.7-flash",
+		Input: []schemas.ResponsesMessage{
+			{
+				Role:    &userRole,
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Run tool")},
+			},
+			{
+				Type: &callType,
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					Name:      schemas.Ptr("echo"),
+					CallID:    schemas.Ptr("call_1"),
+					Arguments: schemas.Ptr(`{"x":"a"}`),
+				},
+			},
+			{
+				Type: &outputType,
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: schemas.Ptr("call_1"),
+					Output: &schemas.ResponsesToolMessageOutputStruct{
+						ResponsesToolCallOutputStr: schemas.Ptr("ok"),
+					},
+				},
+			},
+			{
+				Type: &reasoningType,
+				ResponsesReasoning: &schemas.ResponsesReasoning{
+					Summary: []schemas.ResponsesReasoningSummary{{Type: "summary_text", Text: "Considering output."}},
+				},
+			},
+			{
+				Role:    &userRole,
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Continue")},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, out.Contents, 5)
+	assert.Equal(t, "user", out.Contents[0].Role)
+	assert.Equal(t, "model", out.Contents[1].Role)
+	assert.Equal(t, "user", out.Contents[2].Role)
+	require.NotNil(t, out.Contents[2].Parts[0].FunctionResponse)
+	assert.Equal(t, "model", out.Contents[3].Role)
+	assert.True(t, out.Contents[3].Parts[0].Thought)
+	assert.Equal(t, "user", out.Contents[4].Role)
+}
+
+func BenchmarkConvertResponsesMessagesToGeminiContents_TrailingReasoningAndFunctionOutputs(b *testing.B) {
+	userRole := schemas.ResponsesInputMessageRoleUser
+	assistantRole := schemas.ResponsesInputMessageRoleAssistant
+	msgType := schemas.ResponsesMessageTypeMessage
+	reasoningType := schemas.ResponsesMessageTypeReasoning
+	callType := schemas.ResponsesMessageTypeFunctionCall
+	outputType := schemas.ResponsesMessageTypeFunctionCallOutput
+
+	ordinary := make([]schemas.ResponsesMessage, 0, 21)
+	for i := 0; i < 10; i++ {
+		ordinary = append(ordinary,
+			schemas.ResponsesMessage{
+				Role:    &userRole,
+				Type:    &msgType,
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Question")},
+			},
+			schemas.ResponsesMessage{
+				Role:    &assistantRole,
+				Type:    &msgType,
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Answer")},
+			},
+		)
+	}
+	ordinary = append(ordinary, schemas.ResponsesMessage{
+		Role:    &userRole,
+		Type:    &msgType,
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Follow-up")},
+	})
+
+	trailing50 := make([]schemas.ResponsesMessage, 0, len(ordinary)+50)
+	trailing50 = append(trailing50, ordinary...)
+	for i := 0; i < 50; i++ {
+		trailing50 = append(trailing50, schemas.ResponsesMessage{
+			Type: &reasoningType,
+			ResponsesReasoning: &schemas.ResponsesReasoning{
+				Summary: []schemas.ResponsesReasoningSummary{{Type: "summary_text", Text: "Step summary."}},
+			},
+		})
+	}
+
+	missingCallID := []schemas.ResponsesMessage{
+		{
+			Role:    &userRole,
+			Type:    &msgType,
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Run tool")},
+		},
+		{
+			Type: &callType,
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				Name:      schemas.Ptr("echo"),
+				CallID:    schemas.Ptr("call_1"),
+				Arguments: schemas.Ptr(`{"x":"a"}`),
+			},
+		},
+		{
+			Type: &outputType,
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("call_1"),
+				Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("ok")},
+			},
+		},
+		{
+			Type: &outputType,
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				Name:   schemas.Ptr("synthetic_output"),
+				Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("extra")},
+			},
+		},
+	}
+
+	fcoBeforeReasoning := []schemas.ResponsesMessage{
+		{
+			Role:    &userRole,
+			Type:    &msgType,
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Run tool")},
+		},
+		{
+			Type: &callType,
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				Name:      schemas.Ptr("echo"),
+				CallID:    schemas.Ptr("call_1"),
+				Arguments: schemas.Ptr(`{"x":"a"}`),
+			},
+		},
+		{
+			Type: &outputType,
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("call_1"),
+				Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("ok")},
+			},
+		},
+		{
+			Type: &reasoningType,
+			ResponsesReasoning: &schemas.ResponsesReasoning{
+				Summary: []schemas.ResponsesReasoningSummary{{Type: "summary_text", Text: "Considering output."}},
+			},
+		},
+		{
+			Role:    &userRole,
+			Type:    &msgType,
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Continue")},
+		},
+	}
+
+	cases := []struct {
+		name  string
+		input []schemas.ResponsesMessage
+	}{
+		{name: "ordinary_history", input: ordinary},
+		{name: "trailing_unsigned_reasoning_50", input: trailing50},
+		{name: "trailing_fco_missing_call_id", input: missingCallID},
+		{name: "fco_followed_by_reasoning", input: fcoBeforeReasoning},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				contents, _, err := convertResponsesMessagesToGeminiContents(tc.input, "gemini-3.7-flash", schemas.Vertex)
+				if err != nil || len(contents) == 0 {
+					b.Fatalf("unexpected result: len=%d err=%v", len(contents), err)
+				}
+			}
+		})
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -55,7 +56,7 @@ func TestCodeMode_CodeModeClientOnly(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, temperatureClient, goTestClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -174,7 +175,7 @@ func TestCodeMode_MixedCodeModeClients(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, temperatureClient, edgeClient, goTestClient, parallelClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 

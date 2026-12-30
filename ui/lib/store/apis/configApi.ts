@@ -1,6 +1,67 @@
+import i18n from "@/lib/i18n";
 import { BifrostConfig, GlobalProxyConfig, LatestReleaseResponse } from "@/lib/types/config";
-import axios from "axios";
 import { baseApi } from "./baseApi";
+
+export const LATEST_RELEASE_TIMEOUT_MS = 3000;
+
+export async function fetchLatestRelease(signal?: AbortSignal, timeoutMs = LATEST_RELEASE_TIMEOUT_MS) {
+	const controller = new AbortController();
+	let timedOut = false;
+	const onAbort = () => controller.abort(signal?.reason);
+
+	if (signal) {
+		if (signal.aborted) {
+			controller.abort(signal.reason);
+		} else {
+			signal.addEventListener("abort", onAbort, { once: true });
+		}
+	}
+
+	const timer = setTimeout(() => {
+		timedOut = true;
+		controller.abort();
+	}, timeoutMs);
+
+	try {
+		const response = await fetch("https://getbifrost.ai/latest-release", {
+			signal: controller.signal,
+			headers: {
+				Accept: "application/json",
+			},
+		});
+		if (!response.ok) {
+			throw new Error(`Request failed with status ${response.status}`);
+		}
+		const data = (await response.json()) as Record<string, unknown>;
+		const normalized: LatestReleaseResponse = {
+			name: String(data?.name ?? data?.tag ?? data?.version ?? ""),
+			changelogUrl: String(data?.changelogUrl ?? data?.changelog_url ?? ""),
+		};
+		return { data: normalized };
+	} catch (error) {
+		if (timedOut) {
+			console.warn("Latest release fetch timed out after 3s");
+			return {
+				error: {
+					status: "TIMEOUT_ERROR" as const,
+					error: "Request timeout",
+					data: { error: { message: i18n.t("apiErrors.requestTimeout") } },
+				},
+			};
+		}
+		console.error("Latest release fetch error:", error instanceof Error ? error.message : error);
+		return {
+			error: {
+				status: "FETCH_ERROR" as const,
+				error: String(error),
+				data: { error: { message: i18n.t("apiErrors.network") } },
+			},
+		};
+	} finally {
+		clearTimeout(timer);
+		signal?.removeEventListener("abort", onAbort);
+	}
+}
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
@@ -42,6 +103,12 @@ export const configApi = baseApi.injectEndpoints({
 			}),
 			invalidatesTags: ["UserAgentMappings"],
 		}),
+		getAppIcons: builder.query<{ icons: AppIcon[] }, void>({
+			query: () => ({
+				url: "/logs/app-icons",
+			}),
+			providesTags: ["UserAgentMappings"],
+		}),
 		deleteUserAgentMapping: builder.mutation<{ success: boolean }, string>({
 			query: (id) => ({
 				url: `/logs/user-agent-mappings/${id}`,
@@ -68,48 +135,7 @@ export const configApi = baseApi.injectEndpoints({
 
 		// Get latest release from public site
 		getLatestRelease: builder.query<LatestReleaseResponse, void>({
-			queryFn: async (_arg, { signal }) => {
-				try {
-					const response = await axios.get("https://getbifrost.ai/latest-release", {
-						timeout: 3000, // 3 second timeout
-						signal,
-						headers: {
-							Accept: "application/json",
-						},
-						maxRedirects: 5,
-						validateStatus: (status) => status >= 200 && status < 300,
-					});
-					const data = response.data as any;
-					const normalized: LatestReleaseResponse = {
-						name: data.name ?? data.tag ?? data.version ?? "",
-						changelogUrl: data.changelogUrl ?? data.changelog_url ?? "",
-					};
-					return { data: normalized };
-				} catch (error) {
-					if (axios.isAxiosError(error)) {
-						if (error.code === "ECONNABORTED" || error.code === "ETIMEDOUT") {
-							console.warn("Latest release fetch timed out after 3s");
-							return {
-								error: {
-									status: "TIMEOUT_ERROR",
-									error: "Request timeout",
-									data: { error: { message: "Request timeout" } },
-								},
-							};
-						}
-						console.error("Latest release fetch error:", error.message);
-					} else {
-						console.error("Latest release fetch error:", error);
-					}
-					return {
-						error: {
-							status: "FETCH_ERROR",
-							error: String(error),
-							data: { error: { message: "Network error" } },
-						},
-					};
-				}
-			},
+			queryFn: async (_arg, { signal }) => fetchLatestRelease(signal),
 			keepUnusedDataFor: 300, // Cache for 5 minutes (seconds)
 		}),
 		// Update core configuration
@@ -186,6 +212,12 @@ export interface UserAgentMapping {
 	updated_at: string;
 }
 
+export interface AppIcon {
+	app: string;
+	logo: string;
+	logo_mime: string;
+}
+
 export interface UserAgentMappingPayload {
 	pattern: string;
 	match_type: UserAgentMappingMatchType;
@@ -206,6 +238,7 @@ export const {
 	useGetLatestReleaseQuery,
 	useLazyGetLatestReleaseQuery,
 	useGetUserAgentMappingsQuery,
+	useGetAppIconsQuery,
 	useCreateUserAgentMappingMutation,
 	useUpdateUserAgentMappingMutation,
 	useDeleteUserAgentMappingMutation,

@@ -1,9 +1,12 @@
 package handlers
 
 import (
+	"errors"
+	"net/url"
+
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
 
@@ -30,9 +33,13 @@ type CacheHandler struct {
 // NewCacheHandler returns a CacheHandler that resolves the current plugin
 // at request time. The handler is safe to wire unconditionally — when no
 // plugin is loaded, each cache-clear request returns HTTP 400 with a clear
-// message rather than the route being absent (HTTP 405).
-func NewCacheHandler(resolve CacheClearerResolver) *CacheHandler {
-	return &CacheHandler{resolve: resolve}
+// message rather than the route being absent (HTTP 405). resolve itself is required; it is what
+// returns nil while no plugin is loaded.
+func NewCacheHandler(resolve CacheClearerResolver) (*CacheHandler, error) {
+	if resolve == nil {
+		return nil, MissingDependency("cache", "resolve")
+	}
+	return &CacheHandler{resolve: resolve}, nil
 }
 
 func (h *CacheHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
@@ -55,6 +62,7 @@ func (h *CacheHandler) clearCache(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to clear cache")
 		return
 	}
+	lib.RecordAuditChange(ctx, "cache.cleared", "cache", cacheID, cacheID, nil, map[string]any{"cache_id": cacheID})
 
 	SendJSON(ctx, map[string]any{
 		"message": "Cache cleared successfully",
@@ -67,15 +75,28 @@ func (h *CacheHandler) clearCacheByKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "semantic_cache plugin is not loaded")
 		return
 	}
-	cacheKey, ok := ctx.UserValue("cacheKey").(string)
+	rawKey, ok := ctx.UserValue("cacheKey").(string)
 	if !ok {
 		SendError(ctx, fasthttp.StatusBadRequest, "Invalid cache key")
 		return
 	}
+	// The router matches on the raw (percent-encoded) path, so a key containing spaces, colons
+	// or slashes arrives still encoded and would match no stored entry.
+	cacheKey, err := url.PathUnescape(rawKey)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "Invalid cache key encoding")
+		return
+	}
 	if err := plugin.ClearCacheForKey(cacheKey); err != nil {
+		// A clear that failed part way still deleted entries, so audit it.
+		var partial interface{ DeletedEntries() int }
+		if errors.As(err, &partial) && partial.DeletedEntries() > 0 {
+			lib.RecordAuditChange(ctx, "cache.cleared", "cache", cacheKey, cacheKey, nil, map[string]any{"cache_key": cacheKey, "partial": true, "deleted_entries": partial.DeletedEntries()})
+		}
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to clear cache")
 		return
 	}
+	lib.RecordAuditChange(ctx, "cache.cleared", "cache", cacheKey, cacheKey, nil, map[string]any{"cache_key": cacheKey})
 
 	SendJSON(ctx, map[string]any{
 		"message": "Cache cleared successfully",

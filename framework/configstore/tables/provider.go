@@ -15,19 +15,25 @@ import (
 // NOTE: Any changes to the provider configuration should be reflected in the GenerateConfigHash function
 // That helps us detect changes between config file and database config
 type TableProvider struct {
-	ID                       uint      `gorm:"primaryKey;autoIncrement" json:"id"`
-	Name                     string    `gorm:"type:varchar(50);uniqueIndex;not null" json:"name"` // ModelProvider as string
-	NetworkConfigJSON        string    `gorm:"type:text" json:"-"`                                // JSON serialized schemas.NetworkConfig
-	ConcurrencyBufferJSON    string    `gorm:"type:text" json:"-"`                                // JSON serialized schemas.ConcurrencyAndBufferSize
-	ProxyConfigJSON          string    `gorm:"type:text" json:"-"`                                // JSON serialized schemas.ProxyConfig
-	CustomProviderConfigJSON string    `gorm:"type:text" json:"-"`                                // JSON serialized schemas.CustomProviderConfig
-	OpenAIConfigJSON         string    `gorm:"type:text" json:"-"`                                // JSON serialized schemas.OpenAIConfig
-	PromptCacheJSON          string    `gorm:"type:text" json:"-"`                                // JSON serialized schemas.PromptCacheConfig
-	SendBackRawRequest       bool      `json:"send_back_raw_request"`
-	SendBackRawResponse      bool      `json:"send_back_raw_response"`
-	StoreRawRequestResponse  bool      `json:"store_raw_request_response"`
-	CreatedAt                time.Time `gorm:"index;not null" json:"created_at"`
-	UpdatedAt                time.Time `gorm:"index;not null" json:"updated_at"`
+	ID                       uint                          `gorm:"primaryKey;autoIncrement" json:"id"`
+	Name                     string                        `gorm:"type:varchar(50);uniqueIndex;not null" json:"name"` // ModelProvider as string
+	NetworkConfigJSON        string                        `gorm:"type:text" json:"-"`                                // JSON serialized schemas.NetworkConfig
+	ConcurrencyBufferJSON    string                        `gorm:"type:text" json:"-"`                                // JSON serialized schemas.ConcurrencyAndBufferSize
+	ProxyConfigJSON          string                        `gorm:"type:text" json:"-"`                                // JSON serialized schemas.ProxyConfig
+	CustomProviderConfigJSON string                        `gorm:"type:text" json:"-"`                                // JSON serialized schemas.CustomProviderConfig
+	OpenAIConfigJSON         string                        `gorm:"type:text" json:"-"`                                // JSON serialized schemas.OpenAIConfig
+	PromptCacheJSON          string                        `gorm:"type:text" json:"-"`                                // JSON serialized schemas.PromptCacheConfig
+	InjectedToolsJSON        string                        `gorm:"type:text" json:"-"`                                // JSON serialized schemas.InjectedToolsConfig
+	PassthroughJSON          string                        `gorm:"type:text" json:"-"`                                // JSON serialized schemas.PassthroughPolicy
+	OnClientDisconnectJSON   string                        `gorm:"type:text" json:"-"`                                // JSON serialized schemas.ClientDisconnectPolicy
+	SendBackRawRequest       bool                          `json:"send_back_raw_request"`
+	SendBackRawResponse      bool                          `json:"send_back_raw_response"`
+	StoreRawRequestResponse  bool                          `json:"store_raw_request_response"`
+	IgnoreProviderCost       bool                          `gorm:"default:false" json:"ignore_provider_cost"`
+	RawRequestResponseMode   string                        `gorm:"type:varchar(32)" json:"raw_request_response_mode,omitempty"` // "all" (default when empty) or "errors_only"
+	SafeguardsClassifier     *schemas.SafeguardsClassifier `gorm:"type:text;serializer:json" json:"safeguards_classifier,omitempty"`
+	CreatedAt                time.Time                     `gorm:"index;not null" json:"created_at"`
+	UpdatedAt                time.Time                     `gorm:"index;not null" json:"updated_at"`
 
 	// Relationships
 	Keys []TableKey `gorm:"foreignKey:ProviderID;constraint:OnDelete:CASCADE" json:"keys"`
@@ -38,9 +44,12 @@ type TableProvider struct {
 	ProxyConfig              *schemas.ProxyConfig              `gorm:"-" json:"proxy_config,omitempty"`
 
 	// Custom provider fields
-	CustomProviderConfig *schemas.CustomProviderConfig `gorm:"-" json:"custom_provider_config,omitempty"`
-	OpenAIConfig         *schemas.OpenAIConfig         `gorm:"-" json:"openai_config,omitempty"`
-	PromptCache          *schemas.PromptCacheConfig    `gorm:"-" json:"prompt_cache,omitempty"`
+	CustomProviderConfig *schemas.CustomProviderConfig   `gorm:"-" json:"custom_provider_config,omitempty"`
+	OpenAIConfig         *schemas.OpenAIConfig           `gorm:"-" json:"openai_config,omitempty"`
+	PromptCache          *schemas.PromptCacheConfig      `gorm:"-" json:"prompt_cache,omitempty"`
+	InjectedTools        []schemas.InjectedTool          `gorm:"-" json:"injected_tools,omitempty"`
+	Passthrough          *schemas.PassthroughPolicy      `gorm:"-" json:"passthrough,omitempty"`
+	OnClientDisconnect   *schemas.ClientDisconnectPolicy `gorm:"-" json:"on_client_disconnect,omitempty"`
 
 	// Metadata is free-form key/value data the operator attaches to the provider (owner, region,
 	// cost center, ...). Validated by ValidateMetadata; an empty map is stored as NULL.
@@ -108,6 +117,8 @@ func (p *TableProvider) BeforeSave(tx *gorm.DB) error {
 			return err
 		}
 		p.CustomProviderConfigJSON = string(data)
+	} else {
+		p.CustomProviderConfigJSON = ""
 	}
 	if p.OpenAIConfig != nil {
 		data, err := json.Marshal(p.OpenAIConfig)
@@ -127,6 +138,24 @@ func (p *TableProvider) BeforeSave(tx *gorm.DB) error {
 	} else {
 		p.PromptCacheJSON = ""
 	}
+	if len(p.InjectedTools) > 0 {
+		data, err := json.Marshal(p.InjectedTools)
+		if err != nil {
+			return err
+		}
+		p.InjectedToolsJSON = string(data)
+	} else {
+		p.InjectedToolsJSON = ""
+	}
+	if p.Passthrough != nil {
+		data, err := json.Marshal(p.Passthrough)
+		if err != nil {
+			return err
+		}
+		p.PassthroughJSON = string(data)
+	} else {
+		p.PassthroughJSON = ""
+	}
 	if err := ValidateMetadata(p.Metadata, nil); err != nil {
 		return err
 	}
@@ -139,6 +168,15 @@ func (p *TableProvider) BeforeSave(tx *gorm.DB) error {
 		return err
 	}
 	p.Tags = tags
+	if p.OnClientDisconnect != nil {
+		data, err := json.Marshal(p.OnClientDisconnect)
+		if err != nil {
+			return err
+		}
+		p.OnClientDisconnectJSON = string(data)
+	} else {
+		p.OnClientDisconnectJSON = ""
+	}
 	// Validate governance fields
 	if p.BudgetID != nil && strings.TrimSpace(*p.BudgetID) == "" {
 		return fmt.Errorf("budget_id cannot be an empty string")
@@ -216,6 +254,30 @@ func (p *TableProvider) AfterFind(tx *gorm.DB) error {
 			return err
 		}
 		p.PromptCache = &promptCache
+	}
+
+	if p.InjectedToolsJSON != "" {
+		var injectedTools []schemas.InjectedTool
+		if err := json.Unmarshal([]byte(p.InjectedToolsJSON), &injectedTools); err != nil {
+			return err
+		}
+		p.InjectedTools = injectedTools
+	}
+
+	if p.PassthroughJSON != "" {
+		var passthrough schemas.PassthroughPolicy
+		if err := json.Unmarshal([]byte(p.PassthroughJSON), &passthrough); err != nil {
+			return err
+		}
+		p.Passthrough = &passthrough
+	}
+
+	if p.OnClientDisconnectJSON != "" {
+		var onClientDisconnect schemas.ClientDisconnectPolicy
+		if err := json.Unmarshal([]byte(p.OnClientDisconnectJSON), &onClientDisconnect); err != nil {
+			return err
+		}
+		p.OnClientDisconnect = &onClientDisconnect
 	}
 
 	return nil

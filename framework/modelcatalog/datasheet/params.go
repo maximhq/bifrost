@@ -1,6 +1,7 @@
 package datasheet
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,8 +13,6 @@ import (
 	"slices"
 	"strings"
 
-	bifrost "github.com/maximhq/bifrost/core"
-	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -32,11 +31,13 @@ func (s *Store) LoadModelParamsFromDB(ctx context.Context) (int, error) {
 	if s.configStore == nil {
 		return 0, nil
 	}
+	s.modelParamsSyncMu.Lock()
+	defer s.modelParamsSyncMu.Unlock()
 	rows, err := s.configStore.GetModelParameters(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("failed to load model parameters from database: %w", err)
 	}
-	if len(rows) == 0 {
+	if len(rows) == 0 && !s.hasParamsPatches() {
 		if s.logger != nil {
 			s.logger.Debug("no model parameters rows in database")
 		}
@@ -83,22 +84,60 @@ func (s *Store) SyncModelParamsFromURL(ctx context.Context) error {
 		return fmt.Errorf("failed to load model parameters from URL and no existing data in database: %w", err)
 	}
 
+	// Reject unusable rows before either persistence or publication. A valid
+	// sibling must not let a malformed or empty feed row erase stored data.
+	usableParams := make(map[string]json.RawMessage, len(paramsData))
+	for model, data := range paramsData {
+		var caps schemas.ModelCapabilities
+		if json.Unmarshal(data, &caps) == nil && !IsEmptyModelCapabilities(&caps) {
+			usableParams[model] = data
+		}
+	}
+	if len(usableParams) == 0 {
+		if s.logger != nil {
+			s.logger.Warn("model-parameters-sync: no usable records in URL feed, keeping existing model parameters and capabilities")
+		}
+		return nil
+	}
+
+	s.modelParamsSyncMu.Lock()
+	defer s.modelParamsSyncMu.Unlock()
+	synced := len(usableParams)
 	if s.configStore != nil {
-		records := make([]configstoreTables.TableModelParameters, 0, len(paramsData))
-		for model, data := range paramsData {
+		rows, err := s.configStore.GetModelParameters(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to load model parameters before sync: %w", err)
+		}
+		merged := make(map[string]json.RawMessage, len(rows)+len(usableParams))
+		for _, row := range rows {
+			merged[row.Model] = json.RawMessage(row.Data)
+		}
+		records := make([]configstoreTables.TableModelParameters, 0, len(usableParams))
+		for model, data := range usableParams {
+			// Capabilities do not include provider metadata. Keep an existing
+			// provider row if this replacement would make its runtime lookup fail.
+			storedProvider := gjson.GetBytes(merged[model], "provider")
+			incomingProvider := gjson.GetBytes(data, "provider")
+			if storedProvider.Type == gjson.String && strings.TrimSpace(storedProvider.Str) != "" &&
+				(incomingProvider.Type != gjson.String || strings.TrimSpace(incomingProvider.Str) == "") {
+				continue
+			}
 			records = append(records, configstoreTables.TableModelParameters{
 				Model: model,
 				Data:  string(data),
 			})
+			merged[model] = data
 		}
 		if err := s.configStore.UpsertModelParametersBatch(ctx, records); err != nil {
 			return fmt.Errorf("failed to sync model parameters to database: %w", err)
 		}
+		synced = len(records)
+		s.applyModelParameters(merged)
+	} else {
+		s.applyModelParameters(usableParams)
 	}
-
-	s.applyModelParameters(paramsData)
 	if s.logger != nil {
-		s.logger.Info("successfully synced %d model parameters records", len(paramsData))
+		s.logger.Info("successfully synced %d model parameters records", synced)
 	}
 	return nil
 }
@@ -112,6 +151,8 @@ func (s *Store) LoadModelParamsFromURLIntoMemory(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to load model parameters from URL: %w", err)
 	}
+	s.modelParamsSyncMu.Lock()
+	defer s.modelParamsSyncMu.Unlock()
 	s.applyModelParameters(paramsData)
 	return nil
 }
@@ -120,7 +161,7 @@ func (s *Store) LoadModelParamsFromURLIntoMemory(ctx context.Context) error {
 // datasheet at the configured URL.
 func (s *Store) loadModelParametersFromURL(ctx context.Context) (map[string]json.RawMessage, error) {
 	s.syncCfgMu.RLock()
-	rawURL := s.modelParametersURL
+	rawURL, publicOnly := s.modelParametersURL, s.paramsURLPublicOnly
 	s.syncCfgMu.RUnlock()
 
 	parsed, err := url.Parse(rawURL)
@@ -131,15 +172,18 @@ func (s *Store) loadModelParametersFromURL(ctx context.Context) (map[string]json
 	var data []byte
 
 	if parsed.Scheme == "file" {
+		if publicOnly {
+			return nil, fmt.Errorf("model parameters URL: %w", ErrFileURLNeedsConfigFile)
+		}
 		data, err = os.ReadFile(FilePathFromURL(parsed))
 		if err != nil {
 			return nil, fmt.Errorf("failed to read model parameters file: %w", err)
 		}
 	} else {
-		if err := bifrost.ValidateExternalURL(rawURL, true); err != nil {
+		if err := CheckFeedURL(rawURL, publicOnly); err != nil {
 			return nil, fmt.Errorf("model parameters URL validation failed: %w", err)
 		}
-		client := network.NewPrivateNetworkHTTPClient(DefaultModelParametersTimeout)
+		client := FeedHTTPClient(DefaultModelParametersTimeout, publicOnly)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create HTTP request: %w", err)
@@ -167,9 +211,21 @@ func (s *Store) loadModelParametersFromURL(ctx context.Context) (map[string]json
 	return paramsData, nil
 }
 
+// A listing only needs one nullable capability. Retain it during the existing
+// sheet decode, including nil so a more specific row still masks a family row.
+type parameterRow struct {
+	provider, normalized string
+	reasoning            *bool
+}
+
+func parameterLeaf(model string) string {
+	return model[strings.LastIndexByte(model, '/')+1:]
+}
+
 // applyModelParameters parses the raw model-parameters JSON and updates:
 //   - supportedResponseTypes (per-model normalized output types)
 //   - supportedParams (per-model accepted request parameter names)
+//   - parameterRows and qualifiedParameterKeys (independent of the allowlist)
 //   - the provider-utils model capability cache
 //
 // Models with no useful info contribute nothing — the indexes are wholly
@@ -178,8 +234,19 @@ func (s *Store) loadModelParametersFromURL(ctx context.Context) (map[string]json
 // bootstrap callers can distinguish "DB had rows but all malformed" from
 // "DB had usable rows".
 func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int {
+	if s.configStore == nil {
+		// No rows to reload from: keep the upstream sheet so an override change
+		// can rebuild the indexes (refreshEntryOverrides).
+		s.mu.Lock()
+		s.paramsSheet.store(paramsData)
+		s.mu.Unlock()
+	}
+	upstream := paramsData
+	paramsData, overrideOnly := s.withParamsEntryOverrides(paramsData)
 	newResponseTypes := make(map[string][]string, len(paramsData))
 	newParamsIndex := make(map[string][]string, len(paramsData))
+	rows := make(map[string]parameterRow, len(paramsData))
+	qualified := make(map[string][]string)
 	applied := 0
 
 	for model, rawData := range paramsData {
@@ -193,11 +260,28 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 			}
 			continue
 		}
-		// A zero-value record contributes nothing to any index, and
-		// LoadModelCapabilities rejects it later anyway. Counting it would let a
-		// feed of empty rows clear the capability cache with nothing to refill it.
-		if !IsEmptyModelCapabilities(&caps) {
+		provider := gjson.GetBytes(rawData, "provider")
+		usable := !IsEmptyModelCapabilities(&caps)
+		// A provider-specific patch can delete the last capability on a row
+		// shared by Bedrock and Mantle. Index the upstream row for listings
+		// and apply only the requesting provider's patch at lookup time.
+		original, exists := upstream[model]
+		sourceProvider, reasoning := provider, caps.SupportsReasoning
+		sourceUsable := exists && usable
+		if exists && overrideOnly != nil && !bytes.Equal(original, rawData) {
+			var source schemas.ModelCapabilities
+			sourceUsable = json.Unmarshal(original, &source) == nil && !IsEmptyModelCapabilities(&source)
+			sourceProvider, reasoning = gjson.GetBytes(original, "provider"), source.SupportsReasoning
+		}
+		if sourceUsable {
+			name := sourceProvider.String()
+			rows[model] = parameterRow{provider: name, normalized: normalizeProvider(name), reasoning: reasoning}
+		}
+		if usable || sourceUsable {
 			applied++
+			if leaf := parameterLeaf(model); leaf != model {
+				qualified[leaf] = append(qualified[leaf], model)
+			}
 		}
 
 		outputs := make([]string, 0, len(caps.SupportedEndpoints))
@@ -215,10 +299,10 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 		// Backfill text_completion when the pricing catalog has a row for it
 		// even though supported_endpoints didn't mention /completions.
 		if !slices.Contains(outputs, "text_completion") {
-			if provider := gjson.GetBytes(rawData, "provider"); provider.Exists() {
-				key := makeKey(model, normalizeProvider(provider.String()), normalizeRequestType(schemas.TextCompletionRequest))
+			if provider.Exists() {
+				key := makeKeyNormalized(model, normalizeProvider(provider.String()), normalizeRequestType(schemas.TextCompletionRequest))
 				s.mu.RLock()
-				_, ok := s.pricingData[key]
+				_, ok := s.pricingData.Get(key)
 				s.mu.RUnlock()
 				if ok {
 					outputs = append(outputs, "text_completion")
@@ -239,9 +323,8 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 	// A feed with nothing usable changes nothing: the derived indexes and the
 	// capability cache move together, or neither moves. Swapping the indexes
 	// while the guard below keeps the cache would leave the two describing
-	// different sheets — supportedParams feeds the compat parameter allowlist
-	// and the qualified-key suffix index, so an empty swap silently strips both
-	// while capability records still answer from the previous sheet.
+	// different sheets while capability records still answer from the previous
+	// sheet.
 	//
 	// Every pod reloads from here on the gossip hook.
 	if applied == 0 {
@@ -251,9 +334,23 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 		return applied
 	}
 
+	// Prefer plain provider/model over regional and vendor paths. Resolve
+	// ties once here so even a large listing never scans or sorts the sheet.
+	for _, keys := range qualified {
+		slices.SortFunc(keys, func(a, b string) int {
+			if n := strings.Count(a, "/") - strings.Count(b, "/"); n != 0 {
+				return n
+			}
+			return strings.Compare(a, b)
+		})
+	}
+
 	s.mu.Lock()
-	s.supportedResponseTypes = newResponseTypes
-	s.supportedParams = newParamsIndex
+	fillTable(s.supportedResponseTypes, newResponseTypes)
+	fillTable(s.supportedParams, newParamsIndex)
+	fillTable(s.paramsOverrideOnly, overrideOnly)
+	s.parameterRows.store(rows)
+	s.qualifiedParameterKeys.store(qualified)
 	s.mu.Unlock()
 
 	// Anything cached against the previous sheet — records and "no such model"
@@ -287,8 +384,12 @@ func (s *Store) SetOnModelParametersApplied(fn func()) {
 // store failure returns an error instead, which keeps the caller from caching
 // "no capabilities" for a model whose row exists but was unreachable.
 func (s *Store) LoadModelCapabilities(ctx context.Context, provider schemas.ModelProvider, model string) (*schemas.ModelCapabilities, error) {
-	if s.configStore == nil || model == "" {
+	if model == "" {
 		return nil, nil
+	}
+	if s.configStore == nil {
+		caps, _ := s.patchedCapabilities(nil, string(provider), model)
+		return caps, nil
 	}
 	candidates := s.modelParameterCandidates(model)
 	for _, candidate := range candidates {
@@ -308,13 +409,13 @@ func (s *Store) LoadModelCapabilities(ctx context.Context, provider schemas.Mode
 		if rowProvider == "" || (rowProvider != string(provider) && normalizeProvider(rowProvider) != string(provider)) {
 			continue
 		}
-		var caps schemas.ModelCapabilities
-		if err := json.Unmarshal([]byte(row.Data), &caps); err != nil || IsEmptyModelCapabilities(&caps) {
-			continue
+		if caps, ok := s.patchedCapabilities([]byte(row.Data), string(provider), model, candidate); ok {
+			return caps, nil
 		}
-		return &caps, nil
 	}
-	return nil, nil
+	// A datasheet override can describe a model the params sheet does not list.
+	caps, _ := s.patchedCapabilities(nil, string(provider), model)
+	return caps, nil
 }
 
 // GetModelParametersByModel reads a single model-parameter row from the DB.
@@ -342,7 +443,7 @@ func (s *Store) ResolveModelParameters(ctx context.Context, model string) (*conf
 	for _, candidate := range s.modelParameterCandidates(model) {
 		params, err := s.configStore.GetModelParametersByModel(ctx, candidate)
 		if err == nil {
-			return params, nil
+			return s.patchParamsRow(params, model), nil
 		}
 		if !errors.Is(err, configstore.ErrNotFound) {
 			return nil, err
@@ -351,7 +452,55 @@ func (s *Store) ResolveModelParameters(ctx context.Context, model string) (*conf
 			firstErr = err
 		}
 	}
+	if custom := s.customParamsRow(model); custom != nil {
+		return custom, nil
+	}
 	return nil, firstErr
+}
+
+// patchParamsRow applies the datasheet override for the row's own provider,
+// if any, returning a copy so the stored row is never mutated.
+func (s *Store) patchParamsRow(row *configstoreTables.TableModelParameters, model string) *configstoreTables.TableModelParameters {
+	if row == nil {
+		return nil
+	}
+	provider := gjson.Get(row.Data, "provider").String()
+	p, ok := s.paramsPatchFor(provider, model, row.Model)
+	if !ok && normalizeProvider(provider) != provider {
+		p, ok = s.paramsPatchFor(normalizeProvider(provider), model, row.Model)
+	}
+	if !ok {
+		return row
+	}
+	patched, err := patchParamsBlob([]byte(row.Data), p.provider, p.patches...)
+	if err != nil {
+		return row
+	}
+	out := *row
+	out.Data = string(patched)
+	return &out
+}
+
+// customParamsRow synthesizes a parameters row from a datasheet override for
+// a model the params sheet does not list.
+func (s *Store) customParamsRow(model string) *configstoreTables.TableModelParameters {
+	s.entryOverridesMu.RLock()
+	var match paramsPatch
+	found := false
+	for _, p := range s.paramsPatches.load() {
+		if p.model == model && (!found || p.provider < match.provider) {
+			match, found = p, true
+		}
+	}
+	s.entryOverridesMu.RUnlock()
+	if !found {
+		return nil
+	}
+	blob, err := patchParamsBlob(nil, match.provider, match.patches...)
+	if err != nil {
+		return nil
+	}
+	return &configstoreTables.TableModelParameters{Model: model, Data: string(blob)}
 }
 
 // modelParameterCandidates returns the ordered lookup keys tried by
@@ -362,47 +511,71 @@ func (s *Store) ResolveModelParameters(ctx context.Context, model string) (*conf
 // "openrouter/moonshotai/kimi-k2.5"). Suffix matches are sorted so
 // resolution is deterministic when multiple qualified keys exist.
 func (s *Store) modelParameterCandidates(model string) []string {
-	candidates := []string{model}
-	add := func(c string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var candidates []string
+	s.visitParameterKeysLocked(model, func(c string) bool {
 		if c != "" && !slices.Contains(candidates, c) {
 			candidates = append(candidates, c)
 		}
-	}
+		return false
+	})
+	return candidates
+}
 
+// Stop at the first match for in-memory lookups. Database callers collect
+// distinct keys before releasing the lock and doing any I/O.
+func (s *Store) visitParameterKeysLocked(model string, visit func(string) bool) {
 	bare := model
 	for {
+		if visit(bare) {
+			return
+		}
 		_, stripped := schemas.ParseModelString(bare, "")
 		if stripped == bare {
 			break
 		}
-		add(stripped)
 		bare = stripped
 	}
 
-	add(s.BaseModelName(model))
+	if base := s.baseModelNameUnsafe(model); base != bare && base != "" && visit(base) {
+		return
+	}
+	for _, key := range s.qualifiedParameterKeys.load()[parameterLeaf(bare)] {
+		if len(key) > len(bare) && key[len(key)-len(bare)-1] == '/' && strings.HasSuffix(key, bare) && visit(key) {
+			return
+		}
+	}
+}
 
-	suffix := "/" + bare
-	var qualified []string
+// ModelListReasoning mirrors LoadModelCapabilities' provider and candidate
+// precedence without a database read or an entry in the inference cache.
+func (s *Store) ModelListReasoning(provider schemas.ModelProvider, model string) (bool, bool) {
+	var supported *bool
+	var matched string
 	s.mu.RLock()
-	for key := range s.supportedParams {
-		if strings.HasSuffix(key, suffix) {
-			qualified = append(qualified, key)
+	rows := s.parameterRows.load()
+	s.visitParameterKeysLocked(model, func(key string) bool {
+		row, ok := rows[key]
+		if ok && row.provider != "" && (row.provider == string(provider) || row.normalized == string(provider)) {
+			supported, matched = row.reasoning, key
+			return true
 		}
-	}
-	s.mu.RUnlock()
-	// Fewest path segments first, so the plain "azure/gpt-5.1-chat" is preferred
-	// over regional and vendor-path variants like "azure/eu/gpt-5.1-chat" — a
-	// caller naming the bare model means the plain row. Ties break
-	// lexicographically so resolution is the same on every pod.
-	slices.SortFunc(qualified, func(a, b string) int {
-		if n := strings.Count(a, "/") - strings.Count(b, "/"); n != 0 {
-			return n
-		}
-		return strings.Compare(a, b)
+		return false
 	})
-	for _, key := range qualified {
-		add(key)
+	s.mu.RUnlock()
+	// A provider-specific override can also target an alias or a model
+	// whose bare row belongs to a different provider.
+	if p, ok := s.paramsPatchFor(string(provider), model, matched); ok {
+		for i := len(p.patches) - 1; i >= 0; i-- {
+			if raw, present := p.patches[i]["supports_reasoning"]; present {
+				value, set := raw.(bool)
+				return value, set
+			}
+		}
 	}
-
-	return candidates
+	if supported == nil {
+		return false, false
+	}
+	return *supported, true
 }

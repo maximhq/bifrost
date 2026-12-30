@@ -34,8 +34,13 @@ export const agentsApi = baseApi.injectEndpoints({
 			providesTags: ["Agents"],
 		}),
 
-		inspectAgentCard: builder.mutation<InspectAgentCardResponse, InspectAgentCardRequest>({
-			query: (body) => ({ url: "/agents/inspect", method: "POST", body }),
+		// A saved agent refetches through its own route, which restores its masked credentials.
+		inspectAgentCard: builder.mutation<InspectAgentCardResponse, { name?: string; data: InspectAgentCardRequest }>({
+			query: ({ name, data }) => ({
+				url: name ? `/agents/${encodeURIComponent(name)}/inspect` : "/agents/inspect",
+				method: "POST",
+				body: data,
+			}),
 		}),
 		createAgent: builder.mutation<AgentRegistrationView, CreateAgentRequest>({
 			query: (body) => ({ url: "/agents", method: "POST", body }),

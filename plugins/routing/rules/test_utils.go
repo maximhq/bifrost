@@ -2,10 +2,14 @@ package rules
 
 import (
 	"context"
+	"errors"
+	"path/filepath"
 	"sync"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/governance"
 )
 
@@ -87,22 +91,95 @@ func (m *MockGovernanceStore) GetBudgetAndRateLimitStatus(ctx *schemas.BifrostCo
 	return m.Status
 }
 
-// newTestRuleStore builds an empty rule cache backed by no config store; tests add rules
-// through UpsertRule.
-func newTestRuleStore() (*LocalStore, error) {
-	return NewLocalStore(context.Background(), NewMockLogger(), nil)
+// TestStores holds model routers for tests the way a gateway does: rows in a SQLite config store,
+// brought into a live store by a refresh after each write. Close releases it.
+type TestStores struct {
+	live        *livestore.Store
+	configStore configstore.ConfigStore
 }
 
-// newTestEngine builds a rule store and an engine over it, returning both so tests can add
-// rules and then evaluate them.
-func newTestEngine(chainMaxDepth int) (*LocalStore, *Engine, error) {
-	rules, err := newTestRuleStore()
+// NewTestStores opens a SQLite config store in dir and loads a live store from it, with no
+// router at first.
+func NewTestStores(ctx context.Context, dir string, logger schemas.Logger) (*TestStores, error) {
+	cs, err := configstore.NewConfigStore(ctx, &configstore.Config{
+		Enabled: true,
+		Type:    configstore.ConfigStoreTypeSQLite,
+		Config:  &configstore.SQLiteConfig{Path: filepath.Join(dir, "config.db")},
+	}, logger)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	engine, err := NewEngine(rules, NewMockGovernanceStore(), NewMockLogger(), &chainMaxDepth)
+	if err := cs.UpdateClientConfig(ctx, &configstore.ClientConfig{RoutingChainMaxDepth: DefaultChainMaxDepth}); err != nil {
+		cs.Close(ctx)
+		return nil, err
+	}
+	live, err := livestore.New()
 	if err != nil {
-		return nil, nil, err
+		cs.Close(ctx)
+		return nil, err
 	}
-	return rules, engine, nil
+	if err := live.LoadAll(ctx, cs.DB()); err != nil {
+		live.Close()
+		cs.Close(ctx)
+		return nil, err
+	}
+	return &TestStores{live: live, configStore: cs}, nil
+}
+
+// SetChainMaxDepth writes the client settings' routing chain max depth and refreshes them, as a
+// settings save does, so the next routing walk reads it.
+func (r *TestStores) SetChainMaxDepth(ctx context.Context, depth int) error {
+	if err := r.configStore.UpdateClientConfig(ctx, &configstore.ClientConfig{RoutingChainMaxDepth: depth}); err != nil {
+		return err
+	}
+	return r.live.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindClientSettings, ID: livestore.SettingsID}})
+}
+
+// SaveModelRouter saves router, its targets and its routing through the config store, creating it
+// or replacing what was saved, and refreshes it, as a save does. A router saved without routing
+// keeps the routing it had, or the default a new router gets.
+func (r *TestStores) SaveModelRouter(ctx context.Context, router *configstore.ModelRouter) error {
+	saved := *router
+	_, err := r.configStore.GetModelRouter(ctx, router.ID)
+	switch {
+	case errors.Is(err, configstore.ErrNotFound):
+		err = r.configStore.CreateModelRouter(ctx, &saved)
+	case err == nil:
+		err = r.configStore.UpdateModelRouter(ctx, &saved)
+		if err == nil && router.Routing != nil {
+			err = r.configStore.SetModelRouterRouting(ctx, router.ID, *router.Routing)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if err := r.configStore.SetModelRouterTargets(ctx, router.ID, router.Targets); err != nil {
+		return err
+	}
+	return r.live.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindModelRouter, ID: router.ID}})
+}
+
+// SaveModelRouterTargets replaces a saved router's targets and refreshes it, as saving its targets
+// does.
+func (r *TestStores) SaveModelRouterTargets(ctx context.Context, id string, targets []configstoreTables.TableModelRouterTarget) error {
+	if err := r.configStore.SetModelRouterTargets(ctx, id, targets); err != nil {
+		return err
+	}
+	return r.live.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindModelRouter, ID: id}})
+}
+
+// ConfigStore returns the config store the model routers are saved in.
+func (r *TestStores) ConfigStore() configstore.ConfigStore {
+	return r.configStore
+}
+
+// Live returns the live store the model routers are served from.
+func (r *TestStores) Live() *livestore.Store {
+	return r.live
+}
+
+// Close releases the live store and the config store.
+func (r *TestStores) Close() {
+	r.live.Close()
+	r.configStore.Close(context.Background())
 }
