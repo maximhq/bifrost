@@ -262,9 +262,12 @@ func (d *Dispatcher) run() {
 // the batch is bounded and ordered oldest first, so the backlog of one slow
 // endpoint would otherwise fill every batch and keep due jobs of other
 // endpoints waiting. An endpoint that reaches its cap during the pass is left
-// out of a rescan, so each rescan excludes at least one more endpoint.
+// out of a rescan, so each rescan excludes at least one more endpoint. A
+// rescan can return jobs this pass already handed off but whose claim has not
+// committed yet; those are skipped so they do not take a second slot.
 func (d *Dispatcher) dispatchOnce() {
 	atLimit := d.endpointsAtLimit()
+	handedOff := make(map[string]struct{})
 	for {
 		jobs, err := d.configStore.ListDueWebhookJobs(d.baseCtx, scanBatchSize, atLimit...)
 		if err != nil {
@@ -273,12 +276,16 @@ func (d *Dispatcher) dispatchOnce() {
 		}
 		excluded := len(atLimit)
 		for _, job := range jobs {
+			if _, ok := handedOff[job.ID]; ok {
+				continue
+			}
 			if !d.reserveEndpointSlot(job.EndpointID, d.concurrencyLimitFor(job.EndpointID)) {
 				if !slices.Contains(atLimit, job.EndpointID) {
 					atLimit = append(atLimit, job.EndpointID)
 				}
 				continue
 			}
+			handedOff[job.ID] = struct{}{}
 			d.wg.Add(1)
 			go func(job tables.TableWebhookJob) {
 				defer d.wg.Done()
