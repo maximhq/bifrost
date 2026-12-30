@@ -852,8 +852,10 @@ test.describe("Providers", () => {
         expect(response.ok()).toBe(true);
         const body = await response.text();
         expect(body).not.toContain(value);
-        const provider = JSON.parse(body) as { keys: { name: string; models?: string[] }[] };
-        expect(provider.keys.find((key) => key.name === keyData.name)?.models).toEqual(["*"]);
+        const provider = JSON.parse(body) as { keys: { name: string; models?: string[]; value?: { value?: string } }[] };
+        const saved = provider.keys.find((key) => key.name === keyData.name);
+        expect(saved?.models).toEqual(["*"]);
+        expect(saved?.value?.value).toBe(`${value.slice(0, 4)}${"*".repeat(24)}${value.slice(-4)}`);
       });
     }
 

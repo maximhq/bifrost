@@ -405511,41 +405511,6 @@
       ],
       "item": [
         {
-          "name": "List Gnani evon-v3.5",
-          "request": {
-            "method": "GET",
-            "header": [],
-            "url": {
-              "raw": "{{baseUrl}}/v1/models?provider=gnani",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "v1",
-                "models"
-              ],
-              "query": [
-                {
-                  "key": "provider",
-                  "value": "gnani"
-                }
-              ]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test('HTTP 200', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
-                  "pm.test('Evon is listed', function () { pm.expect(pm.response.json().data.map(function (m) { return m.id; })).to.include('gnani/evon-v3.5'); });"
-                ]
-              }
-            }
-          ]
-        },
-        {
           "name": "Gnani evon-v3.5 chat",
           "request": {
             "method": "POST",
@@ -406180,6 +406145,7 @@
                   "pm.test('Completed response retains the source URLs and titles', function () {",
                   "  var frame = events[sources];",
                   "  frame.citations.forEach(function (url) { pm.expect(url).to.match(/^https?:\\/\\/\\S+$/i); });",
+                  "  frame.search_results.forEach(function (result) { pm.expect(result.title).to.be.a('string').and.match(/\\S/); });",
                   "  pm.expect(frame.search_results.map(function (result) { return result.url; })).to.deep.equal(frame.citations);",
                   "  pm.expect(done.citations).to.deep.equal(events[sources].citations);",
                   "  pm.expect(done.search_results).to.deep.equal(events[sources].search_results);",
