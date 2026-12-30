@@ -1810,7 +1810,8 @@ func prepareSpeechRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (*Speech
 	}
 	// Validate after alias resolution for ElevenLabs sound effects and Gnani
 	// speaker embeddings. Their providers still require a voice for named speech.
-	if base.Provider != schemas.Elevenlabs && !(base.Provider == schemas.Gnani && base.ExtraParams["speaker_embedding"] != nil) {
+	vachana := base.Provider == schemas.Gnani || (base.Provider == "" && base.ModelName == "vachana-vc-v1")
+	if base.Provider != schemas.Elevenlabs && !(vachana && base.ExtraParams["speaker_embedding"] != nil) {
 		if req.SpeechParameters == nil || req.VoiceConfig == nil || (req.VoiceConfig.Voice == nil && len(req.VoiceConfig.MultiVoiceConfig) == 0) {
 			return nil, nil, fmt.Errorf("voice is required for speech completion")
 		}
@@ -1838,10 +1839,6 @@ func (h *CompletionHandler) speech(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
-	// Filename tracks the requested audio format (prepareSpeechRequest guarantees
-	// req.SpeechParameters is non-nil, so ResponseFormat is safe to read here).
-	attachmentFilename := lib.SpeechAttachmentFilename(req.ResponseFormat)
-
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, h.config)
 	if bifrostCtx == nil {
 		SendError(ctx, fasthttp.StatusBadRequest, "Failed to convert context")
@@ -1862,6 +1859,11 @@ func (h *CompletionHandler) speech(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	responseFormat := req.ResponseFormat
+	if resp != nil && resp.ResponseFormat != "" {
+		responseFormat = resp.ResponseFormat
+	}
+	attachmentFilename := lib.SpeechAttachmentFilename(responseFormat)
 	// Preserve the attachment header through the large-response shortcut; the
 	// normal binary path sets this explicitly after the stream check.
 	if !(bifrostSpeechReq.Provider == schemas.Elevenlabs && req.WithTimestamps != nil && *req.WithTimestamps) {
@@ -1891,7 +1893,7 @@ func (h *CompletionHandler) speech(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	ctx.Response.Header.Set("Content-Type", lib.SpeechContentType(req.ResponseFormat, resp.Audio))
+	ctx.Response.Header.Set("Content-Type", lib.SpeechContentType(responseFormat, resp.Audio))
 	ctx.Response.Header.Set("Content-Disposition", "attachment; filename="+attachmentFilename)
 	ctx.Response.Header.Set("Content-Length", strconv.Itoa(len(resp.Audio)))
 	ctx.Response.SetBody(resp.Audio)

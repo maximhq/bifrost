@@ -22,6 +22,7 @@ type prismaSettings struct {
 	language         string
 	requestedModel   string
 	bootstrapUpdates int
+	bootstrapOptions map[string]string
 	options          map[string]any
 }
 
@@ -126,6 +127,11 @@ func (s *prismaSettings) apply(frame []byte, model string, headers map[string]st
 		}
 		s.language = lang
 	}
+	if _, ok := options["keyterms"]; ok {
+		if _, both := options["bias_list"]; both {
+			return "", errors.New("set either keyterms or bias_list")
+		}
+	}
 	if prompt, ok := options["prompt"]; ok {
 		if _, both := options["previous_text"]; both {
 			return "", errors.New("set either prompt or previous_text")
@@ -208,6 +214,12 @@ func (provider *GnaniProvider) ConnectRealtimeWithBootstrap(ctx *schemas.Bifrost
 				return nil, providerUtils.NewBifrostBadRequestError("cannot change the Prisma sample rate after appending audio")
 			}
 			settings.bootstrapUpdates++
+			for name := range settings.options {
+				if settings.bootstrapOptions == nil {
+					settings.bootstrapOptions = make(map[string]string)
+				}
+				settings.bootstrapOptions[name] = headers[name]
+			}
 		}
 	}
 	lang, err := prismaLanguage(model, settings.language)

@@ -69,7 +69,7 @@ func readTimbreEvents(reader providerUtils.SSEEventReader, emit func([]byte)) er
 }
 
 func (provider *GnaniProvider) SpeechStream(ctx *schemas.BifrostContext, hooks schemas.PostHookRunner, finalize func(context.Context), key schemas.Key, request *schemas.BifrostSpeechRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	req, bErr := provider.timbreHTTP(ctx, key, request, "/api/v1/tts/sse")
+	req, _, bErr := provider.timbreHTTP(ctx, key, request, "/api/v1/tts/sse")
 	if bErr != nil {
 		return nil, bErr
 	}
@@ -93,7 +93,22 @@ func (provider *GnaniProvider) SpeechStream(ctx *schemas.BifrostContext, hooks s
 	ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, headers)
 	if resp.StatusCode() != fasthttp.StatusOK {
 		defer providerUtils.ReleaseStreamingResponse(ctx, resp)
-		return nil, speechAPIError(resp)
+		if stream := resp.BodyStream(); stream != nil {
+			stop := providerUtils.SetupStreamCancellation(ctx, stream, provider.logger)
+			reader, stopIdle := providerUtils.NewIdleTimeoutReader(stream, stream, providerUtils.GetStreamIdleTimeout(ctx), ctx)
+			body, readErr := io.ReadAll(io.LimitReader(reader, 512<<10))
+			stopIdle()
+			stop()
+			if readErr != nil {
+				return nil, providerUtils.NewBifrostUpstreamConnectionError("read Timbre error response", readErr)
+			}
+			// Keep stream ownership with ReleaseStreamingResponse, including on cancellation.
+			var buffered fasthttp.Response
+			resp.Header.CopyTo(&buffered.Header)
+			buffered.SetBodyRaw(body)
+			resp = &buffered
+		}
+		return nil, providerUtils.EnrichError(ctx, speechAPIError(resp), nil, nil, false, provider.sendBackRawResponse, time.Since(start))
 	}
 	ch := make(chan *schemas.BifrostStreamChunk, 1)
 	go func() {
@@ -107,18 +122,26 @@ func (provider *GnaniProvider) SpeechStream(ctx *schemas.BifrostContext, hooks s
 		stop := providerUtils.SetupStreamCancellation(ctx, resp.BodyStream(), provider.logger)
 		defer stop()
 		defer providerUtils.EnsureStreamFinalizerCalled(ctx, finalize)
+		previous := start
 		i := 0
 		send := func(kind schemas.SpeechStreamResponseType, audio []byte) {
-			chunk := &schemas.BifrostSpeechStreamResponse{Type: kind, Audio: audio, ExtraFields: schemas.BifrostResponseExtraFields{ChunkIndex: i, Latency: time.Since(start).Milliseconds(), ProviderResponseHeaders: headers}}
+			now := time.Now()
+			chunk := &schemas.BifrostSpeechStreamResponse{Type: kind, Audio: audio, ExtraFields: schemas.BifrostResponseExtraFields{ChunkIndex: i, Latency: now.Sub(previous).Milliseconds(), ProviderResponseHeaders: headers}}
 			if kind == schemas.SpeechStreamResponseTypeDone {
+				chunk.ExtraFields.Latency = now.Sub(start).Milliseconds()
 				chunk.BackfillParams(request)
 			}
 			providerUtils.ProcessAndSendResponse(ctx, hooks, providerUtils.GetBifrostResponseForStreamResponse(nil, nil, nil, chunk, nil, nil), ch, finalize)
+			previous = now
 			i++
 		}
 		err := readTimbreEvents(providerUtils.GetSSEEventReader(ctx, reader), func(audio []byte) { send(schemas.SpeechStreamResponseTypeDelta, audio) })
 		if ctx.Err() != nil {
 			providerUtils.HandleStreamCancellation(ctx, hooks, ch, provider.logger, finalize, nil)
+			return
+		}
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			providerUtils.SendStreamTruncatedError(ctx, hooks, ch, provider.logger, finalize, nil)
 			return
 		}
 		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)

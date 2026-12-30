@@ -19,6 +19,8 @@ func TestPrepareSpeechRequestVoiceValidation(t *testing.T) {
 		wantError bool
 	}{
 		{name: "Gnani speaker embedding replaces a named voice", body: `{"model":"gnani/vachana-vc-v1","input":"hello","speaker_embedding":{"embedding":"opaque","shape":[1,768],"dtype":"torch.bfloat16"}}`},
+		{name: "bare Vachana model resolves through the catalog", body: `{"model":"vachana-vc-v1","input":"hello","speaker_embedding":{"embedding":"opaque","shape":[1,768],"dtype":"torch.bfloat16"}}`},
+		{name: "bare Vachana model with SSE", body: `{"model":"vachana-vc-v1","input":"hello","stream_format":"sse","speaker_embedding":{"embedding":"opaque","shape":[1,768],"dtype":"torch.bfloat16"}}`},
 		{name: "Gnani missing both voice and embedding", body: `{"model":"gnani/timbre-v3.0","input":"hello"}`, wantError: true},
 		{name: "other providers still need a named voice", body: `{"model":"openai/tts-1","input":"hello","speaker_embedding":{}}`, wantError: true},
 		{

@@ -66,6 +66,9 @@ func TestPrismaFileTranscription(t *testing.T) {
 			res, err := providerFor(t, server.URL).Transcription(ctx, schemas.Key{Value: *schemas.NewSecretVar("selected")}, req)
 			require.Nil(t, err)
 			require.Empty(t, res.Text)
+			require.NotNil(t, res.Usage)
+			require.Equal(t, "duration", res.Usage.Type)
+			require.Equal(t, 30.0, *res.Usage.Seconds)
 			require.Equal(t, "hi-IN", *res.Language)
 		})
 	}

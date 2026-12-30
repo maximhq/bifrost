@@ -165,6 +165,19 @@ func TestGnaniUnfilteredModels(t *testing.T) {
 	require.ElementsMatch(t, expected.Data, result.Data)
 }
 
+func TestGnaniBlockAllModels(t *testing.T) {
+	p := providerFor(t, "https://unused.invalid")
+	ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+	defer cancel()
+	keys := []schemas.Key{{ID: "blocked", Models: []string{"*"}, BlacklistedModels: []string{"*"}}}
+	result, err := p.ListModels(ctx, keys, &schemas.BifrostListModelsRequest{})
+	require.Nil(t, err)
+	require.Empty(t, result.Data)
+	result, err = p.ListModels(ctx, keys, &schemas.BifrostListModelsRequest{Unfiltered: true})
+	require.Nil(t, err)
+	require.NotEmpty(t, result.Data)
+}
+
 func TestGnaniModelRestrictions(t *testing.T) {
 	provider := providerFor(t, "https://unused.invalid")
 	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
@@ -589,9 +602,15 @@ func TestTimbreFormatsAndVoices(t *testing.T) {
 			defer server.Close()
 			ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
 			defer cancel()
-			result, bErr := providerFor(t, server.URL).Speech(ctx, schemas.Key{Value: *schemas.NewSecretVar("k")}, timbreInput(tc.model, tc.voice))
+			req := timbreInput(tc.model, tc.voice)
+			if tc.model == "timbre-v3.0" {
+				req.Params.ResponseFormat = ""
+				req.Params.ExtraParams["audio_config"].(map[string]any)["container"] = "raw"
+			}
+			result, bErr := providerFor(t, server.URL).Speech(ctx, schemas.Key{Value: *schemas.NewSecretVar("k")}, req)
 			require.Nil(t, bErr)
 			require.Equal(t, src, result.Audio)
+			require.Equal(t, "raw", result.ResponseFormat)
 			require.Equal(t, "application/octet-stream", result.ExtraFields.ProviderResponseHeaders["Content-Type"])
 		})
 	}
@@ -612,6 +631,51 @@ func TestTimbreFormatsAndVoices(t *testing.T) {
 		require.NotNil(t, err)
 		require.NotNil(t, err.StatusCode)
 		require.Equal(t, 400, *err.StatusCode)
+	}
+}
+
+func TestTimbreStalledErrorBody(t *testing.T) {
+	stop := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-stop:
+		}
+	}))
+	defer server.Close()
+	defer close(stop)
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	ctx.SetValue(schemas.BifrostContextKeyStreamIdleTimeout, 100*time.Millisecond)
+	_, err := providerFor(t, server.URL).SpeechStream(ctx, nil, nil, schemas.Key{}, timbreInput("timbre-v3.0", "Avinash"))
+	require.NotNil(t, err)
+	require.NoError(t, ctx.Err(), "the idle timeout should stop the read before the request deadline")
+	require.Equal(t, "read Timbre error response", err.Error.Message)
+}
+
+func TestTimbreErrorBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"detail":{"message":"invalid voice"},"debug":"private"}`)
+	}))
+	defer server.Close()
+	p := providerFor(t, server.URL)
+	req := timbreInput("timbre-v3.0", "Avinash")
+	for _, stream := range []bool{false, true} {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+		var err *schemas.BifrostError
+		if stream {
+			_, err = p.SpeechStream(ctx, nil, nil, schemas.Key{}, req)
+		} else {
+			_, err = p.Speech(ctx, schemas.Key{}, req)
+		}
+		cancel()
+		require.NotNil(t, err)
+		assert.Equal(t, "invalid voice", err.Error.Message)
+		assert.Nil(t, err.ExtraFields.RawResponse)
 	}
 }
 
@@ -650,6 +714,10 @@ func TestTimbreSSE(t *testing.T) {
 			for c := range ch {
 				if c.BifrostError != nil {
 					failures++
+					if tc.name == "premature eof" {
+						require.False(t, c.BifrostError.IsBifrostError)
+						require.Equal(t, 502, *c.BifrostError.StatusCode)
+					}
 					continue
 				}
 				if r := c.BifrostSpeechStreamResponse; r != nil {

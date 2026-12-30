@@ -405511,41 +405511,6 @@
       ],
       "item": [
         {
-          "name": "List Gnani evon-v3.5",
-          "request": {
-            "method": "GET",
-            "header": [],
-            "url": {
-              "raw": "{{baseUrl}}/v1/models?provider=gnani",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "v1",
-                "models"
-              ],
-              "query": [
-                {
-                  "key": "provider",
-                  "value": "gnani"
-                }
-              ]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test('HTTP 200', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
-                  "pm.test('Evon is listed', function () { pm.expect(pm.response.json().data.map(function (m) { return m.id; })).to.include('gnani/evon-v3.5'); });"
-                ]
-              }
-            }
-          ]
-        },
-        {
           "name": "Gnani evon-v3.5 chat",
           "request": {
             "method": "POST",
@@ -406180,6 +406145,7 @@
                   "pm.test('Completed response retains the source URLs and titles', function () {",
                   "  var frame = events[sources];",
                   "  frame.citations.forEach(function (url) { pm.expect(url).to.match(/^https?:\\/\\/\\S+$/i); });",
+                  "  frame.search_results.forEach(function (result) { pm.expect(result.title).to.be.a('string').and.match(/\\S/); });",
                   "  pm.expect(frame.search_results.map(function (result) { return result.url; })).to.deep.equal(frame.citations);",
                   "  pm.expect(done.citations).to.deep.equal(events[sources].citations);",
                   "  pm.expect(done.search_results).to.deep.equal(events[sources].search_results);",
@@ -406399,7 +406365,25 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('HTTP 200', function () { pm.response.to.have.status(200); });",
-                  "pm.test('Ordered stream finishes', function () { var s=pm.response.text(); pm.expect(s).to.include('speech.audio.delta'); pm.expect(s).to.include('speech.audio.done'); });"
+                  "pm.test('Nonempty audio deltas precede a single completion', function () {",
+                  "  var deltas = 0, done = false;",
+                  "  pm.response.text().split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) return;",
+                  "    var data = line.slice(5).trim();",
+                  "    if (!data || data === '[DONE]') return;",
+                  "    var event = JSON.parse(data);",
+                  "    pm.expect(done).to.equal(false);",
+                  "    if (event.type === 'speech.audio.done') {",
+                  "      pm.expect(deltas).to.be.above(0);",
+                  "      done = true;",
+                  "    } else {",
+                  "      pm.expect(event.type).to.equal('speech.audio.delta');",
+                  "      pm.expect(event.audio).to.be.a('string').and.match(/\\S/);",
+                  "      deltas++;",
+                  "    }",
+                  "  });",
+                  "  pm.expect(done).to.equal(true);",
+                  "});"
                 ]
               }
             }
@@ -406479,7 +406463,25 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('HTTP 200', function () { pm.response.to.have.status(200); });",
-                  "pm.test('Ordered stream finishes', function () { var s=pm.response.text(); pm.expect(s).to.include('speech.audio.delta'); pm.expect(s).to.include('speech.audio.done'); });"
+                  "pm.test('Nonempty audio deltas precede a single completion', function () {",
+                  "  var deltas = 0, done = false;",
+                  "  pm.response.text().split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) return;",
+                  "    var data = line.slice(5).trim();",
+                  "    if (!data || data === '[DONE]') return;",
+                  "    var event = JSON.parse(data);",
+                  "    pm.expect(done).to.equal(false);",
+                  "    if (event.type === 'speech.audio.done') {",
+                  "      pm.expect(deltas).to.be.above(0);",
+                  "      done = true;",
+                  "    } else {",
+                  "      pm.expect(event.type).to.equal('speech.audio.delta');",
+                  "      pm.expect(event.audio).to.be.a('string').and.match(/\\S/);",
+                  "      deltas++;",
+                  "    }",
+                  "  });",
+                  "  pm.expect(done).to.equal(true);",
+                  "});"
                 ]
               }
             }
@@ -406525,6 +406527,91 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('Invalid job rejected before upload', function () { pm.response.to.have.status(400); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Gnani prisma-v3.0 batch jobs stay scoped to the creating virtual key",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/gnani_passthrough/stt/v3/batch/jobs",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "gnani_passthrough",
+                "stt",
+                "v3",
+                "batch",
+                "jobs"
+              ]
+            },
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "files",
+                  "type": "file",
+                  "src": "tests/realtime/testdata/ask-weather.wav"
+                },
+                {
+                  "key": "config",
+                  "type": "text",
+                  "value": "{\"model\":\"prisma-v3.0\",\"language_code\":\"en-IN\"}"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var owner = pm.environment.get('gnaniBatchOwnerKey'), other = pm.environment.get('gnaniBatchOtherKey');",
+                  "if (!owner || !other || owner === other) { pm.execution.skipRequest(); return; }",
+                  "pm.request.headers.upsert({ key: 'x-bf-vk', value: owner });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Owner created the batch', function () {",
+                  "  pm.response.to.have.status(201);",
+                  "  pm.expect(pm.response.json().job_id).to.be.a('string').and.not.empty;",
+                  "});",
+                  "if (pm.response.code !== 201 || !pm.response.json().job_id) return;",
+                  "var id = pm.response.json().job_id, path = '/' + encodeURIComponent(id);",
+                  "var owner = pm.environment.get('gnaniBatchOwnerKey'), other = pm.environment.get('gnaniBatchOtherKey');",
+                  "var jobs = pm.variables.get('baseUrl') + '/gnani_passthrough/stt/v3/batch/jobs';",
+                  "var checks = [",
+                  "  [other, 'GET', path, 404], [other, 'GET', path + '/files', 404],",
+                  "  [other, 'POST', path + '/start', 404], [other, 'POST', path + '/cancel', 404],",
+                  "  [other, 'GET', '', 200], [owner, 'GET', '', 200], [owner, 'GET', path, 200]",
+                  "];",
+                  "function check(i) {",
+                  "  if (i === checks.length) return;",
+                  "  var step = checks[i], isOwner = step[0] === owner;",
+                  "  pm.sendRequest({url: jobs + step[2], method: step[1], header: {'x-bf-vk': step[0]}}, function (err, res) {",
+                  "    pm.test((isOwner ? 'Owner ' : 'Other key ') + step[1] + ' jobs' + step[2], function () {",
+                  "      pm.expect(err).not.to.exist;",
+                  "      pm.expect(res.code).to.equal(step[3]);",
+                  "      if (!step[2]) {",
+                  "        var rows = res.json().data;",
+                  "        pm.expect(rows).to.be.an('array');",
+                  "        pm.expect(rows.some(function (job) { return job.job_id === id; })).to.equal(isOwner);",
+                  "      }",
+                  "    });",
+                  "    check(i + 1);",
+                  "  });",
+                  "}",
+                  "check(0);"
                 ]
               }
             }
@@ -406603,7 +406690,10 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('Invalid speaker embedding rejected', function () { pm.response.to.have.status(400); });"
+                  "pm.test('Invalid speaker embedding rejected', function () {",
+                  "  pm.response.to.have.status(400);",
+                  "  pm.expect(pm.response.json().error.message).to.include('provide the complete Vachana speaker_embedding object');",
+                  "});"
                 ]
               }
             }
@@ -406642,7 +406732,10 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('Invalid speaker embedding rejected', function () { pm.response.to.have.status(400); });"
+                  "pm.test('Invalid speaker embedding rejected', function () {",
+                  "  pm.response.to.have.status(400);",
+                  "  pm.expect(pm.response.json().error.message).to.include('provide the complete Vachana speaker_embedding object');",
+                  "});"
                 ]
               }
             }

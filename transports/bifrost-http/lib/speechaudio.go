@@ -21,13 +21,15 @@ func SpeechContentType(responseFormat string, audio []byte) string {
 	switch {
 	case strings.HasPrefix(responseFormat, "wav"):
 		return "audio/wav"
+	case responseFormat == "ogg":
+		return "audio/ogg"
 	case strings.HasPrefix(responseFormat, "opus"):
 		return "audio/opus"
 	case strings.HasPrefix(responseFormat, "aac"):
 		return "audio/aac"
 	case strings.HasPrefix(responseFormat, "flac"):
 		return "audio/flac"
-	case strings.HasPrefix(responseFormat, "pcm"), strings.HasPrefix(responseFormat, "ulaw"), strings.HasPrefix(responseFormat, "alaw"):
+	case responseFormat == "raw", strings.HasPrefix(responseFormat, "pcm"), responseFormat == "mulaw", strings.HasPrefix(responseFormat, "ulaw"), strings.HasPrefix(responseFormat, "alaw"):
 		return "application/octet-stream"
 	}
 	return "audio/mpeg"
@@ -39,6 +41,8 @@ func SpeechContentType(responseFormat string, audio []byte) string {
 func SpeechAttachmentFilename(responseFormat string) string {
 	ext := "mp3"
 	switch {
+	case responseFormat == "ogg":
+		ext = "ogg"
 	case strings.HasPrefix(responseFormat, "opus"):
 		ext = "opus"
 	case strings.HasPrefix(responseFormat, "aac"):
@@ -47,9 +51,9 @@ func SpeechAttachmentFilename(responseFormat string) string {
 		ext = "flac"
 	case strings.HasPrefix(responseFormat, "wav"):
 		ext = "wav"
-	case strings.HasPrefix(responseFormat, "pcm"):
+	case responseFormat == "raw", strings.HasPrefix(responseFormat, "pcm"):
 		ext = "pcm"
-	case strings.HasPrefix(responseFormat, "ulaw"):
+	case responseFormat == "mulaw", strings.HasPrefix(responseFormat, "ulaw"):
 		ext = "ulaw"
 	case strings.HasPrefix(responseFormat, "alaw"):
 		ext = "alaw"

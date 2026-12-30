@@ -28,6 +28,9 @@ func listModelsByKey(_ *schemas.BifrostContext, key schemas.Key, request *schema
 		AllowedModels: key.Models, BlacklistedModels: key.BlacklistedModels, Aliases: key.Aliases,
 		ProviderKey: schemas.Gnani, MatchFns: providerUtils.DefaultMatchFns(),
 	}
+	if pipeline.ShouldEarlyExit() {
+		return response, nil
+	}
 	hasModel := func(target string) bool {
 		return slices.ContainsFunc(advertisedModels, func(id string) bool { return strings.EqualFold(id, target) })
 	}

@@ -170,7 +170,7 @@ Decode `audio` from each `speech.audio.delta`. Each `speech.segment.done` ends a
 
 ## Batch transcription
 
-For long recordings, use [Prisma batch jobs](https://docs.gnani.ai/api/STTBatch/Introduction) through `/gnani_passthrough`. This preserves Gnani’s upload and start steps. A virtual key needs an explicit provider `passthrough.allowed_routes` policy. Use the same virtual key to create, start and read a job. Management calls name a job without a model, so the virtual key must allow all Gnani models. Use a dedicated provider account for each trust boundary. With virtual-key object ownership enabled, Bifrost hides jobs recorded for other keys. Jobs created outside Bifrost have no recorded owner.
+For long recordings, use [Prisma batch jobs](https://docs.gnani.ai/api/STTBatch/Introduction) through `/gnani_passthrough`. This preserves Gnani’s upload and start steps. A virtual key needs an explicit provider `passthrough.allowed_routes` policy. Use the same virtual key to create, start and read a job. Management calls name a job without a model, so the virtual key must allow all Gnani models (`allowed_models: ["*"]`). A key restricted to `prisma-v3.0` can create a job but cannot start it or retrieve its results. Use a dedicated provider account for each trust boundary. With virtual-key object ownership enabled, Bifrost hides jobs recorded for other keys. Jobs created outside Bifrost have no recorded owner.
 
 ```json
 {

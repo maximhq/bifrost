@@ -105,7 +105,16 @@ func (t *prismaTranslator) ToProvider(e *schemas.BifrostRealtimeEvent) (out sche
 		if !bootstrap && next.rate != t.settings.rate {
 			return out, errors.New("open a new Prisma connection to change the sample rate")
 		}
-		if next.language == t.requestedLanguage && (bootstrap || len(next.options) == 0) && t.pendingUpdates == 0 {
+		if bootstrap {
+			// The handshake used the final settings. Replay only changes that
+			// affect buffered audio, never the connection-only context fields.
+			for name := range next.options {
+				if name == "topic" || name == "previous_text" || name == "speaker_names" || replay[name] == t.settings.bootstrapOptions[name] {
+					delete(next.options, name)
+				}
+			}
+		}
+		if next.language == t.requestedLanguage && len(next.options) == 0 && t.pendingUpdates == 0 {
 			if bootstrap && t.settings.bootstrapUpdates > 0 {
 				return out, nil
 			}
@@ -146,6 +155,11 @@ func (t *prismaTranslator) ToProvider(e *schemas.BifrostRealtimeEvent) (out sche
 			update, err := providerUtils.MarshalSorted(fields)
 			if err != nil {
 				return out, err
+			}
+			if bootstrap {
+				for name := range next.options {
+					t.settings.bootstrapOptions[name] = replay[name]
+				}
 			}
 			t.requestedLanguage = next.language
 			t.pendingUpdates++

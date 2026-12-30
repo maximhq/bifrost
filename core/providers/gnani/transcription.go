@@ -43,15 +43,15 @@ func prismaLanguage(model, language string) (string, error) {
 
 // PCM WAV carries enough information to check the 30-second limit before uploading.
 // Compressed containers are duration-checked by Gnani after decoding.
-func checkPrismaAudio(audio []byte) error {
+func checkPrismaAudio(audio []byte) (float64, error) {
 	if len(audio) == 0 {
-		return fmt.Errorf("audio file is required")
+		return 0, fmt.Errorf("audio file is required")
 	}
 	if !bytes.HasPrefix(audio, []byte("RIFF")) {
-		return nil
+		return 0, nil
 	}
 	if len(audio) < 12 || string(audio[8:12]) != "WAVE" {
-		return fmt.Errorf("invalid WAV header")
+		return 0, fmt.Errorf("invalid WAV header")
 	}
 	var byteRate, size uint64
 	var pcm, foundData bool
@@ -64,12 +64,12 @@ func checkPrismaAudio(audio []byte) error {
 		if tag == "data" && (n == 0 || n > remaining) {
 			n = remaining
 		} else if n > remaining {
-			return fmt.Errorf("truncated WAV chunk")
+			return 0, fmt.Errorf("truncated WAV chunk")
 		}
 		switch tag {
 		case "fmt ":
 			if n < 16 {
-				return fmt.Errorf("invalid WAV format chunk")
+				return 0, fmt.Errorf("invalid WAV format chunk")
 			}
 			format := binary.LittleEndian.Uint16(audio[offset:])
 			// WAVEFORMATEXTENSIBLE wraps the actual encoding in a subtype GUID.
@@ -86,12 +86,15 @@ func checkPrismaAudio(audio []byte) error {
 		offset += n + (n & 1)
 	}
 	if byteRate == 0 || !foundData || size == 0 {
-		return fmt.Errorf("WAV file has no playable audio")
+		return 0, fmt.Errorf("WAV file has no playable audio")
 	}
-	if pcm && size > 30*byteRate {
-		return fmt.Errorf("audio exceeds Prisma's 30-second file limit")
+	if !pcm {
+		return 0, nil
 	}
-	return nil
+	if size > 30*byteRate {
+		return 0, fmt.Errorf("audio exceeds Prisma's 30-second file limit")
+	}
+	return float64(size) / float64(byteRate), nil
 }
 
 func prismaFields(request *schemas.BifrostTranscriptionRequest) (map[string]string, error) {
@@ -189,7 +192,8 @@ func (provider *GnaniProvider) Transcription(ctx *schemas.BifrostContext, key sc
 	if request == nil || request.Input == nil {
 		return nil, providerUtils.NewBifrostBadRequestError("audio file is required")
 	}
-	if err := checkPrismaAudio(request.Input.File); err != nil {
+	seconds, err := checkPrismaAudio(request.Input.File)
+	if err != nil {
 		return nil, providerUtils.NewBifrostBadRequestError(err.Error())
 	}
 	fields, err := prismaFields(request)
@@ -265,6 +269,9 @@ func (provider *GnaniProvider) Transcription(ctx *schemas.BifrostContext, key sc
 		return nil, providerUtils.NewBifrostOperationError("Prisma reached its output limit; request JSON for the partial transcript or split the audio", nil)
 	}
 	response := &schemas.BifrostTranscriptionResponse{Text: *result.Transcript, Truncated: result.Truncated, Language: result.Language, ExtraFields: schemas.BifrostResponseExtraFields{Latency: latency.Milliseconds(), ProviderResponseHeaders: headers}}
+	if seconds > 0 {
+		response.Usage = &schemas.TranscriptionUsage{Type: "duration", Seconds: &seconds}
+	}
 	if request.Params != nil {
 		response.ResponseFormat = request.Params.ResponseFormat
 	}
