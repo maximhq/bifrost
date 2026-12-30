@@ -2,8 +2,10 @@ package jsonparser
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
@@ -712,6 +714,12 @@ func TestPostLLMHookKeepsChoicesApart(t *testing.T) {
 					t.Fatalf("chunk %d: skipped = %v, want content %v", i, skipped, tt.want[i])
 				}
 				if bifrostErr != nil {
+					if result != nil {
+						t.Errorf("chunk %d: skipped chunk still has a result", i)
+					}
+					if bifrostErr.StreamControl == nil || bifrostErr.StreamControl.SkipStream == nil || !*bifrostErr.StreamControl.SkipStream {
+						t.Errorf("chunk %d: error does not ask to skip the chunk: %+v", i, bifrostErr.StreamControl)
+					}
 					continue
 				}
 				got := map[int]string{}
@@ -723,6 +731,46 @@ func TestPostLLMHookKeepsChoicesApart(t *testing.T) {
 				if !reflect.DeepEqual(got, tt.want[i]) {
 					t.Errorf("chunk %d: content = %v, want %v", i, got, tt.want[i])
 				}
+			}
+		})
+	}
+}
+
+// BenchmarkPostLLMHookChatStream streams one JSON document per choice, 20 chunks each.
+func BenchmarkPostLLMHookChatStream(b *testing.B) {
+	for _, choices := range []int{1, 3} {
+		b.Run(fmt.Sprintf("choices=%d", choices), func(b *testing.B) {
+			plugin, err := Init(PluginConfig{Usage: AllRequests})
+			if err != nil {
+				b.Fatalf("failed to init plugin: %v", err)
+			}
+			defer plugin.Cleanup()
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			b.ReportAllocs()
+			for i := 0; b.Loop(); i++ {
+				requestID := strconv.Itoa(i)
+				for chunk := range 20 {
+					text := `, "some text"`
+					if chunk == 0 {
+						text = `{"items": ["some text"`
+					}
+					for index := range choices {
+						response := &schemas.BifrostChatResponse{
+							ID:          requestID,
+							ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ChatCompletionStreamRequest},
+							Choices: []schemas.BifrostResponseChoice{{
+								Index:                    index,
+								ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: &schemas.ChatStreamResponseChoiceDelta{Content: &text}},
+							}},
+						}
+						_, bifrostErr, err := plugin.PostLLMHook(ctx, &schemas.BifrostResponse{ChatResponse: response}, nil)
+						if err != nil || bifrostErr != nil {
+							b.Fatalf("chunk %d of choice %d was not parsed: %v %v", chunk, index, err, bifrostErr)
+						}
+					}
+				}
+				plugin.ClearRequestState(requestID)
 			}
 		})
 	}
