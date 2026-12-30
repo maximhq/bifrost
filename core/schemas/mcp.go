@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -577,8 +578,10 @@ func (r MCPCodeModeDiscoveryRanker) Validate() error {
 // custom provider can serve the ranker.
 func ParseCodeModeDiscoveryRankerModel(value string) (ModelProvider, string, error) {
 	provider, model, ok := strings.Cut(value, "/")
-	// The model part must start and end with a non-space, as the config schema requires.
-	if !ok || provider == "" || model == "" || strings.TrimSpace(model) != model || strings.ContainsAny(provider, " \t\r\n") {
+	// As the config schema requires: no whitespace in the provider, and a model on one line
+	// that starts and ends with a non-space.
+	if !ok || provider == "" || model == "" || strings.ContainsFunc(provider, unicode.IsSpace) ||
+		strings.TrimSpace(model) != model || strings.ContainsAny(model, "\r\n") {
 		return "", "", fmt.Errorf("%q must be provider/model", value)
 	}
 	return ModelProvider(provider), model, nil
