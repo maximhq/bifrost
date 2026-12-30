@@ -16,7 +16,7 @@ import {
 	ModelRouter,
 	Suggestion,
 	SuggestionTierDefaults,
-} from "@/lib/types/complexityRouter";
+} from "@/lib/types/modelRouters";
 import { ModelProvider } from "@/lib/types/config";
 import { DBKey } from "@/lib/types/governance";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -41,7 +41,7 @@ import {
 	tierCriteriaReseedValues,
 	toAnalyzerPayload,
 	toFormValues,
-} from "@/app/workspace/complexity-router/formSchema";
+} from "./classifierFormSchema";
 import {
 	addPhrases,
 	newPhrases,
@@ -50,7 +50,8 @@ import {
 	StagedSuggestion,
 	stagedPhraseCount,
 	stillStaged,
-} from "@/app/workspace/complexity-router/views/suggestions.utils";
+} from "./suggestions.utils";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 // Embedding-capable providers gate the semantic classifier: built-ins are listed
 // in EmbeddingSupportedProviders, and a custom provider qualifies when its base
@@ -230,15 +231,17 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 		refetch: refetchStatus,
 	} = useGetModelRouterStatusQuery(routerId ?? "", {
 		// Suggestions read the tier step's generated text from it too.
+		// A conditional router has no classifier, so the gateway has no status for it.
 		skip:
 			isCreating ||
+			savedRouter?.mode === "conditional" ||
 			(!savedRouter?.semantic &&
 				!savedRouter?.llm &&
 				!isLLMInUse &&
 				!isDecisionInUse &&
 				!savedRouter?.suggestions &&
 				!liveSuggestions?.enabled),
-		pollingInterval: statusPollInterval,
+		...pollWhileVisible(statusPollInterval),
 	});
 	useEffect(() => {
 		setStatusPollInterval(semanticStatus?.state === "warming" ? 2000 : semanticStatus?.state === "failed" ? 10000 : 0);
@@ -247,7 +250,7 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 	// The suggestions tab's pending count: the counts alone, so one row is read.
 	const { data: openSuggestions } = useGetComplexitySuggestionsQuery(
 		{ statuses: ["open"], routerId: routerId ?? "", limit: 1 },
-		{ skip: isCreating || liveClassifier !== "semantic" },
+		{ skip: isCreating || savedRouter?.mode === "conditional" || liveClassifier !== "semantic" },
 	);
 
 	const totalPhrases = useMemo(

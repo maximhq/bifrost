@@ -15,6 +15,7 @@ type FileInput struct {
 	// ProviderKeys is each provider's keys in config.json order, keyed as Providers is.
 	ProviderKeys map[schemas.ModelProvider][]schemas.Key
 	Governance   *configstore.GovernanceConfig
+	Plugins      []*schemas.PluginConfig // config.json's plugins, as loadPlugins merged them
 }
 
 // FileRecords holds the records a gateway without a config store loads, built from config.json.
@@ -29,12 +30,13 @@ type FileRecords struct {
 	ModelConfigs []*ModelConfig
 	// PricingOverrides are the pricing overrides governance lists.
 	PricingOverrides []*PricingOverride
+	Plugins          []*Plugin
 }
 
 // FromConfig builds the records config.json declares, for a gateway without a config store: a
 // settings-only provider record for each provider in.Providers holds, naming the budget and rate
 // limit governance gives it, a key record for each of its keys, ordered by the key's position in
-// config.json, and the governance records. Governance is joined the way such a gateway has always joined
+// config.json, the governance records, and a record for each plugin. Governance is joined the way such a gateway has always joined
 // it: a key's, provider config's and customer's budgets are the ones nested under it; a team's are
 // those nested under it and the listed budgets naming it; a model config's are those nested under
 // it, or else the listed budgets naming it. A holder's rate limit is the one its rate_limit_id
@@ -62,6 +64,11 @@ func FromConfig(in FileInput) *FileRecords {
 		})
 		for i, key := range in.ProviderKeys[name] {
 			g.ProviderKeys = append(g.ProviderKeys, &ProviderKey{Provider: name, Order: int64(i), Key: key})
+		}
+	}
+	for i, p := range in.Plugins {
+		if p != nil {
+			g.Plugins = append(g.Plugins, PluginFromConfig(p, int64(i+1)))
 		}
 	}
 	return g

@@ -9,19 +9,37 @@ import (
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// fakeGenerations stands in for the classifier's view of the vector store.
+// fakeGenerations stands in for the classifiers' view of the vector store. active is the
+// generation a classifier serves; served lists more, as when several routers classify with
+// different settings.
 type fakeGenerations struct {
 	mu      sync.Mutex
 	names   []string
 	active  string
+	served  []string
 	deleted []string
 	listErr error
+}
+
+// isServed reports whether a classifier serves the named generation.
+func (f *fakeGenerations) isServed(name string) bool {
+	if name == f.active {
+		return true
+	}
+	for _, served := range f.served {
+		if served == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *fakeGenerations) ListComplexityGenerations(context.Context) ([]complexity.GenerationInfo, error) {
@@ -32,7 +50,7 @@ func (f *fakeGenerations) ListComplexityGenerations(context.Context) ([]complexi
 	}
 	out := make([]complexity.GenerationInfo, 0, len(f.names))
 	for _, name := range f.names {
-		out = append(out, complexity.GenerationInfo{Namespace: name, Active: name == f.active})
+		out = append(out, complexity.GenerationInfo{Namespace: name, Active: f.isServed(name)})
 	}
 	return out, nil
 }
@@ -74,12 +92,12 @@ func TestSweepReclaimsUnclaimedGenerations(t *testing.T) {
 	}
 	registry := newTestRegistry(t, backing, "node-a", generations)
 
-	registry.heartbeatOnce(context.Background())
-	registry.sweepOnce(context.Background())
+	serving := registry.heartbeatOnce(context.Background())
+	registry.sweepOnce(context.Background(), serving)
 	assert.Empty(t, generations.deletedNamespaces(),
 		"the first pass only observes; a generation must look unused twice")
 
-	registry.sweepOnce(context.Background())
+	registry.sweepOnce(context.Background(), serving)
 	assert.ElementsMatch(t, []string{"ns-retired-a", "ns-retired-b"}, generations.deletedNamespaces())
 }
 
@@ -90,8 +108,8 @@ func TestSweepNeverDeletesTheServingGeneration(t *testing.T) {
 	generations := &fakeGenerations{names: []string{"ns-active"}, active: "ns-active"}
 	registry := newTestRegistry(t, backing, "node-a", generations)
 
-	registry.heartbeatOnce(context.Background())
-	registry.sweepOnce(context.Background())
+	serving := registry.heartbeatOnce(context.Background())
+	registry.sweepOnce(context.Background(), serving)
 
 	assert.Empty(t, generations.deletedNamespaces())
 }
@@ -113,9 +131,9 @@ func TestSweepSparesAGenerationAnotherNodeIsServing(t *testing.T) {
 	generations := &fakeGenerations{names: []string{"ns-new", "ns-old", "ns-abandoned"}, active: "ns-new"}
 	registry := newTestRegistry(t, backing, "node-current", generations)
 
-	registry.heartbeatOnce(context.Background())
-	registry.sweepOnce(context.Background())
-	registry.sweepOnce(context.Background())
+	serving := registry.heartbeatOnce(context.Background())
+	registry.sweepOnce(context.Background(), serving)
+	registry.sweepOnce(context.Background(), serving)
 
 	assert.Equal(t, []string{"ns-abandoned"}, generations.deletedNamespaces(),
 		"only the generation no node claims may be reclaimed")
@@ -134,9 +152,9 @@ func TestSweepReclaimsAfterAClaimExpires(t *testing.T) {
 	generations := &fakeGenerations{names: []string{"ns-new", "ns-old"}, active: "ns-new"}
 	registry := newTestRegistry(t, backing, "node-current", generations)
 
-	registry.heartbeatOnce(context.Background())
-	registry.sweepOnce(context.Background())
-	registry.sweepOnce(context.Background())
+	serving := registry.heartbeatOnce(context.Background())
+	registry.sweepOnce(context.Background(), serving)
+	registry.sweepOnce(context.Background(), serving)
 
 	assert.Equal(t, []string{"ns-old"}, generations.deletedNamespaces())
 
@@ -154,8 +172,8 @@ func TestSweepDoesNothingWhenTheStoreCannotBeListed(t *testing.T) {
 	generations := &fakeGenerations{names: []string{"ns-a", "ns-b"}, active: "ns-a", listErr: errConfigStoreUnavailable}
 	registry := newTestRegistry(t, backing, "node-a", generations)
 
-	registry.heartbeatOnce(context.Background())
-	registry.sweepOnce(context.Background())
+	serving := registry.heartbeatOnce(context.Background())
+	registry.sweepOnce(context.Background(), serving)
 
 	assert.Empty(t, generations.deletedNamespaces())
 }
@@ -175,6 +193,67 @@ func TestHeartbeatRecordsThisNodesGeneration(t *testing.T) {
 	require.Contains(t, claims, key)
 	assert.Equal(t, "ns-active", claims[key].Namespace)
 	assert.Positive(t, claims[key].SeenAt)
+}
+
+// TestHeartbeatRecordsEveryGenerationThisNodeServes covers a node whose routers classify with
+// different settings: each generation they serve is claimed, and a retired one is not.
+func TestHeartbeatRecordsEveryGenerationThisNodeServes(t *testing.T) {
+	backing := newStubDimensionConfigStore()
+	generations := &fakeGenerations{
+		names:  []string{"ns-router-a", "ns-router-b", "ns-retired"},
+		active: "ns-router-a",
+		served: []string{"ns-router-b"},
+	}
+	registry := newTestRegistry(t, backing, "node-a", generations)
+
+	registry.heartbeatOnce(context.Background())
+
+	var claims map[string]complexityGenerationClaim
+	require.NoError(t, json.Unmarshal([]byte(backing.rows[tables.ConfigComplexitySemanticGenerationsKey]), &claims))
+	assert.Contains(t, claims, complexityGenerationClaimKey("node-a", "ns-router-a"))
+	assert.Contains(t, claims, complexityGenerationClaimKey("node-a", "ns-router-b"))
+	assert.NotContains(t, claims, complexityGenerationClaimKey("node-a", "ns-retired"))
+}
+
+// TestSweepSparesWhatTheHeartbeatFoundServing pins that the sweep protects
+// the generations the heartbeat before it found this node serving, though
+// their claims never reached the row and the classifier has moved off them by
+// the time the sweep lists the store.
+func TestSweepSparesWhatTheHeartbeatFoundServing(t *testing.T) {
+	backing := newStubDimensionConfigStore()
+	generations := &fakeGenerations{names: []string{"ns-serving", "ns-retired"}, active: "ns-serving"}
+	registry := newTestRegistry(t, backing, "node-a", generations)
+
+	serving := registry.heartbeatOnce(context.Background())
+	require.Equal(t, []string{"ns-serving"}, serving)
+	delete(backing.rows, tables.ConfigComplexitySemanticGenerationsKey)
+	generations.mu.Lock()
+	generations.active = ""
+	generations.mu.Unlock()
+
+	registry.sweepOnce(context.Background(), serving)
+	registry.sweepOnce(context.Background(), serving)
+	assert.Equal(t, []string{"ns-retired"}, generations.deletedNamespaces())
+}
+
+// TestSweepSparesEveryGenerationAPeerServes covers two nodes on one shared store: the sweeping
+// node serves none of the generations its peer's routers serve, and deletes only the one nobody
+// serves.
+func TestSweepSparesEveryGenerationAPeerServes(t *testing.T) {
+	backing := newStubDimensionConfigStore()
+	shared := []string{"ns-router-a", "ns-router-b", "ns-retired", "ns-new"}
+
+	peer := &fakeGenerations{names: append([]string(nil), shared...), active: "ns-router-a", served: []string{"ns-router-b"}}
+	newTestRegistry(t, backing, "node-peer", peer).heartbeatOnce(context.Background())
+
+	sweeping := &fakeGenerations{names: append([]string(nil), shared...), active: "ns-new"}
+	registry := newTestRegistry(t, backing, "node-sweeping", sweeping)
+	serving := registry.heartbeatOnce(context.Background())
+	registry.sweepOnce(context.Background(), serving)
+	registry.sweepOnce(context.Background(), serving)
+
+	assert.Equal(t, []string{"ns-retired"}, sweeping.deletedNamespaces(),
+		"every generation the peer serves stays; only the one nobody serves is reclaimed")
 }
 
 // TestRegistryNilWithoutDependencies documents deployments with no config
@@ -197,8 +276,8 @@ func TestSweepRefusesToActWhenClaimsCannotBeRead(t *testing.T) {
 	generations := &fakeGenerations{names: []string{"ns-active", "ns-retired"}, active: "ns-active"}
 	registry := newTestRegistry(t, backing, "node-a", generations)
 
-	registry.heartbeatOnce(context.Background())
-	registry.sweepOnce(context.Background())
+	serving := registry.heartbeatOnce(context.Background())
+	registry.sweepOnce(context.Background(), serving)
 
 	assert.Empty(t, generations.deletedNamespaces(),
 		"a sweep that cannot read the claims must delete nothing")
@@ -212,7 +291,7 @@ func TestSweepRefusesToActOnACorruptClaimsRow(t *testing.T) {
 	generations := &fakeGenerations{names: []string{"ns-active", "ns-retired"}, active: "ns-active"}
 	registry := newTestRegistry(t, backing, "node-a", generations)
 
-	registry.sweepOnce(context.Background())
+	registry.sweepOnce(context.Background(), nil)
 
 	assert.Empty(t, generations.deletedNamespaces(),
 		"a corrupt claims row must not be read as an empty registry")
@@ -238,18 +317,109 @@ func TestHeartbeatDoesNotWipePeerClaimsOnAReadFailure(t *testing.T) {
 	assert.Contains(t, claims, complexityGenerationClaimKey("node-peer", "ns-peer"), "a failed read must not overwrite peers out of the row")
 }
 
-// TestDeleteComplexityGenerationWithoutAClassifierReports keeps the API from
-// answering "deleted" when there was nothing to delete with. Reporting success
-// would tell an operator a generation was reclaimed that still exists.
-func TestDeleteComplexityGenerationWithoutAClassifierReports(t *testing.T) {
+// TestComplexityGenerationsWithoutAStoreOrRouters pins what a plugin with no
+// configured vector store and no model routers answers: it lists no
+// generations, deleting a generation finds nothing to remove and succeeds, so
+// a retry converges, and a namespace outside the generations' naming scheme is
+// refused.
+func TestComplexityGenerationsWithoutAStoreOrRouters(t *testing.T) {
+	ctx := context.Background()
 	plugin := &RoutingPlugin{}
-	err := plugin.DeleteComplexityGeneration(context.Background(), "BifrostComplexityRouter_abc")
-	require.ErrorIs(t, err, complexity.ErrClassifierUnavailable)
 
-	// Listing has an honest empty answer, so it stays non-fatal.
-	generations, err := plugin.ListComplexityGenerations(context.Background())
+	generations, err := plugin.ListComplexityGenerations(ctx)
 	require.NoError(t, err)
 	assert.Empty(t, generations)
+
+	require.NoError(t, plugin.DeleteComplexityGeneration(ctx, complexity.SemanticVectorStoreNamespace+"_abc"))
+	for _, namespace := range []string{"BifrostSemanticCache", "", complexity.SemanticVectorStoreNamespace} {
+		require.ErrorIs(t, plugin.DeleteComplexityGeneration(ctx, namespace), complexity.ErrNotAGeneration, "namespace %q", namespace)
+	}
+}
+
+// storeOnlyGenerationPlugin serves one semantic model router, "support", on
+// an embedded vector store, beside a configured vector store holding a
+// generation no router serves or holds. It returns the plugin, the configured
+// store, that generation's namespace and the one the router serves.
+func storeOnlyGenerationPlugin(t *testing.T) (*RoutingPlugin, vectorstore.VectorStore, string, string) {
+	t.Helper()
+	p, _ := sharedClassifierTestPlugin(t)
+	store := newChromemTestStore(t)
+	p.SetComplexityVectorStore(store)
+	config := semanticRouterConfig("a casual greeting")
+	config.Semantic.VectorStore = configstore.ComplexitySemanticVectorStoreEmbedded
+	serving := serveReadyRouter(t, p, "support", config).semantic.Status().Namespace
+	require.NotEmpty(t, serving)
+	retired := complexity.SemanticVectorStoreNamespace + "_retired"
+	require.NoError(t, store.CreateNamespace(context.Background(), retired, 3, nil))
+	return p, store, retired, serving
+}
+
+// generationsByNamespace lists the plugin's generations, each with whether a
+// router serves it.
+func generationsByNamespace(t *testing.T, p *RoutingPlugin) map[string]bool {
+	t.Helper()
+	generations, err := p.ListComplexityGenerations(context.Background())
+	require.NoError(t, err)
+	active := make(map[string]bool, len(generations))
+	for _, generation := range generations {
+		active[generation.Namespace] = generation.Active
+	}
+	return active
+}
+
+// storeGenerations lists the generation namespaces store holds.
+func storeGenerations(t *testing.T, store vectorstore.VectorStore) []string {
+	t.Helper()
+	names, err := store.ListNamespaces(context.Background(), complexity.SemanticVectorStoreNamespace+"_")
+	require.NoError(t, err)
+	return names
+}
+
+// TestComplexityGenerationOnlyTheConfiguredStoreHolds pins that a generation
+// in the configured vector store that no router's classifier holds is listed,
+// not flagged as served, beside the generation a router serves, and that
+// deleting it removes it from that store and leaves the router's generation
+// serving. A namespace outside the generations' naming scheme is refused and
+// left in the store, which other features share.
+func TestComplexityGenerationOnlyTheConfiguredStoreHolds(t *testing.T) {
+	ctx := context.Background()
+	p, store, retired, serving := storeOnlyGenerationPlugin(t)
+
+	listed := generationsByNamespace(t, p)
+	require.Contains(t, listed, retired, "a generation only the configured store holds is listed")
+	assert.False(t, listed[retired], "no router serves it")
+	require.Contains(t, listed, serving)
+	assert.True(t, listed[serving], "the router's generation is flagged as served")
+
+	require.NoError(t, p.DeleteComplexityGeneration(ctx, retired))
+	assert.NotContains(t, storeGenerations(t, store), retired)
+	listed = generationsByNamespace(t, p)
+	assert.NotContains(t, listed, retired)
+	assert.True(t, listed[serving], "the router's generation still serves")
+
+	const foreign = "BifrostSemanticCache"
+	require.NoError(t, store.CreateNamespace(ctx, foreign, 3, nil))
+	require.ErrorIs(t, p.DeleteComplexityGeneration(ctx, foreign), complexity.ErrNotAGeneration)
+	names, err := store.ListNamespaces(ctx, "")
+	require.NoError(t, err)
+	assert.Contains(t, names, foreign, "the namespace outside the naming scheme is untouched")
+}
+
+// TestSweepReclaimsAGenerationOnlyTheConfiguredStoreHolds pins that the sweep,
+// run over the plugin itself, reclaims a generation in the configured vector
+// store that no router's classifier holds, and spares the one a router serves.
+func TestSweepReclaimsAGenerationOnlyTheConfiguredStoreHolds(t *testing.T) {
+	ctx := context.Background()
+	p, store, retired, serving := storeOnlyGenerationPlugin(t)
+	registry := newTestRegistry(t, newStubDimensionConfigStore(), "node-a", p)
+
+	found := registry.heartbeatOnce(ctx)
+	registry.sweepOnce(ctx, found)
+	require.Contains(t, storeGenerations(t, store), retired, "the first pass only observes")
+
+	registry.sweepOnce(ctx, found)
+	assert.NotContains(t, storeGenerations(t, store), retired)
+	assert.True(t, generationsByNamespace(t, p)[serving], "the router's generation still serves")
 }
 
 // TestSweepSparesAGenerationClaimedBetweenPasses is the window this two-pass
@@ -261,8 +431,8 @@ func TestSweepSparesAGenerationClaimedBetweenPasses(t *testing.T) {
 	generations := &fakeGenerations{names: []string{"ns-active", "ns-just-activated"}, active: "ns-active"}
 	registry := newTestRegistry(t, backing, "node-a", generations)
 
-	registry.heartbeatOnce(context.Background())
-	registry.sweepOnce(context.Background())
+	serving := registry.heartbeatOnce(context.Background())
+	registry.sweepOnce(context.Background(), serving)
 	require.Empty(t, generations.deletedNamespaces(), "first pass must only observe")
 
 	// A peer records its claim in the gap between the two passes.
@@ -273,7 +443,7 @@ func TestSweepSparesAGenerationClaimedBetweenPasses(t *testing.T) {
 	require.NoError(t, err)
 	backing.rows[tables.ConfigComplexitySemanticGenerationsKey] = string(peer)
 
-	registry.sweepOnce(context.Background())
+	registry.sweepOnce(context.Background(), serving)
 	assert.Empty(t, generations.deletedNamespaces(),
 		"a claim recorded between passes must save the generation")
 }
@@ -287,8 +457,8 @@ func TestSweepSkipsPersistingClaimsWhenTheLockLapses(t *testing.T) {
 	generations := &fakeGenerations{names: []string{"ns-active", "ns-retired"}, active: "ns-active"}
 	registry := newTestRegistry(t, backing, "node-a", generations)
 
-	registry.heartbeatOnce(context.Background())
-	registry.sweepOnce(context.Background())
+	serving := registry.heartbeatOnce(context.Background())
+	registry.sweepOnce(context.Background(), serving)
 
 	// A peer takes over between the passes: it holds the lock and has recorded
 	// its own claim, which this node's stale snapshot does not contain.
@@ -300,7 +470,7 @@ func TestSweepSkipsPersistingClaimsWhenTheLockLapses(t *testing.T) {
 	backing.rows[tables.ConfigComplexitySemanticGenerationsKey] = string(peer)
 	backing.stealLockDuringSweep = true
 
-	registry.sweepOnce(context.Background())
+	registry.sweepOnce(context.Background(), serving)
 
 	var claims map[string]complexityGenerationClaim
 	require.NoError(t, json.Unmarshal([]byte(backing.rows[tables.ConfigComplexitySemanticGenerationsKey]), &claims))
@@ -372,9 +542,9 @@ func TestClaimGenerationProtectsATargetBeforeItIsActive(t *testing.T) {
 	registry := newTestRegistry(t, backing, "node-a", generations)
 
 	registry.ClaimGeneration(context.Background(), "ns-being-built")
-	registry.heartbeatOnce(context.Background())
-	registry.sweepOnce(context.Background())
-	registry.sweepOnce(context.Background())
+	serving := registry.heartbeatOnce(context.Background())
+	registry.sweepOnce(context.Background(), serving)
+	registry.sweepOnce(context.Background(), serving)
 
 	assert.Empty(t, generations.deletedNamespaces(),
 		"a namespace claimed while being built must survive both sweep passes")
@@ -426,9 +596,9 @@ func TestSweepDeletesWithoutReacquiringItsOwnLock(t *testing.T) {
 	registry := newTestRegistry(t, backing, "node-a", lister)
 	lister.registry = registry
 
-	registry.heartbeatOnce(context.Background())
-	registry.sweepOnce(context.Background())
-	registry.sweepOnce(context.Background())
+	serving := registry.heartbeatOnce(context.Background())
+	registry.sweepOnce(context.Background(), serving)
+	registry.sweepOnce(context.Background(), serving)
 
 	assert.True(t, lister.blocked,
 		"sanity: re-checking claims under the sweep's own lock must fail, which is why the sweep does not do it")
@@ -443,9 +613,9 @@ func TestSweepReclaimsThroughTheUncheckedPath(t *testing.T) {
 	generations := &fakeGenerations{names: []string{"ns-active", "ns-retired"}, active: "ns-active"}
 	registry := newTestRegistry(t, backing, "node-a", generations)
 
-	registry.heartbeatOnce(context.Background())
-	registry.sweepOnce(context.Background())
-	registry.sweepOnce(context.Background())
+	serving := registry.heartbeatOnce(context.Background())
+	registry.sweepOnce(context.Background(), serving)
+	registry.sweepOnce(context.Background(), serving)
 
 	assert.Equal(t, []string{"ns-retired"}, generations.deletedNamespaces())
 }
@@ -522,8 +692,8 @@ func TestTargetClaimSurvivesExpiryUntilReleased(t *testing.T) {
 	ageClaim(t, backing, "node-a", "ns-being-built")
 
 	warmer.heartbeatOnce(context.Background())
-	peer.sweepOnce(context.Background())
-	peer.sweepOnce(context.Background())
+	peer.sweepOnce(context.Background(), nil)
+	peer.sweepOnce(context.Background(), nil)
 	assert.Empty(t, generations.deletedNamespaces(),
 		"a target still being warmed must be re-claimed by the heartbeat and survive both of a peer's sweep passes")
 
@@ -532,8 +702,8 @@ func TestTargetClaimSurvivesExpiryUntilReleased(t *testing.T) {
 	warmer.ReleaseGeneration("ns-being-built")
 	ageClaim(t, backing, "node-a", "ns-being-built")
 	warmer.heartbeatOnce(context.Background())
-	peer.sweepOnce(context.Background())
-	peer.sweepOnce(context.Background())
+	peer.sweepOnce(context.Background(), nil)
+	peer.sweepOnce(context.Background(), nil)
 	assert.Equal(t, []string{"ns-being-built"}, generations.deletedNamespaces(),
 		"a released target is an ordinary retired generation")
 }

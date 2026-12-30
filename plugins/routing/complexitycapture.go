@@ -14,8 +14,9 @@ import (
 // classified requests: its semantic classifier gets a complexity.RequestCapture
 // of its own, sampling at the router's suggestions rate into namespaces keyed
 // by the router (complexity.CaptureNamespace), so a router's suggestion runs
-// read only the requests it classified. The Complexity Router page's config
-// captures nothing.
+// read only the requests it classified. A router that joined another router's
+// classifiers captures nothing (see modelRouterRuntime): only a router without a suggestions
+// block joins, so it has nothing to sample.
 //
 // The plugin keeps what was stored bounded with an hourly upkeep: each router's
 // vectors are swept past its lookback (or the logs' retention, if that is
@@ -165,8 +166,11 @@ func (p *RoutingPlugin) ComplexityCaptureStats() complexity.CaptureStats {
 }
 
 // dropRouterCaptures deletes a deleted router's captured vectors, off the
-// caller's path.
+// caller's path, and forgets its embedded examples.
 func (p *RoutingPlugin) dropRouterCaptures(id string) {
+	if p.suggestions != nil {
+		p.suggestions.examples.Delete(id)
+	}
 	cc := p.capture
 	store := p.captureStore()
 	if cc == nil || store == nil {

@@ -24,13 +24,13 @@ func TestPricingOverrideWritesFollowTheDatabase(t *testing.T) {
 	}
 	require.NoError(t, config.ConfigStore.CreatePricingOverride(ctx, override))
 
-	require.NoError(t, server.UpsertPricingOverride(ctx, override))
+	require.NoError(t, server.ReloadPricingOverride(ctx, override.ID))
 	record, ok := config.LiveStore.Collections.PricingOverrides.Get("o1")
 	require.True(t, ok)
 	require.Equal(t, "gpt-4o", record.Pattern)
 
 	require.NoError(t, config.ConfigStore.DeletePricingOverride(ctx, "o1"))
-	require.NoError(t, server.DeletePricingOverride(ctx, "o1"))
+	require.NoError(t, server.RemovePricingOverride(ctx, "o1"))
 	_, ok = config.LiveStore.Collections.PricingOverrides.Get("o1")
 	require.False(t, ok)
 }

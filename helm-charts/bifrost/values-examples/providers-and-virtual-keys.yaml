@@ -612,10 +612,9 @@ bifrost:
     logging:
       enabled: true
       config: {}
+    # To require a credential on inference requests, set bifrost.client.enforceAuthOnInference: true (above)
     governance:
       enabled: true
-      config:
-        is_vk_mandatory: false # Set to true to require virtual key on all requests
 
 # Resource limits
 resources:

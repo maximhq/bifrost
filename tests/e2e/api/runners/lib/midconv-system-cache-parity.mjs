@@ -346,6 +346,8 @@ const TRAILER_PATH = {
 // One conversation, three wire dialects. Only the newest anchor carries cache_control and only
 // the newest turn carries the nudge, as Claude Code sends them.
 function trailerBody(cell, shape, cellId, turns) {
+  // Haiku 5.5 sometimes reasons unprompted and spends a small cap before any text; the output size does not touch the cached prefix.
+  const maxOut = cell.model === CLAUDE5_MODEL ? 4096 : 32;
   const cc = { type: "ephemeral" };
   const text = (t, cached) => {
     const block = { type: cell.route === "responses" ? "input_text" : "text", text: t };
@@ -381,7 +383,7 @@ function trailerBody(cell, shape, cellId, turns) {
   if (cell.route === "messages") {
     const body = {
       model: cell.model,
-      max_tokens: 32,
+      max_tokens: maxOut,
       system: [
         { type: "text", text: salt(cellId), cache_control: cc },
         { type: "text", text: SEG, cache_control: cc },
@@ -406,9 +408,9 @@ function trailerBody(cell, shape, cellId, turns) {
     { role: "system", content: [text(SEG, true)] },
   ];
   if (cell.route === "chat") {
-    return { model: cell.model, max_tokens: 32, messages: [...leading, ...messages] };
+    return { model: cell.model, max_tokens: maxOut, messages: [...leading, ...messages] };
   }
-  const body = { model: cell.model, max_output_tokens: 32, input: [...leading, ...messages] };
+  const body = { model: cell.model, max_output_tokens: maxOut, input: [...leading, ...messages] };
   if (cell.invoke) {
     body.tools = [
       { type: "tool_search", name: "tool_search_tool_regex" },

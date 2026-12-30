@@ -279,7 +279,7 @@ Fallbacks provide automatic failover to a different provider when the primary fa
 ### How fallbacks work
 
 1. **Primary attempt**: Tries your configured provider with its full retry budget
-2. **Fallback decision**: If the primary fails, Bifrost moves to the first fallback, whatever the error. It does not when the caller cancelled the request, when a plugin set `AllowFallbacks = false` on the error, or when the error is the request's own fault (`caller_fault`, see [how failures are classified](#how-failures-are-classified)) and the fallbacks were added by the model catalog for a bare model rather than named by the caller or a routing rule
+2. **Fallback decision**: If the primary fails, Bifrost moves to the first fallback, whatever the error. It does not when the caller cancelled the request, when a plugin set `AllowFallbacks = false` on the error, or when the error is the request's own fault (`caller_fault`, see [how failures are classified](#how-failures-are-classified)) and the fallbacks were added by the model catalog for a bare model rather than named by the caller or a router
 3. **Sequential fallbacks**: Each fallback provider also gets its own full retry budget
 4. **First success wins**: Returns the response from the first provider that succeeds
 5. **All fail**: Returns the original error from the primary provider, with the primary's provider response headers (its request ID and rate-limit headers), not the last fallback's. A fallback whose provider is not configured, or that cannot serve the request type, is skipped. A fallback the caller cancels stops the chain and its error is returned. Exception: if a plugin on a fallback provider sets `AllowFallbacks = false` on the error (e.g. a security or compliance plugin that should halt the chain regardless of remaining fallbacks), Bifrost stops immediately and returns that fallback's error rather than continuing to the next provider or returning the primary error.
@@ -456,7 +456,7 @@ The retry budget is set per-provider in `network_config`. If your fallback provi
 
 ## Auditing retry and fallback decisions
 
-Every retry transition and every fallback transition is recorded on the request's **routing engine log trail** under the engine name `core`. This is the same per-request trail that plugins like `governance`, `loadbalancing`, `routing-rule`, and `model-catalog` write to when they make routing decisions — so the chain reads end-to-end: which engine picked the primary, what the primary failed with, what core retried with, and which fallback ultimately served the response.
+Every retry transition and every fallback transition is recorded on the request's **routing engine log trail** under the engine name `core`. This is the same per-request trail that plugins like `governance`, `loadbalancing`, `model-router`, and `model-catalog` write to when they make routing decisions — so the chain reads end-to-end: which engine picked the primary, what the primary failed with, what core retried with, and which fallback ultimately served the response.
 
 Entries core emits:
 
@@ -510,14 +510,14 @@ Two Azure keys point at different resources; only the second has a `gpt-4o` depl
 
 ## Plugin execution
 
-Routing runs once per request, before the primary attempt: routing rules, virtual key load balancing and the model catalog decide the chain, and fallbacks do not re-run them. Each fallback attempt then runs the per-attempt plugins again:
+Routing runs once per request, before the primary attempt: routers, virtual key load balancing and the model catalog decide the chain, and fallbacks do not re-run them. Each fallback attempt then runs the per-attempt plugins again:
 
 - Semantic cache checks run again (the fallback provider may have a cached response)
 - Governance checks the fallback provider and model against the virtual key, and applies its budgets and rate limits
 - Logging captures the fallback attempt separately
 - MCP tools are added to the request again
 
-A fallback also drops what belonged to the first attempt: the caller's key pin (`x-bf-api-key-id`, `x-bf-api-key`), a routing rule's key pin, and the caller's [direct key](/providers/request-options#direct-api-key), so it runs on the fallback provider's own keys, or the key the fallback entry names. Raw request passthrough is turned off when the fallback provider cannot take the caller's native body, for example a `/genai` request falling back to a provider other than Google.
+A fallback also drops what belonged to the first attempt: the caller's key pin (`x-bf-api-key-id`, `x-bf-api-key`), a router target's key pin, and the caller's [direct key](/providers/request-options#direct-api-key), so it runs on the fallback provider's own keys, or the key the fallback entry names. Raw request passthrough is turned off when the fallback provider cannot take the caller's native body, for example a `/genai` request falling back to a provider other than Google.
 
 **Plugin fallback control:** Plugins can prevent fallbacks from being triggered for specific error types. For example, a security plugin might disable fallbacks for compliance reasons. When a plugin sets `AllowFallbacks = false` on the error, the fallback chain is skipped entirely and the original error is returned immediately.
 
@@ -526,5 +526,5 @@ A fallback also drops what belonged to the first attempt: the caller's key pin (
 ## Next steps
 
 - **[Keys Management](./keys-management)** - Configure multiple API keys per provider to enable key rotation on retries
-- **[Governance](./governance/virtual-keys)** - Use virtual keys and routing rules to control which providers are used
+- **[Governance](./governance/virtual-keys)** - Use virtual keys and [routers](/features/routers) to control which providers are used
 - **[Observability](./observability/default)** - Track retry counts and fallback usage in your logs

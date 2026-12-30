@@ -8,20 +8,29 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
+	colmetricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestConfigUnmarshalLegacySingleObject verifies that a legacy single-object config
@@ -197,6 +206,8 @@ func TestMarshalForStorageRoundTrip(t *testing.T) {
 				"trace_type": "genai_extension",
 				"protocol": "grpc",
 				"overhead_breakdown_enabled": true,
+				"virtual_key_labels_enabled": true,
+				"user_labels_enabled": true,
 				"headers": {"Authorization": "env.OTEL_TOKEN", "X-Tenant": "acme"}
 			},
 			{
@@ -247,6 +258,13 @@ func TestMarshalForStorageRoundTrip(t *testing.T) {
 	}
 	if back.Profiles[1].OverheadBreakdownEnabled {
 		t.Errorf("round-trip profile 1 overhead_breakdown_enabled = true, want false")
+	}
+	// The label settings survive the storage whitelist too, and are off when omitted.
+	if !back.Profiles[0].VirtualKeyLabelsEnabled || !back.Profiles[0].UserLabelsEnabled {
+		t.Errorf("round-trip profile 0 label settings = %v / %v, want both true", back.Profiles[0].VirtualKeyLabelsEnabled, back.Profiles[0].UserLabelsEnabled)
+	}
+	if back.Profiles[1].VirtualKeyLabelsEnabled || back.Profiles[1].UserLabelsEnabled {
+		t.Errorf("round-trip profile 1 label settings = %v / %v, want both false", back.Profiles[1].VirtualKeyLabelsEnabled, back.Profiles[1].UserLabelsEnabled)
 	}
 	if back.PluginSpanFilter == nil || back.PluginSpanFilter.Mode != PluginSpanFilterModeExclude {
 		t.Fatalf("round-trip plugin_span_filter = %+v, want exclude", back.PluginSpanFilter)
@@ -446,6 +464,118 @@ func TestInitMetricsOnlyPushIntervalTooLarge(t *testing.T) {
 		}
 		t.Fatalf("expected error for metrics_push_interval > 300, got nil")
 	}
+}
+
+// TestInitMetricsMaxExportBatchSize verifies an export is split into requests of at
+// most the configured data points, set by metrics_max_export_batch_size or by
+// OTEL_METRIC_EXPORT_MAX_BATCH_SIZE, and that a negative value is rejected.
+func TestInitMetricsMaxExportBatchSize(t *testing.T) {
+	const batchSize, series = 10, 25
+	// An empty value reads as unset, so a limit exported in the caller's shell cannot leak in.
+	t.Setenv("OTEL_METRIC_EXPORT_MAX_BATCH_SIZE", "")
+
+	// exportSizes flushes `series` data points through a profile and returns the
+	// data point count of each export request the endpoint received.
+	exportSizes := func(t *testing.T, profileExtra string) []int {
+		var mu sync.Mutex
+		var perRequest []int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			var req colmetricpb.ExportMetricsServiceRequest
+			if err := proto.Unmarshal(body, &req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			points := 0
+			for _, rm := range req.GetResourceMetrics() {
+				for _, sm := range rm.GetScopeMetrics() {
+					for _, m := range sm.GetMetrics() {
+						points += len(m.GetSum().GetDataPoints())
+					}
+				}
+			}
+			mu.Lock()
+			perRequest = append(perRequest, points)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/x-protobuf")
+		}))
+		t.Cleanup(srv.Close)
+
+		raw := fmt.Sprintf(`{"profiles": [
+			{"traces_enabled": false, "protocol": "http", "metrics_enabled": true, "metrics_endpoint": "%s/v1/metrics"%s}
+		]}`, srv.URL, profileExtra)
+		var cfg Config
+		if err := sonic.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		plugin, err := Init(context.Background(), &cfg, testLogger{}, nil, "")
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		t.Cleanup(func() { _ = plugin.Cleanup() })
+
+		exporter := plugin.targets[0].metricsExporter
+		for i := range series {
+			exporter.RecordUpstreamRequest(context.Background(), attribute.Int("series", i))
+		}
+		if err := exporter.provider.ForceFlush(context.Background()); err != nil {
+			t.Fatalf("ForceFlush: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(perRequest)
+	}
+
+	assertSplit := func(t *testing.T, requests []int) {
+		total := 0
+		for _, n := range requests {
+			if n > batchSize {
+				t.Errorf("export request carried %d data points, want at most %d (requests: %v)", n, batchSize, requests)
+			}
+			total += n
+		}
+		if total != series {
+			t.Errorf("exported %d data points in total, want %d (requests: %v)", total, series, requests)
+		}
+	}
+
+	t.Run("unset sends one request", func(t *testing.T) {
+		if requests := exportSizes(t, ""); len(requests) != 1 || requests[0] != series {
+			t.Errorf("requests = %v, want one request of %d data points", requests, series)
+		}
+	})
+
+	t.Run("profile setting", func(t *testing.T) {
+		assertSplit(t, exportSizes(t, fmt.Sprintf(`, "metrics_max_export_batch_size": %d`, batchSize)))
+	})
+
+	t.Run("environment variable", func(t *testing.T) {
+		t.Setenv("OTEL_METRIC_EXPORT_MAX_BATCH_SIZE", strconv.Itoa(batchSize))
+		assertSplit(t, exportSizes(t, ""))
+	})
+
+	t.Run("profile setting overrides environment variable", func(t *testing.T) {
+		t.Setenv("OTEL_METRIC_EXPORT_MAX_BATCH_SIZE", strconv.Itoa(series))
+		assertSplit(t, exportSizes(t, fmt.Sprintf(`, "metrics_max_export_batch_size": %d`, batchSize)))
+	})
+
+	t.Run("negative is rejected", func(t *testing.T) {
+		// Rejected whether or not metrics are on, so a bad value is never stored.
+		for _, metricsEnabled := range []bool{true, false} {
+			raw := fmt.Sprintf(`{"profiles": [
+				{"traces_enabled": false, "protocol": "http", "metrics_enabled": %t, "metrics_endpoint": "localhost:4318", "metrics_max_export_batch_size": -1}
+			]}`, metricsEnabled)
+			var cfg Config
+			if err := sonic.Unmarshal([]byte(raw), &cfg); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			plugin, err := Init(context.Background(), &cfg, testLogger{}, nil, "")
+			if err == nil {
+				_ = plugin.Cleanup()
+				t.Errorf("metrics_enabled=%t: expected error for negative metrics_max_export_batch_size, got nil", metricsEnabled)
+			}
+		}
+	})
 }
 
 // TestInitTracesOnlyProfileNeedsCollectorURL verifies a traces-enabled profile still
@@ -797,6 +927,122 @@ func TestHTTPMetricsExporterHonoursEndpointScheme(t *testing.T) {
 		}
 		if got := hits.Load(); got != 1 {
 			t.Errorf("plaintext receiver saw %d requests, want 1", got)
+		}
+	})
+}
+
+func TestHTTPMetricsForceFlushBoundsRetryWait(t *testing.T) {
+	t.Setenv("OTEL_METRIC_EXPORT_TIMEOUT", "30000")
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Retry-After", "10")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	plugin, err := Init(context.Background(), &Config{Profiles: []*Profile{{
+		Enabled: true, Protocol: ProtocolHTTP, MetricsEnabled: true,
+		MetricsEndpoint: schemas.NewSecretVar(srv.URL + "/v1/metrics"),
+		ExportTimeout:   1, MetricsPushInterval: 300,
+	}}}, testLogger{}, nil, "")
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+
+	// A caller with a longer deadline still gets the profile's export budget.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	err = plugin.GetMetricsExporter().provider.ForceFlush(ctx)
+	if err == nil || !strings.Contains(err.Error(), "retry-able request failure") {
+		t.Errorf("ForceFlush returned %v, want the initial retryable error when the export deadline expires", err)
+	}
+	if elapsed := time.Since(start); elapsed < 750*time.Millisecond || elapsed >= 3*time.Second {
+		t.Errorf("ForceFlush took %v, want it to end near export_timeout (1s)", elapsed)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Errorf("collector received %d attempts, want only the initial attempt", got)
+	}
+}
+
+func TestMetricsExportRefusesRedirects(t *testing.T) {
+	for _, code := range redirectCodes {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			collectorURL, collectorHits, targetHits := redirectPair(t, code)
+
+			exp, err := createHTTPExporter(context.Background(), &MetricsConfig{Endpoint: collectorURL + "/v1/metrics", Insecure: true})
+			if err != nil {
+				t.Fatalf("createHTTPExporter: %v", err)
+			}
+			defer func() { _ = exp.Shutdown(context.Background()) }()
+
+			assertRedirectRefused(t, exp.Export(context.Background(), oneMetric()), code, collectorHits, targetHits)
+		})
+	}
+}
+
+func TestHTTPMetricsExportTimeout(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_TIMEOUT", "2000")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", "3000")
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		want    time.Duration
+	}{
+		{name: "unset keeps the 10s default", want: 10 * time.Second},
+		{name: "set is used as is", timeout: 7 * time.Second, want: 7 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := newMetricsHTTPClient(&MetricsConfig{Endpoint: "http://127.0.0.1:4318/v1/metrics", ExportTimeout: tc.timeout})
+			if err != nil {
+				t.Fatalf("newMetricsHTTPClient: %v", err)
+			}
+			if client.Timeout != tc.want {
+				t.Errorf("metrics client timeout = %v, want %v", client.Timeout, tc.want)
+			}
+		})
+	}
+
+	t.Run("profile export_timeout cuts a hung metrics export", func(t *testing.T) {
+		var hung atomic.Bool
+		attempt := make(chan time.Duration, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !hung.CompareAndSwap(false, true) {
+				return // later exports, including the one at shutdown, succeed at once
+			}
+			// The server only notices the client giving up once the body is read.
+			_, _ = io.Copy(io.Discard, r.Body)
+			start := time.Now()
+			<-r.Context().Done()
+			attempt <- time.Since(start)
+		}))
+		t.Cleanup(srv.Close)
+
+		raw := fmt.Sprintf(`{"profiles": [
+			{"traces_enabled": false, "protocol": "http", "metrics_enabled": true, "metrics_endpoint": %q, "export_timeout": 1}
+		]}`, srv.URL+"/v1/metrics")
+		var cfg Config
+		if err := sonic.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		plugin, err := Init(context.Background(), &cfg, testLogger{}, nil, "")
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		t.Cleanup(func() { _ = plugin.Cleanup() })
+
+		go func() { _ = plugin.GetMetricsExporter().provider.ForceFlush(context.Background()) }()
+		select {
+		case got := <-attempt:
+			if got > 3*time.Second {
+				t.Errorf("metrics export ran %v, want it cut near export_timeout (1s)", got)
+			}
+		case <-time.After(8 * time.Second):
+			t.Fatal("metrics export still running after 8s, want it cut at export_timeout (1s)")
 		}
 	})
 }

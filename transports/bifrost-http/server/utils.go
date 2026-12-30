@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"time"
@@ -119,17 +120,14 @@ func (s *BifrostHTTPServer) CollectObservabilityPlugins() []schemas.Observabilit
 
 // CollectObservabilityLimits builds the name-keyed schemas.ObservabilityLimits map the
 // tracer uses to size each plugin's concurrency budget and inject timeout, from the
-// generic semaphore_size/inject_timeout fields on each plugin's PluginConfig entry (see
-// schemas.PluginConfig) — not from anything the plugin itself declares. A plugin with an
+// generic semaphore_size/inject_timeout fields config.json gives each plugin (lib.Config.PluginLimits),
+// not from anything the plugin itself declares. A plugin with an
 // unset or malformed field is simply absent from the map (or has a zero field), so the
 // tracer falls back to its own defaults; config-schema validation (minimum/pattern on
 // plugins[].semaphore_size/inject_timeout) is what actually rejects bad values upstream.
 func (s *BifrostHTTPServer) CollectObservabilityLimits() map[string]schemas.ObservabilityLimits {
-	limits := make(map[string]schemas.ObservabilityLimits, len(s.Config.PluginConfigs))
-	for _, cfg := range s.Config.PluginConfigs {
-		if cfg == nil || (cfg.SemaphoreSize == nil && cfg.InjectTimeout == nil) {
-			continue
-		}
+	limits := make(map[string]schemas.ObservabilityLimits, len(s.Config.PluginLimits))
+	for _, cfg := range s.Config.PluginLimits {
 		var l schemas.ObservabilityLimits
 		if cfg.SemaphoreSize != nil && *cfg.SemaphoreSize > 0 {
 			l.SemaphoreSize = *cfg.SemaphoreSize
@@ -237,6 +235,7 @@ func (s *BifrostHTTPServer) updateKeyStatus(
 	// Update each key/provider status individually, then re-read each changed key, or the provider
 	// for a keyless provider's own status, once.
 	var changed []livestore.Ref
+	var targets []schemas.ModelProvider // the provider of each changed row
 	for i, ks := range keyStatuses {
 		if last[statusTarget{ks.Provider, ks.KeyID}] != i {
 			continue
@@ -277,6 +276,7 @@ func (s *BifrostHTTPServer) updateKeyStatus(
 		}
 		if !slices.Contains(changed, ref) {
 			changed = append(changed, ref)
+			targets = append(targets, ks.Provider)
 		}
 	}
 	// Records are never changed in place: re-read the changed rows so memory holds them as written.
@@ -285,7 +285,55 @@ func (s *BifrostHTTPServer) updateKeyStatus(
 	if len(changed) == 0 {
 		return
 	}
+	before := make([]any, len(changed))
+	for i, ref := range changed {
+		before[i] = s.providerSettings(ref)
+	}
 	if err := s.Config.LiveStore.Refresh(ctx, changed, lib.RefreshRetry()...); err != nil {
 		logger.Error("failed to refresh %d keys or providers after status updates: %v", len(changed), err)
+		return
 	}
+	// The re-read takes the whole row, so a settings edit this node had not followed is in memory
+	// now: its provider is rebuilt from it, since the record no longer shows it as missed.
+	var edited []schemas.ModelProvider
+	for i, ref := range changed {
+		if slices.Contains(edited, targets[i]) || reflect.DeepEqual(before[i], s.providerSettings(ref)) {
+			continue
+		}
+		edited = append(edited, targets[i])
+	}
+	for _, provider := range edited {
+		if err := s.ReloadProvider(ctx, provider); err != nil {
+			logger.Error("failed to reload provider %s after a status update read an edit of it: %v", provider, err)
+		}
+	}
+}
+
+// providerSettings returns a copy of the provider or provider key record ref names with its model
+// discovery status left out, nil when memory holds none: what a status write leaves as it was.
+func (s *BifrostHTTPServer) providerSettings(ref livestore.Ref) any {
+	if ref.Kind == livestore.KindProvider {
+		held, ok := s.Config.LiveStore.Collections.Providers.Get(ref.ID)
+		if !ok {
+			return nil
+		}
+		settings := *held
+		settings.Config.Status, settings.Config.Description = "", ""
+		return settings
+	}
+	held, ok := s.Config.LiveStore.Collections.ProviderKeys.Get(ref.ID)
+	if !ok {
+		return nil
+	}
+	settings := *held
+	settings.Key.Status, settings.Key.Description = "", ""
+	return settings
+}
+
+// hasClientAndConfigStore reports whether the server has its Bifrost client and a config store.
+// The server builds the client with a relay runtime (RelaysConfig) exactly when it has a config
+// store, so this is also whether the client serves relays: the relay routes, the relay job sweeper
+// and the relay manager methods run only when it holds.
+func (s *BifrostHTTPServer) hasClientAndConfigStore() bool {
+	return s.Client != nil && s.Config != nil && s.Config.ConfigStore != nil
 }

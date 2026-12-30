@@ -124,7 +124,13 @@ plugins:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Create a new plugin
     description: |
-      Creates a new plugin with the specified configuration.
+      Creates a new plugin with the specified configuration, then loads it when it is enabled. An enabled
+      `semantic_cache` config is validated before it is stored, so one that fails answers 400 and stores
+      nothing. A plugin that is stored but then does not load (its `Init` fails, a vector store namespace
+      already holds another dimension), or that could not be loaded into memory, stays stored and answers
+      500 with error code `saved_not_applied`; nothing serves it until a later save or a restart loads it.
+      A restart loads the same stored configuration, so a plugin that refuses its configuration keeps
+      failing until the configuration is changed.
       The built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,
       `prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request
       naming one is refused with 400.
@@ -167,7 +173,7 @@ plugins:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -234,7 +240,12 @@ plugins:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Update a plugin
     description: |
-      Updates a plugin's configuration. Will reload or stop the plugin based on enabled status.
+      Updates a plugin's configuration, then reloads the plugin when it is enabled or stops it when it is
+      not. An enabled `semantic_cache` config is validated before it is stored, so one that fails answers
+      400 and changes nothing; a disabled one is not checked, so a cache that no longer passes can still be
+      disabled. When the new configuration is stored but does not load, or could not be loaded into
+      memory, it stays stored, the instance running before keeps serving, and the answer is 500 with error
+      code `saved_not_applied`.
       The built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,
       `prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request
       naming one is refused with 400.
@@ -286,7 +297,7 @@ plugins:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -303,7 +314,8 @@ plugins:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Delete a plugin
     description: |
-      Removes a plugin from the configuration and stops it if running.
+      Removes a plugin from the configuration and stops it if running. A delete that is stored but that
+      memory or the running plugins did not follow answers 500 with error code `saved_not_applied`.
       The built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,
       `prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request
       naming one is refused with 400.
@@ -335,6 +347,6 @@ plugins:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
