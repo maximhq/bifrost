@@ -179,6 +179,7 @@ func RoutingFallbackStrings(fallbacks []RoutingFallback) []string {
 // the probability of each target being selected and must sum to 1 across all targets in a rule.
 // The composite (RuleID, Provider, Model, KeyID) is unique to prevent duplicate target configs.
 type TableRoutingTarget struct {
+	ID              uint    `gorm:"primaryKey;autoIncrement" json:"-"` // surrogate key; gives the table a replica identity for logical replication
 	RuleID          string  `gorm:"type:varchar(255);not null;index;uniqueIndex:idx_routing_target_config" json:"-"`
 	Provider        *string `gorm:"type:varchar(255);uniqueIndex:idx_routing_target_config" json:"provider,omitempty"` // nil = use incoming provider
 	Model           *string `gorm:"type:varchar(255);uniqueIndex:idx_routing_target_config" json:"model,omitempty"`    // nil = use incoming model

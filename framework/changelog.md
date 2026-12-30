@@ -1,3 +1,4 @@
+- fix: configstore - routing_targets and model_router_targets get an id primary key (migration add_target_tables_primary_key, non-rollbackable), so routing rule and model router target writes no longer fail with SQLSTATE 55000 on PostgreSQL databases whose publications publish deletes
 - fix: configstore, jobaccounting - a batch job created through a key alias keeps the alias target in the new `batch_jobs.target_model` column and settles under it
 - fix: model catalog - keep configured vLLM names routable during partial model discovery
 - fix: model catalog - match vLLM names and aliases to the key that contributed each model
