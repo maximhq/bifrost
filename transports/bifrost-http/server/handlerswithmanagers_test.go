@@ -1,0 +1,75 @@
+package server
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+
+	"github.com/fasthttp/router"
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/featureflags"
+	"github.com/maximhq/bifrost/framework/mcp_headers"
+	"github.com/maximhq/bifrost/framework/mcpdiscovery"
+	"github.com/maximhq/bifrost/framework/oauth2"
+	"github.com/maximhq/bifrost/plugins/governance"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+)
+
+// routeStatus serves one request through r and returns its status, with any route r does not
+// know answered 418 so a missing route cannot pass for a refused request.
+func routeStatus(r *router.Router, method, path string) int {
+	r.NotFound = func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusTeapot) }
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(method)
+	ctx.Request.SetRequestURI(path)
+	r.Handler(ctx)
+	return ctx.Response.StatusCode()
+}
+
+// TestSidekiqRoutesWithoutARunnerAnswerUnavailable registers the API routes with a config store
+// and no background job runner: the job routes answer 503 from the handler's own check, so a
+// missing runner is never called.
+func TestSidekiqRoutesWithoutARunnerAnswerUnavailable(t *testing.T) {
+	SetLogger(noopTestLogger{})
+	handlers.SetLogger(noopTestLogger{})
+	lib.SetLogger(noopTestLogger{})
+	t.Cleanup(func() { SetLogger(nil) })
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	t.Cleanup(cancel)
+	store, err := configstore.NewConfigStore(ctx, &configstore.Config{
+		Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
+		Config: &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")},
+	}, noopTestLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+
+	live := liveStoreForTest(t)
+	config := &lib.Config{ConfigStore: store}
+	require.NoError(t, config.AttachLiveStore(live))
+	config.FeatureFlags, err = featureflags.New(live, featureflags.Config{})
+	require.NoError(t, err)
+	config.OAuthProvider, err = oauth2.NewOAuth2Provider(store, live, noopTestLogger{})
+	require.NoError(t, err)
+	config.MCPHeadersProvider, err = mcp_headers.NewProvider(store, live, noopTestLogger{})
+	require.NoError(t, err)
+	config.MCPPerUserDiscoveryStore, err = mcpdiscovery.NewPerUserStore(store, live, noopTestLogger{})
+	require.NoError(t, err)
+	plugins := []schemas.BasePlugin{namedPlugin{name: governance.PluginName}}
+	config.BasePlugins.Store(&plugins)
+	s := &BifrostHTTPServer{Ctx: ctx, Config: config, Router: router.New(), Client: &bifrost.Bifrost{}}
+	require.NoError(t, s.RegisterAPIRoutes(ctx, s))
+	t.Cleanup(func() {
+		if s.WarpHandler != nil {
+			s.WarpHandler.Shutdown()
+		}
+		s.skillsServingHandler.Close()
+	})
+
+	require.Equal(t, fasthttp.StatusServiceUnavailable, routeStatus(s.Router, fasthttp.MethodGet, "/api/sidekiq/jobs"), "listing jobs without a runner")
+	require.Equal(t, fasthttp.StatusServiceUnavailable, routeStatus(s.Router, fasthttp.MethodPost, "/api/sidekiq/jobs/x/cancel"), "cancelling a job without a runner")
+}

@@ -27,8 +27,8 @@ func SpanEnrichmentFromContext(ctx context.Context) *SpanEnrichment {
 	e.VirtualKeyName = str(BifrostContextKeyGovernanceVirtualKeyName)
 	e.SelectedKeyID = str(BifrostContextKeySelectedKeyID)
 	e.SelectedKeyName = str(BifrostContextKeySelectedKeyName)
-	e.RoutingRuleID = str(BifrostContextKeyGovernanceRoutingRuleID)
-	e.RoutingRuleName = str(BifrostContextKeyGovernanceRoutingRuleName)
+	e.ModelRouterID = str(BifrostContextKeyModelRouterID)
+	e.ModelRouterName = str(BifrostContextKeyModelRouterName)
 	e.TeamID = str(BifrostContextKeyGovernanceTeamID)
 	e.TeamName = str(BifrostContextKeyGovernanceTeamName)
 	e.CustomerID = str(BifrostContextKeyGovernanceCustomerID)
@@ -37,6 +37,9 @@ func SpanEnrichmentFromContext(ctx context.Context) *SpanEnrichment {
 	e.BusinessUnitName = str(BifrostContextKeyGovernanceBusinessUnitName)
 	e.ProjectID = str(BifrostContextKeyGovernanceProjectID)
 	e.ProjectName = str(BifrostContextKeyGovernanceProjectName)
+	e.PromptID = str(BifrostContextKeySelectedPromptID)
+	e.PromptName = str(BifrostContextKeySelectedPromptName)
+	e.PromptVersion = str(BifrostContextKeySelectedPromptVersion)
 	e.UserID = str(BifrostContextKeyUserID)
 	e.UserName = str(BifrostContextKeyUserName)
 	e.UserEmail = str(BifrostContextKeyUserEmail)
@@ -74,9 +77,9 @@ func (e *SpanEnrichment) ApplyToSpan(span *Span) {
 		span.SetAttribute(AttrBifrostSelectedKeyID, e.SelectedKeyID)
 		span.SetAttribute(AttrBifrostSelectedKeyName, e.SelectedKeyName)
 	}
-	if e.RoutingRuleID != "" {
-		span.SetAttribute(AttrBifrostRoutingRuleID, e.RoutingRuleID)
-		span.SetAttribute(AttrBifrostRoutingRuleName, e.RoutingRuleName)
+	if e.ModelRouterID != "" {
+		span.SetAttribute(AttrBifrostModelRouterID, e.ModelRouterID)
+		span.SetAttribute(AttrBifrostModelRouterName, e.ModelRouterName)
 	}
 	setSpanStr(span, AttrBifrostTeamID, e.TeamID)
 	setSpanStr(span, AttrBifrostTeamName, e.TeamName)
@@ -86,6 +89,9 @@ func (e *SpanEnrichment) ApplyToSpan(span *Span) {
 	setSpanStr(span, AttrBifrostBusinessUnitName, e.BusinessUnitName)
 	setSpanStr(span, AttrBifrostProjectID, e.ProjectID)
 	setSpanStr(span, AttrBifrostProjectName, e.ProjectName)
+	setSpanStr(span, AttrBifrostPromptID, e.PromptID)
+	setSpanStr(span, AttrBifrostPromptName, e.PromptName)
+	setSpanStr(span, AttrBifrostPromptVersion, e.PromptVersion)
 	setSpanStr(span, AttrBifrostUserID, e.UserID)
 	setSpanStr(span, AttrBifrostUserName, e.UserName)
 	setSpanStr(span, AttrBifrostUserEmail, e.UserEmail)

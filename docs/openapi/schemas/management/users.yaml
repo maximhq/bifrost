@@ -10,7 +10,14 @@ UserObject:
     email:
       type: string
       format: email
-      description: User's email address
+      description: >
+        User's email address. A service account has no mailbox and carries a generated
+        `svc-<id>@service.local` address instead.
+    is_service_account:
+      type: boolean
+      description: >
+        True for a service account: a non-human identity for automation that holds a role, teams
+        and virtual keys, cannot sign in, and is never modified or removed by directory sync.
     role_id:
       type: integer
       nullable: true
@@ -63,9 +70,11 @@ UserObject:
 
 CreateUserRequest:
   type: object
+  description: >
+    Creates a human user or a service account. A human user needs `email`; a service account sets
+    `is_service_account` to true and sends no `email`.
   required:
     - name
-    - email
   properties:
     name:
       type: string
@@ -74,10 +83,34 @@ CreateUserRequest:
       type: string
       format: email
       pattern: '^[^\s@]+@[^\s@]+\.[^\s@]+$'
-      description: User's email address (must be unique)
+      description: >
+        User's email address (must be unique). Required for a human user. Must be omitted for a
+        service account, which gets a generated address; the request is rejected with 400 otherwise.
+        The `service.local` domain is reserved for service accounts.
+    is_service_account:
+      type: boolean
+      default: false
+      description: >
+        Set to true to create a service account: a non-human identity for automation that holds a
+        role, teams and virtual keys, cannot sign in, and is never modified or removed by directory
+        sync.
     role_id:
       type: integer
       description: Optional RBAC role ID to assign
+  # A service account takes no email; every other user needs one.
+  if:
+    properties:
+      is_service_account:
+        const: true
+    required:
+      - is_service_account
+  then:
+    not:
+      required:
+        - email
+  else:
+    required:
+      - email
 
 UserResponse:
   type: object
@@ -153,6 +186,23 @@ AssignUserRoleRequest:
     role_id:
       type: integer
       description: ID of the RBAC role to assign
+
+SetUserContentLoggingRequest:
+  type: object
+  required:
+    - disable_content_logging
+  properties:
+    disable_content_logging:
+      type: [boolean, 'null']
+      description: 'The user''s own content-logging decision: true forces content off for the user''s traffic, false forces it on, null clears it back to inherit. The field is required, so an empty body is refused rather than read as a clear. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector''s own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.'
+
+SetUserContentLoggingResponse:
+  type: object
+  properties:
+    user_id:
+      type: string
+    disable_content_logging:
+      type: [boolean, 'null']
 
 # ---- User Teams ----
 
@@ -302,3 +352,135 @@ UserVirtualKeyLookupResponse:
       description: Virtual keys assigned to this user
       items:
         $ref: '#/UserVirtualKeySummary'
+
+UserLimits:
+  type: object
+  description: What caps one person's spend, by access profile
+  required:
+    - user_id
+    - profiles
+  properties:
+    user_id:
+      type: string
+    name:
+      type: string
+    profiles:
+      type: array
+      description: Every access profile attached to the user, active or not
+      items:
+        $ref: '#/UserLimitsProfile'
+
+UserLimitsProfile:
+  type: object
+  required:
+    - name
+    - active
+    - allow_all_providers
+    - budgets
+    - providers
+  properties:
+    name:
+      type: string
+    active:
+      type: boolean
+    expires_at:
+      type: string
+      format: date-time
+    allow_all_providers:
+      type: boolean
+    budgets:
+      type: array
+      items:
+        $ref: '#/UserLimitsBudget'
+    rate_limit:
+      $ref: '#/UserLimitsRateLimit'
+    providers:
+      type: array
+      items:
+        type: object
+        required:
+          - provider
+          - budgets
+        properties:
+          provider:
+            type: string
+          allowed_models:
+            type: array
+            items:
+              type: string
+          blacklisted_models:
+            type: array
+            items:
+              type: string
+          budgets:
+            type: array
+            items:
+              $ref: '#/UserLimitsBudget'
+          rate_limit:
+            $ref: '#/UserLimitsRateLimit'
+          model_budgets:
+            type: array
+            items:
+              type: object
+              required:
+                - model
+                - budgets
+              properties:
+                model:
+                  type: string
+                budgets:
+                  type: array
+                  items:
+                    $ref: '#/UserLimitsBudget'
+                rate_limit:
+                  $ref: '#/UserLimitsRateLimit'
+
+UserLimitsBudget:
+  type: object
+  description: One budget, in US dollars
+  properties:
+    id:
+      type: string
+    max_limit_usd:
+      type: number
+      description: The limit in force, including an active override
+    current_usage_usd:
+      type: number
+    remaining_usd:
+      type: number
+      description: max(0, max_limit_usd - current_usage_usd)
+    reset_duration:
+      type: string
+      description: How often the budget resets, e.g. 1M
+    last_reset:
+      type: string
+      format: date-time
+    override_active:
+      type: boolean
+      description: Present and true while a budget override is in force
+  required:
+    - id
+    - max_limit_usd
+    - current_usage_usd
+    - remaining_usd
+    - reset_duration
+    - last_reset
+
+UserLimitsRateLimit:
+  type:
+    - object
+    - 'null'
+  description: A rate limit; only the limits that are set appear
+  properties:
+    token_max_limit:
+      type: integer
+    token_current_usage:
+      type: integer
+    token_reset_duration:
+      type: string
+    request_max_limit:
+      type: integer
+    request_current_usage:
+      type: integer
+    request_reset_duration:
+      type: string

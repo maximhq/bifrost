@@ -108,7 +108,7 @@ func TestRecordA2AMetricsFromTrace(t *testing.T) {
 		},
 	}
 
-	(&OtelPlugin{}).recordA2AMetricsFromTrace(context.Background(), m, trace)
+	(&OtelPlugin{}).recordA2AMetricsFromTrace(context.Background(), m, trace, nil)
 
 	var rm metricdata.ResourceMetrics
 	if err := reader.Collect(context.Background(), &rm); err != nil {

@@ -1,6 +1,6 @@
 import { Plugin } from "@/lib/types/plugins";
 import { createSlice, PayloadAction } from "@reduxjs/toolkit";
-import { pluginsApi } from "../apis";
+import { pluginsApi } from "../apis/pluginsApi";
 
 interface PluginState {
 	selectedPlugin?: Plugin;

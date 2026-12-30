@@ -1,0 +1,40 @@
+package oauth2
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
+	"github.com/stretchr/testify/require"
+)
+
+// TestCrossAppAccessGrantsLeaveWithTheirUser checks the Cross App Access grants row of the
+// caller-keyed cache contract: the user's caller label, which a removal or access change of the user
+// drops, reaches the grants held for the user on every client and keeps another user's.
+func TestCrossAppAccessGrantsLeaveWithTheirUser(t *testing.T) {
+	t.Run("Cross App Access grants", func(t *testing.T) {
+		live := testLiveStore(t)
+		grants, err := newIDJAGGrantCache(live, func(context.Context, idjagGrantRequest) (*idjagGrant, error) {
+			return &idjagGrant{assertion: "assertion", expiresAt: time.Now().Add(time.Hour)}, nil
+		})
+		require.NoError(t, err)
+		hold := func(key idjagGrantKey) {
+			_, err := grants.issue(context.Background(), idjagGrantRequest{key: key})
+			require.NoError(t, err)
+		}
+		hold(idjagGrantKey{userID: "alice", clientID: "mcp-1"})
+		hold(idjagGrantKey{userID: "alice", clientID: "mcp-2"})
+		hold(idjagGrantKey{userID: "bob", clientID: "mcp-1"})
+
+		live.DeleteByLabel(registry.CallerLabel(schemas.MCPAuthModeUser, "alice"))
+
+		for _, client := range []string{"mcp-1", "mcp-2"} {
+			_, held := grants.held(idjagGrantKey{userID: "alice", clientID: client})
+			require.False(t, held, "the removed user's grant on %s is exchanged again", client)
+		}
+		_, held := grants.held(idjagGrantKey{userID: "bob", clientID: "mcp-1"})
+		require.True(t, held, "another user's grant stays")
+	})
+}

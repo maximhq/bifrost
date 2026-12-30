@@ -134,7 +134,7 @@ Additional behavior:
 
 - Results are cached in `~/.claude/cache/gateway-models.json`.
 - A managed `availableModels` policy can filter the discovered list further.
-- Bifrost's Anthropic-compatible model response removes the `bedrock/` prefix. Selecting a discovered entry therefore sends a bare deployment name, which must resolve to Bedrock through the virtual key or a routing rule.
+- Bifrost's Anthropic-compatible model response removes the `bedrock/` prefix. Selecting a discovered entry therefore sends a bare deployment name, which must resolve to Bedrock through the virtual key or a [conditional router](/features/routers#conditional-routers). For a router, create one in **Models > Routers**, or with `POST /api/routing/model-routers` and `"mode": "conditional"`, whose condition matches the deployment name (for example `model == "claude-sonnet-5"`) and whose target sets `"provider": "bedrock"` with no model, so the deployment name is kept.
 
 See Claude Code's [gateway protocol reference](https://code.claude.com/docs/en/llm-gateway-protocol) and [model configuration guide](https://code.claude.com/docs/en/model-config) for the current discovery behavior and tier variables.
 
@@ -167,6 +167,6 @@ Open **Logs** in Bifrost and confirm the request used `bedrock` and resolved the
 | --- | --- | --- |
 | Deployment is absent from `/anthropic/v1/models` | It is missing from the provider-key or virtual-key allowlist | Add the bare deployment name to both allowlists, or intentionally use `*` on the provider key |
 | Bifrost lists the deployment but Claude Code does not | Its name does not begin with `claude` or `anthropic`, discovery was skipped, or managed settings filtered it | Rename the deployment, check the discovery variables, and inspect the discovery cache |
-| `could not auto resolve a provider` after selecting a discovered model | Claude Code sent a bare deployment name that did not resolve unambiguously | Use a Bedrock-only virtual key or add a Bedrock routing rule |
+| `could not auto resolve a provider` after selecting a discovered model | Claude Code sent a bare deployment name that did not resolve unambiguously | Use a Bedrock-only virtual key or add a conditional router whose target sets the `bedrock` provider |
 | The wrong model is used | A top-level Claude Code `model` setting overrides the environment variables | Remove the setting, restart Claude Code, and check `/model` |
 | Request headers are rejected | Bifrost Client Settings do not allow all required Claude Code headers | Set Allowed Headers to `*` or add the missing headers |

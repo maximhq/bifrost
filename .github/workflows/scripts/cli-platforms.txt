@@ -1,0 +1,8 @@
+# Platforms the CLI is released for, one <os>/<arch> per line, in build order.
+# Read by build-cli-executables.sh (the release build) and cli-cross-build.test.sh.
+# Blank lines and lines starting with # are ignored.
+darwin/amd64
+darwin/arm64
+linux/amd64
+linux/arm64
+windows/amd64
