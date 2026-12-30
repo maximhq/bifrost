@@ -838,8 +838,7 @@ func TestGenAISpeechLabelsACustomGeminiProviderAsPCM(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-			ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, tc.base)
-			extra := schemas.BifrostResponseExtraFields{RoutingInfo: schemas.RoutingInfo{Provider: "my-provider", Model: "gemini-2.5-flash-preview-tts"}}
+			extra := schemas.BifrostResponseExtraFields{RoutingInfo: schemas.RoutingInfo{Provider: "my-provider", BaseProvider: tc.base, Model: "gemini-2.5-flash-preview-tts"}}
 
 			response, err := route.SpeechResponseConverter(ctx, &schemas.BifrostSpeechResponse{Audio: []byte("pcm-audio-bytes"), ExtraFields: extra})
 			require.NoError(t, err)

@@ -2177,8 +2177,11 @@ type BifrostResponseExtraFields struct {
 type RoutingInfo struct {
 	// What actually handled this attempt
 	Provider ModelProvider `json:"provider,omitempty"`
-	Model    string        `json:"model,omitempty"` // model name passed to this attempt's key
-	Key      string        `json:"key,omitempty"`   // KeyName of the key used
+	// BaseProvider is the built-in provider a custom Provider is built on, empty for a built-in one. It
+	// stays with the response, so an answer replayed from a cache still names the format it was made in.
+	BaseProvider ModelProvider `json:"base_provider,omitempty"`
+	Model        string        `json:"model,omitempty"` // model name passed to this attempt's key
+	Key          string        `json:"key,omitempty"`   // KeyName of the key used
 
 	// Populated only when Model matched an entry in this key's Aliases map
 	ResolvedKeyAlias *ResolvedKeyAlias `json:"resolved_key_alias,omitempty"`

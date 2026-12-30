@@ -4,11 +4,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/vectorstore"
+	"github.com/maximhq/bifrost/plugins/semanticcache"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
@@ -110,5 +113,82 @@ func TestSpeechLabelsACustomGeminiProviderAsPCM(t *testing.T) {
 		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
 		require.Equal(t, "audio/L16;codec=pcm;rate=24000", string(ctx.Response.Header.ContentType()), "format %q", format)
 		require.Equal(t, "attachment; filename=speech.pcm", string(ctx.Response.Header.Peek("Content-Disposition")), "format %q", format)
+	}
+}
+
+// TestSpeechLabelsAReplayByTheProviderThatMadeIt pins that a cached answer shared between providers
+// (cache_by_provider off) is labelled by the provider that made the audio, not the one asked for it.
+func TestSpeechLabelsAReplayByTheProviderThatMadeIt(t *testing.T) {
+	const mp3 = "ID3\x04\x00mp3-frames"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1beta/") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/L16;codec=pcm;rate=24000","data":"FAAOAAoABwA="}}]}}]}`)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = io.WriteString(w, mp3)
+	}))
+	defer upstream.Close()
+	log := bifrost.NewNoOpLogger()
+	SetLogger(log)
+	provider := func(base schemas.ModelProvider, url string) configstore.ProviderConfig {
+		return configstore.ProviderConfig{
+			CustomProviderConfig:     &schemas.CustomProviderConfig{BaseProviderType: base},
+			NetworkConfig:            &schemas.NetworkConfig{BaseURL: url, AllowPrivateNetwork: true},
+			ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10},
+		}
+	}
+	key := func(id string) []schemas.Key {
+		return []schemas.Key{{ID: id, Name: id, Models: schemas.WhiteList{"*"}, Value: *schemas.NewSecretVar("k"), Weight: 1}}
+	}
+	config := libtest.FileOnlyGovernance(t, &lib.Config{},
+		map[schemas.ModelProvider]configstore.ProviderConfig{
+			"my-gemini": provider(schemas.Gemini, upstream.URL+"/v1beta"),
+			"my-openai": provider(schemas.OpenAI, upstream.URL),
+		},
+		map[schemas.ModelProvider][]schemas.Key{"my-gemini": key("gemini-key"), "my-openai": key("openai-key")},
+		nil,
+	)
+	store, err := vectorstore.NewVectorStore(t.Context(), &vectorstore.Config{Enabled: true, Type: vectorstore.VectorStoreTypeChromem, Config: vectorstore.ChromemConfig{}}, log)
+	require.NoError(t, err)
+	cache, err := semanticcache.Init(t.Context(), &semanticcache.Config{Dimension: 1, DefaultCacheKey: "speech", CacheByProvider: new(false)}, log, store)
+	require.NoError(t, err)
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{Account: lib.NewBaseAccount(config), Logger: log, LLMPlugins: []schemas.LLMPlugin{cache}})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	h, err := NewInferenceHandler(nil, client, config)
+	require.NoError(t, err)
+
+	const l16 = "audio/L16;codec=pcm;rate=24000"
+	for _, tc := range []struct{ name, maker, asker, format, contentType, filename string }{
+		{"openai mp3 for gemini", "my-openai", "my-gemini", "", "audio/mpeg", "speech.mp3"},
+		{"gemini pcm for openai", "my-gemini", "my-openai", "", l16, "speech.pcm"},
+		{"gemini pcm for openai, asked as pcm", "my-gemini", "my-openai", "pcm", l16, "speech.pcm"},
+		{"gemini pcm for itself", "my-gemini", "my-gemini", "", l16, "speech.pcm"},
+		{"openai mp3 for itself", "my-openai", "my-openai", "", "audio/mpeg", "speech.mp3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			send := func(provider string) *fasthttp.RequestCtx {
+				body := `{"model":"` + provider + `/gemini-2.5-flash-preview-tts","voice":"Kore","input":"` + tc.name + `"`
+				if tc.format != "" {
+					body += `,"response_format":"` + tc.format + `"`
+				}
+				ctx := &fasthttp.RequestCtx{}
+				ctx.Request.Header.SetMethod("POST")
+				ctx.Request.SetRequestURI("/v1/audio/speech")
+				ctx.Request.SetBodyString(body + "}")
+				h.speech(ctx)
+				require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
+				return ctx
+			}
+			made := send(tc.maker)
+			cache.(*semanticcache.Plugin).WaitForPendingOperations()
+			replayed := send(tc.asker)
+			require.Equal(t, "true", string(replayed.Response.Header.Peek(lib.HeaderBifrostCacheHit)), "the second answer comes from the cache")
+			require.Equal(t, made.Response.Body(), replayed.Response.Body())
+			require.Equal(t, tc.contentType, string(replayed.Response.Header.ContentType()))
+			require.Equal(t, "attachment; filename="+tc.filename, string(replayed.Response.Header.Peek("Content-Disposition")))
+		})
 	}
 }

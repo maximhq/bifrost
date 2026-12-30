@@ -5434,19 +5434,6 @@ func (bifrost *Bifrost) baseProviderType(providerKey schemas.ModelProvider) sche
 	return providerKey
 }
 
-// recordAnsweredBaseProvider records on ctx the built-in provider behind an answer a plugin gave, which
-// only a provider worker does otherwise. preReq is the request the pre-hooks left; provider is used when
-// they left none. A standard provider is its own base, so only a custom one is looked up.
-func (bifrost *Bifrost) recordAnsweredBaseProvider(ctx *schemas.BifrostContext, preReq *schemas.BifrostRequest, provider schemas.ModelProvider) {
-	if preReq != nil {
-		provider, _, _ = preReq.GetRequestFields()
-	}
-	if !IsStandardProvider(provider) {
-		provider = bifrost.baseProviderType(provider)
-	}
-	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, provider)
-}
-
 // ComputeRawStorageForProvider determines whether raw request/response payloads should be
 // captured and stored in log records for the given provider. This is the same computation
 // performed inside executeRequest (lines 5675-5713), exported for callers that bypass
@@ -6685,9 +6672,6 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	preReq, shortCircuit, preCount := pipeline.RunLLMPreHooks(ctx, req)
 	bifrost.endCoreSpan(prePipeSpan)
 	if shortCircuit != nil {
-		if shortCircuit.Response != nil || shortCircuit.Stream != nil {
-			bifrost.recordAnsweredBaseProvider(ctx, preReq, provider)
-		}
 		// Handle short-circuit with response (success case)
 		if shortCircuit.Response != nil {
 			shortCircuit.Response.PopulateExtraFields(req.RequestType, provider, model, model)
@@ -6976,9 +6960,6 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 	preReq, shortCircuit, preCount := pipeline.RunLLMPreHooks(ctx, req)
 	bifrost.endCoreSpan(prePipeSpan)
 	if shortCircuit != nil {
-		if shortCircuit.Response != nil || shortCircuit.Stream != nil {
-			bifrost.recordAnsweredBaseProvider(ctx, preReq, provider)
-		}
 		// A stream's headers are written from the routing info a provider worker records for each
 		// attempt, and a plugin's answer runs on no worker. On a fallback the previous attempt's
 		// record would still stand and the headers would name the provider that failed, so the
@@ -6991,6 +6972,9 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 				answered := schemas.RoutingInfo{Provider: provider, Model: model}
 				if preReq != nil {
 					answered.Provider, answered.Model, _ = preReq.GetRequestFields()
+				}
+				if base := bifrost.baseProviderType(answered.Provider); base != answered.Provider {
+					answered.BaseProvider = base
 				}
 				answered.ApplyRequestRouting(ctx)
 				layerFallbackIdentity(ctx, &answered)
@@ -8753,6 +8737,9 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// itself: it also reads BifrostContextKeyResolvedAlias, which at this point on a
 		// fallback still holds the previous attempt's alias (clearCtxForFallback keeps
 		// it), and would pin the primary's alias onto the fallback's error.
+		if baseProvider != attemptRoutingInfo.Provider {
+			attemptRoutingInfo.BaseProvider = baseProvider
+		}
 		attemptRoutingInfo.ApplyRequestRouting(req.Context)
 		// lastAttemptFinalizer captures the LAST attempt's postHookSpanFinalizer for the
 		// worker-level error fallback below. Single-threaded write (assigned by the retry

@@ -84,6 +84,7 @@ const (
 // generations, matching the JSON body contract on native routes.
 const (
 	HeaderBifrostRoutingInfoProvider                = "x-bifrost-routing-info-provider"
+	HeaderBifrostRoutingInfoBaseProvider            = "x-bifrost-routing-info-base-provider"
 	HeaderBifrostRoutingInfoModel                   = "x-bifrost-routing-info-model"
 	HeaderBifrostRoutingInfoKey                     = "x-bifrost-routing-info-key"
 	HeaderBifrostRoutingInfoAliasModelID            = "x-bifrost-routing-info-alias-model-id"
@@ -144,7 +145,7 @@ var ExposedResponseHeaders = strings.Join([]string{
 	HeaderBifrostRequestID, HeaderBifrostTraceID, HeaderRequestID,
 	HeaderBifrostProvider, HeaderBifrostOriginalModel, HeaderBifrostResolvedModel,
 	HeaderBifrostFallbackIndex, HeaderBifrostRequestType, HeaderBifrostUpstreamLatency,
-	HeaderBifrostRoutingInfoProvider, HeaderBifrostRoutingInfoModel, HeaderBifrostRoutingInfoKey,
+	HeaderBifrostRoutingInfoProvider, HeaderBifrostRoutingInfoBaseProvider, HeaderBifrostRoutingInfoModel, HeaderBifrostRoutingInfoKey,
 	HeaderBifrostRoutingInfoAliasModelID, HeaderBifrostRoutingInfoAliasModelName, HeaderBifrostRoutingInfoAliasModelFamily,
 	HeaderBifrostRoutingInfoIsFallback, HeaderBifrostRoutingInfoPrimaryProvider, HeaderBifrostRoutingInfoPrimaryModel,
 	HeaderBifrostRoutingInfoServerSideFallbackModel, HeaderBifrostRoutingInfoRequestedProvider, HeaderBifrostRoutingInfoRequestedModel,
@@ -337,6 +338,9 @@ func applyBifrostResponseHeaders(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.B
 	ri := extra.RoutingInfo
 	if ri.Provider != "" {
 		ctx.Response.Header.Set(HeaderBifrostRoutingInfoProvider, string(ri.Provider))
+	}
+	if ri.BaseProvider != "" {
+		ctx.Response.Header.Set(HeaderBifrostRoutingInfoBaseProvider, string(ri.BaseProvider))
 	}
 	if ri.Model != "" {
 		ctx.Response.Header.Set(HeaderBifrostRoutingInfoModel, ri.Model)

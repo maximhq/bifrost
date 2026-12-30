@@ -1364,7 +1364,7 @@ func (g *GenericRouter) handleNonStreamingRequest(ctx *fasthttp.RequestCtx, conf
 			if params := bifrostReq.SpeechRequest.Params; params != nil {
 				responseFormat = params.ResponseFormat
 			}
-			contentType, filename := lib.SpeechLabels(bifrostCtx, responseFormat, speechResponse)
+			contentType, filename := lib.SpeechLabels(responseFormat, speechResponse)
 			ctx.Response.Header.Set("Content-Type", contentType)
 			ctx.Response.Header.Set("Content-Disposition", "attachment; filename="+filename)
 			ctx.Response.Header.Set("Content-Length", strconv.Itoa(len(speechResponse.Audio)))

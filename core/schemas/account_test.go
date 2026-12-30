@@ -1217,3 +1217,16 @@ func TestValidateKeyServiceTier(t *testing.T) {
 		}
 	}
 }
+
+// TestBuildRoutingInfoNamesTheBaseOfACustomProvider pins that the attempt's record names the built-in
+// provider behind a custom one, and leaves it out for a built-in provider.
+func TestBuildRoutingInfoNamesTheBaseOfACustomProvider(t *testing.T) {
+	ctx := NewBifrostContext(context.Background(), NoDeadline)
+	ctx.SetValue(BifrostContextKeyBaseProviderType, Gemini)
+	if got := BuildRoutingInfo(ctx, "my-gemini", "gemini-2.5-flash-preview-tts", Key{}); got.Provider != "my-gemini" || got.BaseProvider != Gemini {
+		t.Fatalf("custom provider: got provider %q on base %q, want my-gemini on gemini", got.Provider, got.BaseProvider)
+	}
+	if got := BuildRoutingInfo(ctx, Gemini, "gemini-2.5-flash-preview-tts", Key{}); got.BaseProvider != "" {
+		t.Fatalf("built-in provider: got base %q, want none", got.BaseProvider)
+	}
+}

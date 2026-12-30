@@ -19,6 +19,10 @@ BifrostRoutingInfoProvider:
   description: "Provider that ran the attempt."
   schema: {type: string}
 
+BifrostRoutingInfoBaseProvider:
+  description: "Built-in provider the custom provider that ran the attempt is built on. Sent only for a custom provider."
+  schema: {type: string}
+
 BifrostRoutingInfoModel:
   description: "Model sent to that provider."
   schema: {type: string}
@@ -145,6 +149,8 @@ InferenceErrorHeaders:
     $ref: '#/RequestIdLegacy'
   x-bifrost-routing-info-provider:
     $ref: '#/BifrostRoutingInfoProvider'
+  x-bifrost-routing-info-base-provider:
+    $ref: '#/BifrostRoutingInfoBaseProvider'
   x-bifrost-routing-info-model:
     $ref: '#/BifrostRoutingInfoModel'
   x-bifrost-routing-info-key:
@@ -185,6 +191,8 @@ InferenceSuccessHeaders:
     $ref: '#/RequestIdLegacy'
   x-bifrost-routing-info-provider:
     $ref: '#/BifrostRoutingInfoProvider'
+  x-bifrost-routing-info-base-provider:
+    $ref: '#/BifrostRoutingInfoBaseProvider'
   x-bifrost-routing-info-model:
     $ref: '#/BifrostRoutingInfoModel'
   x-bifrost-routing-info-key:

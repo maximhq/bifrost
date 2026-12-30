@@ -97,6 +97,9 @@ RoutingInfo:
     provider:
       $ref: '#/ModelProvider'
       description: Provider that ran the attempt
+    base_provider:
+      $ref: '#/ModelProvider'
+      description: Built-in provider the custom provider that ran the attempt is built on. Omitted for a built-in provider.
     model:
       type: string
       description: Model sent to that provider

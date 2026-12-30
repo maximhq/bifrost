@@ -281,7 +281,7 @@ func CreateGenAIRouteConfigs(pathPrefix string) []RouteConfig {
 			return gemini.ToGeminiResponsesResponse(resp), nil
 		},
 		SpeechResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostSpeechResponse) (interface{}, error) {
-			return gemini.ToGeminiSpeechResponse(ctx, resp), nil
+			return gemini.ToGeminiSpeechResponse(resp), nil
 		},
 		TranscriptionResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostTranscriptionResponse) (interface{}, error) {
 			return gemini.ToGeminiTranscriptionResponse(resp), nil
@@ -318,7 +318,7 @@ func CreateGenAIRouteConfigs(pathPrefix string) []RouteConfig {
 			},
 			Cleanup: releaseGenAIStreamState,
 			SpeechStreamResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostSpeechStreamResponse) (string, interface{}, error) {
-				return "", gemini.ToGeminiSpeechStreamResponse(ctx, resp), nil
+				return "", gemini.ToGeminiSpeechStreamResponse(resp), nil
 			},
 			ErrorConverter: func(ctx *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
 				return gemini.ToGeminiError(err)

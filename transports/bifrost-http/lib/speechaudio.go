@@ -13,8 +13,8 @@ import (
 // is labelled as PCM (the same audio/L16 type the GenAI route uses) from the requested format alone,
 // never from the samples, which can begin with any bytes; everything else follows SpeechContentType and
 // SpeechAttachmentFilename.
-func SpeechLabels(ctx *schemas.BifrostContext, responseFormat string, resp *schemas.BifrostSpeechResponse) (contentType, filename string) {
-	if resp != nil && responseFormat != "wav" && gemini.IsTTS(ctx, resp.ExtraFields.RoutingInfo) {
+func SpeechLabels(responseFormat string, resp *schemas.BifrostSpeechResponse) (contentType, filename string) {
+	if resp != nil && responseFormat != "wav" && gemini.IsTTS(resp.ExtraFields.RoutingInfo) {
 		return gemini.PCMMimeType, "speech.pcm"
 	}
 	var audio []byte

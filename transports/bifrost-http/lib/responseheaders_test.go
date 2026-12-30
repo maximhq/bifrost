@@ -192,6 +192,7 @@ func TestApplyBifrostResponseHeaders(t *testing.T) {
 		})
 
 		assert.Equal(t, "openai", string(ctx.Response.Header.Peek(HeaderBifrostRoutingInfoProvider)))
+		assert.Empty(t, string(ctx.Response.Header.Peek(HeaderBifrostRoutingInfoBaseProvider)), "a built-in provider has no base")
 		assert.Equal(t, "gpt-5.6", string(ctx.Response.Header.Peek(HeaderBifrostRoutingInfoModel)))
 		assert.Equal(t, "openai-key", string(ctx.Response.Header.Peek(HeaderBifrostRoutingInfoKey)))
 		assert.Empty(t, string(ctx.Response.Header.Peek(HeaderBifrostRoutingInfoAliasModelID)))
@@ -200,6 +201,15 @@ func TestApplyBifrostResponseHeaders(t *testing.T) {
 		assert.Empty(t, string(ctx.Response.Header.Peek(HeaderBifrostRoutingInfoPrimaryProvider)))
 		assert.Empty(t, string(ctx.Response.Header.Peek(HeaderBifrostRoutingInfoPrimaryModel)))
 		assert.Empty(t, string(ctx.Response.Header.Peek(HeaderBifrostRoutingInfoServerSideFallbackModel)))
+	})
+
+	t.Run("a custom provider's base is sent", func(t *testing.T) {
+		ctx := &fasthttp.RequestCtx{}
+		ApplyBifrostResponseHeaders(ctx, newBifrostCtx(), schemas.BifrostResponseExtraFields{
+			RoutingInfo: schemas.RoutingInfo{Provider: "my-gemini", BaseProvider: schemas.Gemini},
+		})
+		assert.Equal(t, "my-gemini", string(ctx.Response.Header.Peek(HeaderBifrostRoutingInfoProvider)))
+		assert.Equal(t, "gemini", string(ctx.Response.Header.Peek(HeaderBifrostRoutingInfoBaseProvider)))
 	})
 
 	// The provider is another Bifrost: its x-bifrost-* headers describe its own hop and must not

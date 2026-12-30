@@ -3,7 +3,6 @@ package gemini
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/maximhq/bifrost/core/providers/utils"
@@ -194,8 +193,8 @@ const PCMMimeType = "audio/L16;codec=pcm;rate=24000"
 // IsTTS reports whether speech was served by a Gemini TTS model, which answers in headerless 24 kHz PCM
 // unless wav was asked for. A key alias hides the model behind its own name, and the model can carry the
 // models/ or google/ prefix the providers strip before calling upstream.
-func IsTTS(ctx *schemas.BifrostContext, routing schemas.RoutingInfo) bool {
-	if !servedByGemini(ctx, routing.Provider) {
+func IsTTS(routing schemas.RoutingInfo) bool {
+	if !servedByGemini(routing) {
 		return false
 	}
 	model := routing.Model
@@ -205,28 +204,24 @@ func IsTTS(ctx *schemas.BifrostContext, routing schemas.RoutingInfo) bool {
 	return strings.HasPrefix(NormalizeModelName(strings.TrimPrefix(model, "models/")), "gemini")
 }
 
-// servedByGemini reports whether provider answers Gemini TTS requests: Gemini, Vertex, or a custom provider
-// built on Gemini. ctx names the provider behind the request, which a cached answer from another
-// provider does not share, so it decides for custom providers only.
-func servedByGemini(ctx *schemas.BifrostContext, provider schemas.ModelProvider) bool {
-	if provider == schemas.Gemini || provider == schemas.Vertex {
-		return true
-	}
-	return schemas.ResolveBaseProvider(ctx, provider) == schemas.Gemini && !slices.Contains(schemas.StandardProviders, provider)
+// servedByGemini reports whether Gemini TTS made the speech: on Gemini, Vertex, or a custom provider built
+// on Gemini.
+func servedByGemini(routing schemas.RoutingInfo) bool {
+	return routing.Provider == schemas.Gemini || routing.Provider == schemas.Vertex || routing.BaseProvider == schemas.Gemini
 }
 
 // geminiSpeechMimeType labels speech audio for a GenAI client. The GenAI route asks for no format, so
 // Gemini TTS audio without a WAV header is PCM whatever its first bytes look like.
-func geminiSpeechMimeType(ctx *schemas.BifrostContext, audio []byte, routing schemas.RoutingInfo) string {
+func geminiSpeechMimeType(audio []byte, routing schemas.RoutingInfo) string {
 	mimeType := utils.DetectAudioMimeType(audio)
-	if mimeType != "audio/wav" && IsTTS(ctx, routing) {
+	if mimeType != "audio/wav" && IsTTS(routing) {
 		return PCMMimeType
 	}
 	return mimeType
 }
 
 // ToGeminiSpeechResponse converts a BifrostSpeechResponse to Gemini's GenerateContentResponse
-func ToGeminiSpeechResponse(ctx *schemas.BifrostContext, bifrostResp *schemas.BifrostSpeechResponse) *GenerateContentResponse {
+func ToGeminiSpeechResponse(bifrostResp *schemas.BifrostSpeechResponse) *GenerateContentResponse {
 	if bifrostResp == nil {
 		return nil
 	}
@@ -239,7 +234,7 @@ func ToGeminiSpeechResponse(ctx *schemas.BifrostContext, bifrostResp *schemas.Bi
 				{
 					InlineData: &Blob{
 						Data:     encodeBytesToBase64String(bifrostResp.Audio),
-						MIMEType: geminiSpeechMimeType(ctx, bifrostResp.Audio, bifrostResp.ExtraFields.RoutingInfo),
+						MIMEType: geminiSpeechMimeType(bifrostResp.Audio, bifrostResp.ExtraFields.RoutingInfo),
 					},
 				},
 			},
@@ -258,7 +253,7 @@ func ToGeminiSpeechResponse(ctx *schemas.BifrostContext, bifrostResp *schemas.Bi
 
 // ToGeminiSpeechStreamResponse converts a Bifrost speech stream chunk to the
 // GenerateContentResponse shape used by Gemini's streamGenerateContent SSE API.
-func ToGeminiSpeechStreamResponse(ctx *schemas.BifrostContext, bifrostResp *schemas.BifrostSpeechStreamResponse) *GenerateContentResponse {
+func ToGeminiSpeechStreamResponse(bifrostResp *schemas.BifrostSpeechStreamResponse) *GenerateContentResponse {
 	if bifrostResp == nil {
 		return nil
 	}
@@ -266,7 +261,7 @@ func ToGeminiSpeechStreamResponse(ctx *schemas.BifrostContext, bifrostResp *sche
 	genaiResp := &GenerateContentResponse{}
 	if len(bifrostResp.Audio) > 0 {
 		mimeType := utils.DetectAudioMimeType(bifrostResp.Audio)
-		if servedByGemini(ctx, bifrostResp.ExtraFields.RoutingInfo.Provider) {
+		if servedByGemini(bifrostResp.ExtraFields.RoutingInfo) {
 			// Gemini TTS stream chunks are headerless signed 16-bit PCM. Generic
 			// header detection falls back to audio/mp3 for headerless data, which
 			// makes native GenAI clients decode valid PCM as the wrong format.

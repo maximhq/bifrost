@@ -50,6 +50,7 @@ const TEXT_MODEL = "openrouter/openai/gpt-4o-mini";
 const EMBED_MODEL = "text-embedding-3-small";
 const EMBED = "scw-embed-{{run_id}}";
 const ALT = "scw-alt-{{run_id}}";
+const GEMINI_ALT = "scw-gemini-{{run_id}}";
 const BADEMBED = "scw-badembed-{{run_id}}";
 
 // Standard providers recreated after the clear-providers setup folder. Keys resolve through
@@ -61,11 +62,13 @@ const STANDARD_PROVIDERS = [
   { name: "cohere", env: "COHERE_API_KEY" },
   { name: "openrouter", env: "OPENROUTER_API_KEY" },
 ];
-// Custom providers on the OpenAI base: the embedding provider, a second provider for the
-// cache_by_provider rows, and an embedding provider whose key is invalid (S26).
+// Custom providers, on the OpenAI base unless base says otherwise: the embedding provider, a second
+// provider and one on Gemini for the cache_by_provider rows, and an embedding provider whose key is
+// invalid (S26).
 const CUSTOM_PROVIDERS = [
   { name: EMBED, value: "env.OPENAI_API_KEY" },
   { name: ALT, value: "env.OPENAI_API_KEY" },
+  { name: GEMINI_ALT, value: "env.GEMINI_API_KEY", base: "gemini" },
   { name: BADEMBED, value: "sk-deadbeef-invalid-000" },
 ];
 const BEDROCK_KEY = {
@@ -310,7 +313,7 @@ function folderP() {
   items.push(api("P4 add key to bedrock", "POST", ["api", "providers", "bedrock", "keys"], BEDROCK_KEY, { status: [200, 201] }));
   for (const p of CUSTOM_PROVIDERS) {
     items.push(
-      api(`P4 create provider ${p.name}`, "POST", ["api", "providers"], { provider: p.name, custom_provider_config: { base_provider_type: "openai", is_key_less: false } }, { status: [200, 201] })
+      api(`P4 create provider ${p.name}`, "POST", ["api", "providers"], { provider: p.name, custom_provider_config: { base_provider_type: p.base ?? "openai", is_key_less: false } }, { status: [200, 201] })
     );
     items.push(api(`P4 add key to ${p.name}`, "POST", ["api", "providers", p.name, "keys"], { name: `${p.name}-key`, value: p.value, models: ["*"], weight: 1 }, { status: [200, 201] }));
   }
@@ -527,6 +530,8 @@ function folderD() {
     write("D8 write on openai", "chat", chat("D8: reply with one word: ready."), [H.key("d8")], { save: "d8" }),
     hit("D8 openai hits", "chat", chat("D8: reply with one word: ready."), [H.key("d8")], { same: "d8" }),
     hit("D8 another provider hits the openai entry", "chat", chat("D8: reply with one word: ready.", { model: `${ALT}/gpt-4o-mini` }), [H.key("d8")], { same: "d8" }),
+    write("D8 speech write on a custom Gemini provider", "speech", { model: `${GEMINI_ALT}/gemini-2.5-flash-preview-tts`, input: "D8: semantic cache wiring.", voice: "Kore" }, [H.key("d8s")], { source: "headers", contentType: "audio/L16;codec=pcm;rate=24000", save: "d8s" }),
+    hit("D8 another provider's speech hit keeps the PCM label", "speech", { model: `${ALT}/gemini-2.5-flash-preview-tts`, input: "D8: semantic cache wiring.", voice: "Kore" }, [H.key("d8s")], { source: "headers", contentType: "audio/L16;codec=pcm;rate=24000", same: "d8s" }),
     putPlugin("D8 restore baseline", DIRECT()),
     write("D9 write with one system prompt", "chat", chatSystem("You are terse.", "D9: reply with one word: ready."), [H.key("d9")], { save: "d9" }),
     hit("D9 same system prompt hits", "chat", chatSystem("You are terse.", "D9: reply with one word: ready."), [H.key("d9")], { same: "d9" }),
