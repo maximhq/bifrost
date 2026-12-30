@@ -13,7 +13,7 @@ type TableRateLimit struct {
 
 	// Token limits with flexible duration
 	TokenMaxLimit      *int64    `gorm:"default:null" json:"token_max_limit,omitempty"`          // Maximum tokens allowed
-	TokenResetDuration *string   `gorm:"type:varchar(50)" json:"token_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y"
+	TokenResetDuration *string   `gorm:"type:varchar(50)" json:"token_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y", or "never"
 	TokenCurrentUsage  int64     `gorm:"default:0" json:"token_current_usage"`                   // Current token usage
 	TokenLastReset     time.Time `gorm:"index" json:"token_last_reset"`                          // Last time token counter was reset
 
@@ -34,7 +34,7 @@ type TableRateLimit struct {
 
 	// Request limits with flexible duration
 	RequestMaxLimit      *int64    `gorm:"default:null" json:"request_max_limit,omitempty"`          // Maximum requests allowed
-	RequestResetDuration *string   `gorm:"type:varchar(50)" json:"request_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y"
+	RequestResetDuration *string   `gorm:"type:varchar(50)" json:"request_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y", or "never"
 	RequestCurrentUsage  int64     `gorm:"default:0" json:"request_current_usage"`                   // Current request usage
 	RequestLastReset     time.Time `gorm:"index" json:"request_last_reset"`                          // Last time request counter was reset
 
@@ -43,9 +43,8 @@ type TableRateLimit struct {
 
 	// Deprecated: set calendar_aligned on the parent access profile / VK / team
 	// instead. Kept for backward compatibility with older config.json files;
-	// the OSS applyV1Compat path and the enterprise access-profile reconciler
-	// promote any true value here to the owner's top-level CalendarAligned at
-	// load time.
+	// loading config.json promotes any true value here to the owner's top-level
+	// CalendarAligned.
 	CalendarAlignedInput *bool `gorm:"-" json:"calendar_aligned,omitempty"`
 
 	// Derived from the owning entity. See TableBudget.IsCalendarAligned.
@@ -135,4 +134,15 @@ func (rl *TableRateLimit) AdoptCalendarAlignment(now time.Time) bool {
 	tokenMoved := adopt(rl.TokenResetDuration, &rl.TokenLastReset)
 	requestMoved := adopt(rl.RequestResetDuration, &rl.RequestLastReset)
 	return tokenMoved || requestMoved
+}
+
+// RollingWindowsEnded is TableBudget.RollingWindowEnded for each counter, which carry their own durations
+// and LastReset values. A counter without a duration has no window to end.
+func (rl *TableRateLimit) RollingWindowsEnded(now time.Time) (token, request bool) {
+	if rl == nil {
+		return false, false
+	}
+	token = rl.TokenResetDuration != nil && rollingWindowEnded(*rl.TokenResetDuration, rl.CreatedAt, rl.TokenLastReset, now)
+	request = rl.RequestResetDuration != nil && rollingWindowEnded(*rl.RequestResetDuration, rl.CreatedAt, rl.RequestLastReset, now)
+	return token, request
 }

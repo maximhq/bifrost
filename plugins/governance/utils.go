@@ -227,6 +227,20 @@ func hasDirectKeyAuth(ctx *schemas.BifrostContext) bool {
 	return ok
 }
 
+// isCallerCredentialUsed reports whether the caller's own credential, not a configured key, is what
+// this attempt sends to provider: a direct key, or a token that skips key selection on a provider core
+// skips it for. The skip flag stays on the context across fallbacks, so the provider is checked the
+// way core checks it; core drops a direct key before any fallback. A keyless custom provider is sent
+// no key at all, a direct one included.
+func isCallerCredentialUsed(ctx *schemas.BifrostContext, live *livestore.Store, provider schemas.ModelProvider, requestType schemas.RequestType) bool {
+	if hasDirectKeyAuth(ctx) {
+		stored, ok := live.Collections.Providers.Get(string(provider))
+		return !ok || stored.Config.CustomProviderConfig == nil || !stored.Config.CustomProviderConfig.IsKeyLess
+	}
+	return bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipKeySelection) &&
+		bifrost.IsKeySkippingAllowed(configuredBaseProvider(live, provider), requestType)
+}
+
 // presentedGrantBearingCredential reports whether the request carried a credential that should have
 // produced a grant. Two do: a virtual key, and the identity a caller authenticated as. Each names an
 // entity whose access is configured somewhere, so failing to find that entity is a failed
@@ -318,6 +332,39 @@ func PresentedAnyCredential(ctx *schemas.BifrostContext) bool {
 	return presentedGrantBearingCredential(ctx) || hasDirectKeyAuth(ctx)
 }
 
+// AnonymousListingRefusal answers a models listing before it fans out: with auth enforced on
+// inference, a listing that presented no credential gets the virtual_key_required refusal once,
+// where the fan-out would have run the pipeline, and been refused, once per configured provider.
+// Nil means the listing may proceed. The native GET /v1/models handler and the drop-in listings
+// (/openai/v1/models, /anthropic/v1/models, /genai/v1beta/models) both ask this, so an anonymous
+// probe gets the same answer on every route.
+func AnonymousListingRefusal(ctx *schemas.BifrostContext, authEnforced bool) *schemas.BifrostError {
+	if !authEnforced || PresentedAnyCredential(ctx) {
+		return nil
+	}
+	enterprise, _ := ctx.Value(schemas.BifrostContextKeyIsEnterprise).(bool)
+	refusal := virtualKeyRequiredError(enterprise)
+	refusal.ExtraFields.RequestType = schemas.ListModelsRequest
+	return refusal
+}
+
+// virtualKeyRequiredError is the refusal for a request that presented no credential while auth is
+// enforced on inference.
+func virtualKeyRequiredError(enterprise bool) *schemas.BifrostError {
+	message := "virtual key is required. Provide a virtual key via the x-bf-vk header."
+	if enterprise {
+		message = "authentication is required. Provide a virtual key (x-bf-vk), API key, or user token."
+	}
+	return &schemas.BifrostError{
+		Type:       new("virtual_key_required"),
+		StatusCode: new(401),
+		Error:      &schemas.ErrorField{Message: message},
+		// Declared, like every other refusal here: left to ClassifyErrorType, a bare 401 reads
+		// as the provider rejecting Bifrost's key.
+		ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypePolicyAccessDenied},
+	}
+}
+
 // presentedCredentialFor answers Evaluate's first step for one request: did it carry a credential
 // that counts for what it is asking to do? For a model call that is PresentedAnyCredential. A
 // direct key counts there because the caller is supplying the provider credential the call will
@@ -373,11 +420,14 @@ func PresentedCredentialResolved(ctx *schemas.BifrostContext) bool {
 // that session, and only its turns are refused.
 //
 // It is the provider and model gate evaluateAccess applies per turn, skip flags included, read from
-// the recorded access, so admission cannot drift from what the turns enforce. A request with no
+// the recorded access, so admission cannot drift from what the turns enforce: a request whose
+// credential bypasses key selection is held to the model's literal name, and on the caller's own
+// credential an unrestricted allowlist allows every model, as it does there. live and catalog are
+// the plugin's own; without live the access is asked as recorded. A request with no
 // recorded access (a direct provider key, or no credential on an open deployment) is unrestricted,
 // as it is there. Like the other admission questions it settles no limits, so callers run
 // PreRequestHook first and admission cannot double-count usage against the turns that follow.
-func RecordedAccessReaches(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) (providerAllowed, modelAllowed bool) {
+func RecordedAccessReaches(ctx *schemas.BifrostContext, live *livestore.Store, catalog *modelcatalog.ModelCatalog, provider schemas.ModelProvider, model string, requestType schemas.RequestType) (providerAllowed, modelAllowed bool) {
 	if ctx == nil {
 		return true, true
 	}
@@ -398,6 +448,9 @@ func RecordedAccessReaches(ctx *schemas.BifrostContext, provider schemas.ModelPr
 	// no model allowlist to check against.
 	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipModelCheck) || (skipProviderCheck && !providerConfigured) {
 		return true, true
+	}
+	if live != nil && runsAsWritten(ctx) {
+		access = literalAccessFor(access, catalog, live, isCallerCredentialUsed(ctx, live, provider, requestType))
 	}
 	return true, access.IsModelAllowed(string(provider), model)
 }
@@ -677,7 +730,7 @@ func contextOf(ctx *schemas.BifrostContext) context.Context {
 // no key that can serve the name, and core refuses that request at key selection anyway; so the
 // common alias request reads nothing from the context. A request that runs as written (a direct key,
 // skip key selection) never has an alias resolved, but is admitted on the literal access (see
-// literalAccessFor), so this access only widens what such a request may be told it reaches.
+// literalAccessFor), so this access never decides what such a request may use.
 func allowedThroughKeys(ctx context.Context, catalog *modelcatalog.ModelCatalog, provider schemas.ModelProvider, model string, providerConfig *configstore.ProviderConfig, keys []schemas.Key, allowed, keyIDs []string) bool {
 	if providerConfig == nil || !modelcatalog.HasKeyAliases(keys) {
 		return catalog.IsModelAllowedForProvider(provider, model, providerConfig, nil, schemas.WhiteList(allowed))
@@ -1134,7 +1187,7 @@ func (p *GovernancePlugin) defaultAgentPermit(identity schemas.Identity, agentNa
 	if a, ok := p.live.Collections.Agents.Get(agentName); ok && a.Enabled && a.AllowByDefault {
 		allowedByDefault = append(allowedByDefault, agentName)
 	}
-	return grant.NewPermit("agent_default", "agent_default", "default agent access", true, false, nil, nil, grant.WithAgentPermits(allowedByDefault))
+	return grant.NewPermit("agent_default", "agent_default", "default agent access", true, false, grant.WithAgentPermits(allowedByDefault))
 }
 
 // responseSucceeded reports whether result counts as a successful request. A passthrough call

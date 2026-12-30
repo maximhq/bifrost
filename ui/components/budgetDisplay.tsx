@@ -7,10 +7,17 @@ import { formatCurrency, getEffectiveBudgetLimit, hasActiveBudgetOverride } from
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 
+/** A budget line, optionally labelled and carrying its own owner's reset mode. */
+export type BudgetDisplayLine = Budget & {
+	/** Names what the budget is on, for tables where lines on the same window differ by scope. */
+	label?: string;
+	/** The line's own owner's reset mode, for lists mixing owners (a key several profiles pay for). Overrides the prop. */
+	calendarAligned?: boolean;
+};
+
 interface BudgetDisplayProps {
-	/** A line may carry a label naming what the budget is on, for tables where lines on the same window differ by scope. */
-	budgets: (Budget & { label?: string })[] | null | undefined;
-	/** When true, alignable durations (day/week/month/quarter/year) get a "(calendar)" suffix. */
+	budgets: BudgetDisplayLine[] | null | undefined;
+	/** When true, alignable durations (day/week/month/quarter/year) get a "(calendar)" suffix. A line's own flag wins. */
 	calendarAligned?: boolean;
 	/** Draw at most this many lines; the rest collapse into a "+x more" line whose tooltip names them. */
 	maxVisible?: number;
@@ -63,7 +70,7 @@ export function BudgetDisplay({ budgets, calendarAligned, maxVisible, sharedNote
 										) : null}
 									</span>
 									<span className="text-muted-foreground text-xs">
-										{formatResetDuration(t, b.reset_duration, calendarAligned)}
+										{formatResetDuration(t, b.reset_duration, b.calendarAligned ?? calendarAligned)}
 										{fiscalQuarterNote(b.reset_duration, b.reset_config)}
 									</span>
 								</div>
@@ -86,7 +93,7 @@ export function BudgetDisplay({ budgets, calendarAligned, maxVisible, sharedNote
 							{b.reset_duration ? (
 								<p className="text-muted-foreground mt-1 text-xs">
 									{t("resetsWhen", {
-										when: `${formatResetDuration(t, b.reset_duration, calendarAligned)}${fiscalQuarterNote(b.reset_duration, b.reset_config)}`,
+										when: `${formatResetDuration(t, b.reset_duration, b.calendarAligned ?? calendarAligned)}${fiscalQuarterNote(b.reset_duration, b.reset_config)}`,
 									})}
 								</p>
 							) : null}
@@ -107,7 +114,7 @@ export function BudgetDisplay({ budgets, calendarAligned, maxVisible, sharedNote
 							<p key={b.id ?? idx} className="text-xs">
 								{formatCurrency(b.current_usage)} / {formatCurrency(getEffectiveBudgetLimit(b))}
 								{b.label ? ` · ${b.label}` : ""}
-								{b.reset_duration ? ` · ${formatResetDuration(t, b.reset_duration, calendarAligned)}` : ""}
+								{b.reset_duration ? ` · ${formatResetDuration(t, b.reset_duration, b.calendarAligned ?? calendarAligned)}` : ""}
 							</p>
 						))}
 						{sharedNote ? <p className="text-muted-foreground mt-1 max-w-64 text-xs">{sharedNote}</p> : null}

@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/mcp"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/jobaccounting"
@@ -29,6 +30,7 @@ import (
 	"github.com/maximhq/bifrost/framework/overhead"
 	"github.com/maximhq/bifrost/framework/passthroughparse"
 	"github.com/maximhq/bifrost/framework/streaming"
+	"github.com/maximhq/bifrost/framework/usageticket"
 )
 
 const (
@@ -165,11 +167,20 @@ func attachMCPLogRedactionData(ctx *schemas.BifrostContext, entry *logstore.MCPT
 // hybrid store, rdb batch writes), serializes ErrorDetailsParsed into the error_details
 // column and overwrites anything a caller put in ErrorDetails. Callers set only the
 // sanitized ErrorDetailsParsed and leave the string serialization to SerializeFields.
+//
+// With content logging off the error is cut down to its message, type, code, status
+// and provider/model (logstore.SanitizeHiddenError), so the log still shows why the
+// request failed in every log store without keeping content. Callers that retain
+// content in object storage pass contentLoggingEnabled=true and get the full error;
+// the hybrid store then keeps the cut-down copy in the database row itself.
 func sanitizeErrorForLogging(err *schemas.BifrostError, contentLoggingEnabled, shouldStoreRaw bool) *schemas.BifrostError {
 	if err == nil {
 		return nil
 	}
-	if contentLoggingEnabled && shouldStoreRaw {
+	if !contentLoggingEnabled {
+		return logstore.SanitizeHiddenError(err)
+	}
+	if shouldStoreRaw {
 		return err
 	}
 	cloned := *err
@@ -462,9 +473,14 @@ func setMCPLogMetadata(entry *logstore.MCPToolLog, key string, value any) {
 // when stream accumulation didn't already capture it, but cost is (re)computed
 // whenever it is still missing - independent of whether tokens were already
 // parsed, since a streaming error can populate usage without a cost.
-func (p *LoggerPlugin) applyErrorBillingFromBilledUsage(ctx *schemas.BifrostContext, entry *logstore.Log, billed *schemas.BifrostLLMUsage, requestType schemas.RequestType) {
+func (p *LoggerPlugin) applyErrorBillingFromBilledUsage(ctx *schemas.BifrostContext, entry *logstore.Log, billed *schemas.BifrostLLMUsage, requestType schemas.RequestType, routingInfo schemas.RoutingInfo) {
 	if billed == nil {
 		return
+	}
+	// Repricing reads the region from its own column: the stored usage never carries it.
+	if entry.InferenceGeo == nil && billed.InferenceGeo != nil {
+		geo := *billed.InferenceGeo
+		entry.InferenceGeo = &geo
 	}
 	if entry.TokenUsageParsed == nil || billed.Estimation != nil {
 		entry.TokenUsageParsed = billed.DeepCopy()
@@ -474,8 +490,14 @@ func (p *LoggerPlugin) applyErrorBillingFromBilledUsage(ctx *schemas.BifrostCont
 		entry.TotalTokens = billed.TotalTokens
 	}
 	if (entry.Cost == nil || billed.Estimation != nil) && p.pricingManager != nil {
-		pricingScopes := modelcatalog.PricingLookupScopesFromContext(ctx, string(entry.Provider))
-		if bd := p.pricingManager.CalculateCostBreakdownForUsage(billed, schemas.ModelProvider(entry.Provider), entry.Model, requestType, pricingScopes); bd != nil && bd.TotalCost > 0 {
+		if routingInfo.Provider == "" {
+			routingInfo.Provider = schemas.ModelProvider(entry.Provider)
+		}
+		if routingInfo.Model == "" {
+			routingInfo.Model = entry.Model
+		}
+		pricingScopes := modelcatalog.PricingLookupScopesFromContext(ctx, string(routingInfo.Provider))
+		if bd := p.pricingManager.CalculateCostBreakdownForUsage(billed, routingInfo, requestType, pricingScopes); bd != nil && bd.TotalCost > 0 {
 			total := bd.TotalCost
 			entry.Cost = &total
 			// Attach the breakdown to the stored usage so SerializeFields
@@ -665,17 +687,17 @@ func (p *LoggerPlugin) accountBatchResults(entry *logstore.Log, result *schemas.
 	summary, err := jobaccounting.AccountBatchResults(ctx, p.batchStore, p.store, p.pricingManager, jobaccounting.JobRequest{
 		Provider:      schemas.ModelProvider(entry.Provider),
 		ProviderJobID: batchResp.BatchID,
-		FallbackModel: entry.Model,
-		Job:           batchJobFromEntry(entry, batchResp.BatchID, entry.Model, string(batchResp.Endpoint), string(schemas.BatchStatusCompleted)),
+		Job:           batchJobFromEntry(entry, batchResp.BatchID, string(batchResp.Endpoint), string(schemas.BatchStatusCompleted)),
 		BaseLog:       entry,
 		Emitter:       p,
 		UsageReporter: usageReporter,
 		ClaimedBy:     claimedBy,
 		Scopes:        pricingScopes,
 		Payload: jobaccounting.BatchPayload{
-			Endpoint:    batchResp.Endpoint,
-			Results:     batchResp.Results,
-			ParseErrors: batchResp.ExtraFields.ParseErrors,
+			Endpoint:     batchResp.Endpoint,
+			Results:      batchResp.Results,
+			ParseErrors:  batchResp.ExtraFields.ParseErrors,
+			InferenceGeo: batchResp.ExtraFields.RoutingInfo.ProcessingRegion.InferenceGeo(),
 		},
 	})
 	if err != nil {
@@ -872,7 +894,7 @@ func (p *LoggerPlugin) recordBatchJobLifecycle(entry *logstore.Log, result *sche
 	switch {
 	case result.BatchCreateResponse != nil:
 		resp := result.BatchCreateResponse
-		job = batchJobFromEntry(entry, resp.ID, entry.Model, resp.Endpoint, string(resp.Status))
+		job = batchJobFromEntry(entry, resp.ID, resp.Endpoint, string(resp.Status))
 		job.InputFileID = resp.InputFileID
 		job.OutputFileID = resp.OutputFileID
 		job.ErrorFileID = resp.ErrorFileID
@@ -880,7 +902,7 @@ func (p *LoggerPlugin) recordBatchJobLifecycle(entry *logstore.Log, result *sche
 		addBatchDetailToLog(entry, resp.ID, string(resp.Status), resp.RequestCounts)
 	case result.BatchRetrieveResponse != nil:
 		resp := result.BatchRetrieveResponse
-		job = batchJobFromEntry(entry, resp.ID, entry.Model, resp.Endpoint, string(resp.Status))
+		job = batchJobFromEntry(entry, resp.ID, resp.Endpoint, string(resp.Status))
 		job.InputFileID = resp.InputFileID
 		job.OutputFileID = resp.OutputFileID
 		job.ErrorFileID = resp.ErrorFileID
@@ -1095,12 +1117,15 @@ func addBatchDetailToLog(entry *logstore.Log, batchID string, status string, cou
 	entry.BatchDebugParsed = debug
 }
 
-func batchJobFromEntry(entry *logstore.Log, batchID string, model string, endpoint string, status string) *tables.TableProviderJob {
+// batchJobFromEntry records a job created through a key alias under the alias,
+// because batch key selection matches the job's model against the names a key's
+// models list allows, and keeps the alias's target for pricing.
+func batchJobFromEntry(entry *logstore.Log, batchID string, endpoint string, status string) *tables.TableProviderJob {
 	job := &tables.TableProviderJob{
 		Kind:             tables.ProviderJobKindBatch,
 		Provider:         entry.Provider,
 		JobID:            batchID,
-		Model:            model,
+		Model:            entry.Model,
 		Endpoint:         endpoint,
 		ProviderStatus:   status,
 		AccountingStatus: tables.ProviderJobAccountingStatusPending,
@@ -1111,6 +1136,11 @@ func batchJobFromEntry(entry *logstore.Log, batchID string, model string, endpoi
 		CustomerID:       entry.CustomerID,
 		BudgetIDs:        stringSlicePtr(entry.BudgetIDsParsed),
 		RateLimitIDs:     stringSlicePtr(entry.RateLimitIDsParsed),
+	}
+	if entry.Alias != nil && *entry.Alias != "" && *entry.Alias != entry.Model {
+		target := entry.Model
+		job.Model = *entry.Alias
+		job.TargetModel = &target
 	}
 	if entry.ID != "" {
 		sourceLogID := entry.ID
@@ -1407,6 +1437,7 @@ type LoggerPlugin struct {
 	mcpToolLogCallback        MCPToolLogCallback // Callback for MCP tool log entries
 	droppedRequests           atomic.Int64
 	droppedDuringMaintenance  atomic.Int64                   // Subset of droppedRequests dropped while the writer was paused for a logstore migration
+	reportedDrops             atomic.Int64                   // droppedRequests as of the last count FlushWrites returned
 	writerPaused              atomic.Bool                    // Set by batchWriter while it waits out another node's logstore migration
 	maintenanceCapSpent       atomic.Bool                    // batchWriter already paused maintenanceMaxPause for the current migration window
 	cleanupTicker             *time.Ticker                   // Ticker for cleaning up old processing logs
@@ -2207,8 +2238,10 @@ func (p *LoggerPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 		p.captureRequestInput(ctx, req, initialData)
 	}
 
-	// Capture configured logging headers and x-bf-lh-* headers into metadata first
-	initialData.Metadata = mergeVirtualKeyMetadata(mergeRealtimeMetadata(p.captureLoggingHeaders(ctx), ctx), ctx)
+	// Capture configured logging headers and x-bf-lh-* headers into metadata first.
+	// The usage_not_charged marker is settled here, not only in storeOrEnqueueEntry: a request
+	// evicted as idle is persisted from this metadata and its reconcile leaves the column as is.
+	initialData.Metadata = mergeUsageNotChargedMetadata(mergeVirtualKeyMetadata(mergeRealtimeMetadata(p.captureLoggingHeaders(ctx), ctx), ctx), ctx)
 
 	if req.ResponsesRequest != nil && req.ResponsesRequest.GatewaySafeguardReview {
 		initialData.Safeguards = &logstore.LogSafeguards{Requested: true, Await: req.ResponsesRequest.GatewaySafeguardLog}
@@ -2304,6 +2337,9 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		p.logger.Error("context is nil in PostLLMHook")
 		return result, bifrostErr, nil
 	}
+	// Whatever this hook does with the request, the usage sync's hold on its charge ends when the hook
+	// returns, unless a row it parked still holds it (see usageticket.Claim).
+	defer usageticket.End(ctx)
 	requestID, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
 	if !ok || requestID == "" {
 		p.logger.Error("request-id not found in context or is empty")
@@ -2469,6 +2505,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			if hasComplexityScore {
 				entry.ComplexityScore = &complexityScore
 			}
+			entry.SafeguardsParsed = addSafeguardPresence(nil, ctx, false)
 			applyModelRoutingFields(ctx, entry)
 			entry.ErrorDetailsParsed = sanitizeErrorForLogging(bifrostErr, contentLoggingEnabled, shouldStoreRaw)
 			entry.GuardrailDebugParsed = guardrailMetadata
@@ -2517,6 +2554,9 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	// is fast (mutex + append). Only final chunks, errors, and non-streaming
 	// responses need a DB write.
 	if bifrost.IsStreamRequestType(requestType) && requestType != schemas.RealtimeRequest && !isFinalChunk && result != nil && bifrostErr == nil {
+		if len(safeguardResultsOf(result)) > 0 {
+			pending.SafeguardResultsReceived.Store(true)
+		}
 		if tracer != nil && traceID != "" {
 			tracer.ProcessStreamingChunk(ctx, traceID, false, result, bifrostErr)
 		}
@@ -2622,6 +2662,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	if nodeID, _ := p.clusterNodeID.Load().(string); nodeID != "" {
 		entry.ClusterNodeID = &nodeID
 	}
+	// budget_ids and rate_limit_ids are the usage sync's only record of who was charged.
 	if budgetIDs, ok := ctx.Value(schemas.BifrostContextKeyGovernanceBudgetIDs).([]string); ok && len(budgetIDs) > 0 {
 		entry.BudgetIDsParsed = budgetIDs
 	}
@@ -2661,6 +2702,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			entry.SafeguardsParsed.Outcome = "unavailable"
 		}
 	}
+	entry.SafeguardsParsed = addSafeguardPresence(entry.SafeguardsParsed, ctx, pending.SafeguardResultsReceived.Load() || len(safeguardResultsOf(result)) > 0)
 	entry.MetadataParsed = mergeRealtimeMetadata(entry.MetadataParsed, ctx)
 	entry.MetadataParsed = mergeLoadBalancerMetadata(entry.MetadataParsed, ctx)
 	// Merged again here, not only in PreLLMHook: on the passthrough path governance stamps the key
@@ -2714,8 +2756,8 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		// processed tokens (carried on BilledUsage). Record cost + tokens so the
 		// logs DB reflects what we were actually billed, mirroring the governance
 		// budget.
-		p.applyErrorBillingFromBilledUsage(ctx, entry, bifrostErr.ExtraFields.BilledUsage, requestType)
-		p.recordInterruptedJob(entry, bifrostErr)
+		p.applyErrorBillingFromBilledUsage(ctx, entry, bifrostErr.ExtraFields.BilledUsage, requestType, bifrostErr.ExtraFields.RoutingInfo)
+		p.recordInterruptedJob(ctx, entry, bifrostErr)
 		p.applyInternalCallCosts(ctx, entry, guardrailMetadata)
 		applyLargePayloadPreviewsToEntry(ctx, entry, contentLoggingEnabled)
 		p.persistCompletedEntry(ctx, entry, pending.EvictedPartial)
@@ -2773,8 +2815,8 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			}
 			// A stream error can arrive with a response chunk, bypassing Path A.
 			// Preserve provider-billed usage and the sidecar calls in that case.
-			p.applyErrorBillingFromBilledUsage(ctx, entry, bifrostErr.ExtraFields.BilledUsage, requestType)
-			p.recordInterruptedJob(entry, bifrostErr)
+			p.applyErrorBillingFromBilledUsage(ctx, entry, bifrostErr.ExtraFields.BilledUsage, requestType, bifrostErr.ExtraFields.RoutingInfo)
+			p.recordInterruptedJob(ctx, entry, bifrostErr)
 			p.applyInternalCallCosts(ctx, entry, guardrailMetadata)
 		} else if streamResponse == nil {
 			// tracer or traceID not available, or accumulator returned nil - still write what we have
@@ -2968,6 +3010,7 @@ func (p *LoggerPlugin) persistCompletedEntry(ctx *schemas.BifrostContext, entry 
 	}
 	policy := p.resolveContentPolicy(ctx)
 	entry.ContentHidden = !policy.visible()
+	entry.ContentDropped = !policy.storeContent
 	attachLogRedactionData(ctx, entry, policy.visible())
 	p.enqueueLogUpdate(entry, p.makeReconcileCallback())
 }
@@ -3038,6 +3081,9 @@ func (p *LoggerPlugin) Cleanup() error {
 		// After closed is set, so no new row can be held behind this pass, and
 		// before the writer stops, so the released rows are drained with the rest.
 		p.releaseHeldGuardrailRows()
+		// Rows parked for Inject are not written at shutdown, but each holds its request's usage claim,
+		// which would stall a usage sync's drain until its timeout.
+		p.dropParkedInjectRows(time.Now())
 		if p.cleanupTicker != nil {
 			p.cleanupTicker.Stop()
 		}
@@ -3126,10 +3172,17 @@ drainQueue:
 // retrieval by Inject(), or enqueues directly if no traceID is available (Go SDK path).
 // Multiple entries per traceID are supported (e.g. fallback/retry attempts within the same trace).
 func (p *LoggerPlugin) storeOrEnqueueEntry(ctx *schemas.BifrostContext, entry *logstore.Log, callback func(entry *logstore.Log)) {
+	entry.MetadataParsed = mergeUsageNotChargedMetadata(mergeClientDisconnectMetadata(entry.MetadataParsed, ctx), ctx)
+	// The row holds the request's usage claim until it reaches the writer queue (see sendLogToQueue).
+	entry.UsageClaim = usageticket.ClaimOf(ctx)
+	entry.UsageClaim.Park()
 	policy := p.resolveContentPolicy(ctx)
 	// ContentHidden marks entries whose content the API/UI never serves back —
 	// both the retained-in-object-storage case and the dropped-entirely case.
 	entry.ContentHidden = !policy.visible()
+	// With retention off the content is dropped, not kept in object storage:
+	// the hybrid store then uploads nothing for the entry.
+	entry.ContentDropped = !policy.storeContent
 	// Redaction mappings exist to reveal redacted content on permitted UI
 	// reads; hidden entries serve no content back, so attach only when the
 	// content is actually visible.
@@ -3169,8 +3222,10 @@ func (p *LoggerPlugin) storeOrEnqueueEntry(ctx *schemas.BifrostContext, entry *l
 		// The trace may have ended between the check above and this store. Inject
 		// runs after EndTrace, so if it already drained, this fresh slot is
 		// orphaned: reclaim it. If Inject has not drained yet, it wins the
-		// LoadAndDelete below and drains the entry itself.
-		if p.traceAlreadyEnded(ctx, traceID) {
+		// LoadAndDelete below and drains the entry itself. A slot stored after
+		// Cleanup dropped the parked rows is orphaned too: the enqueue below then
+		// releases the row's usage claim instead of leaving it held.
+		if p.traceAlreadyEnded(ctx, traceID) || p.closed.Load() {
 			if val, ok := p.pendingLogsToInject.LoadAndDelete(traceID); ok {
 				orphaned := val.(*pendingInjectEntries)
 				orphaned.mu.Lock()
@@ -3937,7 +3992,7 @@ func (p *LoggerPlugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	}
 
 	// Capture configured logging headers and x-bf-lh-* headers into metadata
-	entry.MetadataParsed = mergeVirtualKeyMetadata(p.captureLoggingHeaders(ctx), ctx)
+	entry.MetadataParsed = mergeUsageNotChargedMetadata(mergeVirtualKeyMetadata(p.captureLoggingHeaders(ctx), ctx), ctx)
 
 	p.pendingMCPLogsToInject.Store(mcpLogID, entry)
 
@@ -3966,6 +4021,8 @@ func (p *LoggerPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.Bi
 		p.logger.Error("context is nil in PostMCPHook")
 		return resp, bifrostErr, nil
 	}
+	// The tool log is queued before this hook returns, so the usage sync's hold ends with it.
+	defer usageticket.End(ctx)
 
 	// Skip non tool-execute envelopes (Ping/ListTools). The MCP gate stamps
 	// MCPRequestType on both the success response and the error, so a single check
@@ -4043,7 +4100,7 @@ func (p *LoggerPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.Bi
 
 	applyMCPGovernanceFieldsToEntry(ctx, entry)
 	// Governance's PreMCPHook, which stamps the virtual key, runs after ours.
-	entry.MetadataParsed = mergeVirtualKeyMetadata(entry.MetadataParsed, ctx)
+	entry.MetadataParsed = mergeUsageNotChargedMetadata(mergeVirtualKeyMetadata(entry.MetadataParsed, ctx), ctx)
 	// Resolved once here, after every pre-hook has run. PreMCPHook captured the arguments with
 	// whatever the context said at the time, and governance's PreMCPHook, which stamps the virtual
 	// key's or project's content decision, runs after ours; a decision that turns content off must
@@ -4310,21 +4367,49 @@ func largePayloadRequestThreshold(ctx *schemas.BifrostContext) int64 {
 	return reqThreshold
 }
 
-// nativeSafeguardOutcome records only the verdict category, including when content logging is disabled.
-func nativeSafeguardOutcomes(result *schemas.BifrostResponse) (map[string]string, bool) {
-	if result == nil {
-		return nil, false
+// addSafeguardPresence records whether this attempt sent safeguards to the provider and
+// whether the provider's response carried safeguard_results. With neither, safeguards is returned unchanged.
+func addSafeguardPresence(safeguards *logstore.LogSafeguards, ctx *schemas.BifrostContext, resultsReceived bool) *logstore.LogSafeguards {
+	sent, _ := ctx.Value(schemas.BifrostContextKeySafeguardsSent).(bool)
+	if !sent && !resultsReceived {
+		return safeguards
 	}
-	var raw json.RawMessage
-	if r := result.ResponsesResponse; r != nil {
-		raw = r.SafeguardResults
+	if safeguards == nil {
+		safeguards = &logstore.LogSafeguards{}
+	}
+	safeguards.Sent = sent
+	safeguards.ResultsReceived = resultsReceived
+	return safeguards
+}
+
+// safeguardResultsOf returns the first non-empty safeguard_results the provider's response or stream event carried.
+// An empty list is skipped: Anthropic answers [] when the request had no safeguards.
+func safeguardResultsOf(result *schemas.BifrostResponse) json.RawMessage {
+	if result == nil {
+		return nil
 	}
 	if r := result.ResponsesStreamResponse; r != nil {
-		raw = r.SafeguardResults
-		if len(raw) == 0 && r.Response != nil {
-			raw = r.Response.SafeguardResults
+		if hasSafeguardEntries(r.SafeguardResults) {
+			return r.SafeguardResults
 		}
+		if r.Response != nil && hasSafeguardEntries(r.Response.SafeguardResults) {
+			return r.Response.SafeguardResults
+		}
+		return nil
 	}
+	if r := result.ResponsesResponse; r != nil && hasSafeguardEntries(r.SafeguardResults) {
+		return r.SafeguardResults
+	}
+	return nil
+}
+
+func hasSafeguardEntries(raw json.RawMessage) bool {
+	return len(raw) > 0 && providerUtils.GetJSONField(raw, "#").Int() > 0
+}
+
+// nativeSafeguardOutcome records only the verdict category, including when content logging is disabled.
+func nativeSafeguardOutcomes(result *schemas.BifrostResponse) (map[string]string, bool) {
+	raw := safeguardResultsOf(result)
 	if len(raw) == 0 {
 		return nil, false
 	}

@@ -113,6 +113,18 @@ export const PRICING_FIELDS = [
 		requestTypeGroups: ["chat"],
 	},
 	{
+		key: "input_cost_per_token_deferred",
+		labelKey: "customPricing.fields.input_cost_per_token_deferred",
+		group: "chat",
+		requestTypeGroups: ["chat"],
+	},
+	{
+		key: "output_cost_per_token_deferred",
+		labelKey: "customPricing.fields.output_cost_per_token_deferred",
+		group: "chat",
+		requestTypeGroups: ["chat"],
+	},
+	{
 		key: "input_cost_per_token_decisions",
 		labelKey: "customPricing.fields.input_cost_per_token_decisions",
 		group: "chat",
@@ -181,6 +193,18 @@ export const PRICING_FIELDS = [
 	{
 		key: "output_cost_per_token_above_200k_tokens_priority",
 		labelKey: "customPricing.fields.output_cost_per_token_above_200k_tokens_priority",
+		group: "chat",
+		requestTypeGroups: ["chat"],
+	},
+	{
+		key: "input_cost_per_token_above_200k_tokens_deferred",
+		labelKey: "customPricing.fields.input_cost_per_token_above_200k_tokens_deferred",
+		group: "chat",
+		requestTypeGroups: ["chat"],
+	},
+	{
+		key: "output_cost_per_token_above_200k_tokens_deferred",
+		labelKey: "customPricing.fields.output_cost_per_token_above_200k_tokens_deferred",
 		group: "chat",
 		requestTypeGroups: ["chat"],
 	},
@@ -305,6 +329,12 @@ export const PRICING_FIELDS = [
 		requestTypeGroups: ["chat"],
 	},
 	{
+		key: "cache_read_input_token_cost_deferred",
+		labelKey: "customPricing.fields.cache_read_input_token_cost_deferred",
+		group: "chat",
+		requestTypeGroups: ["chat"],
+	},
+	{
 		key: "cache_creation_input_token_cost_fast",
 		labelKey: "customPricing.fields.cache_creation_input_token_cost_fast",
 		group: "chat",
@@ -373,6 +403,12 @@ export const PRICING_FIELDS = [
 	{
 		key: "cache_read_input_token_cost_above_200k_tokens_priority",
 		labelKey: "customPricing.fields.cache_read_input_token_cost_above_200k_tokens_priority",
+		group: "chat",
+		requestTypeGroups: ["chat"],
+	},
+	{
+		key: "cache_read_input_token_cost_above_200k_tokens_deferred",
+		labelKey: "customPricing.fields.cache_read_input_token_cost_above_200k_tokens_deferred",
 		group: "chat",
 		requestTypeGroups: ["chat"],
 	},
@@ -463,6 +499,18 @@ export const PRICING_FIELDS = [
 	{
 		key: "inference_geo_us_multiplier",
 		labelKey: "customPricing.fields.inference_geo_us_multiplier",
+		group: "chat",
+		requestTypeGroups: ["chat"],
+	},
+	{
+		key: "regional_processing_uplift_multiplier_us",
+		labelKey: "customPricing.fields.regional_processing_uplift_multiplier_us",
+		group: "chat",
+		requestTypeGroups: ["chat"],
+	},
+	{
+		key: "regional_processing_uplift_multiplier_eu",
+		labelKey: "customPricing.fields.regional_processing_uplift_multiplier_eu",
 		group: "chat",
 		requestTypeGroups: ["chat"],
 	},
@@ -905,7 +953,8 @@ export type PricingFieldUnit = "token" | "character" | "currency" | "multiplier"
  * priced per second and per image.
  */
 export function pricingFieldUnit(key: string): PricingFieldUnit {
-	if (key.endsWith("_multiplier")) return "multiplier";
+	// A multiplier key may end in a region suffix (`_multiplier_us`).
+	if (/_multiplier(_[a-z]+)?$/.test(key)) return "multiplier";
 	const withoutContextTier = key.replace(/_above_\d+k_tokens/g, "");
 	// Before the token check: character-priced fields are scaled per 1M like
 	// token pricing, but naming their unit "tokens" contradicts their label.

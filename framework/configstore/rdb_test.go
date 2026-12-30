@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/sonic"
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
@@ -852,6 +853,35 @@ func TestUpdateProvidersConfig_RawRequestResponseModeRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, unset, all, "explicit all must hash like unset so existing hashes stay stable")
 	assert.NotEqual(t, unset, errorsOnly)
+}
+
+// TestUpdateProvidersConfig_ExcludeChatGPTPassthroughFromLimitsRoundTrip pins that the openai
+// provider's setting survives save and reload, that turning it on changes the config hash, and that
+// leaving it off keeps the hash an existing openai_config already has.
+func TestUpdateProvidersConfig_ExcludeChatGPTPassthroughFromLimitsRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	cfg := ProviderConfig{OpenAIConfig: &schemas.OpenAIConfig{DisableStore: true, ExcludeChatGPTPassthroughFromLimits: true}}
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{"openai": cfg}, nil))
+
+	result, err := store.GetProvidersConfig(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, result["openai"].OpenAIConfig)
+	assert.True(t, result["openai"].OpenAIConfig.ExcludeChatGPTPassthroughFromLimits)
+	assert.True(t, result["openai"].OpenAIConfig.DisableStore)
+
+	off, err := (&ProviderConfig{OpenAIConfig: &schemas.OpenAIConfig{DisableStore: true}}).GenerateConfigHash("openai")
+	require.NoError(t, err)
+	on, err := cfg.GenerateConfigHash("openai")
+	require.NoError(t, err)
+	assert.NotEqual(t, off, on, "turning the setting on must change the hash so a config.json edit is picked up")
+
+	// GenerateConfigHash hashes the sonic encoding of OpenAIConfig, so pin that exact encoding: with the
+	// setting off it must be byte-for-byte what an openai_config without the field produced.
+	data, err := sonic.Marshal(&schemas.OpenAIConfig{DisableStore: true})
+	require.NoError(t, err)
+	assert.Equal(t, `{"disable_store":true}`, string(data), "the setting is omitted when off, so existing hashes stay stable")
 }
 
 func TestUpdateProvidersConfig_UpdateExistingByKeyID(t *testing.T) {
@@ -3351,6 +3381,46 @@ func TestUpdateClientConfig_MCPClientMetadataURLRoundTrip(t *testing.T) {
 	assert.NotEqual(t, unsetHash, hostedHash)
 }
 
+// TestUpdateClientConfig_MCPOAuthReturnURLAllowlistRoundTrip pins that the return URL allowlist
+// persists, is hashed only when present and whatever its order, and that a flow keeps its return URL.
+func TestUpdateClientConfig_MCPOAuthReturnURLAllowlistRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	unset := ClientConfig{EnableLogging: new(true), InitialPoolSize: 100, LogRetentionDays: 30, MaxRequestBodySizeMB: 50, EnforceVKObjectOwnership: true}
+	listed := unset
+	listed.MCPOAuthReturnURLAllowlist = []string{"https://app.example.com", "http://localhost:3000"}
+	require.NoError(t, store.UpdateClientConfig(ctx, &listed))
+	result, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, listed.MCPOAuthReturnURLAllowlist, result.MCPOAuthReturnURLAllowlist)
+
+	require.NoError(t, store.UpdateClientConfig(ctx, &unset))
+	result, err = store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, result.MCPOAuthReturnURLAllowlist, "clearing the list is persisted")
+
+	unsetHash, err := unset.GenerateClientConfigHash()
+	require.NoError(t, err)
+	listedHash, err := listed.GenerateClientConfigHash()
+	require.NoError(t, err)
+	reordered := unset
+	reordered.MCPOAuthReturnURLAllowlist = []string{"http://localhost:3000", "https://app.example.com"}
+	reorderedHash, err := reordered.GenerateClientConfigHash()
+	require.NoError(t, err)
+	assert.NotEqual(t, unsetHash, listedHash)
+	assert.Equal(t, listedHash, reorderedHash)
+
+	require.NoError(t, store.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+		ID: "flow-return", MCPClientID: "mcp-1", OauthConfigID: "cfg-1", State: "state-return", FlowMode: "vk",
+		Status: "pending", ExpiresAt: time.Now().Add(time.Minute), ReturnURL: "https://app.example.com/done?tenant=acme",
+	}))
+	flow, err := store.GetOauthUserSessionByState(ctx, "state-return")
+	require.NoError(t, err)
+	require.NotNil(t, flow)
+	assert.Equal(t, "https://app.example.com/done?tenant=acme", flow.ReturnURL)
+}
+
 // TestUpdateClientConfig_MCPOAuthClientIdentityRoundTrip pins that the client_name, client_uri and logo_uri
 // overrides persist and are hashed only when set.
 func TestUpdateClientConfig_MCPOAuthClientIdentityRoundTrip(t *testing.T) {
@@ -4817,6 +4887,35 @@ func TestUpsertModelPricesBatch_WebSearchCostPerRequest_SurvivesResync(t *testin
 	require.Len(t, got, 1)
 	require.NotNil(t, got[0].WebSearchCostPerRequest)
 	assert.InDelta(t, 0.02, *got[0].WebSearchCostPerRequest, 1e-9)
+}
+
+func TestUpsertModelPricesBatch_DeferredTierColumns_SurviveResync(t *testing.T) {
+	s := setupRDBTestStore(t)
+	require.NoError(t, s.DB().AutoMigrate(&tables.TableModelPricing{}))
+	ctx := context.Background()
+	cost := func(f float64) *float64 { return &f }
+
+	pricing := []tables.TableModelPricing{{Model: "gemini-3.1-pro-preview", Provider: "vertex", Mode: "chat", InputCostPerToken: cost(0.000002)}}
+	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
+	pricing[0].InputCostPerTokenDeferred = cost(0.000001)
+	pricing[0].OutputCostPerTokenDeferred = cost(0.000006)
+	pricing[0].InputCostPerTokenAbove200kTokensDeferred = cost(0.000002)
+	pricing[0].OutputCostPerTokenAbove200kTokensDeferred = cost(0.000009)
+	pricing[0].CacheReadInputTokenCostDeferred = cost(0.0000001)
+	pricing[0].CacheReadInputTokenCostAbove200kTokensDeferred = cost(0.0000002)
+	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
+
+	got, err := s.GetModelPrices(ctx)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	for name, v := range map[string]*float64{
+		"input": got[0].InputCostPerTokenDeferred, "output": got[0].OutputCostPerTokenDeferred,
+		"input_above_200k": got[0].InputCostPerTokenAbove200kTokensDeferred, "output_above_200k": got[0].OutputCostPerTokenAbove200kTokensDeferred,
+		"cache_read": got[0].CacheReadInputTokenCostDeferred, "cache_read_above_200k": got[0].CacheReadInputTokenCostAbove200kTokensDeferred,
+	} {
+		require.NotNil(t, v, name)
+	}
+	assert.InDelta(t, 0.000009, *got[0].OutputCostPerTokenAbove200kTokensDeferred, 1e-12)
 }
 
 func TestUpsertModelPricesBatch_MegapixelImageTierColumns_SurviveResync(t *testing.T) {
@@ -6513,6 +6612,29 @@ func TestProviderPassthroughRoundTrip(t *testing.T) {
 	assert.Nil(t, got.Passthrough, "updating with a nil policy must clear the stored column")
 }
 
+func TestProviderOnClientDisconnectRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	policy := &schemas.ClientDisconnectPolicy{Unary: schemas.ClientDisconnectCompleteIfBilled, Stream: schemas.ClientDisconnectComplete}
+
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{
+		schemas.Vertex: {OnClientDisconnect: policy},
+	}, nil))
+	all, err := store.GetProvidersConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, policy, all[schemas.Vertex].OnClientDisconnect)
+
+	require.NoError(t, store.AddProvider(ctx, schemas.Anthropic, ProviderConfig{OnClientDisconnect: policy}))
+	got, err := store.GetProviderConfig(ctx, schemas.Anthropic)
+	require.NoError(t, err)
+	assert.Equal(t, policy, got.OnClientDisconnect)
+
+	require.NoError(t, store.UpdateProvider(ctx, schemas.Anthropic, ProviderConfig{}))
+	got, err = store.GetProviderConfig(ctx, schemas.Anthropic)
+	require.NoError(t, err)
+	assert.Nil(t, got.OnClientDisconnect, "updating with a nil policy must clear the stored column")
+}
+
 func TestUpdateClientConfig_CompatConvertDecisionToResponsesRoundTrip(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
@@ -7722,6 +7844,47 @@ func TestCreateMCPClientConfigStoresToolPricing(t *testing.T) {
 	assert.Equal(t, map[string]float64{"search": 0.25}, row.ToolPricing)
 }
 
+// TestUpdateMCPClientConfig_LastUserCredential: the setting is stored on create
+// and replaced by an update, inherit included; the global one round-trips too.
+func TestUpdateMCPClientConfig_LastUserCredential(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+		ID:                 "luc-client",
+		Name:               "luc_client",
+		ConnectionType:     schemas.MCPConnectionTypeHTTP,
+		ConnectionString:   schemas.NewSecretVar("https://example.invalid/mcp"),
+		AuthType:           schemas.MCPAuthTypePerUserOauth,
+		LastUserCredential: schemas.MCPLastUserCredentialEnabled,
+	}, nil))
+	stored := func() schemas.MCPLastUserCredential {
+		row, err := store.GetMCPClientByID(ctx, "luc-client")
+		require.NoError(t, err)
+		return row.LastUserCredential
+	}
+	require.Equal(t, schemas.MCPLastUserCredentialEnabled, stored(), "fixture check: created enabled")
+	row, err := store.GetMCPClientByID(ctx, "luc-client")
+	require.NoError(t, err)
+	assert.Equal(t, schemas.MCPLastUserCredentialEnabled, MCPClientConfigFromTable(row).LastUserCredential, "the setting reads back on the client config")
+	for _, mode := range []schemas.MCPLastUserCredential{schemas.MCPLastUserCredentialDisabled, schemas.MCPLastUserCredentialInherit, schemas.MCPLastUserCredentialEnabled} {
+		row.LastUserCredential = mode
+		require.NoError(t, store.UpdateMCPClientConfig(ctx, "luc-client", row))
+		assert.Equal(t, mode, stored())
+	}
+
+	clientConfig, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	if clientConfig == nil {
+		clientConfig = &ClientConfig{}
+	}
+	require.False(t, clientConfig.MCPLastUserCredential, "fixture check: the global setting starts off")
+	clientConfig.MCPLastUserCredential = true
+	require.NoError(t, store.UpdateClientConfig(ctx, clientConfig))
+	clientConfig, err = store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.True(t, clientConfig.MCPLastUserCredential)
+}
+
 // TestMCPClientConfig_PerUserHeaderKeysAreLowercased: per-user header keys are
 // lowercased on create and update, and a row stored with mixed case reads back
 // lowercase, so a submitted credential always matches the key it was asked for.
@@ -8067,6 +8230,115 @@ func TestSafeguardsClassifierHashBoundary(t *testing.T) {
 	})
 }
 
+// TestSafeguardThresholdsChangeTheClientConfigHash checks that each threshold setting hashes apart
+// and that a config with no threshold set hashes as one without the fields.
+func TestSafeguardThresholdsChangeTheClientConfigHash(t *testing.T) {
+	// The hash v2.10.0 gives this config, before the thresholds existed: a stored hash must not
+	// change while no threshold is set.
+	representative := ClientConfig{
+		DropExcessRequests: true,
+		InitialPoolSize:    300,
+		PrometheusLabels:   []string{"team"},
+		LogRetentionDays:   30,
+		SafeguardsClassifier: &schemas.SafeguardsClassifier{
+			Classifier: schemas.ProviderModel{Provider: "openai", Model: "gpt-4o-mini"},
+			Reviewer:   schemas.ProviderModel{Provider: "anthropic", Model: "claude-sonnet-4"},
+		},
+	}
+	pinned, err := representative.GenerateClientConfigHash()
+	require.NoError(t, err)
+	require.Equal(t, "ff9ae09a6538a96c657aca9fa42031ab853ef0887054ffea9839d469722f9f3f", pinned, "a config with no threshold set hashes as v2.10.0 hashed it")
+	withThreshold := representative
+	withThreshold.SafeguardsClassifierThreshold = schemas.Ptr(20)
+	moved, err := withThreshold.GenerateClientConfigHash()
+	require.NoError(t, err)
+	require.NotEqual(t, pinned, moved, "setting a threshold changes the hash")
+
+	base, err := (&ClientConfig{}).GenerateClientConfigHash()
+	require.NoError(t, err)
+	hashes := map[string]bool{}
+	for _, c := range []ClientConfig{
+		{},
+		{SafeguardsClassifierThreshold: schemas.Ptr(20)},
+		{SafeguardsClassifierThreshold: schemas.Ptr(30)},
+		{SafeguardsReviewerThreshold: schemas.Ptr(20)},
+		{SafeguardsClassifierThreshold: schemas.Ptr(20), SafeguardsReviewerThreshold: schemas.Ptr(20)},
+	} {
+		got, err := c.GenerateClientConfigHash()
+		require.NoError(t, err)
+		require.False(t, hashes[got], "every threshold setting hashes apart")
+		hashes[got] = true
+	}
+	require.True(t, hashes[base], "a config without thresholds hashes as before they existed")
+}
+
+// TestSafeguardThresholdsRoundTripBesideThePair checks that the thresholds are stored in their own
+// columns, leaving the stored pair with only its models, and that clearing one reads back as unset.
+func TestSafeguardThresholdsRoundTripBesideThePair(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	pair := &schemas.SafeguardsClassifier{Classifier: schemas.ProviderModel{Provider: "openai", Model: "quick"}, Reviewer: schemas.ProviderModel{Provider: "anthropic", Model: "deep"}}
+	require.NoError(t, store.UpdateClientConfig(ctx, &ClientConfig{SafeguardsClassifier: pair, SafeguardsClassifierThreshold: schemas.Ptr(20), SafeguardsReviewerThreshold: schemas.Ptr(60), LogRetentionDays: 30}))
+	got, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	require.Equal(t, pair, got.SafeguardsClassifier)
+	require.Equal(t, 20, *got.SafeguardsClassifierThreshold)
+	require.Equal(t, 60, *got.SafeguardsReviewerThreshold)
+
+	// The stored pair holds only the models, so every released decoder reads it.
+	var stored string
+	require.NoError(t, store.db.Load().Raw("SELECT safeguards_classifier FROM config_client").Scan(&stored).Error)
+	require.JSONEq(t, `{"classifier":{"provider":"openai","model":"quick"},"reviewer":{"provider":"anthropic","model":"deep"}}`, stored)
+
+	require.NoError(t, store.UpdateClientConfig(ctx, &ClientConfig{SafeguardsClassifier: pair, LogRetentionDays: 30}))
+	got, err = store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	require.Nil(t, got.SafeguardsClassifierThreshold, "a cleared threshold reads as unset")
+	require.Nil(t, got.SafeguardsReviewerThreshold, "a cleared threshold reads as unset")
+}
+
+// TestSafeguardThresholdsAreBetweenOneAndOneHundred checks the range ValidateSafeguardThresholds
+// accepts for each threshold.
+func TestSafeguardThresholdsAreBetweenOneAndOneHundred(t *testing.T) {
+	for _, tc := range []struct {
+		config ClientConfig
+		valid  bool
+	}{
+		{ClientConfig{}, true},
+		{ClientConfig{SafeguardsClassifierThreshold: schemas.Ptr(1), SafeguardsReviewerThreshold: schemas.Ptr(100)}, true},
+		{ClientConfig{SafeguardsClassifierThreshold: schemas.Ptr(0)}, false},
+		{ClientConfig{SafeguardsClassifierThreshold: schemas.Ptr(101)}, false},
+		{ClientConfig{SafeguardsReviewerThreshold: schemas.Ptr(0)}, false},
+		{ClientConfig{SafeguardsReviewerThreshold: schemas.Ptr(101)}, false},
+	} {
+		err := ValidateSafeguardThresholds(&tc.config)
+		require.Equal(t, tc.valid, err == nil, "%+v: %v", tc.config, err)
+	}
+}
+
+// TestSafeguardThresholdColumnsRollback checks that the threshold columns migration adds both
+// columns, drops them on rollback and adds them again.
+func TestSafeguardThresholdColumnsRollback(t *testing.T) {
+	db := setupRDBTestStore(t).db.Load()
+	columns := []string{"safeguards_classifier_threshold", "safeguards_reviewer_threshold"}
+	for _, column := range columns {
+		require.NoError(t, db.Migrator().DropColumn(&tables.TableClientConfig{}, column))
+	}
+	runner := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{safeguardThresholdColumnsMigration(testMigrationLogger)})
+	require.NoError(t, runner.Migrate())
+	for _, column := range columns {
+		require.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, column))
+	}
+	require.NoError(t, runner.RollbackLast())
+	for _, column := range columns {
+		require.False(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, column))
+	}
+	require.NoError(t, runner.Migrate())
+	for _, column := range columns {
+		require.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, column))
+	}
+}
+
 func TestSafeguardsClassifierRollback(t *testing.T) {
 	db := setupRDBTestStore(t).db.Load()
 	models := []any{&tables.TableClientConfig{}, &tables.TableProvider{}}
@@ -8107,4 +8379,35 @@ func TestUpdateClientConfig_DisableBifrostUserAgentRoundTrip(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, disabled, result.DisableBifrostUserAgent)
 	}
+}
+
+// TestUpsertModelPricesBatch_RegionalProcessingUplift_SurvivesResync pins the regional
+// processing uplift columns in pricingSyncUpdateColumns: the next datasheet sync must
+// update them, not keep the first values.
+func TestUpsertModelPricesBatch_RegionalProcessingUplift_SurvivesResync(t *testing.T) {
+	s := setupRDBTestStore(t)
+	require.NoError(t, s.DB().AutoMigrate(&tables.TableModelPricing{}))
+	ctx := context.Background()
+	cost := func(f float64) *float64 { return &f }
+
+	pricing := []tables.TableModelPricing{{
+		Model:                                "gpt-5.4",
+		Provider:                             "openai",
+		Mode:                                 "chat",
+		InputCostPerToken:                    cost(0.0000025),
+		RegionalProcessingUpliftMultiplierUS: cost(1.1),
+		RegionalProcessingUpliftMultiplierEU: cost(1.1),
+	}}
+	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
+	pricing[0].RegionalProcessingUpliftMultiplierUS = cost(1.15)
+	pricing[0].RegionalProcessingUpliftMultiplierEU = cost(1.2)
+	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
+
+	got, err := s.GetModelPrices(ctx)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.NotNil(t, got[0].RegionalProcessingUpliftMultiplierUS)
+	assert.InDelta(t, 1.15, *got[0].RegionalProcessingUpliftMultiplierUS, 1e-12)
+	require.NotNil(t, got[0].RegionalProcessingUpliftMultiplierEU)
+	assert.InDelta(t, 1.2, *got[0].RegionalProcessingUpliftMultiplierEU, 1e-12)
 }

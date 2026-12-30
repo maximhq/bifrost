@@ -14,8 +14,6 @@ type mcpClientTools struct {
 	everyTool bool
 	named     []string
 	seen      map[string]bool
-	// name is the client's display name if a source carried one; else resolved at emit time.
-	name string
 }
 
 // MCPToolAccumulator gathers per-client tool grants from a key's MCP configs and Virtual MCPs,
@@ -63,34 +61,28 @@ func (acc *MCPToolAccumulator) GrantTool(clientID, tool string) {
 	}
 }
 
-// GrantClientTools registers a client — so it counts as configured and the allowed-by-default
-// fallback can't reopen it — names it when a name is known, and grants each tool: "*" grants the
-// whole client, and an empty list registers the client with no tools. The exported entry point for
-// holders (access profiles, projects) that hold a per-client allowlist plus a resolvable name.
-func (acc *MCPToolAccumulator) GrantClientTools(clientID, clientName string, tools []string) {
+// GrantClientTools registers a client, so it counts as configured and the allowed-by-default
+// fallback can't reopen it, and grants each tool: "*" grants the whole client, and an empty list
+// registers the client with no tools. The exported entry point for holders outside this package
+// that keep a per-client allowlist.
+func (acc *MCPToolAccumulator) GrantClientTools(clientID string, tools []string) {
 	if clientID == "" {
 		return
 	}
-	entry := acc.client(clientID)
-	if clientName != "" {
-		entry.name = clientName
-	}
+	acc.client(clientID)
 	for _, tool := range tools {
 		acc.GrantTool(clientID, tool)
 	}
 }
 
 // addMCPGrant folds in one of a key's own MCP configs from its grant set: the client is registered
-// even with no tools, and carries its own name.
+// even with no tools.
 func (acc *MCPToolAccumulator) addMCPGrant(g *registry.MCPGrant) {
 	clientID := g.ClientID
 	if clientID == "" {
 		return
 	}
-	entry := acc.client(clientID)
-	if g.ClientName != "" {
-		entry.name = g.ClientName
-	}
+	acc.client(clientID)
 	for _, tool := range g.Tools {
 		acc.GrantTool(clientID, tool)
 	}
@@ -146,8 +138,9 @@ func (acc *MCPToolAccumulator) ConfiguredClients() map[string]struct{} {
 	return configured
 }
 
-// MCPPermitsFromAccumulator emits one permit per client, naming unnamed clients from clientNames. A
-// client that reaches no tool is dropped (allowed-by-default stays blocked via ConfiguredClients, not a
+// MCPPermitsFromAccumulator emits one permit per client, named from clientNames, the names the MCP
+// clients collection holds now, so a renamed client is named by its new name. A client that reaches
+// no tool is dropped (allowed-by-default stays blocked via ConfiguredClients, not a
 // permit); an unresolvable name is dropped and logged. A free function so any store passes its own deps.
 func MCPPermitsFromAccumulator(acc *MCPToolAccumulator, holderKind, holderName string, clientNames map[string]string, logger schemas.Logger) []schemas.MCPPermit {
 	result, unnamed := MCPPermitsOf(acc, clientNames)
@@ -181,10 +174,7 @@ func MCPPermitsOf(acc *MCPToolAccumulator, clientNames map[string]string) (resul
 		if len(tools) == 0 {
 			continue
 		}
-		clientName := entry.name
-		if clientName == "" {
-			clientName = clientNames[clientID]
-		}
+		clientName := clientNames[clientID]
 		if clientName == "" {
 			unnamed = append(unnamed, clientID)
 			continue

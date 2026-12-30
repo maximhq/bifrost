@@ -66,6 +66,8 @@ func (s testHandlerStore) GetCustomProviderPassthrough(schemas.ModelProvider) (s
 	return "", false, false
 }
 
+func (s testHandlerStore) IsChatGPTPassthroughExcludedFromLimits() bool { return false }
+
 func TestParseSessionIDFromBaggage(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -393,6 +395,34 @@ func TestConvertToBifrostContext_CacheNoStoreHeaderIgnoresCase(t *testing.T) {
 	}
 }
 
+// TestConvertToBifrostContext_FileStoreHeader pins x-bf-file-store: anthropic or openai, in any
+// case and with surrounding space, picks that file store, and any other value leaves the choice
+// unset so the provider's default store applies.
+func TestConvertToBifrostContext_FileStoreHeader(t *testing.T) {
+	for value, want := range map[string]schemas.FileStore{
+		"anthropic":   schemas.FileStoreAnthropic,
+		"Anthropic":   schemas.FileStoreAnthropic,
+		" anthropic ": schemas.FileStoreAnthropic,
+		"openai":      schemas.FileStoreOpenAI,
+		"OPENAI":      schemas.FileStoreOpenAI,
+		"claude":      "",
+		"azure":       "",
+	} {
+		t.Run(value, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.Set("x-bf-file-store", value)
+
+			bifrostCtx, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})
+			defer cancel()
+
+			got, _ := bifrostCtx.Value(schemas.BifrostContextKeyFileStore).(schemas.FileStore)
+			if got != want {
+				t.Errorf("x-bf-file-store %q: store = %q, want %q", value, got, want)
+			}
+		})
+	}
+}
+
 // TestConvertToBifrostContext_PrefixWildcardDirectForwarding verifies that
 // prefix wildcard patterns like "anthropic-*" work for direct header forwarding
 // (without x-bf-eh- prefix).
@@ -610,6 +640,7 @@ func TestConvertToBifrostContext_SessionTTLAndAffinityHeaders(t *testing.T) {
 		{"negative seconds", map[string]string{"x-bf-session-ttl": "-5"}, nil, nil},
 		{"a negative duration", map[string]string{"x-bf-session-ttl": "-1m"}, nil, nil},
 		{"neither a duration nor seconds", map[string]string{"x-bf-session-ttl": "soon"}, nil, nil},
+		{"more seconds than a duration holds", map[string]string{"x-bf-session-ttl": "18446744074"}, nil, nil},
 		{"affinity on", map[string]string{"x-bf-session-affinity": "on"}, nil, true},
 		{"affinity TRUE", map[string]string{"x-bf-session-affinity": "TRUE"}, nil, true},
 		{"affinity 1", map[string]string{"x-bf-session-affinity": "1"}, nil, true},
@@ -838,6 +869,9 @@ func TestConvertToBifrostContext_DirectKey_BearerRealKey(t *testing.T) {
 	}
 	if key.ID != "header-provided" {
 		t.Errorf("direct key ID = %q, want %q", key.ID, "header-provided")
+	}
+	if !key.Models.IsUnrestricted() {
+		t.Errorf("direct key models = %v, want every model: a listing drops what the key does not allow", key.Models)
 	}
 }
 
@@ -1123,6 +1157,21 @@ func BenchmarkConvertToBifrostContextVirtualKeyHeader(b *testing.B) {
 	ctx.Request.Header.Set("Content-Type", "application/json")
 	ctx.Request.Header.Set("User-Agent", "OpenAI/Python 2.8.1")
 	ctx.Request.Header.Set("x-bf-vk", "sk-bf-benchmark-vk")
+	b.ReportAllocs()
+	for b.Loop() {
+		_, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})
+		cancel()
+	}
+}
+
+// BenchmarkConvertToBifrostContextFileStoreHeader measures the header walk on a file request that
+// picks Foundry's Claude store with x-bf-file-store.
+func BenchmarkConvertToBifrostContextFileStoreHeader(b *testing.B) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	ctx.Request.Header.Set("User-Agent", "Anthropic/Python 0.75.0")
+	ctx.Request.Header.Set("x-model-provider", "azure")
+	ctx.Request.Header.Set("x-bf-file-store", "anthropic")
 	b.ReportAllocs()
 	for b.Loop() {
 		_, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})
@@ -1551,6 +1600,63 @@ func TestConvertToBifrostContextCancelsWhenClientDisconnects(t *testing.T) {
 	select {
 	case err := <-outcome:
 		assertDisconnectOutcome(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler never reported an outcome")
+	}
+}
+
+// When core chose to keep the upstream call running, a disconnect marks the client gone
+// instead of cancelling, so the call finishes and core starts no retry or fallback.
+func TestConvertToBifrostContextKeepsRunningWhenCoreChoseComplete(t *testing.T) {
+	if !clientDisconnectPeekSupported {
+		t.Skip("socket peeking unavailable")
+	}
+	outcome := make(chan error, 1)
+	marked := make(chan bool, 1)
+	client := serveOneConnection(t, func(ctx *fasthttp.RequestCtx) {
+		bifrostCtx, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})
+		defer cancel()
+		bifrostCtx.SetValue(schemas.BifrostContextKeyCompleteOnClientDisconnect, true)
+		deadline := time.After(2 * time.Second)
+		for {
+			if gone, _ := bifrostCtx.Value(schemas.BifrostContextKeyClientDisconnected).(bool); gone {
+				marked <- true
+				break
+			}
+			select {
+			case <-deadline:
+				marked <- false
+			case <-time.After(50 * time.Millisecond):
+				continue
+			}
+			break
+		}
+		select {
+		case <-bifrostCtx.Done():
+			outcome <- bifrostCtx.Err()
+		case <-time.After(700 * time.Millisecond):
+			outcome <- errBifrostContextStillLive
+		}
+	})
+	if _, err := client.Write([]byte(chatCompletionRawRequest)); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	client.Close()
+
+	select {
+	case ok := <-marked:
+		if !ok {
+			t.Fatal("disconnect was not recorded on the context")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler never reported the disconnect marker")
+	}
+	select {
+	case err := <-outcome:
+		if !errors.Is(err, errBifrostContextStillLive) {
+			t.Fatalf("context was cancelled although core chose to complete the call: %v", err)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("handler never reported an outcome")
 	}
@@ -3447,6 +3553,80 @@ func BenchmarkBuildBaseURL(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				_ = BuildBaseURL(ctx, "")
+			}
+		})
+	}
+}
+
+func BenchmarkClientDisconnectWatcher(b *testing.B) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer ln.Close()
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer client.Close()
+	conn, err := ln.Accept()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer conn.Close()
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(b.Context())
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, "bench")
+		startClientDisconnectWatcher(conn, ctx)
+		cancel()
+	}
+}
+
+func TestClientDisconnectProbeBetweenTicks(t *testing.T) {
+	if !clientDisconnectPeekSupported {
+		t.Skip("socket peeking unavailable")
+	}
+	for _, reset := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reset=%t", reset), func(t *testing.T) {
+			ready := make(chan *schemas.BifrostContext, 1)
+			release := make(chan struct{})
+			defer close(release)
+			client := serveOneConnection(t, func(ctx *fasthttp.RequestCtx) {
+				bctx, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})
+				defer cancel()
+				bctx.SetValue(schemas.BifrostContextKeyCompleteOnClientDisconnect, true)
+				ready <- bctx
+				<-release
+			})
+			if _, err := client.Write([]byte(chatCompletionRawRequest)); err != nil {
+				t.Fatal(err)
+			}
+			var ctx *schemas.BifrostContext
+			select {
+			case ctx = <-ready:
+			case <-time.After(3 * time.Second):
+				t.Fatal("handler did not start")
+			}
+			if ctx.ProbeClientDisconnect() {
+				t.Fatal("connected socket reported closed")
+			}
+			if reset {
+				if err := client.(*net.TCPConn).SetLinger(0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			client.Close()
+			// Allow the FIN/RST to reach the server without waiting for a poll.
+			deadline := time.Now().Add(DefaultClientDisconnectPollInterval / 2)
+			for !ctx.ProbeClientDisconnect() {
+				if time.Now().After(deadline) {
+					t.Fatal("socket close missed between ticks")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if ctx.Err() != nil {
+				t.Fatal("probing cancelled the live request")
 			}
 		})
 	}
