@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -459,4 +460,158 @@ func TestConnectConfiguredClients_DuplicateAddPreservesExistingClient(t *testing
 			}
 		})
 	}
+}
+
+// heldHookPipeline holds the armed connection hook until the hook's context is canceled, as a hook that
+// calls a slow service does, and reports what the hook saw.
+type heldHookPipeline struct {
+	headerRewritingPipeline
+	holdPre, holdPost atomic.Bool
+	entered           chan *schemas.BifrostContext
+	release           chan struct{}
+	canceled          atomic.Bool
+}
+
+func (p *heldHookPipeline) hold(ctx *schemas.BifrostContext) {
+	p.entered <- ctx
+	select {
+	case <-ctx.Done():
+		p.canceled.Store(true)
+	case <-p.release:
+	}
+}
+
+func (p *heldHookPipeline) RunMCPPreConnectionHooks(ctx *schemas.BifrostContext, req *schemas.BifrostMCPConnectRequest) (*schemas.BifrostMCPConnectRequest, *schemas.MCPConnectionShortCircuit, int) {
+	if p.holdPre.CompareAndSwap(true, false) {
+		p.hold(ctx)
+	}
+	return req, nil, 1
+}
+
+func (p *heldHookPipeline) RunMCPPostConnectionHooks(ctx *schemas.BifrostContext, resp *schemas.BifrostMCPConnectResponse, bifrostErr *schemas.BifrostError, _ int) (*schemas.BifrostMCPConnectResponse, *schemas.BifrostError) {
+	if p.holdPost.CompareAndSwap(true, false) {
+		p.hold(ctx)
+	}
+	return resp, bifrostErr
+}
+
+// Removing a client while a connection hook of its dial runs cancels the hook's context, so the add or
+// reconnect ends at once instead of when the hook returns by itself. The hook still reads the caller's
+// values. An SSE reconnect is the one whose entry carries both the dial's and the live connection's
+// cancellation.
+func TestRemoveClientCancelsARunningConnectionHook(t *testing.T) {
+	type callerKey struct{}
+	for _, tc := range []struct {
+		name                        string
+		reconnect, post, stdio, sse bool
+	}{
+		{name: "add/pre-connection"},
+		{name: "add/post-connection", post: true},
+		{name: "reconnect/pre-connection", reconnect: true},
+		{name: "reconnect/post-connection", reconnect: true, post: true},
+		{name: "sse reconnect/pre-connection", reconnect: true, sse: true},
+		{name: "sse reconnect/post-connection", reconnect: true, post: true, sse: true},
+		{name: "stdio reconnect/pre-connection", reconnect: true, stdio: true},
+		{name: "stdio reconnect/post-connection", reconnect: true, post: true, stdio: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := buildGatedMCPServer(t, nil)
+			config := newMakeBeforeBreakConfig("remove-during-hook", ts.URL)
+			config.Name = "remove_during_hook"
+			config.NeedsSessionStickiness = schemas.Ptr(true)
+			if tc.sse {
+				upstream := httptest.NewServer(server.NewSSEServer(newMatrixUpstream()))
+				t.Cleanup(func() {
+					upstream.CloseClientConnections()
+					upstream.Close()
+				})
+				config.ConnectionType, config.ConnectionString, config.NeedsSessionStickiness = schemas.MCPConnectionTypeSSE, schemas.NewSecretVar(upstream.URL+"/sse"), nil
+			}
+			if tc.stdio {
+				config.ConnectionType, config.ConnectionString, config.NeedsSessionStickiness = schemas.MCPConnectionTypeSTDIO, nil, nil
+				config.StdioConfig = &schemas.MCPStdioConfig{Command: os.Args[0], Envs: []string{stdioServerEnv + "=1"}}
+			}
+			pipeline := &heldHookPipeline{entered: make(chan *schemas.BifrostContext, 1), release: make(chan struct{})}
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{
+				PluginPipelineProvider: func() interface{} { return pipeline },
+				ReleasePluginPipeline:  func(interface{}) {},
+			}, newTestAccount(config), nil, &MockLogger{}, nil)
+			t.Cleanup(func() { _ = m.Cleanup() })
+			caller := context.WithValue(context.Background(), callerKey{}, "caller")
+			if tc.reconnect {
+				require.NoError(t, m.AddClient(caller, config.ID))
+				m.checkerManager.StopChecking(config.ID)
+			}
+			if tc.post {
+				pipeline.holdPost.Store(true)
+			} else {
+				pipeline.holdPre.Store(true)
+			}
+			finished := make(chan error, 1)
+			go func() {
+				if tc.reconnect {
+					finished <- m.ReconnectClient(config.ID)
+				} else {
+					finished <- m.AddClient(caller, config.ID)
+				}
+			}()
+			var hookCtx *schemas.BifrostContext
+			select {
+			case hookCtx = <-pipeline.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the dial never reached the hook")
+			}
+			if !tc.reconnect {
+				assert.Equal(t, "caller", hookCtx.Value(callerKey{}), "the hook reads the caller's values")
+			}
+			require.NoError(t, hookCtx.Err(), "the hook's context is live until the removal")
+			accountOf(m).remove(config.ID)
+			require.NoError(t, m.RemoveClient(config.ID))
+			select {
+			case err := <-finished:
+				require.Error(t, err, "a removed client's dial must not succeed")
+			case <-time.After(2 * time.Second):
+				close(pipeline.release)
+				<-finished
+				t.Fatal("removal did not cancel the running hook, so the dial waited for it")
+			}
+			require.True(t, pipeline.canceled.Load())
+			_, exists := snapshotClientState(m, config.ID)
+			require.False(t, exists, "the stopped dial must not bring the removed client back")
+			m.checkerManager.mu.RLock()
+			checker := m.checkerManager.checkers[config.ID]
+			m.checkerManager.mu.RUnlock()
+			require.Nil(t, checker, "the stopped dial must not start a checker")
+			accountOf(m).set(config)
+			require.NoError(t, m.AddClient(caller, config.ID), "the stopped dial must release the client's operation slot")
+		})
+	}
+}
+
+// A successful dial releases its hooks' context, so no watcher outlives it, and that leaves the
+// connection it installed, and the caller's own context, alone.
+func TestConnectionHookContextEndsWithTheDial(t *testing.T) {
+	ts := buildGatedMCPServer(t, nil)
+	config := newMakeBeforeBreakConfig("hook-context", ts.URL)
+	config.Name = "hook_context"
+	config.NeedsSessionStickiness = schemas.Ptr(true)
+	pipeline := &heldHookPipeline{entered: make(chan *schemas.BifrostContext, 1), release: make(chan struct{})}
+	close(pipeline.release)
+	pipeline.holdPost.Store(true)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{
+		PluginPipelineProvider: func() interface{} { return pipeline },
+		ReleasePluginPipeline:  func(interface{}) {},
+	}, newTestAccount(config), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	caller, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, m.AddClient(caller, config.ID))
+	m.checkerManager.StopChecking(config.ID)
+	select {
+	case <-(<-pipeline.entered).Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("the hooks' context outlived the dial")
+	}
+	require.NoError(t, caller.Err())
+	require.NoError(t, callEchoTool(m, config.Name+"-echo"))
 }

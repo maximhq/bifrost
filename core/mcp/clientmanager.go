@@ -768,7 +768,7 @@ func (m *MCPManager) reconnect(id string, dialCtx context.Context) error {
 	// Reconnect using the client's configuration
 	// Retry logic is handled internally by connectToMCPClient
 	// Returned as is: every caller says what failed and names the client. The
-	// connect plugin hooks run within dialCtx too, so a cancel reaches them.
+	// connect plugin hooks stop with dialCtx too, so a cancel reaches them.
 	return m.connectToMCPClientWithin(dialCtx, dialCtx, config, nil)
 }
 
@@ -3122,8 +3122,8 @@ func (m *MCPManager) connectToMCPClient(requestCtx context.Context, config *sche
 // connectToMCPClientWithin is connectToMCPClient with the dial bounded by
 // dialCtx. Cancelling it stops every step: resolving the connection
 // credentials, the retries and attempts of the transport start and the
-// handshake, and the discovery that follows; the connect plugin hooks stop too
-// when requestCtx derives from dialCtx. An SSE or STDIO connection is only
+// handshake, the connect plugin hooks, which read requestCtx's values, and the
+// discovery that follows. An SSE or STDIO connection is only
 // stopped while it is still being dialled, since its own context then lives on
 // as the connection's. A dial stopped that way is not recorded as the client's
 // failure, which keeps the last real one.
@@ -3339,6 +3339,9 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 	// Wrap the caller context so connection hooks can read request-scoped
 	// values, such as headers extracted by the HTTP transport.
 	gateCtx := schemas.NewBifrostContext(requestCtx, schemas.NoDeadline)
+	// The hooks stop with the dial, which the client's removal cancels. dialCtx is
+	// always cancelled on return, so this also releases gateCtx.
+	context.AfterFunc(dialCtx, gateCtx.Cancel)
 
 	// To capture InitializeResult for the response, the op closure populates these.
 	var initResult *mcp.InitializeResult
