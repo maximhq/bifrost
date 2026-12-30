@@ -52,7 +52,9 @@ type discoveryTool struct {
 // means the complete listing, and limit is then ignored, not validated.
 func parseListToolFilesArgs(raw string) (string, int, error) {
 	limit := discoveryDefaultLimit
-	if strings.TrimSpace(raw) == "" {
+	// The forms a call without arguments arrives in need no decoding.
+	switch strings.TrimSpace(raw) {
+	case "", "{}", "null":
 		return "", limit, nil
 	}
 	var args map[string]interface{}
@@ -119,9 +121,10 @@ func (s *StarlarkCodeMode) discoveryCatalogue(ctx context.Context) (items []disc
 // exactDiscoveryMatch returns the tool a query names outright, as its file
 // path or its "server.tool" reference, resolved as readToolFile and
 // executeToolCode resolve that reference. A query equal to a listed path or
-// reference wins. Otherwise the server is resolved first, a server named in
-// the query's exact case before one matching only when case is ignored, and
-// then the tool within that server by findToolReference: an identifier
+// reference wins. Otherwise the server is resolved first, the longest name the
+// query starts with (see splitDottedToolReference), and among names that
+// differ only by case the one in the query's case. Then the tool is looked up
+// within that server alone by findToolReference: an identifier
 // executeToolCode binds (crm.GetUser calls GetUser even when getuser holds
 // the callable name), then a raw name, then a callable name with case
 // ignored. Client names are ASCII, so the server part compares with ASCII
@@ -132,54 +135,40 @@ func exactDiscoveryMatch(catalogue []discoveryTool, toolsPerClient map[string][]
 			return item, true
 		}
 	}
-	type split struct {
-		server, tool string
-		exactCase    bool
-	}
-	var splits []split
-	seen := map[string]bool{}
+	var last, server, tool string
+	var exactCase, ambiguous bool
 	for _, item := range catalogue {
-		server := item.server
-		if seen[server] {
+		// The catalogue is sorted by path, so a server's tools are adjacent.
+		if item.server == last {
 			continue
 		}
-		seen[server] = true
-		if tool, exactCase, ok := cutDiscoveryServer(query, "servers/", server, "/", ".pyi"); ok {
-			splits = append(splits, split{server, tool, exactCase})
-		} else if tool, exactCase, ok := cutDiscoveryServer(query, "", server, ".", ""); ok {
-			splits = append(splits, split{server, tool, exactCase})
+		last = item.server
+		rest, exact, ok := cutDiscoveryServer(query, "servers/", last, "/", ".pyi")
+		if !ok {
+			rest, exact, ok = cutDiscoveryServer(query, "", last, ".", "")
 		}
-	}
-	if len(splits) == 0 {
-		return discoveryTool{}, false
-	}
-	// An exact server first; then the longest server name, as dotted
-	// references split at the longest known server (splitDottedToolReference).
-	slices.SortStableFunc(splits, func(a, b split) int {
-		if a.exactCase != b.exactCase {
-			if a.exactCase {
-				return -1
-			}
-			return 1
+		if !ok || len(last) < len(server) {
+			continue
 		}
-		return len(b.server) - len(a.server)
-	})
-	if !splits[0].exactCase && len(splits) > 1 && !splits[1].exactCase && len(splits[1].server) == len(splits[0].server) {
+		if len(last) == len(server) && !exact {
+			ambiguous = !exactCase
+			continue
+		}
+		server, tool, exactCase, ambiguous = last, rest, exact, false
+	}
+	if server == "" || ambiguous {
 		// Servers that differ only by case, none in the query's case: as
 		// readToolFile does, name none of them.
 		return discoveryTool{}, false
 	}
-	names := toolNameCache{}
-	for _, sp := range splits {
-		tools := toolsPerClient[sp.server]
-		i := findToolReference(tools, names.of(sp.server, tools), sp.tool, sp.server)
-		if i < 0 {
-			continue
-		}
-		for _, item := range catalogue {
-			if item.server == sp.server && item.function.Name == tools[i].Function.Name {
-				return item, true
-			}
+	tools := toolsPerClient[server]
+	i := findToolReference(tools, toolNameCache{}.of(server, tools), tool, server)
+	if i < 0 {
+		return discoveryTool{}, false
+	}
+	for _, item := range catalogue {
+		if item.server == server && item.function.Name == tools[i].Function.Name {
+			return item, true
 		}
 	}
 	return discoveryTool{}, false

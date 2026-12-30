@@ -353,6 +353,53 @@ func TestListToolFilesExactReferencePrefersExactCase(t *testing.T) {
 			t.Fatalf("query %q: expected %s, got %v\n%s", query, want, paths, out)
 		}
 	}
+
+	// CRM is the server these name and it has no such tool, so crm's is not an
+	// exact match: the query is ranked instead.
+	for _, query := range []string{"CRM.GetUser", "servers/CRM/getuser.pyi"} {
+		if out := listToolFiles(t, mode, fmt.Sprintf(`{"query":%q}`, query)); !strings.Contains(out, "# Ranked shortlist for this query") {
+			t.Fatalf("query %q: expected a ranked shortlist, got\n%s", query, out)
+		}
+	}
+}
+
+// A dotted reference names the longest server it can, whatever its case, and
+// only that server's tools: a.b.c is c on a.B, not b.c on a, as in readToolFile.
+func TestListToolFilesExactReferencePrefersLongestServer(t *testing.T) {
+	mode := newDiscoveryCodeMode(schemas.CodeModeBindingLevelTool)
+	manager := mode.clientManager.(*testClientManager)
+	for _, name := range []string{"a", "a.B"} {
+		manager.clients[name] = &schemas.MCPClientState{Name: name, ExecutionConfig: &schemas.MCPClientConfig{ID: name + "-id", Name: name, IsCodeModeClient: true}}
+	}
+	manager.tools["a"] = []schemas.ChatTool{discoveryTestTool("b.c", "Archive an entry"), discoveryTestTool("b.d", "Rename an entry")}
+	manager.tools["a.B"] = []schemas.ChatTool{discoveryTestTool("c", "Merge an entry")}
+
+	for _, query := range []string{"a.b.c", "a.B.c", "A.B.C"} {
+		out := listToolFiles(t, mode, fmt.Sprintf(`{"query":%q}`, query))
+		if paths := shortlistPaths(out); len(paths) != 1 || paths[0] != "servers/a.B/c.pyi" {
+			t.Fatalf("query %q: expected servers/a.B/c.pyi, got %v\n%s", query, paths, out)
+		}
+		if stub := readFileContent(t, mode, query); !strings.Contains(stub, "Merge an entry") {
+			t.Fatalf("readToolFile %q does not read the shortlisted tool:\n%s", query, stub)
+		}
+	}
+	if out := listToolFiles(t, mode, `{"query":"a.b.d"}`); strings.Contains(out, "# Exact match") {
+		t.Fatalf("a.b.d names a.B, which has no tool d, got\n%s", out)
+	}
+}
+
+// A call without arguments, in each form the callers send, costs the complete
+// listing nothing.
+func TestListToolFilesNoArgumentsDoNotAllocate(t *testing.T) {
+	for _, args := range []string{"", "{}", "null"} {
+		if allocs := testing.AllocsPerRun(100, func() {
+			if query, _, err := parseListToolFilesArgs(args); query != "" || err != nil {
+				t.Fatalf("arguments %q: query %q, error %v", args, query, err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("arguments %q: %v allocations", args, allocs)
+		}
+	}
 }
 
 // BenchmarkListToolFiles measures listToolFiles on a large catalogue (40 code
