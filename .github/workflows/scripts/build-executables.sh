@@ -117,8 +117,8 @@ for platform in "${platforms[@]}"; do
       BASE_CGO_CXXFLAGS="$(GOWORK=off GOOS="$GOOS" GOARCH="$GOARCH" go env CGO_CXXFLAGS)"
       BUILD_ENV+=(
         GOAMD64=v1
-        "CGO_CFLAGS=${BASE_CGO_CFLAGS:+${BASE_CGO_CFLAGS} }-march=x86-64 -mtune=generic"
-        "CGO_CXXFLAGS=${BASE_CGO_CXXFLAGS:+${BASE_CGO_CXXFLAGS} }-march=x86-64 -mtune=generic"
+        "CGO_CFLAGS=${BASE_CGO_CFLAGS:+${BASE_CGO_CFLAGS} }-march=x86-64 -mtune=generic -mno-sse3 -mno-ssse3 -mno-sse4.1 -mno-sse4.2 -mno-popcnt -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 -mno-fma -mno-f16c -mno-lzcnt -mno-movbe"
+        "CGO_CXXFLAGS=${BASE_CGO_CXXFLAGS:+${BASE_CGO_CXXFLAGS} }-march=x86-64 -mtune=generic -mno-sse3 -mno-ssse3 -mno-sse4.1 -mno-sse4.2 -mno-popcnt -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 -mno-fma -mno-f16c -mno-lzcnt -mno-movbe"
       )
     fi
 

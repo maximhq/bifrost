@@ -48,8 +48,8 @@
       base_cflags="$(go env CGO_CFLAGS)"; \
       base_cxxflags="$(go env CGO_CXXFLAGS)"; \
       export GOAMD64=v1; \
-      export CGO_CFLAGS="${base_cflags:+${base_cflags} }-march=x86-64 -mtune=generic"; \
-      export CGO_CXXFLAGS="${base_cxxflags:+${base_cxxflags} }-march=x86-64 -mtune=generic"; \
+      export CGO_CFLAGS="${base_cflags:+${base_cflags} }-march=x86-64 -mtune=generic -mno-sse3 -mno-ssse3 -mno-sse4.1 -mno-sse4.2 -mno-popcnt -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 -mno-fma -mno-f16c -mno-lzcnt -mno-movbe"; \
+      export CGO_CXXFLAGS="${base_cxxflags:+${base_cxxflags} }-march=x86-64 -mtune=generic -mno-sse3 -mno-ssse3 -mno-sse4.1 -mno-sse4.2 -mno-popcnt -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 -mno-fma -mno-f16c -mno-lzcnt -mno-movbe"; \
     fi; \
     go build \
       -ldflags="-w -s -X main.Version=v${VERSION} -extldflags '-static'" \
