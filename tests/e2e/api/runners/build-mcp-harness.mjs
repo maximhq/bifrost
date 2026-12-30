@@ -6132,7 +6132,12 @@ const LOG10 = folder("LOG-10 Code mode inside agent mode", `Setup: ${AGENT_TEXT(
 // INF89_QUERY ranks dsa's then dsb's send_message first; the shortlist is cut to those two.
 const INF89_QUERY = { query: "post a message to a chat channel", limit: 2 };
 const INF89_SHORTLIST = ["servers/dsa/send_message.pyi", "servers/dsb/send_message.pyi"];
-const INF89_SHORTLIST_TEXT = `\n\n${INF89_SHORTLIST.join("\n")}`;
+// INF89_LISTS asserts that the shortlist in the ES5 expression text lists exactly INF89_SHORTLIST, in order.
+const INF89_LISTS = (text) => [
+  `var text = ${text};`,
+  "var files = text.split('\\n').filter(function (l) { return l.indexOf('servers/') === 0; }).map(function (l) { return l.split('  #')[0]; });",
+  `pm.expect(files, text).to.eql(${lit(INF89_SHORTLIST)});`,
+];
 // INF89_RPC_SHORTLIST asserts a tools/call result is not an error, starts with header (null: the lexical header
 // for any count) and lists exactly files.
 const INF89_RPC_SHORTLIST = (header, files) => A.custom(`the result lists exactly ${displayLit(files)}`, [
@@ -6162,7 +6167,7 @@ const shortlistIs = (header, files) => A.custom(`the shortlist starts ${lit(head
   `pm.expect(text.indexOf(${lit(header)}), 'body: ' + pm.response.text()).to.equal(0);`,
   `pm.expect(files).to.eql(${lit(files)});`,
 ]);
-const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_message "Post a message to a chat channel", search_messages "Search past chat messages", create_issue "Open an issue in the tracker") and dsb (send_message "Send a message") registered as code-mode clients dsa and dsb; dsc (lookup "Fetch a user by email", GetUser "Look up a user record", getuser "Fetch a user by id") and DSC (lookup "Look up an account") registered as code-mode clients dsc and DSC (endpoint slug dsc-upper); auth none, per call, tools_to_execute ["*"]; mcp_code_mode_binding_level "tool", then "server". Queries go through /v1/mcp/tool/execute, tools/call on /mcp and /mcp/dsb, and the agent loop of /v1/chat/completions and /v1/responses.`, [
+const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_message "Post a message to a chat channel", search_messages "Search past chat messages", create_issue "Open an issue in the tracker") and dsb (send_message "Send a message") registered as code-mode clients dsa and dsb; dsc (lookup "Fetch a user by email", GetUser "Look up a user record", getuser "Fetch a user by id") and DSC (lookup "Look up an account") registered as code-mode clients dsc and DSC (endpoint slug dsc-upper); auth none, per call, tools_to_execute ["*"]; mcp_code_mode_binding_level "tool", then "server". Then dsp (b.c "Archive an entry") and dsp.B (c "Merge an entry"), code-mode clients too. Queries go through /v1/mcp/tool/execute, tools/call on /mcp and /mcp/dsb, and the agent loop of /v1/chat/completions and /v1/responses.`, [
   ...serveTools("INF-89", "dsa", INF89_DSA, "send_message, search_messages and create_issue"),
   ...serveTools("INF-89", "dsb", [{ name: "send_message", description: "Send a message" }], "send_message"),
   ...serveTools("INF-89", "dsc", INF89_DSC, "lookup, GetUser and getuser"),
@@ -6184,6 +6189,8 @@ const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_
     listQuery("INF-89", `exact reference ${query} returns ${file}`, { query }, [shortlistIs("# Exact match for this query: 1 of 8 tools visible to this caller.", [file])]),
     meta("INF-89", `readToolFile ${file} documents ${query}'s tool`, "readToolFile", { fileName: file }, [A.status(200), noIsError(), contentHas(description)]),
   ]),
+  // DSC is the server this names and it has no such tool, so dsc's is ranked, not an exact match.
+  listQuery("INF-89", "DSC.GetUser names no tool of DSC: the query is ranked", { query: "DSC.GetUser" }, [shortlistIs("# Ranked shortlist for this query (lexical match): 4 of 8 tools visible to this caller matched.", ["servers/dsc/getuser.pyi", "servers/dsc/getuser_2.pyi", "servers/DSC/lookup.pyi", "servers/dsc/lookup.pyi"])]),
   code("INF-89", "executeToolCode dsc.GetUser() runs GetUser", "result = dsc.GetUser()", [A.status(200), noIsError(), contentHas("GetUser:")]),
   // The same query through the other surfaces that reach listToolFiles: MCP tools/call on /mcp and on a client
   // slug, and the agent loop of chat and Responses, which runs listToolFiles without approval.
@@ -6191,8 +6198,9 @@ const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_
   rpc("INF-89", "on /mcp/dsb: the shortlist covers only dsb", call("listToolFiles", { query: "send a message" }), { path: "/mcp/dsb", asserts: [A.status(200), INF89_RPC_SHORTLIST("# Ranked shortlist for this query (lexical match): 1 of 1 tools visible to this caller matched.", ["servers/dsb/send_message.pyi"])] }),
   llmScript("INF-89", "inf89-chat", { turns: [{ tool_calls: [llmCall("q1", "listToolFiles", INF89_QUERY)] }, { text: "done" }] }),
   infPost("INF-89", "chat: the model calls listToolFiles with a query", "/v1/chat/completions", chatBody("inf89-chat"), [A.status(200), chatContent("done")]),
-  llmCaptured("INF-89", "chat: turn 2 has q1's ranked shortlist", "inf89-chat", [reqCount(2), A.custom("the tool message for q1 is the shortlist", [REQS, TOOL_MSGS(1),
-    `pm.expect(tm.q1, JSON.stringify(reqs[1].json.messages)).to.include(${lit(INF89_SHORTLIST_TEXT)});`,
+  llmCaptured("INF-89", "chat: turn 2 has q1's ranked shortlist", "inf89-chat", [reqCount(2), A.custom(`the tool message for q1 lists exactly ${displayLit(INF89_SHORTLIST)}`, [REQS, TOOL_MSGS(1),
+    "pm.expect(tm.q1, JSON.stringify(reqs[1].json.messages)).to.be.a('string');",
+    ...INF89_LISTS("tm.q1"),
   ])]),
   llmScript("INF-89", "inf89-chat-dsb", { turns: [{ tool_calls: [llmCall("q2", "listToolFiles", { query: "send a message" })] }, { text: "done" }] }),
   infPost("INF-89", "chat with include-clients dsb: the model calls listToolFiles with a query", "/v1/chat/completions", chatBody("inf89-chat-dsb"), [A.status(200), chatContent("done")], { headers: [inc("clients", "dsb")] }),
@@ -6203,10 +6211,10 @@ const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_
   ])]),
   llmScript("INF-89", "inf89-resp", { turns: [{ tool_calls: [llmCall("q3", "listToolFiles", INF89_QUERY)] }, { text: "done" }] }),
   infResponses("INF-89", "Responses: the model calls listToolFiles with a query", "inf89-resp", [A.status(200)]),
-  llmCaptured("INF-89", "Responses: turn 2 has q3's ranked shortlist", "inf89-resp", [reqCount(2), A.custom("the function_call_output for q3 is the shortlist", [REQS,
+  llmCaptured("INF-89", "Responses: turn 2 has q3's ranked shortlist", "inf89-resp", [reqCount(2), A.custom(`the function_call_output for q3 lists exactly ${displayLit(INF89_SHORTLIST)}`, [REQS,
     "var outs = (reqs[1].json.input || []).filter(function (i) { return i.type === 'function_call_output' && i.call_id === 'q3'; });",
     "pm.expect(outs.length, JSON.stringify(reqs[1].json.input)).to.equal(1);",
-    `pm.expect(typeof outs[0].output === 'string' ? outs[0].output : JSON.stringify(outs[0].output)).to.include(${lit(INF89_SHORTLIST_TEXT)});`,
+    ...INF89_LISTS("typeof outs[0].output === 'string' ? outs[0].output : outs[0].output.map(function (b) { return b.text; }).join('\\n')"),
   ])]),
   listQuery("INF-89", "a query ranks the matching tools first, at most limit files", { query: "post a message to a chat channel", limit: 2 }, [A.custom("a lexical shortlist of exactly dsa's then dsb's send_message", [
     SHORTLIST,
@@ -6223,6 +6231,15 @@ const INF89 = folder("INF-89 Ranked listToolFiles discovery", `Setup: dsa (send_
   listQuery("INF-89", "a query nothing matches says so", { query: "zzqx" }, [contentHas("No tool names or descriptions matched this query among the")]),
   listQuery("INF-89", "an empty query returns the complete listing", { query: "  " }, [contentHas("servers/\n  dsa/\n    create_issue.pyi\n    search_messages.pyi\n    send_message.pyi")], [inc("clients", "dsa")]),
   execBody("INF-89", "limit 0 is refused", toolCall("listToolFiles", { query: "message", limit: 0 }), [A.status(400), A.msgContains("limit must be an integer from 1 to 20")]),
+  // dsp.b.c is c on dsp.B, the longest server name it starts with, and not b.c on dsp, as readToolFile reads it.
+  ...serveTools("INF-89", "dsp", [{ name: "b.c", description: "Archive an entry" }], "b.c"),
+  ...serveTools("INF-89", "dspb", [{ name: "c", description: "Merge an entry" }], "c"),
+  createClient("INF-89", httpClient("inf-89-dsp", "dsp", "dsp", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register dsp as a code-mode client"),
+  createClient("INF-89", httpClient("inf-89-dspb", "dsp.B", "dspb", { tools_to_execute: ["*"], is_code_mode_client: true, endpoint_slug: "dsp-b" }), "setup: register dsp.B as a code-mode client"),
+  listQuery("INF-89", "exact reference dsp.b.c returns servers/dsp.B/c.pyi", { query: "dsp.b.c" }, [shortlistIs("# Exact match for this query: 1 of 2 tools visible to this caller.", ["servers/dsp.B/c.pyi"])], [inc("clients", "dsp,dsp.B")]),
+  meta("INF-89", "readToolFile dsp.b.c documents dsp.B's c", "readToolFile", { fileName: "dsp.b.c" }, [A.status(200), noIsError(), contentHas("Merge an entry")]),
+  deleteClient("INF-89", "inf-89-dsp"),
+  deleteClient("INF-89", "inf-89-dspb"),
   putConfig("INF-89", "setup: set mcp_code_mode_binding_level \"server\"", ["cc.mcp_code_mode_binding_level = 'server';"], [A.status(200)]),
   listQuery("INF-89", "at server binding each server file is listed once with its matching tools", { query: "search past chat messages" }, [A.custom("exactly servers/dsa.pyi, naming search_messages then send_message", [
     "var lines = pm.response.json().content.split('\\n').filter(function (l) { return l.indexOf('servers/') === 0; });",
@@ -14293,7 +14310,28 @@ const INF86_RESP_OUT = (callId, text) => A.custom(`the function_call_output for 
   "pm.expect(outs.length, JSON.stringify(reqs[1].json.input)).to.equal(1);",
   `pm.expect(typeof outs[0].output === 'string' ? outs[0].output : JSON.stringify(outs[0].output)).to.include(${lit(text)});`,
 ]);
-const INF86 = folder("INF-86 Colliding tool names get distinct callable names", `Setup: ${LLM_TEXT}; crm serves get-user ("Fetch a user by email") and get_user ("Look up a user record"), registered as a code-mode client, auth none, per call, tools_to_execute ["*"], tools_to_auto_execute ["get-user"]. listToolFiles, readToolFile and getToolDocs, then executeToolCode calls; then chats where the model runs executeToolCode with crm.get_user_2(), crm.get_user() and a built-in-only script, and one where it calls crm.get-user as a plain tool; then the same calls on /v1/responses.`, [
+// INF86_RPC_HAS asserts a tools/call result is not an error and its text includes every one of texts.
+const INF86_RPC_HAS = (...texts) => A.custom(`the result is not an error and includes ${texts.map(displayLit).join(" and ")}`, [
+  "var r = pm.response.json().result || {};",
+  "pm.expect(r.content, 'body: ' + pm.response.text()).to.be.an('array').and.not.empty;",
+  "pm.expect(r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
+  ...texts.map((t) => `pm.expect(r.content[0].text).to.include(${lit(t)});`),
+]);
+// INF86_ROUTE lists, reads, documents and runs both tools through tools/call on path.
+const INF86_ROUTE = (path) => [
+  resetCounters("INF-86", "crm"),
+  rpc("INF-86", `on ${path}: listToolFiles`, call("listToolFiles", {}), { path, asserts: [A.status(200), A.custom("lists servers/crm/get_user.pyi and servers/crm/get_user_2.pyi, and no other file", [
+    "var c = pm.response.json().result.content[0].text;",
+    "pm.expect(c.split('\\n').filter(function (l) { return /\\.pyi$/.test(l); }), 'body: ' + pm.response.text()).to.eql(['    get_user.pyi', '    get_user_2.pyi']);",
+  ])] }),
+  ...[["get_user_2", "get-user", "Fetch a user by email"], ["get_user", "get_user", "Look up a user record"]].flatMap(([name, raw, description]) => [
+    rpc("INF-86", `on ${path}: readToolFile servers/crm/${name}.pyi`, call("readToolFile", { fileName: `servers/crm/${name}.pyi` }), { path, asserts: [A.status(200), INF86_RPC_HAS(`def ${name}(`, description)] }),
+    rpc("INF-86", `on ${path}: getToolDocs crm/${name}`, call("getToolDocs", { server: "crm", tool: name }), { path, asserts: [A.status(200), INF86_RPC_HAS(`# Documentation for crm.${name} tool`, description)] }),
+    rpc("INF-86", `on ${path}: executeToolCode crm.${name}() runs ${raw}`, execCode(`result = crm.${name}()`), { path, asserts: [A.status(200), INF86_RPC_HAS(`${raw}:`)] }),
+    mockCalls("INF-86", "crm", raw, 1),
+  ]),
+];
+const INF86 = folder("INF-86 Colliding tool names get distinct callable names", `Setup: ${LLM_TEXT}; crm serves get-user ("Fetch a user by email") and get_user ("Look up a user record"), registered as a code-mode client, auth none, per call, tools_to_execute ["*"], tools_to_auto_execute ["get-user"]. listToolFiles, readToolFile and getToolDocs, then executeToolCode calls, through /v1/mcp/tool/execute and through tools/call on /mcp and /mcp/crm; then chats where the model runs executeToolCode with crm.get_user_2(), crm.get_user() and a built-in-only script, and one where it calls crm.get-user as a plain tool; then the same calls on /v1/responses.`, [
   ...serveTools("INF-86", "crm", INF86_TOOLS, "get-user and get_user"),
   createClient("INF-86", httpClient("inf-86-crm", "crm", "crm", { tools_to_execute: ["*"], tools_to_auto_execute: ["get-user"], is_code_mode_client: true }), "setup: register crm as a code-mode client"),
   readConfig("INF-86"),
@@ -14304,6 +14342,8 @@ const INF86 = folder("INF-86 Colliding tool names get distinct callable names", 
   ])]),
   meta("INF-86", "tool binding: readToolFile servers/crm/get_user_2.pyi", "readToolFile", { fileName: "servers/crm/get_user_2.pyi" }, [A.status(200), noIsError(), contentHas("def get_user_2("), contentHas("Fetch a user by email")]),
   meta("INF-86", "tool binding: readToolFile servers/crm/get_user.pyi", "readToolFile", { fileName: "servers/crm/get_user.pyi" }, [A.status(200), noIsError(), contentHas("def get_user("), contentHas("Look up a user record")]),
+  ...["/mcp", "/mcp/crm"].flatMap(INF86_ROUTE),
+  resetCounters("INF-86", "crm"),
   restoreConfig("INF-86"),
   meta("INF-86", "readToolFile servers/crm.pyi", "readToolFile", { fileName: "servers/crm.pyi" }, [A.status(200), noIsError(), contentHas("def get_user("), contentHas("def get_user_2(")]),
   meta("INF-86", "getToolDocs crm/get_user_2", "getToolDocs", { server: "crm", tool: "get_user_2" }, [A.status(200), noIsError(), contentHas("# Documentation for crm.get_user_2 tool"), contentHas("Fetch a user by email")]),
