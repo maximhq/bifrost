@@ -31,6 +31,8 @@
 	"clearBackend": "Remove backend",
 	"webSearch": "Enable web search",
 	"delegationHint": "A backend model is optional. Responses and web search may incur separate fees.",
+	"requestBackend": "Call Responses backend",
+	"requestBackendHint": "Request a response from the configured backend. Separate API charges may apply.",
 	"billingHint": "Starting a session incurs API charges. Muting does not end the session.",
 	"start": "Start conversation",
 	"cancel": "Cancel",
@@ -59,6 +61,7 @@
 	},
 	"issue": {
 		"connection": "Connection failed",
+		"backend": "Backend request failed",
 		"camera": "Camera operation failed",
 		"insecure": "Camera and microphone require HTTPS or localhost and a WebRTC-capable browser.",
 		"incomplete": "Disconnected without confirmed final usage.",

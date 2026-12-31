@@ -31,6 +31,8 @@
 	"clearBackend": "移除後端模型",
 	"webSearch": "啟用網路搜尋",
 	"delegationHint": "後端模型為選用，Responses 和網路搜尋可能額外收費。",
+	"requestBackend": "呼叫 Responses 後端",
+	"requestBackendHint": "向已設定的 Responses 後端主動要求回覆，可能產生額外 API 費用。",
 	"billingHint": "開始工作階段會產生 API 費用。靜音不會結束工作階段。",
 	"start": "開始對話",
 	"cancel": "取消",
@@ -59,6 +61,7 @@
 	},
 	"issue": {
 		"connection": "連線失敗",
+		"backend": "後端呼叫失敗",
 		"camera": "攝影機操作失敗",
 		"insecure": "攝影機和麥克風需要 HTTPS 或 localhost，以及支援 WebRTC 的瀏覽器。",
 		"incomplete": "已中斷連線，最終用量未確認。",

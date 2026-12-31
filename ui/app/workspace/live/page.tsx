@@ -15,7 +15,7 @@ const liveModelOptions = LIVE_MODELS.map(({ id }) => ({ value: id, label: id }))
 
 export default function LivePlayground() {
 	const { t } = useTranslation("live");
-	const { state, events, transcript, historyLimited, start, end, setMuted, setCamera } = useLiveSession();
+	const { state, events, transcript, historyLimited, start, end, requestBackend, setMuted, setCamera } = useLiveSession();
 	const [virtualKey, setVirtualKey] = useState("");
 	const [model, setModel] = useState<string>(LIVE_MODELS[0].id);
 	const [customVideo, setCustomVideo] = useState(false);
@@ -189,6 +189,15 @@ export default function LivePlayground() {
 								</Button>
 								<Button type="button" variant="destructive" disabled={!busy || state.status === "closing"} onClick={end}>
 									{t(state.status === "connecting" ? "cancel" : "end")}
+								</Button>
+								<Button
+									type="button"
+									variant="outline"
+									disabled={state.status !== "connected" || !backendModel.trim()}
+									onClick={requestBackend}
+									title={t("requestBackendHint")}
+								>
+									{t("requestBackend")}
 								</Button>
 							</div>
 							{state.id && (

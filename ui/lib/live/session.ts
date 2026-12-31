@@ -1,7 +1,7 @@
 import { createLiveSession, LiveHTTPError, parseEvent, type LiveConfig, type LivePayload } from "./protocol";
 
 export type LiveStatus = "idle" | "connecting" | "connected" | "closing" | "closed" | "failed";
-export type LiveIssue = "connection" | "camera" | "insecure" | "incomplete" | "upstream" | "timeout";
+export type LiveIssue = "connection" | "camera" | "backend" | "insecure" | "incomplete" | "upstream" | "timeout";
 export interface LiveState {
 	status: LiveStatus;
 	id: string;
@@ -38,7 +38,8 @@ function stopStream(stream?: MediaStream | null) {
 }
 
 function errorDetail(error: unknown) {
-	return error instanceof Error ? error.message : String(error);
+	if (error instanceof Error) return error.name === "Error" ? error.message : `${error.name}: ${error.message}`;
+	return String(error);
 }
 
 function waitForICE(peer: RTCPeerConnection, signal: AbortSignal): Promise<void> {
@@ -85,6 +86,7 @@ export class LiveSession {
 	private video?: RTCRtpTransceiver;
 	private timer?: ReturnType<typeof setTimeout>;
 	private disposed = false;
+	private backendEnabled = false;
 
 	constructor(
 		private onState: (state: LiveState) => void,
@@ -121,6 +123,7 @@ export class LiveSession {
 
 	async start(config: LiveConfig) {
 		if (this.state.status !== "idle" || !this.active) return;
+		this.backendEnabled = !!config.backendModel.trim();
 		this.patch({ status: "connecting" });
 		if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia || typeof RTCPeerConnection === "undefined") {
 			this.fail("insecure");
@@ -209,6 +212,19 @@ export class LiveSession {
 		const raw = JSON.stringify(event);
 		this.events.send(raw);
 		this.emit("out", raw);
+	}
+
+	// Request the configured Responses backend directly over the existing data
+	// channel; no independent API call, model selection, or conversation rewrite.
+	// 通过现有事件通道直接请求已配置的 Responses 后端，不另发 API 请求、
+	// 不重新选择模型，也不改写会话上下文。
+	requestBackend() {
+		if (this.state.status !== "connected" || !this.backendEnabled) return;
+		try {
+			this.send({ type: "response.create", event_id: crypto.randomUUID() });
+		} catch (error) {
+			this.patch({ issue: { code: "backend", detail: errorDetail(error) } });
+		}
 	}
 
 	private reportCamera(sharing: boolean) {

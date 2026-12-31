@@ -31,6 +31,8 @@
 	"clearBackend": "Backend entfernen",
 	"webSearch": "Websuche aktivieren",
 	"delegationHint": "Ein Backend-Modell ist optional. Responses und Websuche können zusätzliche Kosten verursachen.",
+	"requestBackend": "Backend aufrufen",
+	"requestBackendHint": "Antwort beim konfigurierten Responses-Backend anfordern. Zusätzliche Kosten sind möglich.",
 	"billingHint": "Beim Start einer Sitzung fallen API-Gebühren an. Stummschaltung beendet die Sitzung nicht.",
 	"start": "Gespräch starten",
 	"cancel": "Abbrechen",
@@ -59,6 +61,7 @@
 	},
 	"issue": {
 		"connection": "Verbindung fehlgeschlagen",
+		"backend": "Backend-Aufruf fehlgeschlagen",
 		"camera": "Kameravorgang fehlgeschlagen",
 		"insecure": "Kamera und Mikrofon erfordern HTTPS oder localhost und einen WebRTC-fähigen Browser.",
 		"incomplete": "Verbindung ohne bestätigte endgültige Nutzung getrennt.",

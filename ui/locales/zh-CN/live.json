@@ -31,6 +31,8 @@
 	"clearBackend": "移除后端模型",
 	"webSearch": "启用联网搜索",
 	"delegationHint": "后端模型可选，Responses 和联网搜索可能产生额外费用。",
+	"requestBackend": "调用 Responses 后端",
+	"requestBackendHint": "向已配置的 Responses 后端主动请求回复，可能产生额外 API 费用。",
 	"billingHint": "开始会话将产生 API 费用。静音不会结束会话。",
 	"start": "开始对话",
 	"cancel": "取消",
@@ -59,6 +61,7 @@
 	},
 	"issue": {
 		"connection": "连接失败",
+		"backend": "后端调用失败",
 		"camera": "摄像头操作失败",
 		"insecure": "摄像头和麦克风要求 HTTPS 或 localhost，以及支持 WebRTC 的浏览器。",
 		"incomplete": "已断开连接，最终用量未确认。",

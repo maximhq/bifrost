@@ -31,6 +31,8 @@
 	"clearBackend": "バックエンドを削除",
 	"webSearch": "ウェブ検索を有効化",
 	"delegationHint": "バックエンドモデルは任意です。Responses やウェブ検索には追加料金が発生する場合があります。",
+	"requestBackend": "Responses バックエンドを呼び出す",
+	"requestBackendHint": "設定したバックエンドに応答を要求します。追加料金が発生する場合があります。",
 	"billingHint": "セッション開始で API 料金が発生します。ミュートしてもセッションは終了しません。",
 	"start": "会話を開始",
 	"cancel": "キャンセル",
@@ -59,6 +61,7 @@
 	},
 	"issue": {
 		"connection": "接続に失敗しました",
+		"backend": "バックエンドへの要求に失敗しました",
 		"camera": "カメラ操作に失敗しました",
 		"insecure": "カメラとマイクには HTTPS または localhost、および WebRTC 対応ブラウザーが必要です。",
 		"incomplete": "最終使用量を確認できず切断されました。",

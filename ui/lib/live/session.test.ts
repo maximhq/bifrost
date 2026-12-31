@@ -217,6 +217,39 @@ describe("Live WebRTC playground", () => {
 		expect(view.events.at(-1)?.raw).toBe(raw);
 	});
 
+	it("requests the configured Responses backend using the existing data channel", async () => {
+		const view = setup();
+		await view.controller.start({ ...config, backendModel: "gpt-6-luna" });
+		view.controller.requestBackend();
+		expect(peer.channel.send).not.toHaveBeenCalled();
+		peer.channel.receive('{"type":"session.started"}');
+		view.controller.requestBackend();
+		const raw = peer.channel.send.mock.calls[0][0];
+		expect(JSON.parse(raw)).toEqual({ type: "response.create", event_id: expect.any(String) });
+		expect(view.events.at(-1)).toMatchObject({ direction: "out", type: "response.create", raw });
+		expect(http).toHaveBeenCalledTimes(1);
+		expect(view.state()?.status).toBe("connected");
+	});
+
+	it("does not request a backend if Responses delegation is not configured", async () => {
+		const view = setup();
+		await view.controller.start(config);
+		peer.channel.receive('{"type":"session.started"}');
+		view.controller.requestBackend();
+		expect(peer.channel.send).not.toHaveBeenCalled();
+	});
+
+	it("shows a permission error name before opening the gateway connection", async () => {
+		const view = setup();
+		getUserMedia.mockRejectedValueOnce(new DOMException("Permission denied", "NotAllowedError"));
+		await view.controller.start(config);
+		expect(view.state()).toMatchObject({
+			status: "failed",
+			issue: { code: "connection", detail: "NotAllowedError: Permission denied" },
+		});
+		expect(http).not.toHaveBeenCalled();
+	});
+
 	it("clears a camera error after a successful retry", async () => {
 		const view = setup();
 		await view.controller.start(config);

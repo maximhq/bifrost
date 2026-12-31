@@ -31,6 +31,8 @@
 	"clearBackend": "Remover backend",
 	"webSearch": "Ativar pesquisa web",
 	"delegationHint": "O modelo de backend é opcional. Responses e a pesquisa web podem gerar custos adicionais.",
+	"requestBackend": "Chamar o backend Responses",
+	"requestBackendHint": "Solicite uma resposta ao backend configurado. Podem aplicar-se custos adicionais.",
 	"billingHint": "Iniciar uma sessão gera custos de API. Silenciar não termina a sessão.",
 	"start": "Iniciar conversa",
 	"cancel": "Cancelar",
@@ -59,6 +61,7 @@
 	},
 	"issue": {
 		"connection": "Falha na ligação",
+		"backend": "Falha na solicitação ao backend",
 		"camera": "Falha na operação da câmara",
 		"insecure": "A câmara e o microfone requerem HTTPS ou localhost e um navegador com WebRTC.",
 		"incomplete": "Ligação interrompida sem confirmação da utilização final.",

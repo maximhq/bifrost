@@ -31,6 +31,8 @@
 	"clearBackend": "백엔드 제거",
 	"webSearch": "웹 검색 활성화",
 	"delegationHint": "백엔드 모델은 선택 사항입니다. Responses 및 웹 검색에는 추가 비용이 발생할 수 있습니다.",
+	"requestBackend": "Responses 백엔드 호출",
+	"requestBackendHint": "설정된 백엔드에 응답을 요청합니다. 추가 요금이 부과될 수 있습니다.",
 	"billingHint": "세션을 시작하면 API 비용이 발생합니다. 음소거는 세션을 종료하지 않습니다.",
 	"start": "대화 시작",
 	"cancel": "취소",
@@ -59,6 +61,7 @@
 	},
 	"issue": {
 		"connection": "연결 실패",
+		"backend": "백엔드 요청 실패",
 		"camera": "카메라 작업 실패",
 		"insecure": "카메라와 마이크는 HTTPS 또는 localhost와 WebRTC 지원 브라우저가 필요합니다.",
 		"incomplete": "최종 사용량 확인 없이 연결이 끊어졌습니다.",

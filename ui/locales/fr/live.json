@@ -31,6 +31,8 @@
 	"clearBackend": "Retirer le modèle distant",
 	"webSearch": "Activer la recherche web",
 	"delegationHint": "Le modèle distant est facultatif. Responses et la recherche web peuvent entraîner des frais supplémentaires.",
+	"requestBackend": "Appeler le backend Responses",
+	"requestBackendHint": "Demander une réponse au backend configuré. Des frais supplémentaires peuvent s’appliquer.",
 	"billingHint": "Démarrer une session entraîne des frais API. Couper le micro ne termine pas la session.",
 	"start": "Démarrer la conversation",
 	"cancel": "Annuler",
@@ -59,6 +61,7 @@
 	},
 	"issue": {
 		"connection": "Échec de connexion",
+		"backend": "Échec de la requête au backend",
 		"camera": "Échec de l’opération caméra",
 		"insecure": "La caméra et le micro nécessitent HTTPS ou localhost et un navigateur compatible WebRTC.",
 		"incomplete": "Déconnecté sans confirmation de l’utilisation finale.",

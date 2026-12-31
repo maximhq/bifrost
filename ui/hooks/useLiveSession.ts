@@ -73,6 +73,7 @@ export function useLiveSession() {
 		historyLimited: historyLimited || (events.length > 0 && events[0].id > 1) || transcript.length >= 1000,
 		start,
 		end: () => controller.current?.end(),
+		requestBackend: () => controller.current?.requestBackend(),
 		setMuted: (muted: boolean) => controller.current?.setMuted(muted),
 		setCamera: (sharing: boolean, deviceId?: string) => controller.current?.setCamera(sharing, deviceId),
 	};
