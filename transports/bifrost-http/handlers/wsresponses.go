@@ -42,12 +42,29 @@ type WSResponsesHandler struct {
 	sessions      *bfws.SessionManager
 	upgrader      ws.FastHTTPUpgrader
 	resolveAccess func(*schemas.BifrostContext) (schemas.Access, error)
+	pingInterval  time.Duration
+}
+
+// defaultPingInterval is the default interval for sending downstream WebSocket ping frames.
+const defaultPingInterval = 15 * time.Second
+
+// SetWSResponsesHandler defines a functional option for configuring a WSResponsesHandler.
+type SetWSResponsesHandler func(handler *WSResponsesHandler)
+
+// WithSetPingInterval overrides the interval between server-side WebSocket ping
+// control frames sent to keep downstream connections alive.
+func WithSetPingInterval(interval time.Duration) SetWSResponsesHandler {
+	return func(handler *WSResponsesHandler) {
+		if interval > 0 {
+			handler.pingInterval = interval
+		}
+	}
 }
 
 // NewWSResponsesHandler creates a new WebSocket Responses handler. client, config, pool and
 // resolveAccess are required. resolveAccess records on a context's grant what its caller may
 // reach. It asks governance alone, so checking a caller runs no other plugin.
-func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool, resolveAccess func(*schemas.BifrostContext) (schemas.Access, error)) (*WSResponsesHandler, error) {
+func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool, resolveAccess func(*schemas.BifrostContext) (schemas.Access, error), opts ...SetWSResponsesHandler) (*WSResponsesHandler, error) {
 	if err := requireWSDependencies("ws responses", client, config, pool); err != nil {
 		return nil, err
 	}
@@ -56,7 +73,7 @@ func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bf
 	}
 	maxConns := config.WebSocketConfig.MaxConnections
 
-	return &WSResponsesHandler{
+	h := &WSResponsesHandler{
 		client:        client,
 		config:        config,
 		handlerStore:  config,
@@ -74,7 +91,15 @@ func NewWSResponsesHandler(client *bifrost.Bifrost, config *lib.Config, pool *bf
 				return IsOriginAllowed(origin, config.ClientSettings().AllowedOrigins)
 			},
 		},
-	}, nil
+		pingInterval: defaultPingInterval,
+	}
+
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
+	return h, nil
 }
 
 // requireWSDependencies returns the missing-dependency error for the first of a WebSocket
@@ -151,11 +176,37 @@ func (h *WSResponsesHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		defer h.endSession(conn)
+		pingCtx, cancelPing := context.WithCancel(context.Background())
+		defer cancelPing()
+		go func() {
+			if err := h.runDownstreamPingLoop(pingCtx, session); err != nil {
+				logger.Debug("downstream ping loop stopped: %v", err)
+				_ = conn.SetReadDeadline(time.Now())
+				_ = conn.Close()
+			}
+		}()
 
 		h.eventLoop(conn, session, sessionHeaders)
 	})
 	if err != nil {
 		logger.Warn("websocket upgrade failed for /v1/responses: %v", err)
+	}
+}
+
+// runDownstreamPingLoop periodically sends WebSocket ping frames to the downstream client
+// at h.pingInterval until the context is canceled or writing a ping frame fails.
+func (h *WSResponsesHandler) runDownstreamPingLoop(ctx context.Context, session *bfws.Session) error {
+	ticker := time.NewTicker(h.pingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if err := session.WritePing(); err != nil {
+				return err
+			}
+		}
 	}
 }
 

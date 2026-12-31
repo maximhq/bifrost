@@ -1361,3 +1361,310 @@ func TestConvertEventToRequestKeepsAccessPrograms(t *testing.T) {
 		t.Errorf("access_programs must be typed, not an extra param")
 	}
 }
+
+// TestNewWSResponsesHandler_PingInterval verifies that the default ping interval is applied
+// and can be overridden via WithSetPingInterval.
+func TestNewWSResponsesHandler_PingInterval(t *testing.T) {
+	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
+
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: wsTwoKeyAccount{},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+
+	cfg := &lib.Config{
+		LiveStore:       liveStoreForTest(t),
+		WebSocketConfig: &schemas.WebSocketConfig{MaxConnections: 10},
+	}
+	pool := bfws.NewPool(&schemas.WSPoolConfig{})
+	t.Cleanup(pool.Close)
+
+	stubResolveAccess := func(*schemas.BifrostContext) (schemas.Access, error) {
+		return nil, nil
+	}
+
+	h, err := NewWSResponsesHandler(client, cfg, pool, stubResolveAccess)
+	require.NoError(t, err)
+	assert.Equal(t, defaultPingInterval, h.pingInterval)
+
+	hCustom, err := NewWSResponsesHandler(client, cfg, pool, stubResolveAccess, WithSetPingInterval(250*time.Millisecond))
+	require.NoError(t, err)
+	assert.Equal(t, 250*time.Millisecond, hCustom.pingInterval)
+}
+
+// TestRunDownstreamPingLoop_SendsPeriodicPingsAndStopsOnCancel verifies that the ping loop
+// delivers WebSocket ping control frames to the downstream client at pingInterval and exits
+// cleanly when its context is canceled.
+func TestRunDownstreamPingLoop_SendsPeriodicPingsAndStopsOnCancel(t *testing.T) {
+	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
+
+	var pingCount atomic.Int32
+	pingCtx, cancelPing := context.WithCancel(context.Background())
+	defer cancelPing()
+
+	loopDone := make(chan error, 1)
+	h := &WSResponsesHandler{
+		pingInterval: 20 * time.Millisecond,
+		sessions:     bfws.NewSessionManager(10),
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := newWSTestUpgrader()
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+
+		session := bfws.NewSession(c)
+		defer session.Close()
+
+		loopDone <- h.runDownstreamPingLoop(pingCtx, session)
+	}))
+	defer srv.Close()
+
+	clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	require.NoError(t, err)
+	defer clientConn.Close()
+
+	clientConn.SetPingHandler(func(appData string) error {
+		pingCount.Add(1)
+		return clientConn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(time.Second))
+	})
+
+	// Drive the client's read loop so incoming ping control frames trigger SetPingHandler.
+	go func() {
+		for {
+			if _, _, err := clientConn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	require.Eventually(t, func() bool {
+		return pingCount.Load() >= 2
+	}, time.Second, 10*time.Millisecond, "expected downstream client to receive periodic ping frames")
+
+	cancelPing()
+	select {
+	case err := <-loopDone:
+		assert.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for runDownstreamPingLoop to stop after context cancellation")
+	}
+}
+
+// TestRunDownstreamPingLoop_StopsOnClosedConnection verifies that the ping loop returns an error
+// and terminates promptly when writing a ping frame to a closed downstream connection fails.
+func TestRunDownstreamPingLoop_StopsOnClosedConnection(t *testing.T) {
+	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
+
+	loopDone := make(chan error, 1)
+	h := &WSResponsesHandler{
+		pingInterval: 20 * time.Millisecond,
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := newWSTestUpgrader()
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		session := bfws.NewSession(c)
+		// Close the underlying connection before starting the ping loop.
+		_ = c.Close()
+		loopDone <- h.runDownstreamPingLoop(context.Background(), session)
+	}))
+	defer srv.Close()
+
+	clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	require.NoError(t, err)
+	defer clientConn.Close()
+
+	select {
+	case err := <-loopDone:
+		assert.Error(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for runDownstreamPingLoop to exit on closed connection")
+	}
+}
+
+// TestWSResponsesUpgrade_SendsKeepalivePingsAndHandlesSubsequentMessage verifies that an
+// upgraded /v1/responses connection emits periodic ping frames while idle and continues
+// handling subsequent client messages on the same connection.
+func TestWSResponsesUpgrade_SendsKeepalivePingsAndHandlesSubsequentMessage(t *testing.T) {
+	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
+
+	h := &WSResponsesHandler{
+		config:        libtest.Config(t, nil, nil),
+		handlerStore:  testWSHandlerStore{allowDirectKeys: true},
+		resolveAccess: func(*schemas.BifrostContext) (schemas.Access, error) { return nil, nil },
+		pingInterval:  20 * time.Millisecond,
+		sessions:      bfws.NewSessionManager(10),
+		upgrader: websocket.FastHTTPUpgrader{
+			CheckOrigin: func(*fasthttp.RequestCtx) bool { return true },
+		},
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		if string(ctx.Path()) == "/v1/responses" {
+			h.handleUpgrade(ctx)
+		}
+	}}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	headers := http.Header{
+		"x-bf-direct-key": {"true"},
+		"Authorization":   {"Bearer sk-openai"},
+	}
+	clientConn, _, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/v1/responses", headers)
+	require.NoError(t, err)
+	defer clientConn.Close()
+
+	var pingCount atomic.Int32
+	clientConn.SetPingHandler(func(appData string) error {
+		pingCount.Add(1)
+		return clientConn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(time.Second))
+	})
+
+	msgCh := make(chan string, 4)
+	errCh := make(chan error, 1)
+	go func() {
+		for {
+			_, data, readErr := clientConn.ReadMessage()
+			if readErr != nil {
+				errCh <- readErr
+				return
+			}
+			msgCh <- string(data)
+		}
+	}()
+
+	require.Eventually(t, func() bool {
+		return pingCount.Load() >= 2
+	}, time.Second, 10*time.Millisecond, "expected at least two keepalive pings during quiet period")
+
+	require.NoError(t, clientConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.unknown"}`)))
+
+	select {
+	case reply := <-msgCh:
+		assert.Contains(t, reply, "unsupported event type: response.unknown")
+	case readErr := <-errCh:
+		t.Fatalf("connection failed after idle pings: %v", readErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server reply after idle pings")
+	}
+}
+
+// TestWSResponsesUpgrade_ClosesConnectionWhenPingWriteFails verifies that when a keepalive
+// ping write fails while the client read side remains open, the server closes the
+// downstream connection so eventLoop exits and normal session cleanup runs.
+func TestWSResponsesUpgrade_ClosesConnectionWhenPingWriteFails(t *testing.T) {
+	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
+
+	h := &WSResponsesHandler{
+		config:        libtest.Config(t, nil, nil),
+		handlerStore:  testWSHandlerStore{allowDirectKeys: true},
+		resolveAccess: func(*schemas.BifrostContext) (schemas.Access, error) { return nil, nil },
+		pingInterval:  20 * time.Millisecond,
+		sessions:      bfws.NewSessionManager(10),
+		upgrader: websocket.FastHTTPUpgrader{
+			CheckOrigin: func(*fasthttp.RequestCtx) bool { return true },
+		},
+	}
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	var failServerWrites atomic.Bool
+	ln := &failingWriteListener{
+		Listener:   rawLn,
+		failWrites: &failServerWrites,
+	}
+
+	srv := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		if string(ctx.Path()) == "/v1/responses" {
+			h.handleUpgrade(ctx)
+		}
+	}}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	headers := http.Header{
+		"x-bf-direct-key": {"true"},
+		"Authorization":   {"Bearer sk-openai"},
+	}
+	clientConn, resp, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/v1/responses", headers)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.NoError(t, err)
+	defer clientConn.Close()
+
+	// Install ping handler before starting the reader loop so the first ping is never missed.
+	pingObserved := make(chan struct{}, 1)
+	clientConn.SetPingHandler(func(appData string) error {
+		select {
+		case pingObserved <- struct{}{}:
+		default:
+		}
+		return clientConn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(time.Second))
+	})
+
+	// Keep the client read side open without closing from the client side.
+	readErrCh := make(chan error, 1)
+	go func() {
+		for {
+			if _, _, readErr := clientConn.ReadMessage(); readErr != nil {
+				readErrCh <- readErr
+				return
+			}
+		}
+	}()
+
+	// Wait until the initial keepalive ping is observed before injecting write failures.
+	select {
+	case <-pingObserved:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial keepalive ping")
+	}
+
+	// Inject write failure so the next ping fails.
+	failServerWrites.Store(true)
+
+	// Verify the server closes the downstream connection while the client reader is still open.
+	select {
+	case readErr := <-readErrCh:
+		require.Error(t, readErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server to close downstream connection after ping write failure")
+	}
+}
+
+type failingWriteListener struct {
+	net.Listener
+	failWrites *atomic.Bool
+}
+
+func (l *failingWriteListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &failingWriteConn{Conn: c, failWrites: l.failWrites}, nil
+}
+
+type failingWriteConn struct {
+	net.Conn
+	failWrites *atomic.Bool
+}
+
+func (c *failingWriteConn) Write(b []byte) (int, error) {
+	if c.failWrites.Load() {
+		return 0, errors.New("injected ping write failure")
+	}
+	return c.Conn.Write(b)
+}
