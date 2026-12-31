@@ -3,6 +3,7 @@ import LanguageDetector from "i18next-browser-languagedetector";
 import { initReactI18next } from "react-i18next";
 
 import { boundedWait } from "./boundedWait";
+import { withPluralZero } from "./pluralZero";
 import { EAGER_NAMESPACES, type I18nNamespace, NAMESPACES, loadCatalog, resources } from "./resources";
 
 const i18n = createInstance();
@@ -16,7 +17,8 @@ export const SUPPORTED_LOCALES = [
 	{ code: "ja", label: "日本語" },
 	{ code: "ko", label: "한국어" },
 	{ code: "es", label: "Español" },
-	{ code: "pt", label: "Português" },
+	{ code: "pt-BR", label: "Português (Brasil)" },
+	{ code: "pt", label: "Português (Portugal)" },
 	{ code: "fr", label: "Français" },
 	{ code: "de", label: "Deutsch" },
 	{ code: "it", label: "Italiano" },
@@ -49,7 +51,8 @@ const lazyCatalogBackend: BackendModule = {
 	init: () => {},
 	read: (language, namespace, callback) => {
 		loadCatalog(language, namespace).then(
-			(catalog) => callback(null, catalog),
+			// Brazilian Portuguese counts zero in the plural, but its CLDR rules do not.
+			(catalog) => callback(null, language === "pt-BR" ? withPluralZero(catalog) : catalog),
 			(error: Error) => callback(error, false),
 		);
 	},
