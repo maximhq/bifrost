@@ -1,12 +1,15 @@
 package bedrock
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -43,6 +46,48 @@ func TestToBedrockBatchJobRetrieveResponse_NoErrors(t *testing.T) {
 
 	out := ToBedrockBatchJobRetrieveResponse(resp)
 	assert.Empty(t, out.Message)
+}
+
+// TestResolveBedrockBatchModelID verifies the batch modelId carries the full
+// inference profile ARN when one is configured, since CreateModelInvocationJob
+// rejects a bare application inference profile ID.
+func TestResolveBedrockBatchModelID(t *testing.T) {
+	keyARN := "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile"
+	aliasARN := "arn:aws:bedrock:us-east-1:210987654321:application-inference-profile"
+	withARN := schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{ARN: schemas.NewSecretVar(keyARN)}}
+	noARN := schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{}}
+
+	aliasCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	aliasCtx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{
+		Key: "batch-model",
+		Config: &schemas.AliasConfig{
+			ModelID:         "abc123profile",
+			BedrockAliasCfg: &schemas.BedrockAliasCfg{InferenceProfileARN: schemas.NewSecretVar(aliasARN)},
+		},
+	})
+
+	tests := []struct {
+		name  string
+		ctx   *schemas.BifrostContext
+		key   schemas.Key
+		model string
+		want  string
+	}{
+		{"key ARN joined to bare profile ID", nil, withARN, "abc123profile", keyARN + "/abc123profile"},
+		{"alias ARN overrides key ARN", aliasCtx, withARN, "abc123profile", aliasARN + "/abc123profile"},
+		{"region prefix stripped before joining", nil, withARN, "us-east-1/abc123profile", keyARN + "/abc123profile"},
+		{"full ARN passed through unchanged", nil, withARN, keyARN + "/abc123profile", keyARN + "/abc123profile"},
+		{"no ARN configured leaves model unchanged", nil, noARN, "anthropic.claude-haiku-4-5-20251001-v1:0", "anthropic.claude-haiku-4-5-20251001-v1:0"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveBedrockBatchModelID(tc.ctx, tc.key, &tc.model)
+			assert.Equal(t, tc.want, *got)
+			if tc.want == tc.model {
+				assert.Same(t, &tc.model, got, "an unchanged model must be the caller's pointer, not a copy")
+			}
+		})
+	}
 }
 
 // TestToBifrostBatchStatus verifies every Bedrock job status maps to the
@@ -146,4 +191,135 @@ func TestBatchRetrievePartiallyCompletedJob(t *testing.T) {
 
 	assert.Equal(t, schemas.BatchStatusCompleted, resp.Status)
 	assert.Equal(t, schemas.BatchRequestCounts{Total: 1000, Completed: 680, Failed: 320}, resp.RequestCounts)
+}
+
+// TestBatchCreateSendsInferenceProfileARNAsModelID verifies BatchCreate posts the
+// full application inference profile ARN as modelId when the key or the
+// resolved alias configures one. CreateModelInvocationJob rejects the bare
+// profile ID that the runtime path joins into its URL.
+func TestBatchCreateSendsInferenceProfileARNAsModelID(t *testing.T) {
+	const (
+		keyARN   = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile"
+		aliasARN = "arn:aws:bedrock:us-east-1:210987654321:application-inference-profile"
+		jobARN   = "arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/profile"
+	)
+	aliasCtx := func() *schemas.BifrostContext {
+		ctx := testBedrockCtx()
+		ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{
+			Key: "batch-model",
+			Config: &schemas.AliasConfig{
+				ModelID:         "abc123profile",
+				BedrockAliasCfg: &schemas.BedrockAliasCfg{InferenceProfileARN: schemas.NewSecretVar(aliasARN)},
+			},
+		})
+		return ctx
+	}
+	tests := []struct {
+		name   string
+		ctx    func() *schemas.BifrostContext
+		keyARN string
+		model  string
+		want   string
+	}{
+		{"key ARN joined to bare profile ID", testBedrockCtx, keyARN, "abc123profile", keyARN + "/abc123profile"},
+		{"alias ARN joined to bare profile ID", aliasCtx, "", "abc123profile", aliasARN + "/abc123profile"},
+		{"region prefix stripped before joining", testBedrockCtx, keyARN, "us-east-1/abc123profile", keyARN + "/abc123profile"},
+		{"no ARN leaves the model as sent", testBedrockCtx, "", "anthropic.claude-haiku-4-5-20251001-v1:0", "anthropic.claude-haiku-4-5-20251001-v1:0"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var posted atomic.Value
+			ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/model-invocation-job":
+					var body struct {
+						ModelID string `json:"modelId"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					posted.Store(body.ModelID)
+					_, _ = w.Write([]byte(`{"jobArn":"` + jobARN + `"}`))
+				case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/model-invocation-job/"):
+					_, _ = w.Write([]byte(`{"jobArn":"` + jobARN + `","status":"Submitted"}`))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(ts.Close)
+			provider := newTestProviderWithServer(t, ts)
+
+			key := s3KeyWithBatchConfig(t, "profile", "AKIAPROFILE", "")
+			if tc.keyARN != "" {
+				key.BedrockKeyConfig.ARN = schemas.NewSecretVar(tc.keyARN)
+			}
+			model := tc.model
+			resp, bifrostErr := provider.BatchCreate(tc.ctx(), key, &schemas.BifrostBatchCreateRequest{
+				Provider:    schemas.Bedrock,
+				Model:       &model,
+				InputFileID: "s3://batch-input/in.jsonl",
+				ExtraParams: map[string]any{"output_s3_uri": "s3://batch-output/out/"},
+			})
+			require.Nil(t, bifrostErr, "%+v", bifrostErr)
+			require.NotNil(t, resp)
+			assert.Equal(t, jobARN, resp.ID)
+			assert.Equal(t, tc.want, posted.Load())
+		})
+	}
+}
+
+// BenchmarkBatchCreateModelID measures the BatchCreate request build and marshal
+// for each way the modelId can be resolved.
+func BenchmarkBatchCreateModelID(b *testing.B) {
+	const (
+		keyARN   = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile"
+		aliasARN = "arn:aws:bedrock:us-east-1:210987654321:application-inference-profile"
+	)
+	withARN := schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{ARN: schemas.NewSecretVar(keyARN)}}
+	noARN := schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{}}
+	aliasCtx := testBedrockCtx()
+	aliasCtx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{
+		Key: "batch-model",
+		Config: &schemas.AliasConfig{
+			ModelID:         "abc123profile",
+			BedrockAliasCfg: &schemas.BedrockAliasCfg{InferenceProfileARN: schemas.NewSecretVar(aliasARN)},
+		},
+	})
+	cases := []struct {
+		name  string
+		ctx   *schemas.BifrostContext
+		key   schemas.Key
+		model string
+	}{
+		{"no ARN, bare model", testBedrockCtx(), noARN, "anthropic.claude-haiku-4-5-20251001-v1:0"},
+		{"no ARN, region prefix", testBedrockCtx(), noARN, "us-east-1/anthropic.claude-haiku-4-5-20251001-v1:0"},
+		{"key ARN", testBedrockCtx(), withARN, "abc123profile"},
+		{"key ARN, region prefix", testBedrockCtx(), withARN, "us-east-1/abc123profile"},
+		{"alias ARN", aliasCtx, withARN, "abc123profile"},
+		{"full ARN passthrough", testBedrockCtx(), withARN, keyARN + "/abc123profile"},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			model := tc.model
+			b.ReportAllocs()
+			for b.Loop() {
+				req := &BedrockBatchJobRequest{
+					JobName: "bifrost-batch",
+					ModelID: resolveBedrockBatchModelID(tc.ctx, tc.key, &model),
+					RoleArn: "arn:aws:iam::123456789012:role/batch",
+					InputDataConfig: BedrockInputDataConfig{S3InputDataConfig: BedrockS3InputDataConfig{
+						S3Uri: "s3://batch-input/in.jsonl", S3InputFormat: "JSONL",
+					}},
+					OutputDataConfig: BedrockOutputDataConfig{S3OutputDataConfig: BedrockS3OutputDataConfig{
+						S3Uri: "s3://batch-output/out/",
+					}},
+				}
+				if _, err := providerUtils.MarshalSorted(req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

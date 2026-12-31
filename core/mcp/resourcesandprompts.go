@@ -11,6 +11,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -134,7 +135,7 @@ func (m *MCPManager) runListResourcesWithHooks(ctx context.Context, conn *client
 		func(ctx context.Context) ([]mcp.Resource, error) {
 			result, err := conn.ListResources(ctx, mcp.ListResourcesRequest{})
 			if err != nil {
-				return nil, err
+				return nil, network.WithoutURL(err)
 			}
 			return result.Resources, nil
 		},
@@ -155,7 +156,7 @@ func (m *MCPManager) runListResourceTemplatesWithHooks(ctx context.Context, conn
 		func(ctx context.Context) ([]mcp.ResourceTemplate, error) {
 			result, err := conn.ListResourceTemplates(ctx, mcp.ListResourceTemplatesRequest{})
 			if err != nil {
-				return nil, err
+				return nil, network.WithoutURL(err)
 			}
 			return result.ResourceTemplates, nil
 		},
@@ -176,7 +177,7 @@ func (m *MCPManager) runListPromptsWithHooks(ctx context.Context, conn *client.C
 		func(ctx context.Context) ([]mcp.Prompt, error) {
 			result, err := conn.ListPrompts(ctx, mcp.ListPromptsRequest{})
 			if err != nil {
-				return nil, err
+				return nil, network.WithoutURL(err)
 			}
 			return prefixPrompts(result.Prompts, clientName), nil
 		},
@@ -421,7 +422,7 @@ func (m *MCPManager) GetPrompt(ctx *schemas.BifrostContext, name string, argumen
 			if err == nil && result.NeedsInput() {
 				return nil, &UnservableInputError{Requests: result.InputRequests, ServerName: req.ClientName}
 			}
-			return result, err
+			return result, network.WithoutURL(err)
 		},
 		func(r *mcp.GetPromptResult) *schemas.BifrostMCPResponse {
 			return &schemas.BifrostMCPResponse{BifrostMCPGetPromptResponse: &schemas.BifrostMCPGetPromptResponse{Prompt: r}}
@@ -461,7 +462,7 @@ func (m *MCPManager) ReadResource(ctx *schemas.BifrostContext, uri string) (*mcp
 			if err == nil && namespaced {
 				withGatewayUIResourceURI(result, read.Params.URI, req.BifrostMCPReadResourceRequest.URI)
 			}
-			return result, err
+			return result, network.WithoutURL(err)
 		},
 		func(r *mcp.ReadResourceResult) *schemas.BifrostMCPResponse {
 			return &schemas.BifrostMCPResponse{BifrostMCPReadResourceResponse: &schemas.BifrostMCPReadResourceResponse{Resource: r}}
@@ -506,7 +507,8 @@ func (m *MCPManager) Complete(ctx *schemas.BifrostContext, params mcp.CompletePa
 					complete.Params.Ref = ref
 				}
 			}
-			return conn.Complete(ctx, complete)
+			result, err := conn.Complete(ctx, complete)
+			return result, network.WithoutURL(err)
 		},
 		func(r *mcp.CompleteResult) *schemas.BifrostMCPResponse {
 			return &schemas.BifrostMCPResponse{BifrostMCPCompleteResponse: &schemas.BifrostMCPCompleteResponse{Completion: r}}
