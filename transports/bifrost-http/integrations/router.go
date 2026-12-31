@@ -576,6 +576,10 @@ type PassthroughConfig struct {
 	// AllowedRoutes, when non-empty, restricts the passthrough catch-all to exactly
 	// these method+path pairs instead of forwarding every request under StripPrefix.
 	AllowedRoutes []PassthroughRoute
+	// SharesPrefix marks a restricted router whose StripPrefix other routers serve too (the root,
+	// /openai). It registers only its AllowedRoutes and leaves every other path under the prefix to
+	// those routers instead of answering it with the unmatched-route 404.
+	SharesPrefix bool
 	// ExternalRoutes are method+path pairs under StripPrefix that another handler registers (a
 	// WebSocket upgrade). They are never forwarded here; they only complete the Allow header a
 	// restricted router answers a wrong method with.
@@ -599,6 +603,15 @@ type PassthroughConfig struct {
 	// credential as paid outside the gateway: governance neither checks nor charges budgets and rate
 	// limits for it, and its log row records the cost anyway. A request the stored key serves is charged.
 	UsageNotCharged func(store lib.HandlerStore) bool
+	// DropHeaders lists client headers (lowercase) this router never forwards upstream, on top of
+	// the ones PassthroughSafeHeaders always drops. They are also withheld when the caller asks
+	// for them as extra headers, through x-bf-eh-* or the direct-header allowlist.
+	DropHeaders []string
+	// RequireModel refuses a request whose body names no model. Governance counts a passthrough
+	// against request-rate limits, and checks the virtual key's model allowlist, through the model
+	// it names or the usage the provider reports; a route whose responses report no usage sets this
+	// so that every request it forwards is counted.
+	RequireModel bool
 }
 
 // streams reports whether a passthrough request is served by the streaming handler. When the provider
@@ -774,10 +787,13 @@ func (g *GenericRouter) RegisterRoutes(r *router.Router, middlewares ...schemas.
 			// Without this, a path outside the list falls through to the dashboard's GET catch-all,
 			// which answers a GET with the HTML shell and any other method with a plain-text 405.
 			// Exact routes, including ones registered elsewhere under the prefix, take precedence.
-			for _, method := range []string{fasthttp.MethodGet, fasthttp.MethodPost, fasthttp.MethodPut, fasthttp.MethodDelete, fasthttp.MethodPatch, fasthttp.MethodHead} {
-				for _, prefix := range g.passthroughCfg.StripPrefix {
-					r.Handle(method, prefix, g.handleUnmatchedPassthroughRoute)
-					r.Handle(method, prefix+"/{path:*}", g.handleUnmatchedPassthroughRoute)
+			// A router that shares its prefix leaves the rest of it to the routers that own it.
+			if !g.passthroughCfg.SharesPrefix {
+				for _, method := range []string{fasthttp.MethodGet, fasthttp.MethodPost, fasthttp.MethodPut, fasthttp.MethodDelete, fasthttp.MethodPatch, fasthttp.MethodHead} {
+					for _, prefix := range g.passthroughCfg.StripPrefix {
+						r.Handle(method, prefix, g.handleUnmatchedPassthroughRoute)
+						r.Handle(method, prefix+"/{path:*}", g.handleUnmatchedPassthroughRoute)
+					}
 				}
 			}
 		} else {
@@ -4043,6 +4059,9 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	cfg := g.passthroughCfg
 
 	safeHeaders, callerAuth := PassthroughSafeHeaders(ctx)
+	for _, h := range cfg.DropHeaders {
+		delete(safeHeaders, h)
+	}
 
 	passthroughErr := func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
 		return err
@@ -4115,6 +4134,11 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	if cfg.PathModel != nil {
 		resolvedModel = cfg.PathModel(path)
 	}
+	if cfg.RequireModel && resolvedModel == "" {
+		err := errors.New("passthrough request body must name a model on this route")
+		g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
+		return
+	}
 	provider := cfg.Provider
 	if cfg.ProviderDetector != nil {
 		provider = cfg.ProviderDetector(ctx, bodyModel)
@@ -4133,6 +4157,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	}
 
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, g.handlerStore)
+	dropPassthroughExtraHeaders(bifrostCtx, cfg.DropHeaders)
 	callerPays := applyPassthroughCallerAuth(bifrostCtx, safeHeaders, provider, callerAuth, cfg.UpstreamURL)
 	// Only a call that runs on the caller's own credential can be left out of limits: without one the
 	// gateway's stored key serves it, and that spend is the gateway's.
@@ -4173,6 +4198,40 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	} else {
 		g.handlePassthroughNonStream(ctx, bifrostCtx, cancel, provider, passthroughReq)
 	}
+}
+
+// dropPassthroughExtraHeaders removes drop from the extra headers the request asked Bifrost to
+// forward (x-bf-eh-* or the direct-header allowlist). The provider sets those on the upstream
+// request on top of the copied client headers, so a header a router withholds must leave both.
+// The map is replaced, not edited, and left alone when it holds none of drop.
+func dropPassthroughExtraHeaders(bifrostCtx *schemas.BifrostContext, drop []string) {
+	if len(drop) == 0 {
+		return
+	}
+	extra, ok := bifrostCtx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	if !ok || len(extra) == 0 {
+		return
+	}
+	dropped := func(name string) bool {
+		return slices.ContainsFunc(drop, func(d string) bool { return strings.EqualFold(d, name) })
+	}
+	found := false
+	for name := range extra {
+		if dropped(name) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return
+	}
+	kept := make(map[string][]string, len(extra))
+	for name, values := range extra {
+		if !dropped(name) {
+			kept[name] = values
+		}
+	}
+	bifrostCtx.SetValue(schemas.BifrostContextKeyExtraHeaders, kept)
 }
 
 func (g *GenericRouter) handlePassthroughNonStream(
