@@ -11,7 +11,9 @@ import (
 
 // GetModelInfo returns pricing and capability metadata for a (provider, model)
 // pair in the same shape the /v1/models endpoint reports, or nil when the
-// catalog has no entry for it.
+// catalog has no entry for it. Operator-assigned tags count as an entry: a
+// tagged model with no datasheet row (a fine-tune or custom deployment) gets a
+// Model carrying only its ID and Tags, so plugins can still read its tags.
 //
 // Lookup order is pricing-row first (exact model+provider across every request
 // mode), then the capability entry, which additionally resolves through the
@@ -30,6 +32,9 @@ func (mc *ModelCatalog) GetModelInfo(provider schemas.ModelProvider, model strin
 		entry = mc.datasheet.GetCapabilityEntry(model, provider)
 	}
 	if entry == nil {
+		if tags := mc.GetModelTags(provider, model); tags != nil {
+			return &schemas.Model{ID: model, Tags: tags}
+		}
 		return nil
 	}
 
@@ -39,33 +44,53 @@ func (mc *ModelCatalog) GetModelInfo(provider schemas.ModelProvider, model strin
 	if params := mc.datasheet.GetSupportedParameters(model); len(params) > 0 {
 		info.SupportedParameters = params
 	}
+	info.Tags = mc.GetModelTags(provider, model)
 	return info
 }
 
 // EnrichListModelsResponse backfills every listed model from the catalog through
-// ApplyModelInfo, resolving each entry by its ID and then by its alias. Every
-// models route (native and SDK drop-in) calls this so they report the same
-// limits, pricing and deprecation for the same model.
+// ApplyModelInfo, resolving each entry by its ID and then by its alias, and sets each model's
+// operator-assigned tags. Tags are owned by the gateway: whatever an upstream body carried is
+// replaced, and cleared when the model has none (or there is no catalog). The tag records are only
+// consulted when some model has tags, and each ID is parsed once for the tag and pricing lookups.
+// Every models route (native and SDK drop-in) calls this so they report the same limits, pricing,
+// deprecation and tags for the same model.
 func (mc *ModelCatalog) EnrichListModelsResponse(resp *schemas.BifrostListModelsResponse) {
-	if mc == nil || resp == nil {
+	if resp == nil {
 		return
 	}
+	if mc == nil {
+		for i := range resp.Data {
+			resp.Data[i].Tags = nil
+		}
+		return
+	}
+	applyTags := mc.HasModelTags()
 	for i := range resp.Data {
-		mc.enrichModel(&resp.Data[i])
+		mc.enrichModel(&resp.Data[i], applyTags)
 	}
 }
 
 // EnrichModelRetrieveResponse applies the same backfill to a single retrieved
 // model, so one model reads the same whether it was listed or retrieved.
 func (mc *ModelCatalog) EnrichModelRetrieveResponse(resp *schemas.BifrostModelRetrieveResponse) {
-	if mc == nil || resp == nil {
+	if resp == nil {
 		return
 	}
-	mc.enrichModel(&resp.Model)
+	if mc == nil {
+		resp.Tags = nil
+		return
+	}
+	mc.enrichModel(&resp.Model, mc.HasModelTags())
 }
 
-func (mc *ModelCatalog) enrichModel(model *schemas.Model) {
+func (mc *ModelCatalog) enrichModel(model *schemas.Model, applyTags bool) {
 	provider, modelName := schemas.ParseModelString(model.ID, "")
+	if applyTags {
+		model.Tags = mc.ModelTagsFor(provider, modelName, model.Alias)
+	} else {
+		model.Tags = nil
+	}
 	entry := mc.GetPricingEntryForModel(modelName, provider)
 	if entry == nil && model.Alias != nil {
 		entry = mc.GetPricingEntryForModel(*model.Alias, provider)

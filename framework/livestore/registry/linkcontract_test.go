@@ -26,6 +26,7 @@ var heldTables = map[string]livestore.Kind{
 	"config_relays":                               livestore.KindRelay,
 	"config_relay_routes":                         livestore.KindRelayRoute,
 	"config_plugins":                              livestore.KindPlugin,
+	"config_models":                               livestore.KindModelTag,
 	"config_webhook_endpoints":                    livestore.KindWebhookEndpoint,
 	"feature_flags":                               livestore.KindFeatureFlag,
 	"model_routers":                               livestore.KindModelRouter,

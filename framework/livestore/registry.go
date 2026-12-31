@@ -70,6 +70,9 @@ const KindModelRouter Kind = "model_router"
 // KindPricingOverride names the pricing override collection.
 const KindPricingOverride Kind = "pricing_override"
 
+// KindModelTag names the model tag collection: the tags operators assigned to models.
+const KindModelTag Kind = "model_tag"
+
 // KindWebhookEndpoint names the webhook endpoint collection.
 const KindWebhookEndpoint Kind = "webhook_endpoint"
 
@@ -123,6 +126,9 @@ type Collections struct {
 	Prompts *Collection[registry.Prompt]
 	// PricingOverrides holds every pricing override; the model catalog prices requests with them.
 	PricingOverrides *Collection[registry.PricingOverride]
+	// ModelTags holds the tags of every tagged model, by row ID and by provider and model name;
+	// the model catalog stamps them onto its listings. Removing a provider removes its records.
+	ModelTags *Collection[registry.ModelTag]
 	// WebhookEndpoints holds every webhook endpoint, by ID and by name, for async job submissions
 	// and the delivery worker.
 	WebhookEndpoints *Collection[registry.WebhookEndpoint]
@@ -449,6 +455,16 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		Page: registry.PricingOverridesPage,
 		ByID: registry.PricingOverridesByID,
 	}); err != nil {
+		return nil, err
+	}
+	if c.ModelTags, err = s.Register(KindModelTag, []Kind{KindProvider}, Loader[registry.ModelTag]{
+		ID:   registry.ModelTagID,
+		Page: registry.ModelTagsPage,
+		ByID: registry.ModelTagsByID,
+	},
+		UniqueIndex(registry.ModelTagByName, registry.ModelTagName),
+		References(KindProvider, registry.ModelTagProviders, Cascade),
+	); err != nil {
 		return nil, err
 	}
 	if c.WebhookEndpoints, err = s.Register(KindWebhookEndpoint, nil, Loader[registry.WebhookEndpoint]{

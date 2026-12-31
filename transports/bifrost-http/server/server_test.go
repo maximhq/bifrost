@@ -4747,3 +4747,48 @@ func TestAFailedBuildKeepsThePreviousRuntime(t *testing.T) {
 		})
 	}
 }
+
+// modelTagRecord reads a model's tag record from the live store, as the model catalog does.
+func modelTagRecord(t *testing.T, cfg *lib.Config, provider, model string) []string {
+	t.Helper()
+	rec, ok := cfg.LiveStore.Collections.ModelTags.GetBy(registry.ModelTagByName, registry.ModelTagKey(provider, model))
+	if !ok {
+		return nil
+	}
+	return rec.Tags
+}
+
+// TestReloadModelTags_FollowsTheWrite pins the manager's model tags step: a committed write is
+// not in memory until ReloadModelTags runs, one reload brings a whole batch in, a replace and a
+// clear are followed, and a provider's removal takes its model tags with it.
+func TestReloadModelTags_FollowsTheWrite(t *testing.T) {
+	ctx := context.Background()
+	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil)
+	s := &BifrostHTTPServer{Config: cfg}
+
+	require.NoError(t, cfg.ConfigStore.SetModelTags(ctx, "openai", "gpt-5.1", []string{"prod"}))
+	require.NoError(t, cfg.ConfigStore.SetModelTags(ctx, "openai", "my-finetune", []string{"internal"}))
+	assert.Nil(t, modelTagRecord(t, cfg, "openai", "gpt-5.1"), "memory does not follow the database until it is told to")
+	require.NoError(t, s.ReloadModelTags(ctx))
+	assert.Equal(t, []string{"prod"}, modelTagRecord(t, cfg, "openai", "gpt-5.1"))
+	assert.Equal(t, []string{"internal"}, modelTagRecord(t, cfg, "openai", "my-finetune"), "one reload brings the whole batch in")
+
+	require.NoError(t, cfg.ConfigStore.SetModelTags(ctx, "openai", "gpt-5.1", []string{"staging"}))
+	require.NoError(t, cfg.ConfigStore.SetModelTags(ctx, "openai", "my-finetune", nil))
+	require.NoError(t, s.ReloadModelTags(ctx))
+	assert.Equal(t, []string{"staging"}, modelTagRecord(t, cfg, "openai", "gpt-5.1"), "a replace is followed")
+	assert.Nil(t, modelTagRecord(t, cfg, "openai", "my-finetune"), "a clear removes the record")
+
+	require.NoError(t, cfg.ConfigStore.DeleteProvider(ctx, schemas.OpenAI))
+	require.NoError(t, s.removeRecord(ctx, livestore.KindProvider, "openai"))
+	assert.Nil(t, modelTagRecord(t, cfg, "openai", "gpt-5.1"), "a provider's removal takes its model tags out of memory")
+}
+
+// TestReloadModelTags_WithoutALiveStoreIsSavedNotApplied pins that a reload that cannot reach
+// memory is reported as saved but not applied, since the write it follows has committed.
+func TestReloadModelTags_WithoutALiveStoreIsSavedNotApplied(t *testing.T) {
+	s := &BifrostHTTPServer{Config: &lib.Config{}}
+	err := s.ReloadModelTags(context.Background())
+	require.Error(t, err)
+	assert.True(t, lib.IsSavedNotApplied(err))
+}

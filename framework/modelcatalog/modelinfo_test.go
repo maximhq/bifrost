@@ -1,6 +1,7 @@
 package modelcatalog
 
 import (
+	"context"
 	"math"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func modelInfoCatalog(t testing.TB) *ModelCatalog {
@@ -134,6 +137,22 @@ func TestGetModelInfoUnknownModel(t *testing.T) {
 	if got := mc.GetModelInfo(schemas.Anthropic, ""); got != nil {
 		t.Errorf("GetModelInfo for empty model = %v, want nil", got)
 	}
+}
+
+// TestGetModelInfoIncludesTags pins that GetModelInfo carries a model's tags, including for a
+// tagged model that has no datasheet entry, while an unknown untagged model stays nil.
+func TestGetModelInfoIncludesTags(t *testing.T) {
+	ctx := context.Background()
+	mc := modelInfoCatalog(t)
+	cs := followTagStore(t, mc)
+	require.NoError(t, cs.SetModelTags(ctx, "openai", "my-finetune", []string{"internal"}))
+	require.NoError(t, mc.RefreshModelTags(ctx))
+
+	// A tagged model outside the datasheet still reports its tags; an untagged one stays nil.
+	info := mc.GetModelInfo(schemas.OpenAI, "my-finetune")
+	require.NotNil(t, info, "a tagged model without a datasheet entry must still be returned")
+	assert.Equal(t, &schemas.Model{ID: "my-finetune", Tags: []string{"internal"}}, info)
+	assert.Nil(t, mc.GetModelInfo(schemas.OpenAI, "unknown-untagged-model"))
 }
 
 // The catalog backfills what a provider's list-models response omitted; it must

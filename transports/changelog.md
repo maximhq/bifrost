@@ -81,6 +81,10 @@
 - **Databricks Scoped OAuth Secrets** - Databricks service principals whose OAuth secret is limited to specific scopes work without configuration: Bifrost retries the token request with the scopes its routes need, and a scope 403 is reported as the provider's own message
 - **Virtual MCPs on Virtual Keys** - The virtual key details sheet lists the Virtual MCPs assigned to the key
 - **FIPS-Approved Key Derivation** - In FIPS 140-3 mode, the encryption data key is derived with PBKDF2-HMAC-SHA-256 and passwords are hashed with PBKDF2-HMAC-SHA-256. Standard builds keep writing the earlier formats, and both formats stay readable, so a rolling deploy is safe
+- **Provider Metadata and Tags in config.json** - `providers.<name>.metadata` (string key/value pairs, with the same format and size limits as virtual key metadata but without its reserved keys) and `providers.<name>.tags` (up to 50 labels of 1-64 letters, digits, `.`, `_` or `-`; surrounding whitespace is trimmed) label providers by owner, region, environment or compliance status. Existing providers keep their config hash [@jimseiwert](https://github.com/jimseiwert)
+- **Model Tags on /v1/models** - `GET /v1/models` and `GET /v1/models/{model}` return each model's `tags`, and `GET /v1/models?tags=a,b` keeps only models carrying every tag, paginating the filtered list. `tags` is no longer forwarded to providers as an extra query parameter [@jimseiwert](https://github.com/jimseiwert)
+- **Model Tags API** - `PUT /api/models/tags` sets tags on any model of a configured provider (including models outside the pricing datasheet). `GET /api/models` and `GET /api/models/details` return each model's `tags` and filter with `tags=a,b` (all tags must match) before pagination [@jimseiwert](https://github.com/jimseiwert)
+- **Provider Metadata and Tags API** - Provider create and update accept `metadata` and `tags` (update: omit to keep, `{}`/`[]`/`null` to clear; invalid labels are a 400). Provider responses include them, and `GET /api/providers` filters by `metadata_<key>=<value>` and `tags=a,b` (all tags must match) [@jimseiwert](https://github.com/jimseiwert)
 
 ## 🐞 Fixed
 
@@ -162,6 +166,8 @@
 
 - **add_agent_push_config_secret_storage_column** - Adds a nullable `secret_storage` column to `config_agent_push_configs`. It is a catalog change only: no row is read, rewritten or backfilled, and the lock wait is bounded. Older binaries ignore the column. Non-reversible: dropping it would lose how each push registration's callback secrets are stored.
 - **add_coreweave_forge_key_config_column** - Adds a nullable `coreweave_forge_project` column to `config_keys` for the optional per-key CoreWeave Forge billing project. No existing row is rewritten. Reversible: rolls back by dropping the column.
+- `add_provider_metadata_and_tags_columns` - adds the nullable `metadata` and `tags` columns to `config_providers`. Existing providers keep NULL. Non-rollbackable: dropping the columns would delete every provider's labels; older binaries ignore them.
+- `add_model_tags_column` - adds the nullable `tags` column to `config_models`. Non-rollbackable: dropping the column would delete every model's tags; older binaries ignore it.
 - `normalize_virtual_key_is_active` sets legacy NULL active states to `true` during startup. The migration is irreversible because repaired keys and previously active keys have the same stored value.
 <Warning>
 This release adds columns to the `logs` table (`logs_add_model_routing_columns`) and the `agent_logs` table (`agent_logs_add_caller_correlation_id_column`). Bifrost handles concurrent access on the application side, but on large log tables the change still takes locks and adds load. Deploy during a low-traffic window.

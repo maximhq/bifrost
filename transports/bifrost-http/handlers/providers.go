@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"maps"
 	"net/url"
 	"slices"
@@ -68,6 +69,10 @@ type ProviderManager interface {
 	// ReloadPricing re-reads the pricing rows into the model catalog after the handler wrote them.
 	// A failure means memory did not follow the saved write.
 	ReloadPricing(ctx context.Context) error
+	// ReloadModelTags makes memory follow the model tags the handler wrote: every tagged model is
+	// re-read into the live store, which the model listings read their tags from. A failure means
+	// memory did not follow the saved write.
+	ReloadModelTags(ctx context.Context) error
 	// ReloadProviderKey makes memory and the runtime follow a key the handler added or updated: the
 	// key is re-read and the provider's instance rebuilt, then the catalog follows. A failed re-read
 	// is a *lib.SavedNotAppliedError and a failed rebuild a *lib.NotAppliedError, both saved but not
@@ -109,6 +114,18 @@ type ModelPricingAttributesEntry struct {
 	Model                string            `json:"model"`
 	Provider             string            `json:"provider"`
 	AdditionalAttributes map[string]string `json:"additional_attributes,omitempty"`
+}
+
+// maxModelTagsBatch caps the entries in one PUT /api/models/tags: the batch is written in a single
+// transaction, so an unbounded one would hold the write lock for its whole length.
+const maxModelTagsBatch = 1000
+
+// ModelTagsEntry is the wire shape for PUT /api/models/tags. Tags replace the model's tags as a
+// whole; an empty list clears them, and a missing or null tags field is rejected.
+type ModelTagsEntry struct {
+	Provider string   `json:"provider"`
+	Model    string   `json:"model"`
+	Tags     []string `json:"tags"`
 }
 
 // ProviderHandler manages HTTP requests for provider operations
@@ -184,6 +201,8 @@ type ProviderResponse struct {
 	InjectedTools            []schemas.InjectedTool           `json:"injected_tools,omitempty"`       // MCP tools injected and auto-executed server side
 	Passthrough              *schemas.PassthroughPolicy       `json:"passthrough,omitempty"`          // Routes the HTTP passthrough endpoints may forward
 	OnClientDisconnect       *schemas.ClientDisconnectPolicy  `json:"on_client_disconnect,omitempty"` // Whether upstream calls keep running after the client disconnects
+	Metadata                 map[string]string                `json:"metadata,omitempty"`             // Operator-defined key/value metadata
+	Tags                     []string                         `json:"tags,omitempty"`                 // Operator-defined tags
 	ProviderStatus           ProviderStatus                   `json:"provider_status"`                // Health/initialization status of the provider
 	Status                   string                           `json:"status,omitempty"`               // Operational status (e.g., list_models_failed)
 	Description              string                           `json:"description,omitempty"`          // Error/status description
@@ -245,6 +264,8 @@ type providerCreatePayload struct {
 	InjectedTools            []schemas.InjectedTool            `json:"injected_tools,omitempty"`       // MCP tools injected and auto-executed server side
 	Passthrough              *schemas.PassthroughPolicy        `json:"passthrough,omitempty"`          // Routes the HTTP passthrough endpoints may forward
 	OnClientDisconnect       *schemas.ClientDisconnectPolicy   `json:"on_client_disconnect,omitempty"` // Whether upstream calls keep running after the client disconnects
+	Metadata                 map[string]string                 `json:"metadata,omitempty"`             // Operator-defined key/value metadata
+	Tags                     []string                          `json:"tags,omitempty"`                 // Operator-defined tags
 }
 
 type providerUpdatePayload struct {
@@ -263,6 +284,8 @@ type providerUpdatePayload struct {
 	InjectedTools            []schemas.InjectedTool           `json:"injected_tools,omitempty"`       // MCP tools injected and auto-executed server side
 	Passthrough              *schemas.PassthroughPolicy       `json:"passthrough,omitempty"`          // Routes the HTTP passthrough endpoints may forward
 	OnClientDisconnect       *schemas.ClientDisconnectPolicy  `json:"on_client_disconnect,omitempty"` // Whether upstream calls keep running after the client disconnects
+	Metadata                 map[string]string                `json:"metadata,omitempty"`             // Replaces the metadata as a whole when carried
+	Tags                     []string                         `json:"tags,omitempty"`                 // Replaces the tags as a whole when carried
 }
 
 // rawRequestResponseModeOrDefault returns the mode, or "all" when unset.
@@ -320,6 +343,22 @@ func applyProviderConfigUpdates(config *configstore.ProviderConfig, payload *pro
 	if carried("on_client_disconnect") {
 		config.OnClientDisconnect = payload.OnClientDisconnect
 	}
+	// Labels follow the same rule: omitted leaves them alone, and a supplied map or list
+	// (including {} / [] / null) replaces them as a whole. A supplied null becomes an explicit
+	// empty value, because the config store keeps stored labels for nil (an update that does not
+	// carry them) and clears them only for an empty map or list.
+	if carried("metadata") {
+		config.Metadata = payload.Metadata
+		if config.Metadata == nil {
+			config.Metadata = map[string]string{}
+		}
+	}
+	if carried("tags") {
+		config.Tags = payload.Tags
+		if config.Tags == nil {
+			config.Tags = []string{}
+		}
+	}
 }
 
 // RegisterRoutes registers all provider management routes
@@ -347,6 +386,7 @@ func (h *ProviderHandler) RegisterRoutes(r *router.Router, middlewares ...schema
 	r.GET("/api/models/base", lib.ChainMiddlewares(h.listBaseModels, middlewares...))
 	r.GET("/api/models/newest", lib.ChainMiddlewares(h.listNewestModels, middlewares...))
 	r.PUT("/api/models/catalog", lib.ChainMiddlewares(h.upsertModelCatalogEntries, middlewares...))
+	r.PUT("/api/models/tags", lib.ChainMiddlewares(h.setModelTags, middlewares...))
 	r.GET("/api/models/datasheet", lib.ChainMiddlewares(h.listDatasheetEntries, middlewares...))
 	r.GET("/api/models/datasheet/entry", lib.ChainMiddlewares(h.getDatasheetEntry, middlewares...))
 	r.PUT("/api/models/datasheet/overrides", lib.ChainMiddlewares(h.saveDatasheetOverride, middlewares...))
@@ -354,7 +394,21 @@ func (h *ProviderHandler) RegisterRoutes(r *router.Router, middlewares ...schema
 }
 
 // listProviders handles GET /api/providers - List all providers
+//
+// Query parameters (optional, AND-ed together):
+//   - metadata_<key>=<value>: providers whose metadata has exactly this value for key
+//   - tags=a,b: providers carrying every listed tag
 func (h *ProviderHandler) listProviders(ctx *fasthttp.RequestCtx) {
+	metadataFilters, err := parseMetadataLabelFilters(ctx.QueryArgs())
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	tagFilters, err := parseTagsFilter(ctx.QueryArgs())
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
 	// Fetching providers from database or in-memory store
 	var providers map[schemas.ModelProvider]configstore.ProviderConfig
 	if h.configStore != nil {
@@ -379,6 +433,9 @@ func (h *ProviderHandler) listProviders(ctx *fasthttp.RequestCtx) {
 	providerResponses := []ProviderResponse{}
 
 	for providerName, provider := range providers {
+		if !matchesLabelFilters(provider.Metadata, provider.Tags, metadataFilters, tagFilters) {
+			continue
+		}
 		config := provider.Redacted()
 
 		providerStatus := ProviderStatusError
@@ -561,6 +618,8 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 		OpenAIConfig:             payload.OpenAIConfig,
 		SafeguardsClassifier:     payload.SafeguardsClassifier,
 		PromptCache:              payload.PromptCache,
+		Metadata:                 payload.Metadata,
+		Tags:                     payload.Tags,
 		InjectedTools:            payload.InjectedTools,
 		Passthrough:              payload.Passthrough,
 		OnClientDisconnect:       payload.OnClientDisconnect,
@@ -606,6 +665,10 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 	}
 	if err := config.OnClientDisconnect.Validate(); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid on_client_disconnect config: %v", err))
+		return
+	}
+	if err := lib.NormalizeProviderLabels(&config); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid provider labels: %v", err))
 		return
 	}
 	// Add provider to store (env vars will be processed by store)
@@ -728,6 +791,8 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 		OpenAIConfig:             oldConfigRaw.OpenAIConfig,
 		SafeguardsClassifier:     oldConfigRaw.SafeguardsClassifier,
 		PromptCache:              oldConfigRaw.PromptCache,
+		Metadata:                 oldConfigRaw.Metadata,
+		Tags:                     oldConfigRaw.Tags,
 		InjectedTools:            oldConfigRaw.InjectedTools,
 		Passthrough:              oldConfigRaw.Passthrough,
 		OnClientDisconnect:       oldConfigRaw.OnClientDisconnect,
@@ -853,6 +918,10 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 	}
 
 	applyProviderConfigUpdates(&config, &payload.providerUpdatePayload, bodyFields)
+	if err := lib.NormalizeProviderLabels(&config); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid provider labels: %v", err))
+		return
+	}
 	// Runs after the redacted-echo restores above, so a UI save that sends the stored proxy
 	// and CA cert back masked compares equal to what is stored.
 	if requireGenuineAuthForInterception(ctx, *oldConfigRaw, config) {
@@ -1081,6 +1150,7 @@ type ModelResponse struct {
 	Provider         string   `json:"provider"`
 	IsDeprecated     bool     `json:"is_deprecated,omitempty"`
 	AccessibleByKeys []string `json:"accessible_by_keys,omitempty"`
+	Tags             []string `json:"tags,omitempty"`
 }
 
 // ListModelsResponse represents the response for listing models
@@ -1105,6 +1175,7 @@ type ModelDetailsResponse struct {
 	IsDeprecated         bool                  `json:"is_deprecated,omitempty"`
 	AdditionalAttributes map[string]string     `json:"additional_attributes,omitempty"`
 	AccessibleByKeys     []string              `json:"accessible_by_keys,omitempty"`
+	Tags                 []string              `json:"tags,omitempty"`
 
 	// OverriddenPricing carries the post-override value of each cost field the
 	// UI displays, and only for fields the applied override actually changes —
@@ -1175,6 +1246,8 @@ type modelListQuery struct {
 	Decisions       bool
 	ClassifierText  bool
 	ClassifierScore bool
+	// Tags keeps only models carrying every listed tag.
+	Tags []string
 	// VK-based filtering: populated when a virtual key is found in request headers.
 	// HasVKFilter=true restricts providers/models to those allowed by the VK.
 	HasVKFilter bool
@@ -1187,6 +1260,7 @@ type listedModel struct {
 	Provider         schemas.ModelProvider
 	IsDeprecated     bool
 	AccessibleByKeys []string
+	Tags             []string
 }
 
 // listModels handles GET /api/models - List models with filtering
@@ -1233,6 +1307,7 @@ func (h *ProviderHandler) listModels(ctx *fasthttp.RequestCtx) {
 			Name:         model.Name,
 			Provider:     string(model.Provider),
 			IsDeprecated: model.IsDeprecated,
+			Tags:         model.Tags,
 		}
 		if len(model.AccessibleByKeys) > 0 {
 			entry.AccessibleByKeys = model.AccessibleByKeys
@@ -1299,6 +1374,7 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 		details := ModelDetailsResponse{
 			Name:     model.Name,
 			Provider: string(model.Provider),
+			Tags:     model.Tags,
 		}
 		if len(model.AccessibleByKeys) > 0 {
 			details.AccessibleByKeys = model.AccessibleByKeys
@@ -1443,6 +1519,12 @@ func (h *ProviderHandler) parseModelListQuery(ctx *fasthttp.RequestCtx, bifrostC
 	query.ClassifierScore = string(queryArgs.Peek("classifier_score")) == "true"
 	query.ClassifierText = string(queryArgs.Peek("classifier_text")) == "true"
 	query.Decisions = string(queryArgs.Peek("decisions")) == "true"
+	tags, err := parseTagsFilter(queryArgs)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return modelListQuery{}, false
+	}
+	query.Tags = tags
 
 	if keysRaw := queryArgs.Peek("keys"); len(keysRaw) > 0 {
 		keyIDs := strings.Split(string(keysRaw), ",")
@@ -1538,6 +1620,14 @@ func (h *ProviderHandler) listManagementModels(ctx context.Context, query modelL
 	for i := range models {
 		models[i].IsDeprecated = h.isModelDeprecated(models[i].Name, models[i].Provider)
 	}
+	// Filtered before the deprecation handling and pagination below, so total and the
+	// offset/limit window count only matching models. The check reads the stored record in
+	// place; tags are copied onto the returned page only, after pagination.
+	if len(query.Tags) > 0 {
+		models = slices.DeleteFunc(models, func(m listedModel) bool {
+			return !h.config.ModelCatalog.ModelHasAllTags(m.Provider, m.Name, query.Tags)
+		})
+	}
 
 	// Browsing with nothing typed is someone looking for a model to use, so the retired
 	// ones only get in the way. Searching is the opposite: a name typed in full is often
@@ -1568,6 +1658,9 @@ func (h *ProviderHandler) listManagementModels(ctx context.Context, query modelL
 	}
 	if query.Limit > 0 && query.Limit < len(models) {
 		models = models[:query.Limit]
+	}
+	for i := range models {
+		models[i].Tags = h.config.ModelCatalog.GetModelTags(models[i].Provider, models[i].Name)
 	}
 
 	return models, total, nil
@@ -1964,6 +2057,8 @@ func (h *ProviderHandler) getProviderResponseFromConfig(provider schemas.ModelPr
 		OpenAIConfig:             config.OpenAIConfig,
 		SafeguardsClassifier:     config.SafeguardsClassifier,
 		PromptCache:              config.PromptCache,
+		Metadata:                 config.Metadata,
+		Tags:                     config.Tags,
 		InjectedTools:            config.InjectedTools,
 		Passthrough:              config.Passthrough,
 		OnClientDisconnect:       config.OnClientDisconnect,
@@ -2077,6 +2172,101 @@ func (h *ProviderHandler) writeModelPricingAttributes(ctx context.Context, entri
 		}
 		if len(missing) > 0 {
 			return fmt.Errorf("no pricing row for one or more (model, provider) entries: %s", strings.Join(missing, ", "))
+		}
+		return nil
+	})
+}
+
+// setModelTags handles PUT /api/models/tags - replaces the tags of each listed model. The
+// provider must be configured; the model name is not checked against the catalog, so models
+// outside the pricing datasheet (fine-tunes, custom deployments) can be tagged too. The whole
+// batch is validated before anything is written, and written in one transaction. Once the
+// transaction has committed the write has taken effect, so a failed memory reload is answered
+// as saved but not applied (SendReloadFailure), never as a failed write.
+func (h *ProviderHandler) setModelTags(ctx *fasthttp.RequestCtx) {
+	// Decoded strictly, matching the ModelTagsEntry schema (additionalProperties: false): a
+	// misspelled field would otherwise be dropped silently while the rest of the entry is written.
+	var payload []ModelTagsEntry
+	decoder := json.NewDecoder(bytes.NewReader(ctx.PostBody()))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&payload); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid request payload: %v", err))
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		SendError(ctx, fasthttp.StatusBadRequest, "invalid request format: multiple JSON values")
+		return
+	}
+	if len(payload) == 0 {
+		SendError(ctx, fasthttp.StatusBadRequest, "at least one model tags entry is required")
+		return
+	}
+	if h.configStore == nil {
+		SendError(ctx, fasthttp.StatusServiceUnavailable, "model tags require a config store")
+		return
+	}
+	if len(payload) > maxModelTagsBatch {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("at most %d model tags entries are allowed per request", maxModelTagsBatch))
+		return
+	}
+	// Each provider is looked up once per batch, not once per entry.
+	checkedProviders := make(map[string]struct{})
+	for i := range payload {
+		payload[i].Provider = strings.TrimSpace(payload[i].Provider)
+		payload[i].Model = strings.TrimSpace(payload[i].Model)
+		if payload[i].Provider == "" || payload[i].Model == "" {
+			SendError(ctx, fasthttp.StatusBadRequest, "provider and model are required for every model tags entry")
+			return
+		}
+		if len(payload[i].Model) > tables.MaxModelNameLength {
+			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("model name for provider %s can be at most %d bytes", payload[i].Provider, tables.MaxModelNameLength))
+			return
+		}
+		if _, checked := checkedProviders[payload[i].Provider]; !checked {
+			if _, ok := h.config.LiveStore.Collections.Providers.Get(payload[i].Provider); !ok {
+				SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("provider %s not found", payload[i].Provider))
+				return
+			}
+			checkedProviders[payload[i].Provider] = struct{}{}
+		}
+		// A missing or null tags field is refused rather than read as "clear": an explicit []
+		// is the only way to clear a model's tags.
+		if payload[i].Tags == nil {
+			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("tags is required for %s/%s; send [] to clear a model's tags", payload[i].Provider, payload[i].Model))
+			return
+		}
+		tags, err := tables.NormalizeTags(payload[i].Tags)
+		if err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("invalid tags for %s/%s: %v", payload[i].Provider, payload[i].Model, err))
+			return
+		}
+		payload[i].Tags = tags
+	}
+	if err := h.writeModelTags(ctx, payload); err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("failed to set model tags: %v", err))
+			return
+		}
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to set model tags: %v", err))
+		return
+	}
+	lib.RecordAuditChange(ctx, "model_tags.updated", "model_tags", "model_tags", "Model tags", nil, map[string]any{"count": len(payload), "entries": payload})
+	if err := h.manager.ReloadModelTags(ctx); err != nil {
+		logger.Error("failed to reload model tags after the update: %v", err)
+		SendReloadFailure(ctx, "Model tags updated")
+		return
+	}
+	ctx.SetStatusCode(fasthttp.StatusNoContent)
+}
+
+// writeModelTags replaces the tags of every entry in one transaction, so an unknown provider rolls
+// back the whole batch.
+func (h *ProviderHandler) writeModelTags(ctx context.Context, entries []ModelTagsEntry) error {
+	return h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		for _, e := range entries {
+			if err := h.configStore.SetModelTags(ctx, e.Provider, e.Model, e.Tags, tx); err != nil {
+				return fmt.Errorf("%s/%s: %w", e.Provider, e.Model, err)
+			}
 		}
 		return nil
 	})
@@ -2355,4 +2545,68 @@ func providerDialTargetChanged(old *schemas.NetworkConfig, next schemas.NetworkC
 		return true
 	}
 	return next.BaseURL != "" && next.BaseURL != oldBaseURL
+}
+
+// parseMetadataLabelFilters collects metadata_<key>=<value> query parameters, the same shape the logs
+// endpoints accept. An invalid key, including the empty key of a bare metadata_=<value>, is a 400
+// rather than a silently ignored filter, which would return everything. Whether an invalid key
+// was seen is tracked separately from the key itself because the empty key is also invalid.
+func parseMetadataLabelFilters(args *fasthttp.Args) (map[string]string, error) {
+	var filters map[string]string
+	var invalid string
+	hasInvalid := false
+	for key, value := range args.All() {
+		metadataKey, ok := strings.CutPrefix(string(key), "metadata_")
+		if !ok {
+			continue
+		}
+		if !tables.IsValidMetadataKey(metadataKey) {
+			if !hasInvalid {
+				hasInvalid = true
+				invalid = metadataKey
+			}
+			continue
+		}
+		if filters == nil {
+			filters = make(map[string]string)
+		}
+		if _, dup := filters[metadataKey]; dup {
+			// Every filter is ANDed, so a repeated key would otherwise silently keep only the last value.
+			return nil, fmt.Errorf("duplicate metadata filter key %q: each metadata_<key> parameter may be given once", metadataKey)
+		}
+		filters[metadataKey] = string(value)
+	}
+	if hasInvalid {
+		return nil, fmt.Errorf("invalid metadata filter key %q: keys must be 1-%d characters of letters, digits, '.', '_' or '-'", invalid, tables.MaxMetadataKeyLength)
+	}
+	return filters, nil
+}
+
+// parseTagsFilter reads the tags query parameter: a comma-separated list (repeating the parameter
+// also works) of tags that must all be present. An empty entry (tags=, tags=, or a trailing comma)
+// is a 400 like any other invalid tag; skipping it would turn tags= into no filter at all and
+// return everything.
+func parseTagsFilter(args *fasthttp.Args) ([]string, error) {
+	var tags []string
+	for _, raw := range args.PeekMulti("tags") {
+		for tag := range strings.SplitSeq(string(raw), ",") {
+			tag = strings.TrimSpace(tag)
+			if !tables.IsValidTag(tag) {
+				return nil, fmt.Errorf("invalid tags filter %q: tags must be 1-%d characters of letters, digits, '.', '_' or '-'", tag, tables.MaxTagLength)
+			}
+			tags = append(tags, tag)
+		}
+	}
+	return tags, nil
+}
+
+// matchesLabelFilters reports whether an entity's metadata carries every metadataFilters entry
+// with the same value and its tags include every tag in tagFilters.
+func matchesLabelFilters(metadata map[string]string, tags []string, metadataFilters map[string]string, tagFilters []string) bool {
+	for key, want := range metadataFilters {
+		if got, ok := metadata[key]; !ok || got != want {
+			return false
+		}
+	}
+	return tables.HasAllTags(tags, tagFilters)
 }
