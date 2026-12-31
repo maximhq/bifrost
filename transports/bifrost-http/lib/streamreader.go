@@ -27,6 +27,7 @@ type SSEStreamReader struct {
 	closeCh   chan struct{}
 	closeOnce sync.Once
 	current   []byte // remaining bytes from a partial read
+	endErr    error  // published by closing eventCh
 
 	// mu guards atLineBoundary and makes "check the write position, then write" atomic against
 	// a concurrent producer. Heartbeats are written by an independent goroutine (see
@@ -54,12 +55,15 @@ func NewSSEStreamReader() *SSEStreamReader {
 
 // Read implements io.Reader. It blocks until an event is available, then returns
 // that event's bytes. If the caller's buffer is smaller than the event, remaining
-// bytes are stored and returned on subsequent calls. Returns io.EOF when Done()
-// has been called and all events have been consumed.
+// bytes are stored and returned on subsequent calls. After all events have been consumed,
+// Read returns the producer error or io.EOF.
 func (r *SSEStreamReader) Read(p []byte) (int, error) {
 	if len(r.current) == 0 {
 		event, ok := <-r.eventCh
 		if !ok {
+			if r.endErr != nil {
+				return 0, r.endErr
+			}
 			return 0, io.EOF
 		}
 		r.current = event
@@ -233,6 +237,14 @@ func (r *SSEStreamReader) SendHeartbeatWithFraming(framing SSEHeartbeatFraming) 
 // Done closes the event channel, signaling to Read that the stream is finished.
 // Must be called exactly once by the producer goroutine when streaming is complete.
 func (r *SSEStreamReader) Done() {
+	r.DoneWithError(nil)
+}
+
+// DoneWithError finishes the stream after queued bytes have been read. A non-EOF
+// error stops fasthttp from writing a successful final chunk. The producer calls
+// either Done or DoneWithError exactly once.
+func (r *SSEStreamReader) DoneWithError(err error) {
+	r.endErr = err
 	close(r.eventCh)
 }
 

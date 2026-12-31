@@ -3,6 +3,7 @@ package integrations
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -3770,6 +3771,11 @@ func TestPassthroughResponsesFailedFrameHidesGatewayReadErrors(t *testing.T) {
 // TCP upstream scripted by upstream, and returns every byte the client received.
 func relayResponsesPassthrough(t *testing.T, upstream func(conn net.Conn)) string {
 	t.Helper()
+	return relayResponsesWithEncoding(t, "", upstream)
+}
+
+func relayResponsesWithEncoding(t *testing.T, encoding string, upstream func(conn net.Conn)) string {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer ln.Close()
@@ -3780,7 +3786,11 @@ func relayResponsesPassthrough(t *testing.T, upstream func(conn net.Conn)) strin
 		}
 		defer conn.Close()
 		_, _ = http.ReadRequest(bufio.NewReader(conn))
-		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n")
+		if encoding != "" {
+			_, _ = fmt.Fprintf(conn, "Content-Encoding: %s\r\n", encoding)
+		}
+		_, _ = io.WriteString(conn, "\r\n")
 		upstream(conn)
 	}()
 
@@ -3822,6 +3832,15 @@ func writeChunk(conn net.Conn, data string) {
 }
 
 const relayCreatedFrame = "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n"
+
+func TestResponsesPassthroughIdentityList(t *testing.T) {
+	body := relayResponsesWithEncoding(t, "identity, Identity", func(conn net.Conn) {
+		writeChunk(conn, relayCreatedFrame)
+		_, _ = io.WriteString(conn, "0\r\n\r\n")
+	})
+	require.True(t, strings.HasPrefix(body, relayCreatedFrame))
+	assert.Equal(t, 1, strings.Count(body, "event: response.failed\n"))
+}
 
 // TestResponsesPassthroughDropsPartialFrameBeforeFailure covers an upstream that drops inside a data
 // line. The half-sent line must never reach the client: SSE has no way to cancel a partial line, so
@@ -4397,6 +4416,376 @@ func TestHeldStreamFirstTokenDeadline(t *testing.T) {
 			require.Equal(t, tc.wantFallback, fallbackHits.Load())
 		})
 	}
+}
+
+// wirePassthroughAccount directs one provider to the local upstream.
+type wirePassthroughAccount struct {
+	passthroughRewriteAccount
+	provider schemas.ModelProvider
+}
+
+func (a wirePassthroughAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	return []schemas.ModelProvider{a.provider}, nil
+}
+
+func (a wirePassthroughAccount) GetKeysForProvider(ctx context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
+	if p == schemas.Azure {
+		return (azureRouteTestAccount{baseURL: a.baseURL}).GetKeysForProvider(ctx, p)
+	}
+	return a.passthroughRewriteAccount.GetKeysForProvider(ctx, p)
+}
+
+// TestPassthroughGzipWireBody checks both real HTTP connections, including the raw response bytes.
+func TestPassthroughGzipWireBody(t *testing.T) {
+	plain := []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n")
+	for _, tc := range []struct {
+		name        string
+		provider    schemas.ModelProvider
+		path        string
+		contentType string
+		terminal    string
+		encoded     bool
+		delay       time.Duration
+	}{
+		{"identity", schemas.OpenAI, "/v1/responses", "text/event-stream", "", false, 0},
+		{"gzip", schemas.OpenAI, "/v1/responses", "text/event-stream", "", true, 0},
+		{"gzip_disconnect", schemas.OpenAI, "/v1/responses", "text/event-stream", "", true, 0},
+		{"gzip_deadline", schemas.OpenAI, "/v1/responses", "text/event-stream", "", true, 0},
+		{"gzip_idle", schemas.OpenAI, "/v1/responses", "text/event-stream", `{"type":"response.completed"}`, true, 2 * lib.DefaultSSEHeartbeatInterval},
+		{"anthropic", schemas.Anthropic, "/v1/messages", "text/event-stream", "", true, 0},
+		{"azure_idle_read_error", schemas.Azure, "/openai/v1/responses", "text/event-stream", "", true, 2 * lib.DefaultSSEHeartbeatInterval},
+		{"gemini", schemas.Gemini, "/models/test:streamGenerateContent", "text/event-stream", "[DONE]", true, 0},
+		{"elevenlabs", schemas.Elevenlabs, "/v1/text-to-speech/voice/stream", "audio/mpeg", "", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			disconnect := tc.name == "gzip_disconnect"
+			deadline := tc.name == "gzip_deadline"
+			if disconnect && runtime.GOOS == "windows" {
+				t.Skip("client socket polling requires Unix")
+			}
+			upstreamCanceled := make(chan struct{})
+			encoded := tc.encoded
+			wire := plain
+			if encoded {
+				var compressed bytes.Buffer
+				level := gzip.DefaultCompression
+				payload := plain
+				if tc.terminal != "" {
+					// A DEFLATE stored block exposes the literal terminal marker. A second
+					// provider read must still deliver the bytes after that marker.
+					level = gzip.NoCompression
+					payload = []byte("\n\ndata: " + tc.terminal + "\n\n: " + strings.Repeat("x", 8192) + "\n\n")
+				}
+				gz, err := gzip.NewWriterLevel(&compressed, level)
+				require.NoError(t, err)
+				_, err = gz.Write(payload)
+				require.NoError(t, err)
+				require.NoError(t, gz.Close())
+				wire = compressed.Bytes()
+			}
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// net/http watches for a disconnect after consuming the request body.
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					t.Error(err)
+					return
+				}
+				w.Header().Set("Content-Type", tc.contentType)
+				if tc.provider == schemas.Azure {
+					// The connection closes one byte short, after the downstream headers commit.
+					w.Header().Set("Content-Length", fmt.Sprint(len(wire)+1))
+				}
+				if encoded {
+					w.Header().Set("Content-Encoding", "gzip")
+				}
+				split := len(wire) / 2
+				if deadline {
+					// Leave the HTTP body open after a complete gzip member.
+					split = len(wire)
+				}
+				_, err := w.Write(wire[:split])
+				if err != nil {
+					t.Error(err)
+				}
+				w.(http.Flusher).Flush()
+				if disconnect || deadline {
+					select {
+					case <-r.Context().Done():
+						close(upstreamCanceled)
+					case <-time.After(5 * time.Second):
+					}
+					return
+				}
+				if tc.delay > 0 {
+					time.Sleep(tc.delay)
+				}
+				_, err = w.Write(wire[split:])
+				if err != nil {
+					t.Error(err)
+				}
+			}))
+			defer upstream.Close()
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+				Account: wirePassthroughAccount{passthroughRewriteAccount{baseURL: upstream.URL}, tc.provider},
+				Logger:  bifrost.NewNoOpLogger(),
+			})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			g := NewGenericRouter(client, &mockHandlerStore{}, nil, nil, nil, bifrost.NewNoOpLogger())
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+				if deadline {
+					// Middleware can supply a deadline on the shared request context.
+					parent, stop := schemas.NewBifrostContextWithTimeout(context.Background(), time.Second)
+					ctx.SetUserValue(lib.FastHTTPUserValueBifrostContext, parent)
+					ctx.SetUserValue(lib.FastHTTPUserValueBifrostCancel, stop)
+					// Suppress the 504 to reproduce GateSendChunk choosing ctx.Done().
+					parent.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+				}
+				bfCtx, cancel := lib.ConvertToBifrostContext(ctx, g.handlerStore)
+				g.handlePassthroughStream(ctx, bfCtx, cancel, tc.provider, &schemas.BifrostPassthroughRequest{
+					Method: "POST", Path: tc.path,
+					Body:        []byte(`{"model":"test-model","input":[],"stream":true}`),
+					SafeHeaders: map[string]string{"Content-Type": "application/json", "Accept-Encoding": "identity"},
+				})
+			}}
+			stopped := make(chan error, 1)
+			go func() { stopped <- server.Serve(listener) }()
+			defer func() { require.NoError(t, server.Shutdown()); require.NoError(t, <-stopped) }()
+			transport := &http.Transport{DisableCompression: true}
+			defer transport.CloseIdleConnections()
+			httpClient := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+			response, err := httpClient.Get("http://" + listener.Addr().String() + "/probe")
+			require.NoError(t, err)
+			defer response.Body.Close()
+			if disconnect {
+				first := make([]byte, len(wire)/2)
+				_, err := io.ReadFull(response.Body, first)
+				require.NoError(t, err)
+				require.Equal(t, wire[:len(first)], first)
+				require.NoError(t, response.Body.Close())
+				select {
+				case <-upstreamCanceled:
+				case <-time.After(3 * time.Second):
+					t.Fatal("upstream still active after downstream disconnect")
+				}
+				return
+			}
+			body, err := io.ReadAll(response.Body)
+			if tc.provider == schemas.Azure || deadline {
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, 200, response.StatusCode)
+			wantEncoding := ""
+			if encoded {
+				wantEncoding = "gzip"
+			}
+			assert.Equal(t, wantEncoding, response.Header.Get("Content-Encoding"))
+			assert.True(t, bytes.Equal(wire, body), "passthrough changed the body (%d upstream bytes, %d downstream bytes)", len(wire), len(body))
+			t.Logf("upstream_bytes=%d downstream_bytes=%d encoding=%q heartbeat=%t synthetic_failure=%t", len(wire), len(body), response.Header.Get("Content-Encoding"), bytes.Contains(body, []byte(": heartbeat")), bytes.Contains(body, []byte("response.failed")))
+		})
+	}
+}
+
+// passthroughUsagePlugin sends the usage of the final passthrough chunk to the test, as the
+// logging and governance plugins would read it.
+type passthroughUsagePlugin struct {
+	holdUntilFinalPlugin
+	usage chan *schemas.BifrostPassthroughUsage
+}
+
+// GetName identifies the plugin in the client's pipeline.
+func (p *passthroughUsagePlugin) GetName() string { return "passthrough-usage" }
+
+// PostLLMHook reports the usage carried by the chunk that ends the stream and never holds a chunk back.
+func (p *passthroughUsagePlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if final, _ := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool); final && resp != nil && resp.PassthroughResponse != nil {
+		p.usage <- resp.PassthroughResponse.PassthroughUsage
+	}
+	return resp, bifrostErr, nil
+}
+
+// TestPassthroughMeteredStreamIgnoresCallerEncoding sends x-bf-eh-accept-encoding: gzip through each
+// passthrough route to an upstream that compresses only when asked to: the upstream must be asked for
+// identity alone, so the client gets plain events and the stream's usage is recorded.
+func TestPassthroughMeteredStreamIgnoresCallerEncoding(t *testing.T) {
+	const responsesSSE = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n"
+	type newRouter func(*bifrost.Bifrost, lib.HandlerStore, AccessResolver, schemas.Logger) *PassthroughRouter
+	for _, tc := range []struct {
+		provider  schemas.ModelProvider
+		newRouter newRouter
+		path      string
+		sse       string
+	}{
+		{schemas.OpenAI, NewOpenAIPassthroughRouter, "/openai_passthrough/v1/responses", responsesSSE},
+		{schemas.Anthropic, NewAnthropicPassthroughRouter, "/anthropic_passthrough/v1/messages",
+			"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"test-model\",\"content\":[],\"usage\":{\"input_tokens\":2,\"output_tokens\":0}}}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" +
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"},
+		{schemas.Azure, NewAzurePassthroughRouter, "/azure_passthrough/openai/v1/responses", responsesSSE},
+		{schemas.Gemini, NewGenAIPassthroughRouter, "/genai_passthrough/v1beta/models/test-model:streamGenerateContent?alt=sse",
+			"data: {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":1,\"totalTokenCount\":3}}\n\n"},
+	} {
+		t.Run(string(tc.provider), func(t *testing.T) {
+			acceptEncoding := make(chan []string, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				received := r.Header.Values("Accept-Encoding")
+				acceptEncoding <- received
+				wire := []byte(tc.sse)
+				w.Header().Set("Content-Type", "text/event-stream")
+				if strings.Contains(strings.Join(received, ","), "gzip") {
+					w.Header().Set("Content-Encoding", "gzip")
+					wire = fasthttp.AppendGzipBytes(nil, wire)
+				}
+				if _, err := w.Write(wire); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer upstream.Close()
+			plugin := &passthroughUsagePlugin{usage: make(chan *schemas.BifrostPassthroughUsage, 1)}
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+				Account:    wirePassthroughAccount{passthroughRewriteAccount{baseURL: upstream.URL}, tc.provider},
+				LLMPlugins: []schemas.LLMPlugin{plugin},
+				Logger:     bifrost.NewNoOpLogger(),
+			})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			routes := router.New()
+			tc.newRouter(client, &mockHandlerStore{}, nil, bifrost.NewNoOpLogger()).RegisterRoutes(routes, func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next })
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			server := &fasthttp.Server{Handler: routes.Handler}
+			stopped := make(chan error, 1)
+			go func() { stopped <- server.Serve(listener) }()
+			defer func() { require.NoError(t, server.Shutdown()); require.NoError(t, <-stopped) }()
+
+			req, err := http.NewRequest(http.MethodPost, "http://"+listener.Addr().String()+tc.path, strings.NewReader(`{"model":"test-model","stream":true}`))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-bf-eh-accept-encoding", "gzip")
+			transport := &http.Transport{DisableCompression: true}
+			defer transport.CloseIdleConnections()
+			response, err := (&http.Client{Transport: transport, Timeout: 5 * time.Second}).Do(req)
+			require.NoError(t, err)
+			defer response.Body.Close()
+			body, err := io.ReadAll(response.Body)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, response.StatusCode, "body=%s", body)
+
+			assert.Equal(t, []string{"identity"}, <-acceptEncoding, "Accept-Encoding the upstream received")
+			assert.Empty(t, response.Header.Values("Content-Encoding"))
+			assert.Equal(t, tc.sse, string(body))
+			select {
+			case usage := <-plugin.usage:
+				if assert.NotNil(t, usage, "the final chunk carries no usage") && assert.NotNil(t, usage.LLMUsage) {
+					assert.Equal(t, 2, usage.LLMUsage.PromptTokens)
+					assert.Equal(t, 1, usage.LLMUsage.CompletionTokens)
+					assert.Equal(t, 3, usage.LLMUsage.TotalTokens)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the plugin never saw the final chunk")
+			}
+		})
+	}
+}
+
+// BenchmarkPassthroughWireEncoding measures plain and encoded streams through the HTTP router.
+func BenchmarkPassthroughWireEncoding(b *testing.B) {
+	for _, encoding := range []string{"", "identity", "gzip"} {
+		name := encoding
+		if name == "" {
+			name = "absent"
+		}
+		b.Run(name, func(b *testing.B) {
+			wire := []byte("event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n")
+			if encoding == "gzip" {
+				var compressed bytes.Buffer
+				gz := gzip.NewWriter(&compressed)
+				_, err := gz.Write(wire)
+				require.NoError(b, err)
+				require.NoError(b, gz.Close())
+				wire = compressed.Bytes()
+			}
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				if encoding != "" {
+					w.Header().Set("Content-Encoding", encoding)
+				}
+				_, err := w.Write(wire)
+				if err != nil {
+					b.Error(err)
+				}
+			}))
+			defer upstream.Close()
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: codexPassthroughAccount{}, Logger: bifrost.NewNoOpLogger()})
+			require.NoError(b, err)
+			defer client.Shutdown()
+			g := NewGenericRouter(client, &mockHandlerStore{}, nil, nil, nil, bifrost.NewNoOpLogger())
+			req := &schemas.BifrostPassthroughRequest{Method: "POST", Path: "/v1/responses", UpstreamURL: upstream.URL, Body: []byte(`{"model":"test-model","stream":true}`)}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var ctx fasthttp.RequestCtx
+				bfCtx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+				g.handlePassthroughStream(&ctx, bfCtx, cancel, schemas.OpenAI, req)
+				_, err := io.Copy(io.Discard, ctx.Response.BodyStream())
+				require.NoError(b, err)
+				require.NoError(b, ctx.Response.CloseBodyStream())
+			}
+		})
+	}
+}
+
+// TestPassthroughGzipReadError checks an upstream close before the first body byte.
+func TestPassthroughGzipReadError(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		_, err = rw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nContent-Length: 100\r\nX-Request-ID: encoding-error-fixture\r\nConnection: close\r\n\r\n")
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if err = rw.Flush(); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer upstream.Close()
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: codexPassthroughAccount{}, Logger: bifrost.NewNoOpLogger()})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	g := NewGenericRouter(client, &mockHandlerStore{}, nil, nil, nil, bifrost.NewNoOpLogger())
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		bfCtx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		g.handlePassthroughStream(ctx, bfCtx, cancel, schemas.OpenAI, &schemas.BifrostPassthroughRequest{
+			Method: "POST", Path: "/v1/responses", UpstreamURL: upstream.URL,
+			Body: []byte(`{"model":"test-model","input":[],"stream":true}`),
+		})
+	}}
+	stopped := make(chan error, 1)
+	go func() { stopped <- server.Serve(listener) }()
+	defer func() { require.NoError(t, server.Shutdown()); require.NoError(t, <-stopped) }()
+	transport := &http.Transport{DisableCompression: true}
+	defer transport.CloseIdleConnections()
+	response, err := (&http.Client{Transport: transport, Timeout: 5 * time.Second}).Get("http://" + listener.Addr().String() + "/probe")
+	require.NoError(t, err)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusInternalServerError, response.StatusCode)
+	assert.Equal(t, "application/json", response.Header.Get("Content-Type"))
+	assert.Empty(t, response.Header.Get("Content-Encoding"))
+	assert.Equal(t, "encoding-error-fixture", response.Header.Get("X-Request-ID"))
+	assert.True(t, sonic.Valid(body), "body=%s", body)
+	t.Logf("status=%d encoding=%q body=%s", response.StatusCode, response.Header.Get("Content-Encoding"), body)
 }
 
 // BenchmarkHandleStreamingSpeech streams 64 speech chunks through the router's chunk loop, as SSE events and as the raw

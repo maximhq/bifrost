@@ -12,6 +12,15 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+// DoMeteredPassthroughRequest requests plain events so callers cannot disable usage
+// accounting by negotiating compression. Apply this after all caller and provider headers.
+func DoMeteredPassthroughRequest(ctx *schemas.BifrostContext, client *fasthttp.Client, req *fasthttp.Request, resp *fasthttp.Response) error {
+	// Set replaces only the first value when a header occurs more than once.
+	req.Header.Del("Accept-Encoding")
+	req.Header.Set("Accept-Encoding", "identity")
+	return DoStreamingRequest(ctx, client, req, resp)
+}
+
 // PassthroughStreamParams configures StreamPassthrough.
 type PassthroughStreamParams struct {
 	StatusCode int
@@ -49,6 +58,17 @@ type PassthroughStreamParams struct {
 	Finalize func(resp *schemas.BifrostPassthroughResponse)
 }
 
+// IsIdentityEncoding reports whether the body is plain, including a list of identity codings.
+func IsIdentityEncoding(encoding []byte) bool {
+	for coding := range bytes.SplitSeq(encoding, []byte(",")) {
+		coding = bytes.Trim(coding, " \t")
+		if len(coding) > 0 && !bytes.EqualFold(coding, []byte("identity")) {
+			return false
+		}
+	}
+	return true
+}
+
 // StreamPassthrough runs the shared passthrough streaming loop. It forwards each raw upstream
 // chunk to the client unchanged (byte-exact, unbounded — forwarding never depends on usage
 // parsing), and in parallel frames complete SSE events into a bounded buffer, feeding each to
@@ -64,6 +84,9 @@ func StreamPassthrough(
 	rawBodyStream io.Reader,
 	params PassthroughStreamParams,
 ) chan *schemas.BifrostStreamChunk {
+	if !IsIdentityEncoding(resp.Header.ContentEncoding()) {
+		params.SkipFraming = true
+	}
 	return streamPassthrough(ctx, postHookRunner, postHookSpanFinalizer, func() { ReleaseStreamingResponse(ctx, resp) }, rawBodyStream, params)
 }
 
