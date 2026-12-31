@@ -48,6 +48,9 @@ func DecodeSerialCursor(encoded string) (*SerialCursor, error) {
 	if cursor.Version != 1 {
 		return nil, fmt.Errorf("unsupported cursor version: %d", cursor.Version)
 	}
+	if cursor.KeyIndex < 0 {
+		return nil, fmt.Errorf("invalid cursor key index: %d", cursor.KeyIndex)
+	}
 
 	return &cursor, nil
 }
@@ -60,4 +63,3 @@ func NewSerialCursor(keyIndex int, cursor string) *SerialCursor {
 		Cursor:   cursor,
 	}
 }
-
