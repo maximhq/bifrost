@@ -52,6 +52,7 @@ type BifrostChatResponse struct {
 	InferenceGeo        *string                    `json:"inference_geo,omitempty"` // "us" | "global" — inference geography served (Anthropic data residency); drives the 1.1x US multiplier
 	Diagnostics         *CacheDiagnostics          `json:"diagnostics,omitempty"`   // Anthropic cache diagnostics (cache-diagnosis-2026-04-07); first prompt-cache prefix divergence point
 	SystemFingerprint   string                     `json:"system_fingerprint"`
+	PromptProgress      *BifrostChatPromptProgress `json:"prompt_progress,omitempty"`       // Provider-reported prefill progress streamed on chat.completion.chunk frames while the prompt processes (llama.cpp/vLLM convention; mlx-serve reports it for return_progress requests, pi-prefill renders a bar from it) — preserved verbatim, never invented or dropped
 	PromptFilterResults json.RawMessage            `json:"prompt_filter_results,omitempty"` // Azure content-filter annotations for the prompt, passed through untouched
 	Usage               *BifrostLLMUsage           `json:"usage"`
 	ExtraFields         BifrostResponseExtraFields `json:"extra_fields"`
@@ -61,6 +62,16 @@ type BifrostChatResponse struct {
 	SearchResults []SearchResult `json:"search_results,omitempty"`
 	Videos        []VideoResult  `json:"videos,omitempty"`
 	Citations     []string       `json:"citations,omitempty"`
+}
+
+// BifrostChatPromptProgress mirrors a provider's prompt_progress chunk field.
+// Every member is a pointer: what the upstream omitted marshals as omitted,
+// and what it reported as zero survives as zero.
+type BifrostChatPromptProgress struct {
+	Total     *int64 `json:"total,omitempty"`
+	Cache     *int64 `json:"cache,omitempty"`
+	Processed *int64 `json:"processed,omitempty"`
+	TimeMs    *int64 `json:"time_ms,omitempty"`
 }
 
 // WithPreservedUsage retains explicitly reported zero counts on the completion
@@ -235,6 +246,7 @@ type ChatParameters struct {
 	PromptCacheOptions   *PromptCacheOptions   `json:"prompt_cache_options,omitempty"`   // Request-wide prompt cache options (OpenAI gpt-5.6+)
 	Reasoning            *ChatReasoning        `json:"reasoning,omitempty"`              // Reasoning parameters
 	ResponseFormat       *interface{}          `json:"response_format,omitempty"`        // Format for the response
+	ReturnProgress       *bool                 `json:"return_progress,omitempty"`        // Opts into provider-reported prefill progress (prompt_progress frames from implementing servers such as mlx-serve, llama.cpp, TabbyAPI); omitempty keeps the wire untouched unless set
 	SafetyIdentifier     *string               `json:"safety_identifier,omitempty"`      // Safety identifier
 	Seed                 *int                  `json:"seed,omitempty"`
 	ServiceTier          *BifrostServiceTier   `json:"service_tier,omitempty"`

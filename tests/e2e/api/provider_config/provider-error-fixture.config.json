@@ -43,7 +43,8 @@
             "upstream-zero-cost",
             "upstream-transcribe-empty",
             "upstream-transcribe-newline",
-            "gpt-5-pro"
+            "gpt-5-pro",
+            "upstream-progress-stream"
           ],
           "weight": 1
         }

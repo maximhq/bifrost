@@ -135,6 +135,42 @@ test("the decision classifier's tier comes from the latest user message, not the
   );
 });
 
+
+// PR #11301: the llama.cpp/vLLM prefill-progress convention. With return_progress the stream leads
+// with prompt_progress frames (an empty choices array beside the top-level object); without the
+// flag the upstream reports none at all - the gateway-side inertness control lives in folder 497.2.
+test("upstream-progress-stream emits prompt_progress only when return_progress is set", async (t) => {
+  const post = await startFixture(t);
+  const base = { model: "upstream-progress-stream", messages: [{ role: "user", content: "hi" }], stream: true };
+  const flagged = await post({ ...base, return_progress: true });
+  assert.equal(flagged.status, 200);
+  assert.match(flagged.headers.get("content-type"), /text\/event-stream/);
+  const frames = (await flagged.text()).split("\n\n")
+    .filter((f) => f.startsWith("data: ") && f.trim() !== "data: [DONE]")
+    .map((f) => JSON.parse(f.slice(6)));
+  const progress = frames.filter((f) => f.prompt_progress);
+  assert.ok(progress.length >= 1, "expected prompt_progress frames");
+  for (const f of progress) {
+    assert.deepEqual(f.choices, [], "progress frames carry an empty choices array");
+    assert.equal(typeof f.prompt_progress.total, "number");
+    assert.equal(typeof f.prompt_progress.processed, "number");
+  }
+  const firstProgress = frames.findIndex((f) => f.prompt_progress);
+  const firstContent = frames.findIndex((f) => f.choices && f.choices[0] && f.choices[0].delta && typeof f.choices[0].delta.content === "string" && f.choices[0].delta.content.length > 0);
+  assert.ok(firstProgress >= 0, "no progress frame");
+  assert.ok(firstContent > firstProgress, "progress frames must precede the first content delta");
+  // Comparing only the first progress frame would pass a response ordered
+  // progress, content, progress, so also require that no progress frame arrives
+  // at or after the first content delta.
+  const lastProgress = frames.reduce((acc, f, i) => (f.prompt_progress ? i : acc), -1);
+  assert.ok(lastProgress < firstContent, "a progress frame arrived after the first content delta");
+  const plain = await post(base);
+  assert.equal(plain.status, 200);
+  const text = await plain.text();
+  assert.ok(!text.includes("prompt_progress"), "no progress frames without return_progress");
+  assert.ok(text.includes("hello"), "the answer still arrives");
+});
+
 // The rerank route keys its hit count and error message on the model. One that is not a string,
 // even an object whose toString is not callable, is an unknown model and the fixture keeps serving.
 test("a rerank model that is not a string is an unknown model and the fixture keeps serving", async (t) => {

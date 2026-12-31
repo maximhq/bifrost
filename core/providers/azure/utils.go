@@ -93,6 +93,14 @@ func isAzureChatStreamPreamble(response *schemas.BifrostChatResponse) bool {
 	if response == nil || response.Usage != nil {
 		return false
 	}
+	// A prompt_progress frame is live prefill telemetry, not startup metadata:
+	// withholding it collapses the entire prefill into one burst when the first
+	// content token commits the stream, and a progress bar rendered from it dies
+	// with the collapse. It commits like real output. Every OpenAI/Azure frame
+	// leaves this nil, so upstream traffic is unaffected.
+	if response.PromptProgress != nil {
+		return false
+	}
 	// A non-empty ExtraParams counts as output here: converted streams mark held text that way, so do not clear it.
 	if len(response.SearchResults) > 0 || len(response.Videos) > 0 ||
 		len(response.Citations) > 0 || len(response.ExtraParams) > 0 {

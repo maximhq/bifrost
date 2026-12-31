@@ -129,6 +129,7 @@ var textParamsKnownFields = map[string]bool{
 // Known fields for CompletionRequest
 var chatParamsKnownFields = map[string]bool{
 	"model":                  true,
+	"return_progress":        true,
 	"messages":               true,
 	"fallbacks":              true,
 	"stream":                 true,

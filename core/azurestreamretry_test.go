@@ -8,6 +8,9 @@ import (
 	"github.com/maximhq/bifrost/core/providers/azure"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 )
 
 func TestAzureChatUsageCommitsStream(t *testing.T) {
@@ -540,5 +543,115 @@ func TestAzureChatRetriesAfterStartupEvents(t *testing.T) {
 		}
 	case <-parent.Done():
 		t.Fatal("timed out waiting for successful retry")
+	}
+}
+
+// TestChatStreamPromptProgressReleasedBeforeUpstreamContent closes the coverage
+// gap the review identified on folder 496: the prompt_progress timing pins in
+// the provider packages drain the provider channel or call the classifier
+// directly - both sit BELOW CheckStreamPreambleForError in the retry loop, so
+// neither notices if the hold regresses and withholds progress frames until the
+// first content token (the collapse-to-burst defect, measured live at TTFB
+// 8.17s -> 1.08s). This drives ChatCompletionStreamRequest through the full
+// core pipeline against a channel-gated fake upstream (no wall-clock sleeps,
+// same determinism scheme as the bedrock streaming test): the upstream writes
+// one prompt_progress frame, flushes, and blocks before the content delta; the
+// consumer must observe that frame while the gate is still closed, and content
+// is released only afterwards and must drain cleanly. Red before the classifier
+// commit (e1a7886d9): the checker classifies the frame as startup metadata,
+// nothing surfaces, and the attempt dies on the stream-idle timeout (tightened
+// above) - the reported collapse, deterministically; post-fix the frame arrives
+// and the stream completes in milliseconds.
+func TestChatStreamPromptProgressReleasedBeforeUpstreamContent(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+
+	const frame = `{"id":"chatcmpl-progress","object":"chat.completion.chunk","created":1,"model":"repro-model",`
+	progressFrame := `data: ` + frame + `"choices":[],"prompt_progress":{"total":100,"cache":0,"processed":40,"time_ms":400}}` + "\n\n"
+	contentFrames := `data: ` + frame + `"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}` + "\n\n" +
+		`data: ` + frame + `"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+		`data: [DONE]` + "\n\n"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("test server ResponseWriter must support Flush")
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		if _, err := w.Write([]byte(progressFrame)); err != nil {
+			return
+		}
+		flusher.Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = w.Write([]byte(contentFrames))
+		flusher.Flush()
+	}))
+	defer server.Close()
+	defer closeRelease() // unblock the handler before Close waits for in-flight requests
+
+	const customProvider = schemas.ModelProvider("custom-progress-hold")
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(customProvider, 1, 1, server.URL)
+	account.configs[customProvider].NetworkConfig.MaxRetries = 0
+	// Tighten the idle window so the red phase reproduces in seconds,
+	// not the 120s default; post-fix phases are milliseconds apart.
+	account.configs[customProvider].NetworkConfig.StreamIdleTimeoutInSeconds = 5
+	account.SetCustomProviderConfig(customProvider, &schemas.CustomProviderConfig{
+		BaseProviderType: schemas.OpenAI,
+	})
+	account.SetKeysForProvider(customProvider, []schemas.Key{
+		{ID: "custom-key", Value: *schemas.NewSecretVar("sk-custom"), Models: schemas.WhiteList{"*"}, Weight: 100},
+	})
+
+	client := newStreamTestClient(t, account)
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	stream, bifrostErr := client.ChatCompletionStreamRequest(ctx, &schemas.BifrostChatRequest{
+		Provider: customProvider,
+		Model:    "repro-model",
+		Input: []schemas.ChatMessage{{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: Ptr("hi")},
+		}},
+	})
+	if bifrostErr != nil {
+		t.Fatalf("stream request failed: %v", bifrostErr)
+	}
+
+	// Phase 1: the progress frame must surface while the upstream gate is closed.
+	select {
+	case chunk, ok := <-stream:
+		if !ok || chunk == nil || chunk.BifrostChatResponse == nil {
+			t.Fatal("stream ended before any chunk surfaced")
+		}
+		if chunk.BifrostError != nil {
+			t.Fatalf("unexpected stream error: %+v", chunk.BifrostError)
+		}
+		if chunk.BifrostChatResponse.PromptProgress == nil {
+			t.Fatalf("first surfaced chunk is not the prompt_progress frame: %+v", chunk.BifrostChatResponse)
+		}
+		pp := chunk.BifrostChatResponse.PromptProgress
+		if pp.Processed == nil || *pp.Processed != 40 {
+			t.Errorf("prompt_progress not preserved verbatim through the core pipeline: %+v", pp)
+		}
+		closeRelease() // content is released ONLY after the consumer saw progress
+	case <-time.After(10 * time.Second):
+		t.Fatal("prompt_progress frame never surfaced while upstream content was gated - the preamble hold buffered it (collapse-to-burst regression)")
+	}
+
+	// Phase 2: released content flows and the stream terminates cleanly.
+	content, errs := drainChatStream(stream)
+	if len(errs) > 0 {
+		t.Fatalf("stream carried errors after release: %v", errs)
+	}
+	if content != "hello" {
+		t.Errorf("drained content = %q, want %q", content, "hello")
 	}
 }

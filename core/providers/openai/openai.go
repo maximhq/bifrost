@@ -1978,6 +1978,33 @@ func HandleOpenAIChatCompletionStreaming(
 						providerUtils.WaitForStreamUsage(ctx) && trailingUsageSeen {
 						break
 					}
+					// A prompt_progress frame carries no choices by design (the llama.cpp/vLLM
+					// convention: an empty choices array beside the top-level prompt_progress
+					// object). Forward those untouched so a prefill bar renders live through
+					// the gateway; they are not answer-bearing and skip the delta machinery
+					// below. Every other choiceless frame (a usage-only tail) stays skipped.
+					if response.PromptProgress != nil {
+						// Regular emission bookkeeping applies: the frame consumes a chunk
+						// index like any other emitted frame, so a progress-first stream does
+						// not hand index 0 to both the progress frame and the first content
+						// delta - which would drop that delta from the accumulated and logged
+						// answer even though direct SSE delivery still carried it.
+						chunkIndex++
+						response.ExtraFields.ChunkIndex = chunkIndex
+						// Same bookkeeping records frame timing: telemetry keys its first-token
+						// metric off ChunkIndex 0, so an index-bearing but un-timed frame would
+						// report a zero-latency stream start (and zero inter-token latencies).
+						response.ExtraFields.Latency = time.Since(lastChunkTime).Milliseconds()
+						lastChunkTime = time.Now()
+						// The frame was queued for raw capture like every other frame, so drain it
+						// here: without this the next content chunk would attach the queued progress
+						// frame to its own raw bundle and the integration would emit it a second time.
+						if sendBackRawResponse {
+							response.ExtraFields.RawResponse = drainPendingRawFrames()
+							response.ExtraFields.RawResponseFormat = schemas.RawResponseFormatOpenAIChatCompletionChunk
+						}
+						providerUtils.ProcessAndSendResponse(ctx, postHookRunner, providerUtils.GetBifrostResponseForStreamResponse(nil, &response, nil, nil, nil, nil), responseChan, postHookSpanFinalizer)
+					}
 					continue
 				}
 
