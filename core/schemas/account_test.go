@@ -1223,10 +1223,43 @@ func TestValidateKeyServiceTier(t *testing.T) {
 func TestBuildRoutingInfoNamesTheBaseOfACustomProvider(t *testing.T) {
 	ctx := NewBifrostContext(context.Background(), NoDeadline)
 	ctx.SetValue(BifrostContextKeyBaseProviderType, Gemini)
-	if got := BuildRoutingInfo(ctx, "my-gemini", "gemini-2.5-flash-preview-tts", Key{}); got.Provider != "my-gemini" || got.BaseProvider != Gemini {
-		t.Fatalf("custom provider: got provider %q on base %q, want my-gemini on gemini", got.Provider, got.BaseProvider)
+	if got := BuildRoutingInfo(ctx, "my-gemini", "gemini-2.5-flash-preview-tts", Key{}); got.Provider != "my-gemini" || got.BaseProvider == nil || *got.BaseProvider != Gemini {
+		t.Fatalf("custom provider: got %+v, want my-gemini on gemini", got)
 	}
-	if got := BuildRoutingInfo(ctx, Gemini, "gemini-2.5-flash-preview-tts", Key{}); got.BaseProvider != "" {
-		t.Fatalf("built-in provider: got base %q, want none", got.BaseProvider)
+	if got := BuildRoutingInfo(ctx, Gemini, "gemini-2.5-flash-preview-tts", Key{}); got.BaseProvider != nil {
+		t.Fatalf("built-in provider: got base %q, want none", *got.BaseProvider)
+	}
+}
+
+// TestRoutingInfoBaseProvider pins that recording the base provider allocates nothing for any base a
+// custom provider can have, that the base survives JSON and copies, and that it is left out of the
+// JSON of a built-in provider.
+func TestRoutingInfoBaseProvider(t *testing.T) {
+	for _, base := range SupportedBaseProviders {
+		for provider, want := range map[ModelProvider]string{
+			"custom": `{"provider":"custom","base_provider":"` + string(base) + `"}`,
+			base:     `{"provider":"` + string(base) + `"}`,
+		} {
+			info := RoutingInfo{Provider: provider}
+			if allocs := testing.AllocsPerRun(100, func() { info.SetBaseProvider(base) }); allocs != 0 {
+				t.Errorf("%s on %s: %v allocations, want none", provider, base, allocs)
+			}
+			data, err := json.Marshal(info)
+			if err != nil || string(data) != want {
+				t.Fatalf("%s on %s: JSON %s (%v), want %s", provider, base, data, err, want)
+			}
+			var read RoutingInfo
+			if err := json.Unmarshal(data, &read); err != nil || !reflect.DeepEqual(read, info) {
+				t.Fatalf("%s on %s: read back %+v (%v), want %+v", provider, base, read, err, info)
+			}
+		}
+	}
+	info := RoutingInfo{Provider: "custom"}
+	info.SetBaseProvider(Gemini)
+	served := info
+	info.Provider = "other"
+	info.SetBaseProvider(OpenAI)
+	if *served.BaseProvider != Gemini || *info.BaseProvider != OpenAI {
+		t.Fatalf("changing one copy changed the other: %q and %q", *served.BaseProvider, *info.BaseProvider)
 	}
 }

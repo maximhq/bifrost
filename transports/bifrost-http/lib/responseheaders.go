@@ -340,8 +340,8 @@ func applyBifrostResponseHeaders(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.B
 	if ri.Provider != "" {
 		ctx.Response.Header.Set(HeaderBifrostRoutingInfoProvider, string(ri.Provider))
 	}
-	if ri.BaseProvider != "" {
-		ctx.Response.Header.Set(HeaderBifrostRoutingInfoBaseProvider, string(ri.BaseProvider))
+	if ri.BaseProvider != nil {
+		ctx.Response.Header.Set(HeaderBifrostRoutingInfoBaseProvider, string(*ri.BaseProvider))
 	}
 	if ri.Model != "" {
 		ctx.Response.Header.Set(HeaderBifrostRoutingInfoModel, ri.Model)

@@ -207,7 +207,7 @@ func IsTTS(routing schemas.RoutingInfo) bool {
 // servedByGemini reports whether Gemini TTS made the speech: on Gemini, Vertex, or a custom provider built
 // on Gemini.
 func servedByGemini(routing schemas.RoutingInfo) bool {
-	return routing.Provider == schemas.Gemini || routing.Provider == schemas.Vertex || routing.BaseProvider == schemas.Gemini
+	return routing.Provider == schemas.Gemini || routing.Provider == schemas.Vertex || (routing.BaseProvider != nil && *routing.BaseProvider == schemas.Gemini)
 }
 
 // geminiSpeechMimeType labels speech audio for a GenAI client. The GenAI route asks for no format, so

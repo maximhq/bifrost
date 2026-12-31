@@ -206,7 +206,7 @@ func TestApplyBifrostResponseHeaders(t *testing.T) {
 	t.Run("a custom provider's base is sent", func(t *testing.T) {
 		ctx := &fasthttp.RequestCtx{}
 		ApplyBifrostResponseHeaders(ctx, newBifrostCtx(), schemas.BifrostResponseExtraFields{
-			RoutingInfo: schemas.RoutingInfo{Provider: "my-gemini", BaseProvider: schemas.Gemini},
+			RoutingInfo: schemas.RoutingInfo{Provider: "my-gemini", BaseProvider: new(schemas.Gemini)},
 		})
 		assert.Equal(t, "my-gemini", string(ctx.Response.Header.Peek(HeaderBifrostRoutingInfoProvider)))
 		assert.Equal(t, "gemini", string(ctx.Response.Header.Peek(HeaderBifrostRoutingInfoBaseProvider)))

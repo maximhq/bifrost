@@ -1928,8 +1928,8 @@ func TestStreamFallbackAnsweredByAPluginReportsTheFallback(t *testing.T) {
 	if info.ResolvedKeyAlias != nil {
 		t.Fatalf("headers carry the failed primary's key alias %+v, but no provider key served the plugin's answer", *info.ResolvedKeyAlias)
 	}
-	if info.BaseProvider != "" {
-		t.Fatalf("headers name base %q for a built-in provider, want none", info.BaseProvider)
+	if info.BaseProvider != nil {
+		t.Fatalf("headers name base %q for a built-in provider, want none", *info.BaseProvider)
 	}
 }
 
@@ -1937,8 +1937,8 @@ func TestStreamFallbackAnsweredByAPluginReportsTheFallback(t *testing.T) {
 // provider behind a custom fallback a plugin answered, as they do when a worker served it.
 func TestStreamFallbackAnsweredByAPluginNamesTheCustomProvidersBase(t *testing.T) {
 	info := streamFallbackOnAnsweredByPlugins(t, "my-anthropic", &fallbackAnsweringPlugin{answers: "my-anthropic"})
-	if info.Provider != "my-anthropic" || info.BaseProvider != schemas.Anthropic {
-		t.Fatalf("headers name %q on base %q, want my-anthropic on anthropic", info.Provider, info.BaseProvider)
+	if info.Provider != "my-anthropic" || info.BaseProvider == nil || *info.BaseProvider != schemas.Anthropic {
+		t.Fatalf("headers name %+v, want my-anthropic on anthropic", info)
 	}
 }
 

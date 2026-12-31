@@ -58,7 +58,7 @@ func TestSpeechLabels(t *testing.T) {
 		return &schemas.BifrostSpeechResponse{Audio: audio, ExtraFields: schemas.BifrostResponseExtraFields{RoutingInfo: schemas.RoutingInfo{Provider: provider, Model: model}}}
 	}
 	builtOn := func(base schemas.ModelProvider, resp *schemas.BifrostSpeechResponse) *schemas.BifrostSpeechResponse {
-		resp.ExtraFields.RoutingInfo.BaseProvider = base
+		resp.ExtraFields.RoutingInfo.SetBaseProvider(base)
 		return resp
 	}
 	for _, tc := range []struct {
