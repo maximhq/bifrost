@@ -1,10 +1,12 @@
 package bifrost
 
 import (
+	"errors"
 	"slices"
 	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/valyala/fasthttp"
 )
 
 // Everything the retry loop knows about provider errors lives in this file: the status
@@ -265,6 +267,10 @@ func ClassifyFailure(err *schemas.BifrostError) schemas.FailureClass {
 
 	// Transport failures: the key played no part.
 	if message == schemas.ErrProviderDoRequest || message == schemas.ErrProviderNetworkError {
+		var small *fasthttp.ErrSmallBuffer
+		if err.Error != nil && errors.As(err.Error.Error, &small) {
+			return schemas.FailureClassUnknown
+		}
 		return schemas.FailureClassTransient
 	}
 
