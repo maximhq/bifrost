@@ -405494,7 +405494,7 @@
       "description": "GET /api/governance/virtual-keys/quota returns each budget's max_limit with the override fields, but not the limit the gateway enforces. Issue #10043 / PR #10044 add effective_max_limit to every quota budget: max_limit plus an active override (TableBudget.EffectiveMaxLimit()), so a self-service client that reads max_limit alone no longer under-reports the limit while an override is active. The seed creates one key with a 100 budget and an openai provider config with a 40 budget; the quota rows read it with the key's own value in x-bf-vk and pin effective_max_limit with no override (100, and 40 on the provider-config budget), after a forever override of 50 (150) and after a cycles override of 30 with 2 cycles left (130); a forever override of 20 on the provider-config budget shows effective_max_limit on budgets nested under provider_configs (60); the cleanup row deletes the key. A cycles override with no cycles left (effective_max_limit back at max_limit once its window closes) is covered in bifrost-v1-vk-quota, which waits out a 10s budget window. Management API only: no provider is called.",
       "item": [
         {
-          "name": "openai vk-quota-effective-limit seed: create a virtual key with a 100 budget and a 40 openai provider-config budget",
+          "name": "openai vk-quota-effective-limit seed: create a virtual key with a 100 budget and a 40 openai provider-config budget - #10043",
           "event": [
             {
               "listen": "prerequest",
@@ -405578,7 +405578,7 @@
           "response": []
         },
         {
-          "name": "openai vk-quota-effective-limit: quota with no override reports effective_max_limit equal to max_limit",
+          "name": "openai vk-quota-effective-limit: quota with no override reports effective_max_limit equal to max_limit - #10043",
           "event": [
             {
               "listen": "test",
@@ -405632,7 +405632,7 @@
           "response": []
         },
         {
-          "name": "openai vk-quota-effective-limit: forever override of 50 on the budget",
+          "name": "openai vk-quota-effective-limit: forever override of 50 on the budget - #10043",
           "event": [
             {
               "listen": "test",
@@ -405682,7 +405682,7 @@
           "response": []
         },
         {
-          "name": "openai vk-quota-effective-limit: quota adds the forever override to effective_max_limit",
+          "name": "openai vk-quota-effective-limit: quota adds the forever override to effective_max_limit - #10043",
           "event": [
             {
               "listen": "test",
@@ -405729,7 +405729,7 @@
           "response": []
         },
         {
-          "name": "openai vk-quota-effective-limit: cycles override of 30 with 2 cycles on the budget",
+          "name": "openai vk-quota-effective-limit: cycles override of 30 with 2 cycles on the budget - #10043",
           "event": [
             {
               "listen": "test",
@@ -405780,7 +405780,7 @@
           "response": []
         },
         {
-          "name": "openai vk-quota-effective-limit: quota adds a cycles override with cycles left to effective_max_limit",
+          "name": "openai vk-quota-effective-limit: quota adds a cycles override with cycles left to effective_max_limit - #10043",
           "event": [
             {
               "listen": "test",
@@ -405827,7 +405827,7 @@
           "response": []
         },
         {
-          "name": "openai vk-quota-effective-limit: forever override of 20 on the openai provider-config budget",
+          "name": "openai vk-quota-effective-limit: forever override of 20 on the openai provider-config budget - #10043",
           "event": [
             {
               "listen": "test",
@@ -405877,7 +405877,7 @@
           "response": []
         },
         {
-          "name": "openai vk-quota-effective-limit: quota adds the provider-config override to the nested budget's effective_max_limit",
+          "name": "openai vk-quota-effective-limit: quota adds the provider-config override to the nested budget's effective_max_limit - #10043",
           "event": [
             {
               "listen": "test",
@@ -405924,7 +405924,7 @@
           "response": []
         },
         {
-          "name": "openai vk-quota-effective-limit cleanup: delete the seeded virtual key",
+          "name": "cleanup: openai vk-quota-effective-limit delete the seeded virtual key - #10043",
           "event": [
             {
               "listen": "test",
