@@ -84,6 +84,8 @@
 
 ## 🐞 Fixed
 
+- **Dashboard admin passwords** - First setup and password changes now accept valid passwords that match the 32-character secret mask. Enabling auth with a missing username or an inconsistent plaintext secret fails before other settings are saved (thanks [@G-XD](https://github.com/G-XD)!)
+- **Dashboard auth updates** - Partial updates preserve omitted usernames and unchanged credential references, including unavailable secrets when disabling auth. Replacing credentials while auth is off still requires proof of control (thanks [@G-XD](https://github.com/G-XD)!)
 - **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
 - **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
 

@@ -1902,6 +1902,432 @@ func (m authConfigTestManager) ValidateConfiguredSetupToken(token string) bool {
 	return m.setupToken != "" && token == m.setupToken
 }
 
+const maskShapedAdminPassword = "Aa1b************************cdef"
+
+func BenchmarkAdminPasswordPreservation(b *testing.B) {
+	for _, tc := range []struct{ name, value string }{
+		{"placeholder", "<redacted>"},
+		{"password", "StrongPassword1!"},
+		{"mask-shaped password", maskShapedAdminPassword},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			password := schemas.NewSecretVar(tc.value)
+			b.ReportAllocs()
+			for b.Loop() {
+				shouldPreserveAdminPassword(password)
+			}
+		})
+	}
+}
+
+func TestUpdateConfig_MaskShapedAdminPassword(t *testing.T) {
+	SetLogger(&mockLogger{})
+	for _, tc := range []struct {
+		name     string
+		existing bool
+		username string
+	}{
+		{name: "first admin", username: `"admin_username":"admin",`},
+		{name: "change existing password", existing: true, username: `"admin_username":"admin",`},
+		{name: "change password without resubmitting username", existing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newRealOAuth2Store(t)
+			cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+			if tc.existing {
+				hash, err := encrypt.Hash("Existing-Pass-123!")
+				require.NoError(t, err)
+				require.NoError(t, store.UpdateAuthConfig(t.Context(), &configstore.AuthConfig{
+					IsEnabled: true, AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: schemas.NewSecretVar(hash),
+				}))
+			}
+			h := &ConfigHandler{store: cfg, manager: authConfigTestManager{stubConfigManager: stubConfigManager{config: cfg}, setupToken: "setup"}}
+			ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":true,"setup_token":"setup",` + tc.username + `"admin_password":{"value":"` + maskShapedAdminPassword + `"}}}`)
+			h.updateConfig(ctx)
+			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			stored, err := store.GetAuthConfig(t.Context())
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			assert.Equal(t, "admin", stored.AdminUserName.GetValue())
+			assert.True(t, encrypt.IsPasswordHash(stored.AdminPassword.GetValue()))
+			require.NotNil(t, cfg.AuthSettings())
+			assert.Equal(t, stored.AdminPassword.GetValue(), cfg.AuthSettings().AdminPassword.GetValue())
+
+			login := putConfigCtx(`{"username":"admin","password":"` + maskShapedAdminPassword + `"}`)
+			(&SessionHandler{configStore: store}).login(login)
+			require.Equal(t, fasthttp.StatusOK, login.Response.StatusCode(), string(login.Response.Body()))
+		})
+	}
+}
+
+func TestAdminPasswordSecretReferenceHandling(t *testing.T) {
+	const password = "ReferencedPassword1!"
+	t.Setenv("BIFROST_TEST_ADMIN_PASSWORD", password)
+	auth := &authConfigWithSetupToken{AuthConfig: configstore.AuthConfig{
+		IsEnabled:     true,
+		AdminUserName: schemas.NewSecretVar("admin"),
+		AdminPassword: schemas.NewSecretVar("env.BIFROST_TEST_ADMIN_PASSWORD"),
+	}}
+	h := &ConfigHandler{manager: stubConfigManager{}}
+	ctx := putConfigCtx("")
+	changed, ok := h.prepareAuthConfig(ctx, auth, nil)
+	require.True(t, ok, string(ctx.Response.Body()))
+	assert.True(t, changed)
+	assert.Equal(t, "env.BIFROST_TEST_ADMIN_PASSWORD", auth.AdminPassword.GetRawRef())
+	assert.True(t, auth.AdminPassword.IsFromEnv())
+	match, err := encrypt.CompareHash(auth.AdminPassword.GetValue(), password)
+	require.NoError(t, err)
+	assert.True(t, match)
+}
+
+func TestUpdateConfig_RejectsInvalidAdminPasswordBeforeSaving(t *testing.T) {
+	SetLogger(&mockLogger{})
+	t.Setenv("BIFROST_TEST_WEAK_PASSWORD", "weak")
+	t.Setenv("BIFROST_TEST_EMPTY_PASSWORD", "")
+	for _, tc := range []struct {
+		name, password, message string
+		first, enabled          bool
+	}{
+		{name: "first admin still needs a digit", first: true, enabled: true, password: "Aabc************************cdef", message: "auth password must include one number"},
+		{name: "first admin cannot use a placeholder", first: true, enabled: true, password: "<REDACTED>", message: "auth username and password must be provided"},
+		{name: "short mask", enabled: true, password: "****", message: "auth password must include"},
+		{name: "unresolved secret", enabled: true, password: "env.BIFROST_TEST_EMPTY_PASSWORD", message: "resolved to an empty value"},
+		{name: "disabling with a new unresolved reference", password: "env.BIFROST_TEST_EMPTY_PASSWORD", message: "resolved to an empty value"},
+		{name: "disabling with weak password", password: "weak", message: "auth password must include"},
+		{name: "disabling with weak secret", password: "env.BIFROST_TEST_WEAK_PASSWORD", message: "auth password must include"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newRealOAuth2Store(t)
+			cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+			libtest.SaveClientSettings(t, cfg, func(cc *configstore.ClientConfig) { cc.LogRetentionDays = 30 })
+			var hash string
+			if !tc.first {
+				var err error
+				hash, err = encrypt.Hash("Current-Pass-1234!")
+				require.NoError(t, err)
+				require.NoError(t, store.UpdateAuthConfig(t.Context(), &configstore.AuthConfig{
+					IsEnabled: true, AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: schemas.NewSecretVar(hash),
+				}))
+			}
+			h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+			ctx := putConfigCtx(fmt.Sprintf(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":%t,"admin_username":"admin","admin_password":%q}}`, tc.enabled, tc.password))
+			h.updateConfig(ctx)
+			require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			assert.Contains(t, string(ctx.Response.Body()), tc.message)
+			client, err := store.GetClientConfig(t.Context())
+			require.NoError(t, err)
+			assert.EqualValues(t, 30, client.LogRetentionDays)
+			assert.EqualValues(t, 30, cfg.ClientSettings().LogRetentionDays)
+			auth, err := store.GetAuthConfig(t.Context())
+			require.NoError(t, err)
+			if tc.first {
+				assert.Nil(t, auth)
+			} else {
+				require.NotNil(t, auth)
+				assert.True(t, auth.IsEnabled)
+				assert.Equal(t, hash, auth.AdminPassword.GetValue())
+			}
+		})
+	}
+}
+
+func TestUpdateConfig_OmittedAdminUsername(t *testing.T) {
+	SetLogger(&mockLogger{})
+	const ref = "env.BIFROST_TEST_ADMIN_USERNAME"
+	hash, err := encrypt.Hash("Current-Pass-1234!")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, stored, resolved string
+		enable                 bool
+		wantStatus             int
+	}{
+		{"enabled", ref, "admin", true, fasthttp.StatusOK},
+		{"disabled", ref, "admin", false, fasthttp.StatusOK},
+		{"unavailable while disabling", ref, "", false, fasthttp.StatusOK},
+		{"unavailable while enabling", ref, "", true, fasthttp.StatusBadRequest},
+		{"empty stored username", "", "", true, fasthttp.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("BIFROST_TEST_ADMIN_USERNAME", tc.resolved)
+			store := newRealOAuth2Store(t)
+			cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+			libtest.SaveClientSettings(t, cfg, func(cc *configstore.ClientConfig) { cc.LogRetentionDays = 30 })
+			require.NoError(t, store.UpdateAuthConfig(t.Context(), &configstore.AuthConfig{
+				IsEnabled: !tc.enable, AdminUserName: &schemas.SecretVar{Val: tc.stored}, AdminPassword: schemas.NewSecretVar(hash),
+			}))
+			h := &ConfigHandler{store: cfg, manager: authConfigTestManager{stubConfigManager: stubConfigManager{config: cfg}, setupToken: "setup"}}
+			ctx := putConfigCtx(fmt.Sprintf(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":%t,"admin_password":"<redacted>","setup_token":"setup"}}`, tc.enable))
+			ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, tc.enable)
+			h.updateConfig(ctx)
+			require.Equal(t, tc.wantStatus, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			var row configtables.TableGovernanceConfig
+			require.NoError(t, store.DB().Where("key = ?", configtables.ConfigAdminUsernameKey).First(&row).Error)
+			assert.Equal(t, tc.stored, row.Value)
+			if tc.wantStatus == fasthttp.StatusBadRequest {
+				client, err := store.GetClientConfig(t.Context())
+				require.NoError(t, err)
+				assert.EqualValues(t, 30, client.LogRetentionDays)
+				assert.EqualValues(t, 30, cfg.ClientSettings().LogRetentionDays)
+			}
+		})
+	}
+}
+
+func TestUpdateConfig_AdminPasswordVaultResolution(t *testing.T) {
+	SetLogger(&mockLogger{})
+	const ref = "vault.dashboard/password"
+	const first, second = "First-Strong-123!", "Second-Strong-234!"
+	for _, tc := range []struct {
+		name, submitted, stored string
+		disable, noProof, omit  bool
+		wantStatus              int
+	}{
+		{name: "secret changed", submitted: first, stored: second, wantStatus: fasthttp.StatusBadRequest},
+		{name: "request lookup failed", stored: second, wantStatus: fasthttp.StatusBadRequest},
+		{name: "missing proof", submitted: first, stored: second, noProof: true, wantStatus: fasthttp.StatusForbidden},
+		{name: "omitted password cannot enable plaintext", stored: second, omit: true, wantStatus: fasthttp.StatusBadRequest},
+		{name: "disabling keeps the reference", submitted: first, stored: second, disable: true, wantStatus: fasthttp.StatusOK},
+		{name: "consistent legacy plaintext", submitted: first, stored: first, wantStatus: fasthttp.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newRealOAuth2Store(t)
+			cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+			libtest.SaveClientSettings(t, cfg, func(cc *configstore.ClientConfig) { cc.LogRetentionDays = 30 })
+			require.NoError(t, store.UpdateAuthConfig(t.Context(), &configstore.AuthConfig{
+				IsEnabled: tc.disable, AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: &schemas.SecretVar{Val: ref},
+			}))
+			oldHook := schemas.VaultResolveHook
+			t.Cleanup(func() { schemas.VaultResolveHook = oldHook })
+			// The request decoder reads first. All subsequent reads see the current secret.
+			requestLookup := !tc.omit
+			schemas.VaultResolveHook = func(_ context.Context, value *string) error {
+				if *value != ref {
+					return errors.New("unexpected vault reference")
+				}
+				*value = tc.stored
+				if requestLookup {
+					requestLookup = false
+					*value = tc.submitted
+					if *value == "" {
+						return errors.New("secret unavailable")
+					}
+				}
+				return nil
+			}
+			h := &ConfigHandler{store: cfg, manager: authConfigTestManager{stubConfigManager: stubConfigManager{config: cfg}, setupToken: "setup"}}
+			auth := map[string]any{"is_enabled": !tc.disable}
+			if !tc.noProof {
+				auth["setup_token"] = "setup"
+			}
+			if !tc.omit {
+				auth["admin_password"] = ref
+			}
+			body, err := json.Marshal(auth)
+			require.NoError(t, err)
+			ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"auth_config":` + string(body) + `}`)
+			ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, !tc.disable)
+			h.updateConfig(ctx)
+			require.Equal(t, tc.wantStatus, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			saved, err := store.GetAuthConfig(t.Context())
+			require.NoError(t, err)
+			require.NotNil(t, saved)
+			if tc.wantStatus != fasthttp.StatusOK {
+				client, err := store.GetClientConfig(t.Context())
+				require.NoError(t, err)
+				assert.EqualValues(t, 30, client.LogRetentionDays)
+				assert.EqualValues(t, 30, cfg.ClientSettings().LogRetentionDays)
+			}
+			if tc.disable || tc.wantStatus != fasthttp.StatusOK {
+				assert.False(t, saved.IsEnabled)
+				assert.Equal(t, ref, saved.AdminPassword.GetRawRef())
+				return
+			}
+			require.True(t, encrypt.IsPasswordHash(saved.AdminPassword.GetValue()))
+			login := putConfigCtx(`{"username":"admin","password":"` + first + `"}`)
+			(&SessionHandler{configStore: store}).login(login)
+			require.Equal(t, fasthttp.StatusOK, login.Response.StatusCode(), string(login.Response.Body()))
+		})
+	}
+}
+
+func TestUpdateConfig_StoredAdminPasswordReference(t *testing.T) {
+	SetLogger(&mockLogger{})
+	const key = "BIFROST_TEST_STORED_ADMIN_PASSWORD"
+	const password = "Previous-Pass-123!"
+	hash, err := encrypt.Hash(password)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, ref                      string
+		missingAtGet, missingDuringPut bool
+	}{
+		{name: "missing before GET", ref: "env." + key, missingAtGet: true},
+		{name: "missing after GET", ref: "env." + key},
+		{name: "vault missing before GET", ref: "vault.dashboard/password", missingAtGet: true},
+		{name: "vault missing after GET", ref: "vault.dashboard/password"},
+		{name: "vault missing during PUT", ref: "vault.dashboard/password", missingDuringPut: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldHook := schemas.VaultResolveHook
+			t.Cleanup(func() { schemas.VaultResolveHook = oldHook })
+			var vaultValue string
+			var expireAfterLookup bool
+			schemas.VaultResolveHook = func(_ context.Context, value *string) error {
+				if *value != tc.ref || vaultValue == "" {
+					return errors.New("secret unavailable")
+				}
+				*value = vaultValue
+				if expireAfterLookup {
+					vaultValue = ""
+					expireAfterLookup = false
+				}
+				return nil
+			}
+			setSecret := func(value string) {
+				t.Setenv(key, value)
+				vaultValue = value
+			}
+			setSecret(hash)
+			if tc.missingAtGet {
+				setSecret("")
+			}
+			store := newRealOAuth2Store(t)
+			// Seed the original reference verbatim, without resolving it first.
+			require.NoError(t, store.UpdateAuthConfig(t.Context(), &configstore.AuthConfig{
+				IsEnabled: true, AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: &schemas.SecretVar{Val: tc.ref},
+			}))
+			cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+			h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+			getPassword := func() json.RawMessage {
+				t.Helper()
+				get := putConfigCtx("")
+				get.Request.Header.SetMethod("GET")
+				h.getConfig(get)
+				require.Equal(t, fasthttp.StatusOK, get.Response.StatusCode())
+				var result struct {
+					Auth struct {
+						Password json.RawMessage `json:"admin_password"`
+					} `json:"auth_config"`
+				}
+				require.NoError(t, json.Unmarshal(get.Response.Body(), &result))
+				require.Contains(t, string(result.Auth.Password), tc.ref)
+				return result.Auth.Password
+			}
+			echo := getPassword()
+			if tc.missingDuringPut {
+				// Only the request decoder can still resolve the reference.
+				expireAfterLookup = true
+			} else {
+				setSecret("")
+			}
+			disable := putConfigCtx(fmt.Sprintf(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":false,"admin_password":%s}}`, echo))
+			h.updateConfig(disable)
+			require.Equal(t, fasthttp.StatusOK, disable.Response.StatusCode(), string(disable.Response.Body()))
+			require.False(t, cfg.AuthSettings().IsEnabled)
+			var row configtables.TableGovernanceConfig
+			require.NoError(t, store.DB().Where("key = ?", configtables.ConfigAdminPasswordKey).First(&row).Error)
+			require.Equal(t, tc.ref, row.Value)
+
+			setSecret(hash)
+			enable := putConfigCtx(fmt.Sprintf(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":true,"admin_password":%s,"current_password":%q}}`, getPassword(), password))
+			enable.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+			h.updateConfig(enable)
+			require.Equal(t, fasthttp.StatusOK, enable.Response.StatusCode(), string(enable.Response.Body()))
+			require.True(t, cfg.AuthSettings().IsEnabled)
+			require.Equal(t, tc.ref, cfg.AuthSettings().AdminPassword.GetRawRef())
+			login := putConfigCtx(`{"username":"admin","password":"` + password + `"}`)
+			(&SessionHandler{configStore: store}).login(login)
+			require.Equal(t, fasthttp.StatusOK, login.Response.StatusCode(), string(login.Response.Body()))
+		})
+	}
+}
+
+func TestUpdateConfig_RejectsDifferentUnresolvedAdminPasswordReference(t *testing.T) {
+	SetLogger(&mockLogger{})
+	t.Setenv("BIFROST_TEST_STORED_ADMIN_PASSWORD", "")
+	t.Setenv("BIFROST_TEST_NEW_ADMIN_PASSWORD", "")
+	store := newRealOAuth2Store(t)
+	const storedRef = "env.BIFROST_TEST_STORED_ADMIN_PASSWORD"
+	require.NoError(t, store.UpdateAuthConfig(t.Context(), &configstore.AuthConfig{
+		IsEnabled: true, AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: &schemas.SecretVar{Val: storedRef},
+	}))
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+	for _, password := range []string{
+		`{"value":"","ref":"env.BIFROST_TEST_NEW_ADMIN_PASSWORD","type":"env"}`,
+		`{"value":"<REDACTED>","ref":"env.BIFROST_TEST_NEW_ADMIN_PASSWORD","type":"env"}`,
+		`{"value":"","ref":"env.BIFROST_TEST_STORED_ADMIN_PASSWORD","type":"vault"}`,
+	} {
+		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":false,"admin_password":` + password + `}}`)
+		h.updateConfig(ctx)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		require.Contains(t, string(ctx.Response.Body()), "resolved to an empty value")
+	}
+	saved, err := store.GetAuthConfig(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, saved)
+	assert.True(t, saved.IsEnabled)
+	assert.Equal(t, storedRef, saved.AdminPassword.GetRawRef())
+}
+
+func TestUpdateConfig_AdminPasswordWhileDisablingAuth(t *testing.T) {
+	SetLogger(&mockLogger{})
+	const ref = `{"value":"<REDACTED>","ref":"env.BIFROST_TEST_ADMIN_PASSWORD","type":"env"}`
+	const newPass = "Replacement-Pass-5678!"
+	for _, tc := range []struct {
+		name, password, resolved  string
+		disabled, legacy, replace bool
+	}{
+		{name: "unresolved reference echoed with redaction placeholder", password: ref},
+		{name: "unchanged secret predating password policy", password: ref, resolved: "old"},
+		{name: "legacy plaintext needs no proof or logout", password: ref, resolved: "old", disabled: true, legacy: true},
+		{name: "new plaintext", password: `"` + newPass + `"`, replace: true},
+		{name: "new secret", password: ref, resolved: newPass, replace: true},
+		{name: "empty username and placeholder leave sessions alone", password: `"[REDACTED]"`, disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("BIFROST_TEST_ADMIN_PASSWORD", tc.resolved)
+			store := newRealOAuth2Store(t)
+			stored := "old"
+			if !tc.legacy {
+				var err error
+				stored, err = encrypt.Hash(stored)
+				require.NoError(t, err)
+			}
+			require.NoError(t, store.UpdateAuthConfig(t.Context(), &configstore.AuthConfig{
+				IsEnabled: !tc.disabled, AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: schemas.NewSecretVar(stored),
+			}))
+			cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+			require.NoError(t, store.CreateSession(t.Context(), &configtables.SessionsTable{Token: "session", ExpiresAt: time.Now().Add(time.Hour)}))
+			h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+			ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":false,"admin_username":{"value":""},"admin_password":` + tc.password + `}}`)
+			if tc.disabled {
+				ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+			}
+			h.updateConfig(ctx)
+			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			auth, err := store.GetAuthConfig(t.Context())
+			require.NoError(t, err)
+			require.NotNil(t, auth)
+			assert.False(t, auth.IsEnabled)
+			assert.Equal(t, "admin", auth.AdminUserName.GetValue())
+			if tc.replace || tc.legacy {
+				want := "old"
+				if tc.replace {
+					want = newPass
+				}
+				match, err := encrypt.CompareHash(auth.AdminPassword.GetValue(), want)
+				require.NoError(t, err)
+				assert.True(t, match)
+			} else {
+				assert.Equal(t, stored, auth.AdminPassword.GetValue())
+			}
+			session, err := store.GetSession(t.Context(), "session")
+			require.NoError(t, err)
+			assert.Equal(t, tc.disabled, session != nil, "only a change of credentials or auth state ends sessions")
+		})
+	}
+}
+
 // TestUpdateConfig_StoredCredentialsRequireProofWhenAuthBypassed pins that an admin account
 // which exists but has dashboard auth switched off cannot be taken over through the open
 // management API: a caller admitted without a credential check may switch auth back on, or
@@ -1935,6 +2361,8 @@ func TestUpdateConfig_StoredCredentialsRequireProofWhenAuthBypassed(t *testing.T
 		{name: "anonymous re-enable with correct current_password", body: body("true", `,"current_password":"`+storedPass+`"`), bypassed: true, wantStatus: fasthttp.StatusOK, wantEnabled: true, wantPass: newPass},
 		{name: "anonymous re-enable with valid setup token", body: body("true", `,"setup_token":"`+setupToken+`"`), bypassed: true, wantStatus: fasthttp.StatusOK, wantEnabled: true, wantPass: newPass},
 		{name: "authenticated re-enable needs no extra proof", body: body("true", ""), bypassed: false, wantStatus: fasthttp.StatusOK, wantEnabled: true, wantPass: newPass},
+		{name: "mask-shaped password while disabled requires proof", body: `{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":false,"admin_password":"` + maskShapedAdminPassword + `"}}`, bypassed: true, wantStatus: fasthttp.StatusForbidden, wantPass: storedPass},
+		{name: "mask-shaped password while disabled with current_password", body: `{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":false,"admin_password":"` + maskShapedAdminPassword + `","current_password":"` + storedPass + `"}}`, bypassed: true, wantStatus: fasthttp.StatusOK, wantPass: maskShapedAdminPassword},
 		{name: "anonymous credential change while auth stays disabled", body: body("false", ""), bypassed: true, wantStatus: fasthttp.StatusForbidden, wantPass: storedPass},
 		{name: "anonymous credential change while disabled with current_password", body: body("false", `,"current_password":"`+storedPass+`"`), bypassed: true, wantStatus: fasthttp.StatusOK, wantPass: newPass},
 		{name: "anonymous disabled save without credentials keeps the stored ones", body: `{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":false}}`, bypassed: true, wantStatus: fasthttp.StatusOK, wantPass: storedPass},

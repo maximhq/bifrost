@@ -3304,6 +3304,21 @@ type AuthConfig struct {
 	IsEnabled     bool               `json:"is_enabled"`
 }
 
+// WithoutUnchangedCredentials returns a copy for UpdateAuthConfig. Omitting
+// unchanged credentials keeps their original rows, including secret references
+// that would otherwise be overwritten with resolved values.
+func (c AuthConfig) WithoutUnchangedCredentials(stored *AuthConfig) *AuthConfig {
+	if stored != nil {
+		if c.AdminUserName.Equals(stored.AdminUserName) {
+			c.AdminUserName = nil
+		}
+		if c.AdminPassword.Equals(stored.AdminPassword) {
+			c.AdminPassword = nil
+		}
+	}
+	return &c
+}
+
 // ConfigMap maps provider names to their configurations.
 type ConfigMap map[schemas.ModelProvider]ProviderConfig
 

@@ -405488,6 +405488,49 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "605. First admin password validation (#6413 / PR #6414) (admin-password-mask)",
+      "description": "On first setup, a password with 24 stars between two groups of four characters still has to pass the password policy. The harness profile has a setup token and no admin account. The invalid MCP auth mode prevents saving any settings if password validation is skipped. The openai label only selects the case in the harness.",
+      "item": [
+        {
+          "name": "605.1 [EXPECT-400] openai admin-password-mask PUT /api/config reports the missing digit on first setup - #6413",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('First admin setup checks a mask-shaped password for a digit', function () {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(pm.response.code, text).to.equal(400);",
+                  "  pm.expect(pm.response.json().error.message, text).to.equal('auth password must include one number');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"client_config\": {\n    \"log_retention_days\": 7,\n    \"mcp_server_auth_mode\": \"invalid\"\n  },\n  \"auth_config\": {\n    \"is_enabled\": true,\n    \"admin_username\": \"harness\",\n    \"admin_password\": \"Aabc************************cdef\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{baseUrl}}/api/config"
+          }
+        }
+      ]
     }
   ]
 }
