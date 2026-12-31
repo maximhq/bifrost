@@ -1740,6 +1740,7 @@ export interface UserRankingsResponse {
 }
 
 export type RankingDimension =
+	| "metadata_user"
 	| "team"
 	| "customer"
 	| "business_unit"

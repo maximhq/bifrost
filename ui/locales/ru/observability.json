@@ -73,6 +73,8 @@
 		"modelRouter": "Маршрутизатор"
 	},
 	"dashboard": {
+		"governanceUser": "Пользователь управления",
+		"metadataUser": "Пользователь из метаданных (x-bf-dim-user)",
 		"tabs": {
 			"overview": "Обзор",
 			"providerUsage": "Использование провайдеров",
