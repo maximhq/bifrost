@@ -3,6 +3,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -425,6 +426,58 @@ func NewGovernanceHandler(manager GovernanceManager, configStore configstore.Con
 	}, nil
 }
 
+// errBudgetRemoved is the 400 for the singular "budget" field that virtual keys, their provider configs,
+// teams and model configs no longer take; the replacement is "budgets", an array. A model config request
+// that also sends "budgets" is not refused, see createModelConfig and updateModelConfig.
+var errBudgetRemoved = errors.New("the 'budget' field is no longer supported; use 'budgets' (an array)")
+
+// removedBudgetField records whether a request named the removed budget field. encoding/json calls
+// UnmarshalJSON once per occurrence of a key, so a later duplicate cannot undo an earlier one. An
+// explicit null names nothing, like omitting the field.
+type removedBudgetField struct{ sent bool }
+
+// UnmarshalJSON marks the field as sent unless the value is a JSON null.
+func (f *removedBudgetField) UnmarshalJSON(b []byte) error {
+	if !bytes.Equal(bytes.TrimSpace(b), []byte("null")) {
+		f.sent = true
+	}
+	return nil
+}
+
+// removedProviderConfigBudget records whether any provider_configs entry named the removed budget field.
+// UnmarshalJSON runs once per occurrence of the provider_configs key, null included, so a later
+// "provider_configs": null cannot discard an earlier entry that carried the field.
+type removedProviderConfigBudget struct{ sent bool }
+
+// UnmarshalJSON marks the request as sent when any entry in the array has a non-null "budget".
+func (p *removedProviderConfigBudget) UnmarshalJSON(b []byte) error {
+	var entries []struct {
+		Budget removedBudgetField `json:"budget"`
+	}
+	// A malformed array is reported by the main decode of the request, not here.
+	if err := json.Unmarshal(b, &entries); err != nil {
+		return nil
+	}
+	for i := range entries {
+		if entries[i].Budget.sent {
+			p.sent = true
+		}
+	}
+	return nil
+}
+
+// namesRemovedProviderConfigBudget reports whether the body carries the removed "budget" field inside any
+// provider_configs entry, including entries of a provider_configs key that a later duplicate overrides.
+func namesRemovedProviderConfigBudget(body []byte) bool {
+	var probe struct {
+		ProviderConfigs removedProviderConfigBudget `json:"provider_configs"`
+	}
+	if err := json.Unmarshal(body, &probe); err != nil {
+		return false
+	}
+	return probe.ProviderConfigs.sent
+}
+
 // CreateVirtualKeyRequest represents the request body for creating a virtual key
 type CreateVirtualKeyRequest struct {
 	Name            string `json:"name" validate:"required"`
@@ -448,6 +501,7 @@ type CreateVirtualKeyRequest struct {
 	// BusinessUnitID is the third owner a key can have. Business units are an enterprise table this
 	// handler does not model, so the id is stored as given; whoever owns business units validates it.
 	BusinessUnitID    *string                 `json:"business_unit_id,omitempty"`
+	Budget            removedBudgetField      `json:"budget"`            // Removed: only read to refuse it, see errBudgetRemoved
 	Budgets           []CreateBudgetRequest   `json:"budgets,omitempty"` // Multi-budget: each must have a unique reset_duration
 	RateLimit         *CreateRateLimitRequest `json:"rate_limit,omitempty"`
 	IsActive          *bool                   `json:"is_active,omitempty"`
@@ -523,6 +577,7 @@ type UpdateVirtualKeyRequest struct {
 	TeamID            schemas.OptionalJSON[string] `json:"team_id,omitempty"`
 	CustomerID        schemas.OptionalJSON[string] `json:"customer_id,omitempty"`
 	BusinessUnitID    schemas.OptionalJSON[string] `json:"business_unit_id,omitempty"`
+	Budget            removedBudgetField           `json:"budget"`            // Removed: only read to refuse it, see errBudgetRemoved
 	Budgets           []CreateBudgetRequest        `json:"budgets,omitempty"` // Multi-budget: replaces all VK-level budgets
 	RateLimit         *UpdateRateLimitRequest      `json:"rate_limit,omitempty"`
 	IsActive          *bool                        `json:"is_active,omitempty"`
@@ -1920,6 +1975,7 @@ func collectProviderConfigDeleteIDs(
 type CreateTeamRequest struct {
 	Name            string                  `json:"name" validate:"required"`
 	CustomerID      *string                 `json:"customer_id,omitempty"`      // Team can belong to a customer
+	Budget          removedBudgetField      `json:"budget"`                     // Removed: only read to refuse it, see errBudgetRemoved
 	Budgets         []CreateBudgetRequest   `json:"budgets,omitempty"`          // Multi-budget: each must have a unique reset_duration
 	RateLimit       *CreateRateLimitRequest `json:"rate_limit,omitempty"`       // Team can have its own rate limit
 	CalendarAligned bool                    `json:"calendar_aligned,omitempty"` // Team-wide: snap all team budgets and rate-limit resets to calendar boundaries
@@ -1933,6 +1989,7 @@ type CreateTeamRequest struct {
 type UpdateTeamRequest struct {
 	Name            *string                 `json:"name,omitempty"`
 	CustomerID      *string                 `json:"customer_id,omitempty"`
+	Budget          removedBudgetField      `json:"budget"`            // Removed: only read to refuse it, see errBudgetRemoved
 	Budgets         []CreateBudgetRequest   `json:"budgets,omitempty"` // Multi-budget: replaces all team budgets
 	RateLimit       *UpdateRateLimitRequest `json:"rate_limit,omitempty"`
 	CalendarAligned *bool                   `json:"calendar_aligned,omitempty"` // Team-wide setting; nil means "leave unchanged"
@@ -1984,6 +2041,7 @@ type CreateModelConfigRequest struct {
 	Provider  *string                 `json:"provider,omitempty"` // Optional provider, nil means all providers
 	Scope     string                  `json:"scope,omitempty"`    // Defaults to "global" if not provided
 	ScopeID   *string                 `json:"scope_id,omitempty"` // Required for non-global scopes (e.g. the virtual key ID)
+	Budget    removedBudgetField      `json:"budget"`             // Removed: refused when sent without budgets, see errBudgetRemoved
 	Budgets   []CreateBudgetRequest   `json:"budgets,omitempty"`  // A model config may carry multiple budgets (distinct reset windows)
 	RateLimit *CreateRateLimitRequest `json:"rate_limit,omitempty"`
 }
@@ -1994,6 +2052,7 @@ type CreateModelConfigRequest struct {
 type UpdateModelConfigRequest struct {
 	ModelName *string                 `json:"model_name,omitempty"`
 	Provider  *string                 `json:"provider,omitempty"` // Optional provider, nil means no change
+	Budget    removedBudgetField      `json:"budget"`             // Removed: refused when sent without budgets, see errBudgetRemoved
 	Budgets   []CreateBudgetRequest   `json:"budgets,omitempty"`  // Full desired set of budgets (reconciled against existing)
 	RateLimit *UpdateRateLimitRequest `json:"rate_limit,omitempty"`
 	// ResetBudgetUsage zeroes current usage on the reconciled budgets when true.
@@ -2418,6 +2477,14 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 	var req CreateVirtualKeyRequest
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
 		SendError(ctx, 400, "Invalid JSON")
+		return
+	}
+	if req.Budget.sent {
+		SendError(ctx, 400, errBudgetRemoved.Error())
+		return
+	}
+	if namesRemovedProviderConfigBudget(ctx.PostBody()) {
+		SendError(ctx, 400, errBudgetRemoved.Error())
 		return
 	}
 	// Validate required fields
@@ -2906,6 +2973,14 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 	var req UpdateVirtualKeyRequest
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
 		SendError(ctx, 400, "Invalid JSON")
+		return
+	}
+	if req.Budget.sent {
+		SendError(ctx, 400, errBudgetRemoved.Error())
+		return
+	}
+	if namesRemovedProviderConfigBudget(ctx.PostBody()) {
+		SendError(ctx, 400, errBudgetRemoved.Error())
 		return
 	}
 	// A key belongs to at most one of a team, a customer or a business unit. Checked before anything
@@ -3739,6 +3814,10 @@ func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, "Invalid JSON")
 		return
 	}
+	if req.Budget.sent {
+		SendError(ctx, 400, errBudgetRemoved.Error())
+		return
+	}
 	// Validate required fields
 	if req.Name == "" {
 		SendError(ctx, 400, "Team name is required")
@@ -3891,6 +3970,10 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 	var req UpdateTeamRequest
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
 		SendError(ctx, 400, "Invalid JSON")
+		return
+	}
+	if req.Budget.sent {
+		SendError(ctx, 400, errBudgetRemoved.Error())
 		return
 	}
 	// The operator's explicit "reset usage" choice. Carried into budget
@@ -5009,6 +5092,12 @@ func (h *GovernanceHandler) createModelConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, "Invalid JSON")
 		return
 	}
+	// A stored model config can read back with both budget and budgets, and a client may post back what
+	// it read. With budgets sent, budgets is what applies and budget is ignored.
+	if req.Budget.sent && req.Budgets == nil {
+		SendError(ctx, 400, errBudgetRemoved.Error())
+		return
+	}
 	// Validate required fields
 	if req.ModelName == "" {
 		SendError(ctx, 400, "Model name is required")
@@ -5175,6 +5264,12 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 	var req UpdateModelConfigRequest
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
 		SendError(ctx, 400, "Invalid JSON")
+		return
+	}
+	// A stored model config can read back with both budget and budgets, and a client may send back what
+	// it read. With budgets sent, budgets is what applies and budget is ignored.
+	if req.Budget.sent && req.Budgets == nil {
+		SendError(ctx, 400, errBudgetRemoved.Error())
 		return
 	}
 	// The operator's explicit "reset usage" choice. Carried into budget

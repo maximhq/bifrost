@@ -405488,6 +405488,1135 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "428. Virtual key create and update refuse the removed singular budget (vk-legacy-budget)",
+      "description": "POST and PUT /api/governance/virtual-keys take budgets, an array; the singular budget field was removed and the OpenAPI spec says so. The request structs had no such field, so the JSON decoder dropped it: the call returned 200, the key had no budget and nothing was enforced, while the same request with rate_limit worked because that field exists. A removed field that is silently accepted looks like a saved budget to the caller. Both calls now answer 400 naming budgets, and an explicit null still means no budget. Red before the change: both singular-budget calls returned 200, the create left a key with no budget, and the update changed nothing. The cases call only the management API, so no model tokens are spent; the word openai is in the case names for the provider filter. A control creates a key with budgets, the refused update must leave its budget as it was, and the run-scoped key is deleted at the end. Teams and model configs refuse the field the same way: each has a control that is created, sent the refused update and deleted, and the control model config is read back to show its budget did not change. A model config refuses budget only when budgets is not sent, since a stored one can read back with both; the update that sends both is accepted and applies budgets. Model names are unique to the run, so no real model is limited.",
+      "item": [
+        {
+          "name": "[EXPECT-400] openai virtual key create: the removed singular budget is refused, not dropped - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: create with the removed singular budget is a 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'error does not point at budgets: ' + pm.response.text()).to.contain('budgets');",
+                  "});",
+                  "// Pre-fix the create answered 200 and saved a key with no budget; delete that key so a red run leaves nothing behind.",
+                  "var leakedVk = {};",
+                  "try { leakedVk = pm.response.json().virtual_key || {}; } catch (e) { leakedVk = {}; }",
+                  "if (pm.response.code >= 200 && pm.response.code < 300 && leakedVk.id) {",
+                  "  var cleanupHeaders = {};",
+                  "  var cleanupToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  if (cleanupToken) { cleanupHeaders.Authorization = 'Bearer ' + cleanupToken; }",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}') + '/api/governance/virtual-keys/' + leakedVk.id, method: 'DELETE', header: cleanupHeaders}, function (err, response) {",
+                  "    pm.test('vk-legacy-budget: the key the refused create should not have made is deleted', function () {",
+                  "      pm.expect(err, 'leaked key ' + leakedVk.id + ' delete errored: ' + err).to.equal(null);",
+                  "      pm.expect([200, 404], 'leaked key ' + leakedVk.id + ' not deleted: ' + (response && response.text())).to.include(response.code);",
+                  "    });",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-vk-legacy-budget-refused-{{$guid}}\",\"budget\":{\"max_limit\":0.0005,\"reset_duration\":\"1M\"}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{baseUrl}}/api/governance/virtual-keys"
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai virtual key create: the removed singular budget inside provider_configs is refused - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// An id is still held only when this run could not confirm its delete; delete that stray provider-config key before this create can replace the id.",
+                  "var heldId = pm.collectionVariables.get('vkLegacyBudgetPcStrayId');",
+                  "if (heldId) {",
+                  "  var headers = {};",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  if (managementToken) { headers.Authorization = 'Bearer ' + managementToken; }",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}') + '/api/governance/virtual-keys/' + heldId, method: 'DELETE', header: headers}, function (err, response) {",
+                  "    var deleted = !err && (response.code === 200 || response.code === 404);",
+                  "    pm.test('vk-legacy-budget: the stray provider-config key held from an earlier iteration is deleted', function () {",
+                  "      pm.expect(err, 'held stray provider-config key ' + heldId + ' delete errored: ' + err).to.equal(null);",
+                  "      pm.expect([200, 404], 'held stray provider-config key ' + heldId + ' not deleted: ' + (response && response.text())).to.include(response.code);",
+                  "    });",
+                  "    if (deleted) { pm.collectionVariables.unset('vkLegacyBudgetPcStrayId'); pm.collectionVariables.unset('vkLegacyBudgetPcStrayHeld'); return; }",
+                  "    pm.execution.skipRequest();",
+                  "  });",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A build that still drops the field answers 200 and creates the object; keep its id so a cleanup case deletes it.",
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  var created = pm.response.json();",
+                  "  if (created && created.virtual_key.id) { pm.collectionVariables.set('vkLegacyBudgetPcStrayId', created.virtual_key.id); pm.collectionVariables.set('vkLegacyBudgetPcStrayHeld', '1'); }",
+                  "}",
+                  "pm.test('vk-legacy-budget: virtual key create: the removed singular budget inside provider_configs is refused is a 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'error does not point at budgets: ' + pm.response.text()).to.contain('budgets');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-vk-legacy-budget-pc-{{$guid}}\",\"provider_configs\":[{\"provider\":\"openai\",\"budget\":{\"max_limit\":0.0005,\"reset_duration\":\"1M\"}}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{baseUrl}}/api/governance/virtual-keys"
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai virtual key create: a duplicate budget key whose last value is null is still refused - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// An id is still held only when this run could not confirm its delete; delete that stray duplicate-key key before this create can replace the id.",
+                  "var heldId = pm.collectionVariables.get('vkLegacyBudgetDupStrayId');",
+                  "if (heldId) {",
+                  "  var headers = {};",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  if (managementToken) { headers.Authorization = 'Bearer ' + managementToken; }",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}') + '/api/governance/virtual-keys/' + heldId, method: 'DELETE', header: headers}, function (err, response) {",
+                  "    var deleted = !err && (response.code === 200 || response.code === 404);",
+                  "    pm.test('vk-legacy-budget: the stray duplicate-key key held from an earlier iteration is deleted', function () {",
+                  "      pm.expect(err, 'held stray duplicate-key key ' + heldId + ' delete errored: ' + err).to.equal(null);",
+                  "      pm.expect([200, 404], 'held stray duplicate-key key ' + heldId + ' not deleted: ' + (response && response.text())).to.include(response.code);",
+                  "    });",
+                  "    if (deleted) { pm.collectionVariables.unset('vkLegacyBudgetDupStrayId'); pm.collectionVariables.unset('vkLegacyBudgetDupStrayHeld'); return; }",
+                  "    pm.execution.skipRequest();",
+                  "  });",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A build that still drops the field answers 200 and creates the object; keep its id so a cleanup case deletes it.",
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  var created = pm.response.json();",
+                  "  if (created && created.virtual_key.id) { pm.collectionVariables.set('vkLegacyBudgetDupStrayId', created.virtual_key.id); pm.collectionVariables.set('vkLegacyBudgetDupStrayHeld', '1'); }",
+                  "}",
+                  "pm.test('vk-legacy-budget: virtual key create: a duplicate budget key whose last value is null is still refused is a 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'error does not point at budgets: ' + pm.response.text()).to.contain('budgets');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-vk-legacy-budget-dup-{{$guid}}\",\"budget\":{\"max_limit\":0.0005,\"reset_duration\":\"1M\"},\"budget\":null}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{baseUrl}}/api/governance/virtual-keys"
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai team create: the removed singular budget is refused - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// An id is still held only when this run could not confirm its delete; delete that stray team before this create can replace the id.",
+                  "var heldId = pm.collectionVariables.get('teamLegacyBudgetStrayId');",
+                  "if (heldId) {",
+                  "  var headers = {};",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  if (managementToken) { headers.Authorization = 'Bearer ' + managementToken; }",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}') + '/api/governance/teams/' + heldId, method: 'DELETE', header: headers}, function (err, response) {",
+                  "    var deleted = !err && (response.code === 200 || response.code === 404);",
+                  "    pm.test('vk-legacy-budget: the stray team held from an earlier iteration is deleted', function () {",
+                  "      pm.expect(err, 'held stray team ' + heldId + ' delete errored: ' + err).to.equal(null);",
+                  "      pm.expect([200, 404], 'held stray team ' + heldId + ' not deleted: ' + (response && response.text())).to.include(response.code);",
+                  "    });",
+                  "    if (deleted) { pm.collectionVariables.unset('teamLegacyBudgetStrayId'); pm.collectionVariables.unset('teamLegacyBudgetStrayHeld'); return; }",
+                  "    pm.execution.skipRequest();",
+                  "  });",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A build that still drops the field answers 200 and creates the object; keep its id so a cleanup case deletes it.",
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  var created = pm.response.json();",
+                  "  if (created && created.team.id) { pm.collectionVariables.set('teamLegacyBudgetStrayId', created.team.id); pm.collectionVariables.set('teamLegacyBudgetStrayHeld', '1'); }",
+                  "}",
+                  "pm.test('vk-legacy-budget: team create: the removed singular budget is refused is a 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'error does not point at budgets: ' + pm.response.text()).to.contain('budgets');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-team-legacy-budget-{{$guid}}\",\"budget\":{\"max_limit\":0.0005,\"reset_duration\":\"1M\"}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{baseUrl}}/api/governance/teams"
+          }
+        },
+        {
+          "name": "openai team create: a control team for the update case - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The run id keeps parallel runs against one server from colliding on the name.",
+                  "function startFresh() {",
+                  "  pm.collectionVariables.unset('teamLegacyBudgetUpdateId');",
+                  "  pm.collectionVariables.set('teamLegacyBudgetUpdateName', 'harness-team-legacy-budget-update-' + Date.now() + '-' + pm.variables.replaceIn('{{$guid}}'));",
+                  "}",
+                  "// An id is still held only when this run could not confirm its delete; delete that control team before this create can replace the id.",
+                  "var heldId = pm.collectionVariables.get('teamLegacyBudgetUpdateId');",
+                  "if (!heldId) {",
+                  "  startFresh();",
+                  "} else {",
+                  "  var headers = {};",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  if (managementToken) { headers.Authorization = 'Bearer ' + managementToken; }",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}') + '/api/governance/teams/' + heldId, method: 'DELETE', header: headers}, function (err, response) {",
+                  "    var deleted = !err && (response.code === 200 || response.code === 404);",
+                  "    pm.test('vk-legacy-budget: the control team held from an earlier iteration is deleted', function () {",
+                  "      pm.expect(err, 'held control team ' + heldId + ' delete errored: ' + err).to.equal(null);",
+                  "      pm.expect([200, 404], 'held control team ' + heldId + ' not deleted: ' + (response && response.text())).to.include(response.code);",
+                  "    });",
+                  "    if (deleted) { startFresh(); return; }",
+                  "    pm.execution.skipRequest();",
+                  "  });",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: control team created', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var team = {};",
+                  "try { team = pm.response.json().team || {}; } catch (e) { team = {}; }",
+                  "pm.test('vk-legacy-budget: the control team has an id', function () {",
+                  "  pm.expect(team.id, 'no id returned: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});",
+                  "if (team.id) { pm.collectionVariables.set('teamLegacyBudgetUpdateId', team.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/teams",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"{{teamLegacyBudgetUpdateName}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai team update: the removed singular budget is refused, not dropped - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('teamLegacyBudgetUpdateId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: team update with the removed singular budget is a 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'error does not point at budgets: ' + pm.response.text()).to.contain('budgets');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/teams/{{teamLegacyBudgetUpdateId}}",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"budget\":{\"max_limit\":0.001,\"reset_duration\":\"1M\"}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "cleanup: openai team delete the control team - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('teamLegacyBudgetUpdateId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: control team deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "// Keep the id until the delete is confirmed, so a later case can retry it.",
+                  "if (pm.response.code === 200 || pm.response.code === 404) {",
+                  "  pm.collectionVariables.unset('teamLegacyBudgetUpdateId');",
+                  "  pm.collectionVariables.unset('teamLegacyBudgetUpdateName');",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/teams/{{teamLegacyBudgetUpdateId}}"
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai model config create: the removed singular budget is refused, not dropped - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// An id is still held only when this run could not confirm its delete; delete that stray model config before this create can replace the id.",
+                  "var heldId = pm.collectionVariables.get('modelConfigLegacyBudgetStrayId');",
+                  "if (heldId) {",
+                  "  var headers = {};",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  if (managementToken) { headers.Authorization = 'Bearer ' + managementToken; }",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}') + '/api/governance/model-configs/' + heldId, method: 'DELETE', header: headers}, function (err, response) {",
+                  "    var deleted = !err && (response.code === 200 || response.code === 404);",
+                  "    pm.test('vk-legacy-budget: the stray model config held from an earlier iteration is deleted', function () {",
+                  "      pm.expect(err, 'held stray model config ' + heldId + ' delete errored: ' + err).to.equal(null);",
+                  "      pm.expect([200, 404], 'held stray model config ' + heldId + ' not deleted: ' + (response && response.text())).to.include(response.code);",
+                  "    });",
+                  "    if (deleted) { pm.collectionVariables.unset('modelConfigLegacyBudgetStrayId'); pm.collectionVariables.unset('modelConfigLegacyBudgetStrayHeld'); return; }",
+                  "    pm.execution.skipRequest();",
+                  "  });",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A build that still drops the field answers 200 and creates the object; keep its id so a cleanup case deletes it.",
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  var created = {};",
+                  "  try { created = pm.response.json().model_config || {}; } catch (e) { created = {}; }",
+                  "  if (created.id) { pm.collectionVariables.set('modelConfigLegacyBudgetStrayId', created.id); pm.collectionVariables.set('modelConfigLegacyBudgetStrayHeld', '1'); }",
+                  "}",
+                  "pm.test('vk-legacy-budget: model config create with the removed singular budget is a 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'error does not point at budgets: ' + pm.response.text()).to.contain('budgets');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model_name\":\"harness-mc-legacy-budget-refused-{{$guid}}\",\"budget\":{\"max_limit\":0.0005,\"reset_duration\":\"1M\"}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{baseUrl}}/api/governance/model-configs"
+          }
+        },
+        {
+          "name": "openai model config create: a control model config for the update case - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The run id keeps parallel runs against one server from colliding on the name.",
+                  "function startFresh() {",
+                  "  pm.collectionVariables.unset('modelConfigLegacyBudgetId');",
+                  "  pm.collectionVariables.set('modelConfigLegacyBudgetName', 'harness-mc-legacy-budget-run-' + Date.now() + '-' + pm.variables.replaceIn('{{$guid}}'));",
+                  "}",
+                  "// An id is still held only when this run could not confirm its delete; delete that control model config before this create can replace the id.",
+                  "var heldId = pm.collectionVariables.get('modelConfigLegacyBudgetId');",
+                  "if (!heldId) {",
+                  "  startFresh();",
+                  "} else {",
+                  "  var headers = {};",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  if (managementToken) { headers.Authorization = 'Bearer ' + managementToken; }",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}') + '/api/governance/model-configs/' + heldId, method: 'DELETE', header: headers}, function (err, response) {",
+                  "    var deleted = !err && (response.code === 200 || response.code === 404);",
+                  "    pm.test('vk-legacy-budget: the control model config held from an earlier iteration is deleted', function () {",
+                  "      pm.expect(err, 'held control model config ' + heldId + ' delete errored: ' + err).to.equal(null);",
+                  "      pm.expect([200, 404], 'held control model config ' + heldId + ' not deleted: ' + (response && response.text())).to.include(response.code);",
+                  "    });",
+                  "    if (deleted) { startFresh(); return; }",
+                  "    pm.execution.skipRequest();",
+                  "  });",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: control model config created', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var mc = {};",
+                  "try { mc = pm.response.json().model_config || {}; } catch (e) { mc = {}; }",
+                  "var budgets = mc.budgets || [];",
+                  "pm.test('vk-legacy-budget: the control model config has an id', function () {",
+                  "  pm.expect(mc.id, 'no id returned: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});",
+                  "if (mc.id) { pm.collectionVariables.set('modelConfigLegacyBudgetId', mc.id); }",
+                  "pm.test('vk-legacy-budget: the control model config has its budget', function () {",
+                  "  pm.expect(budgets.length, 'no budget saved: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(budgets[0].max_limit, 'wrong max_limit: ' + pm.response.text()).to.equal(0.0005);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model_name\":\"{{modelConfigLegacyBudgetName}}\",\"budgets\":[{\"max_limit\":0.0005,\"reset_duration\":\"1M\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{baseUrl}}/api/governance/model-configs"
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai model config update: the removed singular budget is refused, not dropped - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('modelConfigLegacyBudgetId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: model config update with the removed singular budget is a 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'error does not point at budgets: ' + pm.response.text()).to.contain('budgets');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"budget\":{\"max_limit\":0.001,\"reset_duration\":\"1M\"}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{baseUrl}}/api/governance/model-configs/{{modelConfigLegacyBudgetId}}"
+          }
+        },
+        {
+          "name": "openai model config read: the refused update left the budget as it was - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('modelConfigLegacyBudgetId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: model config read', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var mc = {};",
+                  "try { mc = pm.response.json().model_config || {}; } catch (e) { mc = {}; }",
+                  "var budgets = mc.budgets || [];",
+                  "pm.test('vk-legacy-budget: the model config budget is unchanged', function () {",
+                  "  pm.expect(budgets.length, 'expected one budget: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(budgets[0].max_limit, 'limit changed: ' + pm.response.text()).to.equal(0.0005);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/model-configs/{{modelConfigLegacyBudgetId}}"
+          }
+        },
+        {
+          "name": "openai model config update: budget next to budgets is accepted and budgets is applied - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('modelConfigLegacyBudgetId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: model config update with budget and budgets is accepted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var mc = {};",
+                  "try { mc = pm.response.json().model_config || {}; } catch (e) { mc = {}; }",
+                  "var budgets = mc.budgets || [];",
+                  "pm.test('vk-legacy-budget: the update answers with the budgets it was sent', function () {",
+                  "  pm.expect(budgets.length, 'expected one budget: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(budgets[0].max_limit, 'budgets was not applied: ' + pm.response.text()).to.equal(0.002);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"budget\":{\"max_limit\":0.001,\"reset_duration\":\"1M\"},\"budgets\":[{\"max_limit\":0.002,\"reset_duration\":\"1M\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{baseUrl}}/api/governance/model-configs/{{modelConfigLegacyBudgetId}}"
+          }
+        },
+        {
+          "name": "openai model config read: the accepted update stored what budgets said - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('modelConfigLegacyBudgetId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: model config read after the accepted update', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var mc = {};",
+                  "try { mc = pm.response.json().model_config || {}; } catch (e) { mc = {}; }",
+                  "var budgets = mc.budgets || [];",
+                  "pm.test('vk-legacy-budget: the stored budget is the one budgets named', function () {",
+                  "  pm.expect(budgets.length, 'expected one budget: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(budgets[0].max_limit, 'budgets was not applied: ' + pm.response.text()).to.equal(0.002);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/model-configs/{{modelConfigLegacyBudgetId}}"
+          }
+        },
+        {
+          "name": "cleanup: openai model config delete the control model config - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('modelConfigLegacyBudgetId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: control model config deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "// Keep the id until the delete is confirmed, so a later iteration can retry it.",
+                  "if (pm.response.code === 200 || pm.response.code === 404) {",
+                  "  pm.collectionVariables.unset('modelConfigLegacyBudgetId');",
+                  "  pm.collectionVariables.unset('modelConfigLegacyBudgetName');",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/model-configs/{{modelConfigLegacyBudgetId}}"
+          }
+        },
+        {
+          "name": "openai virtual key create: budgets, the array, is still saved - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The run id keeps parallel runs against one server from colliding on the key name.",
+                  "function startFresh() {",
+                  "  pm.collectionVariables.unset('vkLegacyBudgetId');",
+                  "  pm.collectionVariables.set('vkLegacyBudgetName', 'harness-vk-legacy-budget-run-' + Date.now() + '-' + pm.variables.replaceIn('{{$guid}}'));",
+                  "}",
+                  "// A key this run failed to delete stays in a collection variable (not kept across Newman processes); delete it before it is replaced.",
+                  "var staleVkId = pm.collectionVariables.get('vkLegacyBudgetId');",
+                  "if (!staleVkId) {",
+                  "  startFresh();",
+                  "} else {",
+                  "  var headers = {};",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  if (managementToken) { headers.Authorization = 'Bearer ' + managementToken; }",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}') + '/api/governance/virtual-keys/' + staleVkId, method: 'DELETE', header: headers}, function (err, response) {",
+                  "    var deleted = !err && (response.code === 200 || response.code === 404);",
+                  "    pm.test('vk-legacy-budget: the retained virtual key from an earlier iteration is deleted', function () {",
+                  "      pm.expect(err, 'stale key ' + staleVkId + ' delete errored: ' + err).to.equal(null);",
+                  "      pm.expect([200, 404], 'stale key ' + staleVkId + ' not deleted: ' + (response && response.text())).to.include(response.code);",
+                  "    });",
+                  "    if (deleted) { startFresh(); return; }",
+                  "    pm.execution.skipRequest();",
+                  "  });",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: virtual key created', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var vk = {};",
+                  "try { vk = pm.response.json().virtual_key || {}; } catch (e) { vk = {}; }",
+                  "var budgets = vk.budgets || [];",
+                  "pm.test('vk-legacy-budget: the virtual key has an id', function () {",
+                  "  pm.expect(vk.id, 'no id returned: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});",
+                  "if (vk.id) { pm.collectionVariables.set('vkLegacyBudgetId', vk.id); }",
+                  "pm.test('vk-legacy-budget: the budget was saved', function () {",
+                  "  pm.expect(budgets.length, 'no budget saved: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(budgets[0].max_limit, 'wrong max_limit: ' + pm.response.text()).to.equal(0.0005);",
+                  "  pm.expect(budgets[0].reset_duration, 'wrong reset_duration: ' + pm.response.text()).to.equal('1M');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"{{vkLegacyBudgetName}}\",\"budgets\":[{\"max_limit\":0.0005,\"reset_duration\":\"1M\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{baseUrl}}/api/governance/virtual-keys"
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai virtual key update: the removed singular budget is refused, not dropped - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('vkLegacyBudgetId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: update with the removed singular budget is a 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'error does not point at budgets: ' + pm.response.text()).to.contain('budgets');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"budget\":{\"max_limit\":0.001}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{vkLegacyBudgetId}}"
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai virtual key update: the removed singular budget inside provider_configs is refused - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('vkLegacyBudgetId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: virtual key update with the removed singular budget inside provider_configs is a 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'error does not point at budgets: ' + pm.response.text()).to.contain('budgets');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider_configs\":[{\"provider\":\"openai\",\"budget\":{\"max_limit\":0.001,\"reset_duration\":\"1M\"}}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{vkLegacyBudgetId}}"
+          }
+        },
+        {
+          "name": "openai virtual key read: the refused update left the budget as it was - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('vkLegacyBudgetId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: virtual key read', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var vk = {};",
+                  "try { vk = pm.response.json().virtual_key || {}; } catch (e) { vk = {}; }",
+                  "var budgets = vk.budgets || [];",
+                  "pm.test('vk-legacy-budget: the budget is unchanged', function () {",
+                  "  pm.expect(budgets.length, 'expected one budget: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(budgets[0].max_limit, 'limit changed: ' + pm.response.text()).to.equal(0.0005);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{vkLegacyBudgetId}}"
+          }
+        },
+        {
+          "name": "cleanup: openai virtual key delete the legacy-budget key - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Nothing was created, so there is nothing to delete.",
+                  "if (!pm.collectionVariables.get('vkLegacyBudgetId')) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: virtual key deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "// Keep the id when the key is still there: the next iteration of this run retries the delete. It is not kept across Newman processes.",
+                  "if (pm.response.code === 200 || pm.response.code === 404) {",
+                  "  pm.collectionVariables.unset('vkLegacyBudgetId');",
+                  "  pm.collectionVariables.unset('vkLegacyBudgetName');",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{vkLegacyBudgetId}}"
+          }
+        },
+        {
+          "name": "cleanup: openai delete a provider-config key the refused create left behind - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('vkLegacyBudgetPcStrayHeld') !== '1') { pm.execution.skipRequest(); }",
+                  "// The create was refused, so there is normally nothing to delete. Gated on the flag, not the id, so the chained-variable guard stays quiet then."
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: the stray provider-config key is deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "// Keep the id until the delete is confirmed, so a later case can retry it.",
+                  "if (pm.response.code === 200 || pm.response.code === 404) { pm.collectionVariables.unset('vkLegacyBudgetPcStrayId'); pm.collectionVariables.unset('vkLegacyBudgetPcStrayHeld'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{vkLegacyBudgetPcStrayId}}"
+          }
+        },
+        {
+          "name": "cleanup: openai delete a duplicate-key key the refused create left behind - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('vkLegacyBudgetDupStrayHeld') !== '1') { pm.execution.skipRequest(); }",
+                  "// The create was refused, so there is normally nothing to delete. Gated on the flag, not the id, so the chained-variable guard stays quiet then."
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: the stray duplicate-key key is deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "// Keep the id until the delete is confirmed, so a later case can retry it.",
+                  "if (pm.response.code === 200 || pm.response.code === 404) { pm.collectionVariables.unset('vkLegacyBudgetDupStrayId'); pm.collectionVariables.unset('vkLegacyBudgetDupStrayHeld'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{vkLegacyBudgetDupStrayId}}"
+          }
+        },
+        {
+          "name": "cleanup: openai delete a team the refused create left behind - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('teamLegacyBudgetStrayHeld') !== '1') { pm.execution.skipRequest(); }",
+                  "// The create was refused, so there is normally nothing to delete. Gated on the flag, not the id, so the chained-variable guard stays quiet then."
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: the stray team is deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "// Keep the id until the delete is confirmed, so a later case can retry it.",
+                  "if (pm.response.code === 200 || pm.response.code === 404) { pm.collectionVariables.unset('teamLegacyBudgetStrayId'); pm.collectionVariables.unset('teamLegacyBudgetStrayHeld'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/teams/{{teamLegacyBudgetStrayId}}"
+          }
+        },
+        {
+          "name": "cleanup: openai delete a model config the refused create left behind - vk-legacy-budget - #5673",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('modelConfigLegacyBudgetStrayHeld') !== '1') { pm.execution.skipRequest(); }",
+                  "// The create was refused, so there is normally nothing to delete. Gated on the flag, not the id, so the chained-variable guard stays quiet then."
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-legacy-budget: the stray model config is deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "// Keep the id until the delete is confirmed, so a later iteration can retry it.",
+                  "if (pm.response.code === 200 || pm.response.code === 404) { pm.collectionVariables.unset('modelConfigLegacyBudgetStrayId'); pm.collectionVariables.unset('modelConfigLegacyBudgetStrayHeld'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/model-configs/{{modelConfigLegacyBudgetStrayId}}"
+          }
+        }
+      ]
     }
   ]
 }
