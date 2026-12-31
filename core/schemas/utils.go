@@ -112,14 +112,9 @@ func IsKnownProvider(provider string) bool {
 // Only splits on "/" when the prefix is a known Bifrost provider, so model
 // namespaces like "meta-llama/Llama-3.1-8B" are preserved as-is.
 func ParseModelString(model string, defaultProvider ModelProvider) (ModelProvider, string) {
-	// Check if model contains a provider prefix (only split on first "/" to preserve model names with "/")
-	if strings.Contains(model, "/") {
-		parts := strings.SplitN(model, "/", 2)
-		if len(parts) == 2 && IsKnownProvider(parts[0]) {
-			return ModelProvider(parts[0]), parts[1]
-		}
+	if provider, bare, ok := strings.Cut(model, "/"); ok && IsKnownProvider(provider) {
+		return ModelProvider(provider), bare
 	}
-	// No known provider prefix found, return default provider and the original model
 	return defaultProvider, model
 }
 
@@ -1415,6 +1410,7 @@ func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
 		copyID := *original.ID
 		copy.ID = &copyID
 	}
+	copy.RecoveredID = original.RecoveredID
 
 	if original.Type != nil {
 		copyType := *original.Type
@@ -3002,35 +2998,17 @@ var (
 //	"text-embedding-3-large-beta"     -> ("text-embedding-3-large", "beta")
 //	"claude-sonnet-4.5"               -> ("claude-sonnet-4.5", "")
 func SplitModelAndVersion(id string) (base, version string) {
-	if id == "" {
-		return "", ""
+	// A date occupies exactly the last ten bytes and must be a complete
+	// suffix. Avoid splitting and rejoining every ID during model listings.
+	if start := len(id) - len("2006-01-02"); start >= 0 && (start == 0 || id[start-1] == '-') && openAIDateRe.MatchString(id[start:]) {
+		return id[:max(0, start-1)], id[start:]
 	}
-
-	parts := strings.Split(id, "-")
-	n := len(parts)
-	if n == 0 {
-		return "", ""
-	}
-
-	// 1. Try OpenAI-style date: last 3 parts, e.g. "2024-09-12".
-	if n >= 3 {
-		last3 := strings.Join(parts[n-3:], "-")
-		if openAIDateRe.MatchString(last3) {
-			base := strings.Join(parts[:n-3], "-")
-			return base, last3
-		}
-	}
-
-	// 2. Try Anthropic-style date (20250514) or tagged versions (v1, beta, etc.) in last part.
-	if n >= 2 {
-		last := parts[n-1]
+	if i := strings.LastIndexByte(id, '-'); i >= 0 {
+		last := id[i+1:]
 		if anthropicDateRe.MatchString(last) || taggedVersionRe.MatchString(last) {
-			base := strings.Join(parts[:n-1], "-")
-			return base, last
+			return id[:i], last
 		}
 	}
-
-	// 3. No recognized version suffix.
 	return id, ""
 }
 
@@ -3148,12 +3126,26 @@ func (m ProviderModel) QualifiedName() string {
 	return string(m.Provider) + "/" + m.Model
 }
 
-// SafeguardsClassifier configures both roles of gateway tool-use review.
+// SafeguardsClassifier configures both roles of gateway tool-use review. Every released version
+// decodes a stored pair with unknown fields refused, so a field added here would stop an older
+// node from reading the client config or any provider: review settings that are not the models go
+// beside the pair, as the client config's safeguard thresholds do.
 type SafeguardsClassifier struct {
 	Classifier ProviderModel `json:"classifier"`
 	Reviewer   ProviderModel `json:"reviewer"`
 }
 
+const (
+	// DefaultSafeguardThreshold is the severity both review stages act on when none is set.
+	DefaultSafeguardThreshold = 50
+	// MaxSafeguardThreshold is the highest severity a stage scores, and so the highest threshold.
+	MaxSafeguardThreshold = 100
+)
+
+// ValidSafeguardThreshold reports whether n is a threshold a stage can act on.
+func ValidSafeguardThreshold(n int) bool { return n >= 1 && n <= MaxSafeguardThreshold }
+
+// Valid reports whether both roles name a model; nil is valid.
 func (c *SafeguardsClassifier) Valid() bool {
 	return c == nil || c.Classifier.Valid() && c.Reviewer.Valid()
 }

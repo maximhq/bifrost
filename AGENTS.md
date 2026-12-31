@@ -120,7 +120,7 @@ bifrost/
 │   └── (architecture|features|providers|mcp|plugins|enterprise|...)
 │
 ├── .claude/skills/                # Claude Code skill definitions (4 skills)
-├── go.work                        # Go workspace — requires Go 1.27.4
+├── go.work                        # Go workspace — requires Go 1.27.5
 ├── Makefile                       # Build, test, dev commands (1300+ lines)
 └── terraform/                     # Infrastructure as Code
 ```
@@ -142,7 +142,7 @@ go.work
 **Rules:**
 - Run `go mod tidy` in the **specific module directory**, not the root
 - Cross-module imports resolve via workspace locally, but need explicit `require` in `go.mod` for releases
-- The workspace requires **Go 1.27.4** (`go.work` directive)
+- The workspace requires **Go 1.27.5** (`go.work` directive)
 
 ---
 
@@ -401,6 +401,8 @@ func NewProvider(config schemas.ProviderConfig) (*Provider, error) {
 ```
 
 **Streaming vs unary client:** Every provider holds two clients — `client` for unary requests (`ReadTimeout=30s` bounds the whole response) and `streamingClient` for SSE / EventStream / chunked paths (`ReadTimeout=0`; the per-chunk `NewIdleTimeoutReader` is the only governor). Pass `provider.streamingClient` to every `Handle*Streaming` / `Handle*StreamRequest` helper and to direct `Do` calls inside `*Stream` methods. For new providers, apply the same pattern — missing the switch means streams get killed at 30s.
+
+**Streamed and unary answers end alike:** a converter that builds an answer from neutral items shapes its end the same way in the stream and in the unary answer. An Anthropic-format answer leaves out the signature-only reasoning (`redacted_thinking`) that follows its text with nothing after it in both (`holdTrailingSignature` in the stream, the trailing flush of `ToAnthropicResponsesResponse`), and keeps thinking that ends an answer cut off while thinking. A change to one path's ending changes the other's, with a case for each.
 
 **Note:** Bedrock uses `net/http` (not fasthttp) with HTTP/2 support. Its `http.Transport` is configured with `ForceAttemptHTTP2: true` and `MaxConnsPerHost` from `NetworkConfig` to allow multiple HTTP/2 connections when the server's per-connection stream limit (100 for AWS Bedrock) is reached. Use `providerUtils.BuildStreamingHTTPClient(client)` to derive the streaming variant — it shares the base `Transport` (safe for concurrent reuse) but clears `Client.Timeout`.
 
@@ -670,6 +672,10 @@ Every `framework/logstore` table that holds log rows (`logs`, `mcp_tool_logs`, `
 ### 22. Usage Rebuilt from Logs Follows What Governance Charges
 
 Two readers in `framework/logstore` rebuild budget and rate limit usage from log rows: the usage sync (`usageSourceRow` says what a row carries, `UsageRow.valueFor` what it adds to a counter) and the recovery of a node that went away (`GetNodeUsageAfter`). A change to what `plugins/governance` charges a request, or a setting on a limit that changes how it counts, such as `exclude_cached_read_tokens`, updates both in the same PR; otherwise a rebuild moves a counter away from what its requests were charged. A setting reaches them per counter, as `UsageCounter.ExcludeCachedReads` and `NodeUsageWindows.ExcludeCachedReadTokens` do, never as a rule for the whole row, since limits named by one row can count it differently. `TestUsageTotalsLeaveCachedReadsOutPerCounter` and `TestNodeUsageRecoveryLeavesCachedReadsOutForOptedInLimits` are the patterns to copy.
+
+### 23. A Background Response Is Charged Once
+
+A Responses create with `background: true` is charged once. A create that answers with usage, and a stream that runs to the end, are charged from that usage and leave no response job. A create that answers queued or in progress with no usage is charged when the response finishes, through the response job it recorded (`handleResponseJob`, `recordResponseJob` in `plugins/logging`; `framework/jobaccounting`), and the read that finds it finished is not charged for the usage it shows. A stream that ends before the background response it created finishes reports the response on the error that ends it, an error event the provider sent included (`backgroundStreamReporter` notes it on the context while it is queued or running and clears it once the stream shows it finished), carries no partial usage of its own, and is recorded as a response job with the tool settings a unary create keeps (`recordInterruptedResponse`); a stored run of another kind stays an interaction. A change to how a background create, its stream or a read is charged keeps both paths charging the response exactly once, with a case for each.
 
 ---
 

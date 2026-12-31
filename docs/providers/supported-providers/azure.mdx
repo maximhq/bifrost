@@ -24,7 +24,7 @@ Azure is a cloud provider offering access to OpenAI and Anthropic models through
 | Chat Completions | ✅            | ✅        | `/openai/v1/chat/completions`   |
 | Responses API    | ✅            | ✅        | `/openai/v1/responses`          |
 | Embeddings       | ✅            | -         | `/openai/v1/embeddings`         |
-| Files            | ✅            | -         | `/openai/v1/files`              |
+| Files            | ✅            | -         | `/openai/v1/files`, or `/anthropic/v1/files` for [Claude files](#claude-files) |
 | List Models      | ✅            | -         | `/openai/v1/models`             |
 | Image Generation | ✅            | ✅        | `/openai/v1/images/generations` |
 | Image Edit       | ✅            | ✅        | `/openai/v1/images/edits`       |
@@ -41,7 +41,8 @@ Azure is a cloud provider offering access to OpenAI and Anthropic models through
 
 <Note>
   **Azure-specific**: Text Completions are not supported by Azure OpenAI Service.
-  Batch and Files work with OpenAI models only. Responses API is available for both
+  Batch works with OpenAI models only. Files use the Azure OpenAI files by default, and
+  Claude files with `x-bf-file-store: anthropic`. Responses API is available for both
   OpenAI and Anthropic models.
 </Note>
 
@@ -836,7 +837,7 @@ Embeddings response is passed through directly from Azure OpenAI with standard f
 
 # 4. Files API
 
-Files operations are supported for OpenAI models only.
+A Foundry resource keeps two separate file stores: Azure OpenAI files at `/openai/v1/files`, and Claude files at `/anthropic/v1/files`. A file id from one store is not found in the other. File operations use the Azure OpenAI files unless the request sends `x-bf-file-store: anthropic`.
 
 ## Supported Operations
 
@@ -848,7 +849,27 @@ Files operations are supported for OpenAI models only.
 | Delete      | ✅      |
 | Get Content | ✅      |
 
-Files are stored in Azure and can be used with batch operations.
+Azure OpenAI files can be used with batch operations.
+
+## Claude files
+
+Send `x-bf-file-store: anthropic` to use the Claude files: the files Claude's code execution tool creates on an `azure/claude-*` deployment, and files uploaded for Claude messages. The header works on every file route: `/anthropic/v1/files` with `x-model-provider: azure`, and `/v1/files` or `/openai/v1/files` with `provider=azure`.
+
+```bash
+# Download a file that code execution created
+curl "http://localhost:8080/anthropic/v1/files/$FILE_ID/content" \
+  -H "x-model-provider: azure" \
+  -H "x-bf-file-store: anthropic" \
+  -H "anthropic-version: 2023-06-01" \
+  -o output.bin
+```
+
+- Microsoft Foundry offers the Files API and code execution only on deployments hosted on Anthropic.
+- Only files that code execution or skills created can be downloaded. Downloading an uploaded file returns `400`.
+- An upload sends the file alone, since Claude files have no `purpose`.
+- Bifrost authenticates with the key in `x-api-key`, or with the Entra ID token, as Claude files require.
+- Without the header, a Claude file id is looked up in the Azure OpenAI files and returns `404`.
+- The passthrough route `/azure_passthrough/anthropic/v1/files/...` reaches the Claude files too.
 
 ## Batch API
 

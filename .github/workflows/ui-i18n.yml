@@ -50,3 +50,8 @@ jobs:
       - name: Run the deep-equal helper tests
         working-directory: ./ui
         run: npx vitest run lib/utils/deepEqual.test.ts
+
+      # The script builds the UI part of the license inventory shipped with the gateway.
+      - name: Test the UI license inventory script
+        working-directory: ./ui
+        run: npx vitest run scripts/thirdPartyLicenses.test.ts

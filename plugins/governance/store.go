@@ -3840,7 +3840,12 @@ func (gs *LocalGovernanceStore) GatherLimits(ctx *schemas.BifrostContext, access
 // for the pair, from the store and the access on its grant, and reports the fullest budget and rate
 // limit among them. A request with no access still answers to the deployment's own limits.
 func (gs *LocalGovernanceStore) GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, budgetBaselines map[string]float64, tokenBaselines map[string]int64, requestBaselines map[string]int64) *BudgetAndRateLimitStatus {
-	budgets, rateLimits, _ := gs.GatherLimits(ctx, ctx.Grant().Access(), provider, model)
+	requestType, _ := ctx.Value(schemas.BifrostContextKeyHTTPRequestType).(schemas.RequestType)
+	access := ctx.Grant().Access()
+	if access != nil && runsAsWritten(ctx) {
+		access = literalAccessFor(access, gs.modelCatalog, gs.live, isCallerCredentialUsed(ctx, gs.live, provider, requestType))
+	}
+	budgets, rateLimits, _ := gs.GatherLimits(ctx, access, provider, model)
 	status := &BudgetAndRateLimitStatus{}
 
 	for _, limit := range budgets {

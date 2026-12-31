@@ -24,6 +24,7 @@ When reviewing a PR, first identify which Bifrost area is touched:
 - Provider converters must remain pure transformation functions with no HTTP calls, logging, or side effects.
 - OpenAI provider converter changes affect OpenAI-compatible providers that delegate to OpenAI helpers, including Groq, Cerebras, Ollama, Perplexity, OpenRouter, Parasail, Nebius, xAI, and SGL.
 - Streaming provider paths must use the provider streaming client, not the unary client.
+- A streamed answer and its unary answer end alike (AGENTS.md, "Streamed and unary answers end alike"). An Anthropic-format answer leaves out signature-only reasoning (`redacted_thinking`) after its text with nothing after it in both paths and keeps thinking that ends an answer. Flag a change to how one path ends an answer without the same change and a case on the other.
 - Provider HTTP code uses `fasthttp` acquire/release patterns. Verify requests, responses, scanner buffers, and streaming responses are released on every success and error path.
 - Provider interface changes are high-blast-radius: check all providers, request type constants, allowed-request gates, handlers, integrations, config schema, UI constants, docs, and tests.
 - Pooled objects must have every field reset before returning to a pool.
@@ -171,6 +172,7 @@ For `plugins/governance/**`:
 - Review budget, rate-limit, virtual key, and RBAC paths for fail-closed behavior where security is involved.
 - Check that fallback and retry attempts do not double-count or undercount usage unexpectedly.
 - Usage rebuilt from logs (AGENTS.md "Usage Rebuilt from Logs Follows What Governance Charges"): flag a change to what a request is charged, or a new limit setting that changes how it counts, that does not update both log readers, the usage sync (`usageSourceRow`, `UsageRow.valueFor` in `framework/logstore/usagecursor.go`) and `GetNodeUsageAfter`, with a test for each.
+- A background response is charged once (AGENTS.md "A Background Response Is Charged Once"): a unary create and a stream that ends before its background response finishes both record it as a response job (`handleResponseJob`, `recordInterruptedResponse`), and the stream's error carries no partial usage of its own. Flag a path that charges the response from a create's, a stream's or a read's own usage as well as settling it, or that leaves a background response the stream reported unrecorded.
 - Preserve nil-versus-empty access semantics where configured lists distinguish allow-all, deny-all, and explicit allow-list behavior.
 - Ask for routing harness cases when a change alters virtual key routing or load balancing (see Routing Harness above).
 
