@@ -24,6 +24,29 @@ function validPart(part) {
 }
 
 export async function handleGeminiRequest(req, res) {
+  if (req.method === "GET") {
+    const { pathname, searchParams } = new URL(req.url, "http://localhost");
+    res.setHeader("Content-Type", "application/json");
+    // A fresh gateway loads both datasheets before serving requests.
+    if (pathname === "/pricing.json" || pathname === "/model-parameters.json") return res.end("{}");
+    if (pathname !== "/models" || searchParams.get("pageSize") !== "1000") return res.writeHead(400).end();
+    const page = req.headers["x-goog-api-key"] + ":" + (searchParams.get("pageToken") || "");
+    const send = (names, nextPageToken) => res.end(JSON.stringify({
+      models: names.map(name => ({ name: "models/" + name })), nextPageToken,
+    }));
+    switch (page) {
+      case "A:": return send(["alpha", "shared"], "A+/=&?");
+      case "A:A+/=&?":
+        if (req.headers["fixture-scenario"] === "fail-a") {
+          return res.writeHead(503).end(JSON.stringify({ error: { code: 503, message: "unavailable" } }));
+        }
+        return send(["delta"]);
+      case "B:": return send(["beta"], "B-1");
+      case "B:B-1": return send([], "B-2");
+      case "B:B-2": return send(["shared", "gamma"]);
+      default: return res.writeHead(400).end();
+    }
+  }
   if (req.method !== "POST") return res.writeHead(404).end();
   let body = "";
   for await (const chunk of req) body += chunk;

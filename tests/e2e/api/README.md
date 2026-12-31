@@ -61,6 +61,19 @@ created by a case are deleted afterward. Missing fields, missing references, uns
 mismatched canaries, unexpected HTTP statuses, and failed cleanup fail the test.
 Use only the documented synthetic canary, never a real credential.
 
+## Gemini model pagination
+
+Folder 605 uses the loopback server and isolated gateway commands below. Substitute
+`gemini-models.config.json` for `gemini-call-id.config.json` in the copy command.
+The two dummy keys encounter overlapping IDs, an empty intermediate page and a
+second-page failure when the request sets `x-bf-eh-fixture-scenario: fail-a`.
+
+```sh
+newman run tests/e2e/api/collections/provider-harness.json \
+  --folder "605. Gemini model pagination across API keys (#7967) [PROVIDER:gemini]" \
+  --env-var baseUrl=http://127.0.0.1:18082 --env-var geminiModelsFixture=1
+```
+
 ## Gemini call IDs and signature replay
 
 Folder 471 uses a local Gemini fixture to force IDs that a live model rarely

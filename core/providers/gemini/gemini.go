@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -202,10 +203,67 @@ func (provider *GeminiProvider) completeRequest(ctx *schemas.BifrostContext, mod
 	return &geminiResponse, rawResponse, latency, providerResponseHeaders, nil
 }
 
-// listModelsByKey performs a list models request for a single key.
-// Returns the response and latency, or an error if the request fails.
+// listModelsByKey collects native pages before filtering so backfill cannot
+// substitute a placeholder for a model whose metadata arrives on a later page.
 func (provider *GeminiProvider) listModelsByKey(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
-	providerName := provider.GetProviderKey()
+	listing, raw, latency, err := provider.listModelsPage(ctx, key, "")
+	if err != nil {
+		return nil, err
+	}
+
+	var seen []string
+	var rawPages []any
+	if listing.NextPageToken != "" && raw != nil {
+		rawPages = []any{raw}
+	}
+	for listing.NextPageToken != "" {
+		token := listing.NextPageToken
+		if slices.Contains(seen, token) {
+			return nil, providerUtils.NewBifrostOperationError("gemini repeated a model listing page token", nil)
+		}
+		if len(seen)+1 >= schemas.MaxPaginationRequests {
+			return nil, providerUtils.NewBifrostOperationError("gemini model listing exceeded the page limit", nil)
+		}
+		seen = append(seen, token)
+		page, pageRaw, elapsed, err := provider.listModelsPage(ctx, key, token)
+		if err != nil {
+			return nil, err
+		}
+		latency += elapsed
+		listing.Models = append(listing.Models, page.Models...)
+		if rawPages != nil {
+			rawPages = append(rawPages, pageRaw)
+		}
+		listing.NextPageToken = page.NextPageToken
+	}
+	response := listing.ToBifrostListModelsResponse(provider.GetProviderKey(), key.Models, key.BlacklistedModels, key.Aliases, request.Unfiltered)
+	response.ExtraFields.Latency = latency.Milliseconds()
+	if rawPages != nil {
+		raw = rawPages
+	}
+	response.ExtraFields.RawResponse = raw
+
+	// Keyless listings bypass the multi-key merge. Preserve upstream order
+	// for an unpaged, single-response listing.
+	if provider.customProviderConfig != nil && provider.customProviderConfig.IsKeyLess && (len(seen) > 0 || request.PageSize > 0) {
+		slices.SortStableFunc(response.Data, func(a, b schemas.Model) int { return strings.Compare(a.ID, b.ID) })
+		response.Data = slices.CompactFunc(response.Data, func(a, b schemas.Model) bool { return a.ID == b.ID })
+		return response.ApplyPagination(request.PageSize, request.PageToken), nil
+	}
+	return response, nil
+}
+
+func (provider *GeminiProvider) listModelsPage(ctx *schemas.BifrostContext, key schemas.Key, token string) (*GeminiListModelsResponse, any, time.Duration, *schemas.BifrostError) {
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, nil, 0, providerUtils.NewBifrostTimeoutError(schemas.ErrProviderRequestTimedOut, err)
+		}
+		cancelled := providerUtils.NewBifrostOperationError(schemas.ErrRequestCancelled, err)
+		cancelled.StatusCode = new(499)
+		cancelled.Error.Type = new(schemas.RequestCancelled)
+		return nil, nil, 0, cancelled
+	}
+
 	// Create request
 	req := fasthttp.AcquireRequest()
 	resp := fasthttp.AcquireResponse()
@@ -217,6 +275,9 @@ func (provider *GeminiProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 
 	// Build URL using centralized URL construction
 	req.SetRequestURI(provider.networkConfig.BaseURL + providerUtils.GetPathFromContext(ctx, fmt.Sprintf("/models?pageSize=%d", schemas.DefaultPageSize)))
+	if token != "" {
+		req.URI().QueryArgs().Set("pageToken", token)
+	}
 	req.Header.SetMethod(http.MethodGet)
 	req.Header.SetContentType("application/json")
 	setGeminiAuthHeader(req, key.Value.GetValue())
@@ -225,7 +286,7 @@ func (provider *GeminiProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
 	defer wait()
 	if bifrostErr != nil {
-		return nil, bifrostErr
+		return nil, nil, latency, bifrostErr
 	}
 
 	// Store provider response headers in context before status check so error responses also forward them
@@ -233,14 +294,14 @@ func (provider *GeminiProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 
 	// Handle error response
 	if resp.StatusCode() != fasthttp.StatusOK {
-		return nil, providerUtils.SetErrorLatency(parseGeminiError(resp), latency)
+		return nil, nil, latency, providerUtils.SetErrorLatency(parseGeminiError(resp), latency)
 	}
 
 	// Parse Gemini's response
 	var geminiResponse GeminiListModelsResponse
-	rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponse(resp.Body(), &geminiResponse, nil, providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest), providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
+	_, rawResponse, bifrostErr := providerUtils.HandleProviderResponse(resp.Body(), &geminiResponse, nil, false, providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse))
 	if bifrostErr != nil {
-		return nil, bifrostErr
+		return nil, nil, latency, bifrostErr
 	}
 	if len(geminiResponse.Models) == 0 {
 		var singleModel GeminiModel
@@ -249,21 +310,7 @@ func (provider *GeminiProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 		}
 	}
 
-	response := geminiResponse.ToBifrostListModelsResponse(providerName, key.Models, key.BlacklistedModels, key.Aliases, request.Unfiltered)
-
-	response.ExtraFields.Latency = latency.Milliseconds()
-
-	// Set raw request if enabled
-	if providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest) {
-		response.ExtraFields.RawRequest = rawRequest
-	}
-
-	// Set raw response if enabled
-	if providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse) {
-		response.ExtraFields.RawResponse = rawResponse
-	}
-
-	return response, nil
+	return &geminiResponse, rawResponse, latency, nil
 }
 
 // ListModels performs a list models request to Gemini's API.
