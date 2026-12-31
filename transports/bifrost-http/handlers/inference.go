@@ -1808,18 +1808,10 @@ func prepareSpeechRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (*Speech
 	if req.SpeechInput == nil || req.SpeechInput.Input == "" {
 		return nil, nil, fmt.Errorf("input is required for speech completion")
 	}
-	// Voice is required for text-to-speech, but the transport layer cannot resolve
-	// virtual-key aliases, so it cannot distinguish a voice-less ElevenLabs
-	// sound-effect model (eleven_text_to_sound_*, including aliases that resolve to
-	// one) from a text-to-speech model that simply omitted its voice. A name-based
-	// check here (IsElevenlabsSoundModel(base.ModelName)) matches only literal
-	// model ids, so an alias like "my-sfx" → "eleven_text_to_sound_v2" would be
-	// wrongly rejected before reaching the provider. For ElevenLabs we therefore
-	// defer the voice check to ElevenlabsProvider.Speech, which runs after alias
-	// resolution: it routes sound models to /v1/sound-generation and still rejects
-	// voice-less text-to-speech with "voice parameter is required". Every other
-	// provider keeps the original handler-level 400, so TTS behavior is unchanged.
-	if base.Provider != schemas.Elevenlabs {
+	// Validate after alias resolution for ElevenLabs sound effects and Gnani
+	// speaker embeddings. Their providers still require a voice for named speech.
+	vachana := base.Provider == schemas.Gnani || (base.Provider == "" && base.ModelName == "vachana-vc-v1")
+	if base.Provider != schemas.Elevenlabs && !(vachana && base.ExtraParams["speaker_embedding"] != nil) {
 		if req.SpeechParameters == nil || req.VoiceConfig == nil || (req.VoiceConfig.Voice == nil && len(req.VoiceConfig.MultiVoiceConfig) == 0) {
 			return nil, nil, fmt.Errorf("voice is required for speech completion")
 		}
@@ -1847,10 +1839,6 @@ func (h *CompletionHandler) speech(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
-	// Filename tracks the requested audio format (prepareSpeechRequest guarantees
-	// req.SpeechParameters is non-nil, so ResponseFormat is safe to read here).
-	attachmentFilename := lib.SpeechAttachmentFilename(req.ResponseFormat)
-
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, h.config)
 	if bifrostCtx == nil {
 		SendError(ctx, fasthttp.StatusBadRequest, "Failed to convert context")
@@ -1871,6 +1859,11 @@ func (h *CompletionHandler) speech(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	responseFormat := req.ResponseFormat
+	if resp != nil && resp.ResponseFormat != "" {
+		responseFormat = resp.ResponseFormat
+	}
+	attachmentFilename := lib.SpeechAttachmentFilename(responseFormat)
 	// Preserve the attachment header through the large-response shortcut; the
 	// normal binary path sets this explicitly after the stream check.
 	if !(bifrostSpeechReq.Provider == schemas.Elevenlabs && req.WithTimestamps != nil && *req.WithTimestamps) {
@@ -1900,7 +1893,7 @@ func (h *CompletionHandler) speech(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	ctx.Response.Header.Set("Content-Type", lib.SpeechContentType(req.ResponseFormat, resp.Audio))
+	ctx.Response.Header.Set("Content-Type", lib.SpeechContentType(responseFormat, resp.Audio))
 	ctx.Response.Header.Set("Content-Disposition", "attachment; filename="+attachmentFilename)
 	ctx.Response.Header.Set("Content-Length", strconv.Itoa(len(resp.Audio)))
 	ctx.Response.SetBody(resp.Audio)

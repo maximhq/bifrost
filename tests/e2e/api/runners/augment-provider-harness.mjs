@@ -31,6 +31,10 @@ if (!source || !out) {
 }
 
 const collection = JSON.parse(readFileSync(source, "utf8"));
+// Remove unconfigured live rows before sharding so Newman and the monitor agree on the total.
+if (args["skip-gnani"] === "true") {
+  collection.item = collection.item.filter((folder) => !/^\d+\. Gnani AI\b/.test(folder.name));
+}
 
 const responseNonEmptyTest = {
   listen: "test",

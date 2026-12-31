@@ -1044,6 +1044,9 @@
         "elevenlabs": {
           "$ref": "#/$defs/provider"
         },
+        "gnani": {
+          "$ref": "#/$defs/provider"
+        },
         "cerebras": {
           "$ref": "#/$defs/provider"
         },
