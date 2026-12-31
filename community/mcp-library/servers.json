@@ -2537,6 +2537,24 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "TuneSizzle",
+      "description": "Connect AI tools to TuneSizzle to search the public song catalog, read lyrics and style tags, browse your music library, generate songs and music videos, toggle track visibility, check generation jobs, and retrieve release packages. Hosted remotely by Peacekeeper Enterprises, LLC; requires a TuneSizzle account.",
+      "category": "AI Tools",
+      "connection_type": "http",
+      "connection_url": "https://tunesizzle.com/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://tunesizzle.com/connect",
+      "publisher": "Peacekeeper Enterprises, LLC",
+      "tags": [
+        "tunesizzle",
+        "music",
+        "audio",
+        "songs",
+        "video-generation"
+      ],
+      "icon_url": "https://raw.githubusercontent.com/PeacekeeperMCP/tunesizzle-mcp/main/assets/icon.png"
     }
   ]
 }
