@@ -18,6 +18,7 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 - Added `model_router_id` and `model_router_name` to the fields `bifrost.client.objectStorageTags` (`client.object_storage_tags`) can tag log objects with.
 - Added `bifrost.plugins.otel.config.metrics_max_export_batch_size` (`metrics_max_export_batch_size`, also accepted per entry in `profiles`): the maximum number of metric data points in one OTLP export request, for backends that cap request size. Larger exports are split into several requests. `0` or unset sets no limit on the profile; a limit from the `OTEL_METRIC_EXPORT_MAX_BATCH_SIZE` environment variable still applies.
 - `bifrost.agents[].discovery_auth` and `runtime_auth` now accept `type: aws_sigv4` with an `aws_sigv4` block (`region`, `service`, `role_arn`, `external_id`, `session_name`): sign requests to agents on Amazon Bedrock AgentCore Runtime with the pod's AWS identity.
+- Added Cloudflare R2 (`type: r2`) to `storage.logsStore.objectStorage` and `bifrost.auditLogs.objectStorage`. R2 requires `endpoint` and S3 API credentials (`accessKeyId` and `secretAccessKey`, or `existingSecret` for log storage), uses `region: auto` by default, and refuses `roleArn`.
 
 ### 2.1.54
 
@@ -899,13 +900,13 @@ Bifrost supports two storage backends (SQLite and PostgreSQL) that can be config
 | `storage.logsStore.postgres.enabled`           | Point the logs store at a separate external PostgreSQL than the config store (only applies when the logs store is postgres). When `false`, a postgres logs store shares the top-level `postgresql` connection. | `false` |
 | `storage.logsStore.objectStorageExcludeFields` | Payload DB fields to keep in DB instead of offloading to object storage | `[]`                       |
 | `storage.logsStore.objectStorageExcludeRequestTypes` | Request types whose logs stay in the DB and are not offloaded (e.g. `list_models`). Hidden logs are still offloaded | `[]` |
-| `storage.logsStore.objectStorage.type` | Payload object storage backend: `s3`, `gcs`, or `azure` | Unset |
+| `storage.logsStore.objectStorage.type` | Payload object storage backend: `s3`, `gcs`, `r2`, or `azure` | Unset |
 | `storage.logsStore.objectStorage.bucket` | Bucket name, or Azure Blob container name | Unset |
 | `storage.logsStore.objectStorage.endpoint` | S3-compatible endpoint, or Azure Blob service URL for DefaultAzureCredential | Unset |
 | `storage.logsStore.objectStorage.connectionString` | Azure Storage connection string or `env.VAR_NAME` reference; mutually exclusive with `endpoint` and `existingSecret` | Unset |
 | `storage.logsStore.objectStorage.existingSecret` | Existing Kubernetes Secret containing object storage credentials | Unset |
 | `storage.logsStore.objectStorage.connectionStringKey` | Azure connection-string key in `existingSecret` | `connection-string` |
-| `storage.logsStore.objectStorage.format` | Payload encoding: `json` or `parquet` (S3/Azure only) | `json` |
+| `storage.logsStore.objectStorage.format` | Payload encoding: `json` or `parquet` (S3/R2/Azure only) | `json` |
 | `storage.logsStore.objectStorage.compression` | JSON: `none`/`gzip`; Parquet: `none`/`gzip`/`snappy`/`zstd`; overrides legacy `compress` | JSON: `none` (`gzip` when `compress: true`); Parquet: `snappy` |
 
 #### Azure Blob payload storage
@@ -943,7 +944,7 @@ The secret's `connection-string` key is injected as `BIFROST_OBJECT_STORAGE_CONN
 
 For enterprise audit configuration, `bifrost.auditLogs.objectStorage` uses the same `type`, `bucket`, `endpoint`, and `connectionString` mapping into `audit_logs.object_storage`. Supply audit secret environment variables through `bifrost.providerSecrets` (with `existingSecret`, `key`, and `envVar`) and reference them as `connectionString: env.AZURE_AUDIT_STORAGE_CONNECTION_STRING`. Audit archival retains its JSONL and legacy `compress` configuration; log payload `format` and `compression` do not apply there.
 
-**Credential storage:** Literal `connectionString` values, including structured objects containing a plaintext `value`, are copied into the generated ConfigMap for both logs and audit storage. Anyone able to read that ConfigMap can read the credential. Prefer Azure identity, `existingSecret` for logs, or environment/vault references; use `bifrost.providerSecrets` for audit environment references as shown above.
+**Credential storage:** Literal `connectionString` values, including structured objects containing a plaintext `value`, are copied into the generated ConfigMap for both logs and audit storage. So are literal `accessKeyId`, `secretAccessKey`, and `sessionToken` values for `s3` and `r2`. Anyone able to read that ConfigMap can read the credential. Prefer Azure identity, `existingSecret` for logs, or environment/vault references. For `s3` logs, set `accessKeyIdKey` and `secretAccessKeyKey` (and `sessionTokenKey` for temporary credentials) along with `existingSecret`. Audit storage has no `existingSecret` option; use `bifrost.providerSecrets` for audit environment references as shown above.
 
 
 #### Mixed Backend Example

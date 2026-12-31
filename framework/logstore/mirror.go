@@ -418,10 +418,20 @@ func validateRouteDestinations(primary *objectstore.Config, peers []*objectstore
 // loosely: a looser match would reject two destinations that never collide.
 // The prefix goes into the key as written, slashes included.
 func sameDestination(a, b *objectstore.Config) bool {
-	return a.Type == b.Type &&
+	return storeAPI(a) == storeAPI(b) &&
 		storeBucket(a) == storeBucket(b) &&
 		storeService(a) == storeService(b) &&
 		a.GetPrefix() == b.GetPrefix()
+}
+
+// storeAPI returns the API a store writes through. An r2 store and an s3 store
+// both speak the S3 API, so the two name the same bucket when their endpoint,
+// bucket and prefix match.
+func storeAPI(cfg *objectstore.Config) objectstore.StoreType {
+	if cfg.Type == objectstore.StoreTypeR2 {
+		return objectstore.StoreTypeS3
+	}
+	return cfg.Type
 }
 
 // storeBucket returns the bucket name a store uses. Only Azure trims it.
@@ -451,9 +461,10 @@ func storeService(cfg *objectstore.Config) string {
 		return ""
 	}
 	endpoint := cfg.Endpoint.GetValue()
-	if cfg.Type == objectstore.StoreTypeS3 && isAWSS3Endpoint(endpoint) {
+	if storeAPI(cfg) == objectstore.StoreTypeS3 && isAWSS3Endpoint(endpoint) {
 		// AWS bucket names are unique across its regions and endpoint kinds, so
-		// every AWS S3 endpoint, like no endpoint at all, is the one service.
+		// every AWS S3 endpoint, like no endpoint at all, is the one service. An
+		// r2 store pointed at one writes to that same service.
 		return ""
 	}
 	return normalizeEndpoint(endpoint)

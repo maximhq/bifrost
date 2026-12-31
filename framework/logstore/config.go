@@ -63,9 +63,9 @@ func (c *Config) ValidateRoutes() error {
 			return fmt.Errorf("object_storage_routes %q: object_storage is required", route.Name)
 		}
 		switch route.ObjectStorage.Type {
-		case objectstore.StoreTypeS3, objectstore.StoreTypeGCS, objectstore.StoreTypeAzure:
+		case objectstore.StoreTypeS3, objectstore.StoreTypeGCS, objectstore.StoreTypeR2, objectstore.StoreTypeAzure:
 		default:
-			return fmt.Errorf("object_storage_routes %q: object_storage type %q must be s3, gcs or azure", route.Name, route.ObjectStorage.Type)
+			return fmt.Errorf("object_storage_routes %q: object_storage type %q must be s3, gcs, r2 or azure", route.Name, route.ObjectStorage.Type)
 		}
 		if route.ObjectStorage.Bucket.GetValue() == "" {
 			return fmt.Errorf("object_storage_routes %q: object_storage bucket is required", route.Name)
@@ -216,7 +216,7 @@ func (c *Config) ValidateObjectStoragePeers() error {
 		}
 		seen[peer.ID] = struct{}{}
 		switch peer.Type {
-		case objectstore.StoreTypeS3, objectstore.StoreTypeGCS, objectstore.StoreTypeAzure:
+		case objectstore.StoreTypeS3, objectstore.StoreTypeGCS, objectstore.StoreTypeR2, objectstore.StoreTypeAzure:
 		default:
 			return fmt.Errorf("logstore: object_storage_peers[%d]: unsupported type %q", i, peer.Type)
 		}

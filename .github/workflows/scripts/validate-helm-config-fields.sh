@@ -1407,6 +1407,10 @@ audit_logs.connectors enabled datadog without api_key|api_key|--set bifrost.audi
 audit_logs.connectors enabled datadog on http intake_url without allow_http|allow_http|--set bifrost.auditLogs.connectors[0].type=datadog --set bifrost.auditLogs.connectors[0].enabled=true --set bifrost.auditLogs.connectors[0].config.api_key=env.DD_API_KEY --set bifrost.auditLogs.connectors[0].config.intake_url=http://opw.internal:8282/api/v2/logs
 audit_logs two hmac_keys without activeKeyId|activeKeyId|--set bifrost.auditLogs.hmacKeys[0].id=k1 --set bifrost.auditLogs.hmacKeys[0].key=env.AK_ONE --set bifrost.auditLogs.hmacKeys[1].id=k2 --set bifrost.auditLogs.hmacKeys[1].key=env.AK_TWO
 audit_logs hmacKey plus one hmac_keys entry without activeKeyId|activeKeyId|--set bifrost.auditLogs.hmacKey=env.AK_DEFAULT --set bifrost.auditLogs.hmacKeys[0].id=k1 --set bifrost.auditLogs.hmacKeys[0].key=env.AK_ONE
+logs_store r2 endpoint over http|/storage/logsStore/objectStorage/endpoint|--set storage.logsStore.enabled=true --set storage.logsStore.objectStorage.enabled=true --set storage.logsStore.objectStorage.type=r2 --set storage.logsStore.objectStorage.bucket=b --set storage.logsStore.objectStorage.accessKeyId=k --set storage.logsStore.objectStorage.secretAccessKey=s --set storage.logsStore.objectStorage.endpoint=http://acct.r2.cloudflarestorage.com
+logs_store r2 endpoint with a bucket path|/storage/logsStore/objectStorage/endpoint|--set storage.logsStore.enabled=true --set storage.logsStore.objectStorage.enabled=true --set storage.logsStore.objectStorage.type=r2 --set storage.logsStore.objectStorage.bucket=b --set storage.logsStore.objectStorage.accessKeyId=k --set storage.logsStore.objectStorage.secretAccessKey=s --set storage.logsStore.objectStorage.endpoint=https://acct.r2.cloudflarestorage.com/b
+logs_store r2 endpoint with credentials|/storage/logsStore/objectStorage/endpoint|--set storage.logsStore.enabled=true --set storage.logsStore.objectStorage.enabled=true --set storage.logsStore.objectStorage.type=r2 --set storage.logsStore.objectStorage.bucket=b --set storage.logsStore.objectStorage.accessKeyId=k --set storage.logsStore.objectStorage.secretAccessKey=s --set storage.logsStore.objectStorage.endpoint=https://u:p@acct.r2.cloudflarestorage.com
+audit_logs r2 endpoint with a bucket path|/bifrost/auditLogs/objectStorage/endpoint|--set bifrost.auditLogs.objectStorage.type=r2 --set bifrost.auditLogs.objectStorage.bucket=b --set bifrost.auditLogs.objectStorage.accessKeyId=k --set bifrost.auditLogs.objectStorage.secretAccessKey=s --set bifrost.auditLogs.objectStorage.endpoint=https://acct.r2.cloudflarestorage.com/b
 CASES
 
 ###############################################################################
@@ -1665,6 +1669,100 @@ assert_field_value 'logs_store.object_storage.access_key_id (env)' '.logs_store.
 assert_field_value 'logs_store.object_storage.secret_access_key (env)' '.logs_store.object_storage.secret_access_key' '"env.BIFROST_OBJECT_STORAGE_SECRET_ACCESS_KEY"'
 assert_field_value 'logs_store.object_storage.session_token (env)' '.logs_store.object_storage.session_token' '"env.BIFROST_OBJECT_STORAGE_SESSION_TOKEN"'
 assert_field_value 'logs_store.object_storage.role_arn (env)' '.logs_store.object_storage.role_arn' '"env.BIFROST_OBJECT_STORAGE_ROLE_ARN"'
+
+# R2 uses a distinct backend type with inline or existing Secret credentials.
+cat > "$TMPDIR/values-objstore-r2.yaml" << 'VALS'
+image:
+  tag: v1.0.0
+storage:
+  logsStore:
+    enabled: true
+    objectStorage:
+      enabled: true
+      type: r2
+      bucket: bifrost-r2
+      endpoint: https://account.r2.cloudflarestorage.com
+      accessKeyId: r2-access-key
+      secretAccessKey: r2-secret-key
+      compress: true
+bifrost:
+  auditLogs:
+    objectStorage:
+      type: r2
+      bucket: bifrost-audit-r2
+      endpoint: https://account.eu.r2.cloudflarestorage.com
+      accessKeyId: env.R2_ACCESS_KEY_ID
+      secretAccessKey: env.R2_SECRET_ACCESS_KEY
+VALS
+render_config "$TMPDIR/values-objstore-r2.yaml"
+assert_field_value 'R2 backend' '.logs_store.object_storage.type' '"r2"'
+assert_field_value 'R2 endpoint' '.logs_store.object_storage.endpoint' '"https://account.r2.cloudflarestorage.com"'
+assert_field_value 'R2 access key' '.logs_store.object_storage.access_key_id' '"r2-access-key"'
+assert_field_value 'R2 secret key' '.logs_store.object_storage.secret_access_key' '"r2-secret-key"'
+assert_field_value 'R2 compression' '.logs_store.object_storage.compress' 'true'
+assert_field_value 'R2 audit backend' '.audit_logs.object_storage.type' '"r2"'
+assert_field_value 'R2 audit endpoint' '.audit_logs.object_storage.endpoint' '"https://account.eu.r2.cloudflarestorage.com"'
+assert_field_value 'R2 audit access key' '.audit_logs.object_storage.access_key_id' '"env.R2_ACCESS_KEY_ID"'
+assert_field_value 'R2 audit secret key' '.audit_logs.object_storage.secret_access_key' '"env.R2_SECRET_ACCESS_KEY"'
+# R2 credentials from an existing Secret. The chart renders a StatefulSet for
+# sqlite with persistence and a Deployment otherwise, so check both workloads.
+check_r2_workload_secret_refs() {
+  local kind=$1
+  if python3 - "$TMPDIR/rendered.yaml" "$kind" << 'PYR2'
+import sys, yaml
+for doc in yaml.safe_load_all(open(sys.argv[1])):
+    if doc and doc.get('kind') == sys.argv[2]:
+        env = {entry['name']: entry for entry in doc['spec']['template']['spec']['containers'][0]['env']}
+        for name, key in [('ACCESS_KEY_ID', 'access-key-id'), ('SECRET_ACCESS_KEY', 'secret-access-key'), ('SESSION_TOKEN', 'token')]:
+            ref = env['BIFROST_OBJECT_STORAGE_' + name]['valueFrom']['secretKeyRef']
+            assert ref['name'] == 'r2-credentials' and ref['key'] == key
+        break
+else:
+    raise AssertionError(sys.argv[2] + ' not rendered')
+PYR2
+  then
+    report_result "R2 $kind Secret references" 0
+  else
+    report_result "R2 $kind Secret references" 1
+  fi
+}
+cat > "$TMPDIR/values-objstore-r2-secret.yaml" << 'VALS'
+image:
+  tag: v1.0.0
+storage:
+  logsStore:
+    enabled: true
+    objectStorage:
+      enabled: true
+      type: r2
+      bucket: bifrost-r2
+      endpoint: https://account.r2.cloudflarestorage.com
+      existingSecret: r2-credentials
+      sessionTokenKey: token
+VALS
+render_config "$TMPDIR/values-objstore-r2-secret.yaml"
+assert_field_value 'R2 access key (env)' '.logs_store.object_storage.access_key_id' '"env.BIFROST_OBJECT_STORAGE_ACCESS_KEY_ID"'
+assert_field_value 'R2 secret key (env)' '.logs_store.object_storage.secret_access_key' '"env.BIFROST_OBJECT_STORAGE_SECRET_ACCESS_KEY"'
+assert_field_value 'R2 session token (env)' '.logs_store.object_storage.session_token' '"env.BIFROST_OBJECT_STORAGE_SESSION_TOKEN"'
+check_r2_workload_secret_refs StatefulSet
+cat > "$TMPDIR/values-objstore-r2-secret-deployment.yaml" << 'VALS'
+image:
+  tag: v1.0.0
+storage:
+  persistence:
+    enabled: false
+  logsStore:
+    enabled: true
+    objectStorage:
+      enabled: true
+      type: r2
+      bucket: bifrost-r2
+      endpoint: https://account.r2.cloudflarestorage.com
+      existingSecret: r2-credentials
+      sessionTokenKey: token
+VALS
+render_config "$TMPDIR/values-objstore-r2-secret-deployment.yaml"
+check_r2_workload_secret_refs Deployment
 
 # GCS — exercises project_id + credentials_json mapping
 cat > "$TMPDIR/values-objstore-gcs.yaml" << 'VALS'

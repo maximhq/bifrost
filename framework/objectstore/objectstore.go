@@ -1,5 +1,5 @@
 // Package objectstore provides object storage using S3-compatible backends,
-// Google Cloud Storage, and Azure Blob Storage.
+// Cloudflare R2, Google Cloud Storage, and Azure Blob Storage.
 package objectstore
 
 import (
