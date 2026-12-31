@@ -2537,6 +2537,25 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "SparkRay",
+      "description": "Browse SparkRay's model catalog, get free USD quotes, and run image, video, audio, and text generation tasks with quote-before-spend approvals and daily USD spend limits. Hosted remotely by SparkRay.",
+      "category": "AI Tools",
+      "connection_type": "http",
+      "connection_url": "https://mcp.sparkray.ai/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://sparkray.ai/docs/mcp",
+      "publisher": "SparkRay",
+      "tags": [
+        "sparkray",
+        "image-generation",
+        "video-generation",
+        "audio",
+        "multimodal",
+        "ai"
+      ],
+      "icon_url": "/images/mcp-servers/sparkray.svg"
     }
   ]
 }
