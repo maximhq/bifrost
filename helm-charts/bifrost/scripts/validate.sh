@@ -37,6 +37,9 @@ print_banner() {
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHART_DIR="$SCRIPT_DIR/.."
 
+# Helm merges values files in order, so an example can override this validation-only tag.
+VALIDATION_VALUES='image: {tag: v1.0.0}'
+
 print_banner
 
 # Check if Helm is installed
@@ -49,7 +52,7 @@ print_success "Helm is installed"
 
 # Lint the chart
 print_info "Linting Helm chart..."
-if helm lint "$CHART_DIR"; then
+if helm lint "$CHART_DIR" -f - <<<"$VALIDATION_VALUES"; then
     print_success "Chart linting passed"
 else
     print_error "Chart linting failed"
@@ -58,7 +61,7 @@ fi
 
 # Template the chart with default values
 print_info "Templating chart with default values..."
-if helm template test-release "$CHART_DIR" > /dev/null; then
+if helm template test-release "$CHART_DIR" -f - <<<"$VALIDATION_VALUES" > /dev/null; then
     print_success "Default values template successful"
 else
     print_error "Default values template failed"
@@ -70,7 +73,7 @@ print_info "Testing example configurations..."
 for config in "$CHART_DIR"/values-examples/*.yaml; do
     config_name=$(basename "$config")
     print_info "  Testing $config_name..."
-    if helm template test-release "$CHART_DIR" -f "$config" > /dev/null; then
+    if helm template test-release "$CHART_DIR" -f - -f "$config" <<<"$VALIDATION_VALUES" > /dev/null; then
         print_success "  $config_name: OK"
     else
         print_error "  $config_name: FAILED"
@@ -78,9 +81,11 @@ for config in "$CHART_DIR"/values-examples/*.yaml; do
     fi
 done
 
-# Dry run install
-print_info "Performing dry-run installation..."
-if helm install test-release "$CHART_DIR" --dry-run --debug > /dev/null 2>&1; then
+# Helm 3 contacts the cluster even with helm install --dry-run=client.
+HELM_VERSION=$(helm version --template '{{.Version}}')
+if [[ "$HELM_VERSION" == v3.* ]]; then
+    print_info "Using the local template render for the Helm 3 installation check."
+elif helm install test-release "$CHART_DIR" --dry-run=client -f - <<<"$VALIDATION_VALUES" > /dev/null; then
     print_success "Dry-run installation successful"
 else
     print_error "Dry-run installation failed"

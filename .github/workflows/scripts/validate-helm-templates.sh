@@ -52,6 +52,16 @@ test_template() {
   fi
 }
 
+# Helm lint logs a missing image tag without failing the command.
+validator_test="Standalone chart validation renders defaults and examples without a cluster"
+if validator_output=$(KUBECONFIG=/dev/null bash ./helm-charts/bifrost/scripts/validate.sh 2>&1) &&
+   [[ "$validator_output" != *"image.tag is required"* ]]; then
+  report_result "$validator_test" 0
+else
+  report_result "$validator_test" 1
+  printf '%s\n' "$validator_output"
+fi
+
 # 1. Storage Combinations (9 tests)
 echo ""
 echo -e "${CYAN}📦 1/10 - Testing Storage Combinations (9 tests)...${NC}"
