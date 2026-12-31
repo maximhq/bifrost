@@ -1113,6 +1113,9 @@ hook → read endpoint**: the wiring that keeps the model catalog (`/api/models`
 `/api/models/details`) in sync with provider and key changes made through the
 management API. Each scenario stands up an isolated custom provider backed by a
 real upstream, drives a sequence of mutations, and asserts the catalog reflects each one.
+The exceptions are the vLLM scenarios, which run only with `--binary`, and the Bedrock alias
+scenario, which touches the server's global `bedrock` provider: it creates that provider and
+deletes it afterwards.
 
 What it covers, one scenario per contract, each run once for OpenAI, Anthropic and Gemini:
 
@@ -1132,6 +1135,8 @@ And once, on one base type:
 - **Keyless provider**: the provider is listed but contributes no catalog rows.
 - **Unreachable list-models upstream**: discovery failing keeps the keys' allow-listed models.
 - **Disallowed list-models**: with `list_models` not allowed, discovery never runs and only explicit allow-lists surface.
+- **Bedrock alias limits by `model_name`**: on the global standard `bedrock` provider, an alias whose `model_id` is an
+  application inference profile is listed on `/v1/models` and `/anthropic/v1/models` with its `model_name`'s context limits.
 
 Run locally (from this directory):
 
@@ -1147,21 +1152,31 @@ Requirements:
 - With `--binary`, a built `bifrost-http`. Without it, Bifrost running at
   `$BIFROST_BASE_URL`, else `{{base_url}}` (default `http://localhost:8080`), ideally
   against a clean config store so no pre-existing `catwiring-*` providers linger.
-- The server's environment needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and
-  `GEMINI_API_KEY`: the collection's keys use `env.<NAME>` values, which Bifrost
+- The server's environment needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+  `GEMINI_API_KEY`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION`:
+  the collection's keys use `env.<NAME>` values, which Bifrost
   resolves from its own process environment, so the runner forwards no credentials.
 
 Notes:
 
 - Every resource is named `catwiring-openai-<scenario>-<run-id>`, where the
   run-id is built once per run from `e2e_seed_prefix` plus a timestamp nonce, so
-  parallel runs never collide and a failed run leaves no blocking state.
+  parallel runs never collide and a failed run leaves no blocking state. The Bedrock
+  alias scenario is the exception: it uses the global `bedrock` provider, so two runs
+  against one server race on it. Give each parallel run its own server (`--binary` with
+  a different `--port`).
 - The catalog's live-model cache is populated asynchronously by the key hooks, so
   every post-mutation catalog read polls with exponential backoff (up to 8 attempts)
   instead of asserting immediately. The alias inference request is sent once, after
   a read has seen the alias listed, so an alias that resolves only on a retry fails.
 - Each scenario has a cleanup folder that deletes its provider (cascading to its
   keys); it runs even when a mid-scenario step fails, and accepts 200/204/404.
+- The Bedrock alias scenario deletes the global `bedrock` provider only when its own
+  add created it, which includes an add that saved the provider but failed to apply it
+  (500 with the code `saved_not_applied`): that add is reported as failed and cleanup
+  still deletes the provider. On a server that already has one, the add fails with 409,
+  the scenario is reported as failed, and the existing provider and its keys are left in
+  place. A `bedrock` provider left by an interrupted run has to be removed by hand.
 - To change or extend the scenarios, edit
   `runners/build-model-catalog-wiring.mjs` and re-run it, then commit
   both the script and the regenerated collection:
