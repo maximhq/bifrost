@@ -2,6 +2,7 @@
 // serves the realtime WebSocket, and a WebSocket client for collections, since newman has none.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import http from "node:http";
+import https from "node:https";
 
 // The provider answers models named "realtime-ok" with an optional "~tag" suffix, and no others.
 export const servesRealtime = (model) => String(model).split("~")[0] === "realtime-ok";
@@ -23,7 +24,8 @@ const frame = (opcode, payload, mask) => {
 };
 
 // readFrames calls onFrame(opcode, payload) for each frame the socket brings, after the bytes in head.
-// The events exchanged here are small and unfragmented, so a 64-bit length ends the connection.
+// The events exchanged here are small and unfragmented, so a 64-bit length ends the connection. So does
+// a frame onFrame throws on: the socket's error handler gets the reason.
 const readFrames = (socket, head, onFrame) => {
 	let buffered = Buffer.alloc(0);
 	const take = (chunk) => {
@@ -45,36 +47,57 @@ const readFrames = (socket, head, onFrame) => {
 			if (masked) payload.forEach((b, i) => (payload[i] = b ^ key[i % 4]));
 			const opcode = buffered[0] & 15;
 			buffered = buffered.subarray(start + size);
-			onFrame(opcode, payload);
+			try {
+				onFrame(opcode, payload);
+			} catch (err) {
+				return socket.destroy(err);
+			}
 		}
 	};
 	socket.on("data", take);
 	take(head);
 };
 
+// The provider key every request has to carry, as elsewhere in the fixture.
+const authorized = (req) => req.headers.authorization === "Bearer test-key";
+
+// The calls answerCall opened, which are the ones a sideband can attach to.
+const calls = new Set();
+
 // answerCall answers POST /v1/realtime/calls as a provider that signals its own calls does: 201, an SDP
-// answer and the call in Location. The answer's session name is the model the call runs on.
+// answer and the call in Location. The answer's session name is the model the call runs on. A request
+// without the provider key is answered 401, and one whose body is not an SDP offer 400.
 export const answerCall = (req, res, model) => {
-	req.resume();
+	const chunks = [];
+	req.on("data", (c) => chunks.push(c));
 	req.on("end", () => {
-		res.writeHead(201, { "Content-Type": "application/sdp", Location: `/v1/realtime/calls/rtc_${randomUUID()}` });
+		const offer = req.headers["content-type"] === "application/sdp" && Buffer.concat(chunks).toString().startsWith("v=0");
+		if (!authorized(req) || !offer) {
+			res.writeHead(offer ? 401 : 400, { "Content-Type": "application/json" });
+			return res.end(JSON.stringify({ error: { message: offer ? "wrong provider key" : "the body is not an SDP offer" } }));
+		}
+		const id = `rtc_${randomUUID()}`;
+		calls.add(id);
+		res.writeHead(201, { "Content-Type": "application/sdp", Location: `/v1/realtime/calls/${id}` });
 		res.end(`v=0\r\ns=${model}\r\n`);
 	});
 };
 
-// acceptRealtime serves GET /v1/realtime. It announces the model in session.created and answers each
-// response.create with a response.done of 30 tokens.
+// acceptRealtime serves GET /v1/realtime. It announces the model it was asked for in session.created, with
+// the call the session is attached to when call_id names one, and answers each response.create with a
+// response.done of 30 tokens. A call_id answerCall did not issue is refused.
 export const acceptRealtime = (req, socket, head) => {
 	const target = new URL(req.url, "http://localhost");
 	const model = target.searchParams.get("model") || "";
 	socket.on("error", () => socket.destroy());
-	if (target.pathname !== "/v1/realtime" || !servesRealtime(model)) {
-		return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-	}
+	const callID = target.searchParams.get("call_id");
+	const refuse = (status) => socket.end(`HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
+	if (!authorized(req)) return refuse(401);
+	if (target.pathname !== "/v1/realtime" || !servesRealtime(model) || (callID !== null && !calls.has(callID))) return refuse(404);
 	const protocol = String(req.headers["sec-websocket-protocol"] || "").split(",")[0].trim();
 	socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor(req.headers["sec-websocket-key"])}\r\n${protocol ? `Sec-WebSocket-Protocol: ${protocol}\r\n` : ""}\r\n`);
 	const send = (event) => socket.write(frame(TEXT, JSON.stringify(event)));
-	send({ type: "session.created", event_id: `event_${randomUUID()}`, session: { id: `sess_${randomUUID()}`, object: "realtime.session", type: "realtime", model } });
+	send({ type: "session.created", event_id: `event_${randomUUID()}`, session: { id: `sess_${randomUUID()}`, object: "realtime.session", type: "realtime", model, ...(callID !== null && { call_id: callID }) } });
 	readFrames(socket, head, (opcode, payload) => {
 		if (opcode === CLOSE) return socket.end(frame(CLOSE, payload));
 		if (opcode === PING) return socket.write(frame(PONG, payload));
@@ -87,12 +110,14 @@ export const acceptRealtime = (req, socket, head) => {
 
 // runSession opens a WebSocket to url, asks for one response and resolves with what the client saw: the
 // handshake status, the body of a refused handshake, the events and the close code. It ends at the
-// first event of type until, at the close, or after ten seconds (timed_out).
+// first event of type until, at the close, or after ten seconds (timed_out). When the connection fails,
+// status is 0 or the events stop short, and body says why: a certificate Node does not trust is such a
+// failure (NODE_EXTRA_CA_CERTS names a CA to trust). It rejects when url is not an http or https URL.
 export const runSession = ({ url, headers, until }) =>
 	new Promise((resolve) => {
 		const seen = { status: 0, body: "", events: [], close_code: null, timed_out: false };
 		const key = randomBytes(16).toString("base64");
-		const req = http.request(url, { headers: { ...headers, Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": key } });
+		const req = (new URL(url).protocol === "https:" ? https : http).request(url, { headers: { ...headers, Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": key } });
 		let connection;
 		const finish = () => {
 			clearTimeout(timer);
@@ -104,20 +129,21 @@ export const runSession = ({ url, headers, until }) =>
 			seen.timed_out = true;
 			finish();
 		}, 10000);
-		req.on("error", (err) => {
+		const failed = (err) => {
 			seen.body ||= String(err.message);
 			finish();
-		});
+		};
+		req.on("error", failed);
 		req.on("response", (res) => {
 			seen.status = res.statusCode;
 			res.setEncoding("utf8");
 			res.on("data", (c) => (seen.body += c));
-			res.on("end", finish);
+			res.on("close", finish);
 		});
 		req.on("upgrade", (res, socket, head) => {
 			connection = socket;
 			seen.status = res.statusCode;
-			socket.on("error", finish);
+			socket.on("error", failed);
 			socket.on("close", finish);
 			socket.write(frame(TEXT, JSON.stringify({ type: "response.create" }), true));
 			readFrames(socket, head, (opcode, payload) => {

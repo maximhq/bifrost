@@ -231,11 +231,18 @@ const server = http.createServer((req, res) => {
 	if (req.method === "POST" && path === "/v1/realtime/calls" && servesRealtime(callModel)) {
 		return answerCall(req, res, callModel);
 	}
-	// Opens a realtime WebSocket for a collection, which cannot, and answers with what its client saw.
+	// Opens a realtime WebSocket for a collection, which cannot, and answers with what its client saw. A request
+	// it cannot run is answered 400.
 	if (req.method === "POST" && path === "/__realtime") {
 		const chunks = [];
 		req.on("data", (c) => chunks.push(c));
-		req.on("end", async () => send(200, {}, JSON.stringify({ data: [await runSession(JSON.parse(Buffer.concat(chunks)))] })));
+		req.on("end", async () => {
+			try {
+				send(200, {}, JSON.stringify({ data: [await runSession(JSON.parse(Buffer.concat(chunks)))] }));
+			} catch (err) {
+				send(400, {}, errorBody(`the session did not start: ${err.message}`, "invalid_request_error", "invalid_session"));
+			}
+		});
 		return;
 	}
 	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages" && path !== "/v1/embeddings" && path !== "/v1/decisions")) {

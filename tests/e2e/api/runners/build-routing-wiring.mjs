@@ -704,9 +704,10 @@ function expandScenario(sc) {
       case "realtimeSession": {
         // Opens /v1/realtime through the fixture's WebSocket client, on the call realtimeCall opened when
         // sideband is set, and asks for one response. expectRan is the model the provider was asked for
-        // (its session.created); expectEvents the event types in order, other than a relay's own;
-        // expectError part of the error event's message; expectClose the close code. With expectStatus
-        // the handshake is refused with that status, and expectError is part of the refusal's message.
+        // (its session.created, which for a sideband also has to name that call); expectEvents the event
+        // types in order; expectError part of the error event's message; expectClose the close code. With
+        // expectStatus the handshake is refused with that status, and expectError is part of the refusal's
+        // message.
         const name = uniq(step.label);
         const until = step.expectStatus || step.expectClose != null ? "close" : step.expectEvents[step.expectEvents.length - 1];
         const req = request("POST", { raw: "{{fixture_url}}/__realtime", host: ["{{fixture_url}}"], path: ["__realtime"] }, {
@@ -715,6 +716,7 @@ function expandScenario(sc) {
           until,
         });
         const lines = [
+          "if (pm.response.code !== 200) { throw new Error('the fixture answered ' + pm.response.code + ' ' + pm.response.text()); }",
           "var seen = pm.response.json().data[0];",
           "var got = JSON.stringify(seen);",
           ...(step.expectStatus ? [
@@ -722,6 +724,7 @@ function expandScenario(sc) {
           ] : [
             "if (seen.status !== 101 || seen.timed_out) { throw new Error('the session did not run: ' + got); }",
             `if (JSON.stringify(seen.events.map(function (e) { return e.type; })) !== ${JSON.stringify(JSON.stringify(step.expectEvents))}) { throw new Error('unexpected events: ' + got); }`,
+            ...(step.sideband ? [`var callID = pm.collectionVariables.get('callid_${sid}');`, "if (!callID || seen.events[0].session.call_id !== callID) { throw new Error('the session is not attached to call ' + callID + ': ' + got); }"] : []),
             ...(step.expectRan ? [`if (seen.events[0].session.model !== ${JSON.stringify(step.expectRan)}) { throw new Error('the session ran another model: ' + got); }`] : []),
             ...(step.expectError ? [`if (seen.events[seen.events.length - 1].error.message.indexOf(${JSON.stringify(step.expectError)}) < 0) { throw new Error('unexpected error: ' + got); }`] : []),
             ...(step.expectClose != null ? [`if (seen.close_code !== ${step.expectClose}) { throw new Error('unexpected close code: ' + got); }`] : []),

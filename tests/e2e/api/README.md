@@ -1192,6 +1192,11 @@ azure, bedrock, vertex), so run it against a server nothing else has configured.
 one (no providers, sqlite stores in a throwaway app dir) and stops it afterwards;
 CI runs it this way from `.github/workflows/scripts/test-api-integrations.sh`.
 
+A server given by `BIFROST_BASE_URL` instead has to run on the same host, since the
+realtime scenarios have it call a fixture on 127.0.0.1. Over https its certificate has to
+be one Node trusts: name its CA in `NODE_EXTRA_CA_CERTS`, or those scenarios fail with
+the certificate error.
+
 ```bash
 ./runners/individual/run-newman-routing-wiring-tests.sh --binary /path/to/bifrost-http  # --port, default 8094
 node runners/build-routing-wiring.mjs                                                  # regenerate after editing scenarios
