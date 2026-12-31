@@ -211,20 +211,22 @@ function routeHeaderLines(step, jsNameOf) {
 }
 
 // The base provider of the route that served, or failed: the built-in provider behind a custom one, and
-// absent for a built-in one. The header says it on every route; bodyInfo, when given, is a script
-// expression for a routing_info that must agree with it.
+// absent (null here, not an empty value) for a built-in one. The header says it on every route; bodyInfo,
+// when given, is a script expression for a routing_info that must agree with it.
 function baseProviderLines(bases, bodyInfo) {
   const lines = [
     "var bases = {};",
     ...bases.map(({ jsName, base }) => `bases[${jsName}] = ${JSON.stringify(base)};`),
     "var routed = pm.response.headers.get('x-bifrost-routing-info-provider');",
     "if (!Object.prototype.hasOwnProperty.call(bases, routed)) { throw new Error('x-bifrost-routing-info-provider=' + routed + ' is no provider of this scenario'); }",
-    "var headerBase = pm.response.headers.get('x-bifrost-routing-info-base-provider') || '';",
+    "var headerBase = pm.response.headers.get('x-bifrost-routing-info-base-provider');",
+    "if (headerBase === undefined) { headerBase = null; }",
+    "function namesRoute(r) { return r.provider === routed && (r.base_provider === undefined ? null : r.base_provider) === headerBase; }",
     "if (headerBase !== bases[routed]) { throw new Error('x-bifrost-routing-info-base-provider=' + headerBase + ' expected ' + bases[routed] + ' for ' + routed); }",
   ];
   if (bodyInfo) {
     lines.push(`var info = ${bodyInfo};`);
-    lines.push("if (info.provider !== routed || (info.base_provider || '') !== headerBase) { throw new Error('routing_info ' + JSON.stringify(info) + ' disagrees with the headers: provider ' + routed + ', base provider ' + headerBase); }");
+    lines.push("if (!namesRoute(info)) { throw new Error('routing_info ' + JSON.stringify(info) + ' disagrees with the headers: provider ' + routed + ', base provider ' + headerBase); }");
   }
   return lines;
 }
@@ -255,19 +257,20 @@ function routeAssertLines(sid, step, jsNameOf, bases) {
     return [...lines, ...routeHeaderLines(step, jsNameOf), ...baseProviderLines(bases)];
   }
   if (step.expectStatus === 200 && step.stream) {
-    // Every chunk that reports its route agrees with the headers, and at least one does.
+    // Core fills routing_info as a whole or leaves it empty, so a chunk that carries any of it names the
+    // provider and base provider of the headers, and at least one chunk does.
     return [
       "if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
       "var data = pm.response.text().split('\\n').map(function (l) { return l.trim(); }).filter(function (l) { return l.indexOf('data: ') === 0; });",
       "if (!data.length || data[data.length - 1] !== 'data: [DONE]') { throw new Error('the stream did not end with data: [DONE]: ' + pm.response.text().slice(-300)); }",
       "var infos = [];",
-      "data.slice(0, -1).forEach(function (l) { var c = JSON.parse(l.slice(6)); if (c.error) { throw new Error('the stream carried an error event: ' + l.slice(0, 300)); } var r = (c.extra_fields || {}).routing_info; if (r && r.provider) { infos.push(r); } });",
+      "data.slice(0, -1).forEach(function (l) { var c = JSON.parse(l.slice(6)); if (c.error) { throw new Error('the stream carried an error event: ' + l.slice(0, 300)); } var r = (c.extra_fields || {}).routing_info; if (r && Object.keys(r).length) { infos.push(r); } });",
       "if (!infos.length) { throw new Error('no chunk carries routing_info: ' + pm.response.text().slice(0, 300)); }",
-      `var providerName = ${jsNameOf((step.expectProviderOneOf || [step.routeRef])[0])};`,
-      "infos.forEach(function (r) { if (r.provider !== providerName) { throw new Error('routing_info.provider=' + r.provider + ' expected ' + providerName); } });",
       ...routeHeaderLines(step, jsNameOf),
       ...baseProviderLines(bases),
-      "infos.forEach(function (r) { if ((r.base_provider || '') !== headerBase) { throw new Error('routing_info ' + JSON.stringify(r) + ' of a chunk disagrees with base provider header ' + headerBase); } });",
+      `var allowedProviders = [${(step.expectProviderOneOf || [step.routeRef]).map((r) => jsNameOf(r)).join(", ")}];`,
+      "if (allowedProviders.indexOf(routed) < 0) { throw new Error('x-bifrost-routing-info-provider=' + routed + ' not in ' + JSON.stringify(allowedProviders)); }",
+      "infos.forEach(function (r) { if (!namesRoute(r)) { throw new Error('routing_info ' + JSON.stringify(r) + ' of a chunk disagrees with the headers: provider ' + routed + ', base provider ' + headerBase); } });",
     ];
   }
   if (step.expectStatus === 200) {
@@ -507,7 +510,7 @@ function expandScenario(sc) {
   const providerRefs = Object.keys(providerByRef).length ? Object.keys(providerByRef) : ["self"];
   const nameOf = (ref) => (providerByRef[ref || "self"] || {}).name || segFor(ref);
   const jsNameOf = (ref) => (providerByRef[ref || "self"] || {}).jsName || jsSegFor(sid, ref);
-  const bases = Object.values(providerByRef).map(({ jsName, base, std }) => ({ jsName, base: std ? "" : base }));
+  const bases = Object.values(providerByRef).map(({ jsName, base, std }) => ({ jsName, base: std ? null : base }));
   const items = [];
   let counter = 0;
   let ordinal = 0;

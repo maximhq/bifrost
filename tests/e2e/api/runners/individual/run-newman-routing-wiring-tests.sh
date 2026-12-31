@@ -181,6 +181,10 @@ if [ -n "$BIFROST_BINARY" ]; then
     trap 'rc=$?; set +e; kill "$FIXTURE_PID" 2>/dev/null; (exit $rc); stop_clean_bifrost "$API_DIR/$REPORT_DIR"' EXIT
     boot_clean_bifrost "$BIFROST_BINARY" "$PORT" || exit 1
     BIFROST_BASE_URL="http://localhost:$PORT"
+    # The server adds a provider for each provider key in its environment, which a full run clears first.
+    if [ ${#FOLDERS[@]} -gt 0 ]; then
+        cmd+=(--folder "Setup: clear providers")
+    fi
 fi
 if [ -n "${BIFROST_BASE_URL:-}" ]; then
     cmd+=(--env-var "base_url=$BIFROST_BASE_URL")
