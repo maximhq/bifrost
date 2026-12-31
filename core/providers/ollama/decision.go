@@ -140,11 +140,11 @@ func decodeOllamaExtraParam(value interface{}, target interface{}) error {
 	return sonic.Unmarshal(data, target)
 }
 
-// parseOllamaDecisionError builds the error from an Ollama error reply. Ollama
+// parseOllamaError builds the error from an Ollama error reply. Ollama
 // answers with either an OpenAI-shaped {"error":{"message":...}} or its native
 // {"error":"..."}; the native string is read here since the OpenAI parser
 // cannot decode it.
-func parseOllamaDecisionError(resp *fasthttp.Response) *schemas.BifrostError {
+func parseOllamaError(resp *fasthttp.Response) *schemas.BifrostError {
 	bifrostErr := openai.ParseOpenAIError(resp)
 	body, err := providerUtils.CheckAndDecodeBody(resp)
 	if err != nil {

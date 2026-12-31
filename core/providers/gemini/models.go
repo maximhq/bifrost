@@ -1,6 +1,7 @@
 package gemini
 
 import (
+	"slices"
 	"strings"
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -116,7 +117,7 @@ func ToGeminiListModelsResponse(resp *schemas.BifrostListModelsResponse) *Gemini
 	for _, model := range resp.Data {
 		geminiModel := GeminiModel{
 			Name:                       toGeminiModelResourceName(model.ID),
-			SupportedGenerationMethods: model.SupportedMethods,
+			SupportedGenerationMethods: toGeminiGenerationMethods(model.SupportedMethods),
 			Thinking:                   modelSupportsThinking(&model),
 		}
 		if model.Name != nil {
@@ -136,4 +137,37 @@ func ToGeminiListModelsResponse(resp *schemas.BifrostListModelsResponse) *Gemini
 	}
 
 	return geminiResponse
+}
+
+// toGeminiGenerationMethods maps Bifrost request types to GenAI method names. Native
+// Gemini methods pass through, several Bifrost operations share a single GenAI method, and
+// decisions are left out because GenAI has no method for them. The input is never changed.
+func toGeminiGenerationMethods(methods []string) []string {
+	var out []string
+	for i, method := range methods {
+		isDecision := method == string(schemas.DecisionRequest)
+		switch method {
+		case string(schemas.ChatCompletionRequest), string(schemas.TextCompletionRequest), string(schemas.ResponsesRequest):
+			method = "generateContent"
+		case string(schemas.ChatCompletionStreamRequest), string(schemas.TextCompletionStreamRequest), string(schemas.ResponsesStreamRequest):
+			method = "streamGenerateContent"
+		case string(schemas.EmbeddingRequest):
+			method = "embedContent"
+		}
+		// Keep the input slice until a translation, a duplicate or a decision requires a copy.
+		if out == nil {
+			if !isDecision && method == methods[i] && !slices.Contains(methods[:i], method) {
+				continue
+			}
+			out = make([]string, i, len(methods))
+			copy(out, methods)
+		}
+		if !isDecision && !slices.Contains(out, method) {
+			out = append(out, method)
+		}
+	}
+	if out == nil {
+		return methods
+	}
+	return out
 }

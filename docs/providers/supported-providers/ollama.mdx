@@ -21,7 +21,7 @@ Ollama is a **local-first, OpenAI-compatible inference engine** for running larg
 | Responses API | ✅ | ✅ | `/v1/chat/completions` |
 | Text Completions | ✅ | ✅ | `/v1/completions` |
 | Embeddings | ✅ | - | `/v1/embeddings` |
-| List Models | ✅ | - | `/v1/models` |
+| List Models | ✅ | - | `/api/tags` (falls back to `/v1/models`) |
 | Decisions | ✅ | - | `/v1/systemone` |
 | Image Generation | ❌ | ❌ | - |
 | Speech (TTS) | ❌ | ❌ | - |
@@ -97,13 +97,24 @@ Response returns embedding vectors with token usage.
 
 # 5. List Models
 
-Lists models currently loaded in Ollama with capabilities and context information.
+Reads Ollama's native catalog, `/api/tags`, which lists the models available locally (pulled), whether or not they are loaded in memory. For each model Bifrost returns:
+
+| Field | Value |
+|-------|-------|
+| `context_length` | Context length, when Ollama reports one |
+| `created` | When the model was last modified, as a Unix timestamp |
+| `owned_by` | Namespace of the model name, or `library` when it has none |
+| `supported_methods` | Request types the model can serve: chat, Responses and text completions, embeddings, or decisions |
+| `supported_parameters` | `tools` and `thinking`, when the model supports them |
+| `architecture.input_modalities` | `text` and `image`, for vision models |
+
+Bifrost falls back to the OpenAI-compatible `/v1/models` when `/api/tags` answers 404, 405 or 501, or answers 200 without a `models` array, as some Ollama-compatible proxies do. Models listed this way may lack the details above. Authentication errors (401 and 403) do not fall back: they are returned as they are.
 
 ---
 
 # 6. Decisions
 
-Ollama can run System One decision models locally: `nimble`, `tev1`, `clef`, `clef-flash`, and `laya`, with or without a tag (`tev1:0.8b`). Pull the model in Ollama, then call [`/v1/decisions`](/quickstart/gateway/decisions). Each model needs a minimum Ollama server version: `nimble` and `tev1` need 0.35 or later, `clef` and `clef-flash` need 0.35.1 or later, and `laya` needs 0.40.0 or later.
+Ollama can run System One decision models locally: `nimble`, `tev1`, `clef`, `clef-flash`, and `laya`, with or without a tag (`tev1:0.8b`). Pull the model in Ollama, then call [`/v1/decisions`](/quickstart/gateway/decisions). All of them need Ollama 0.40.4 or later.
 
 ```bash
 curl http://localhost:8080/v1/decisions \

@@ -247794,7 +247794,7 @@
     },
     {
       "name": "201. Ollama decisions (ollama-decisions)",
-      "description": "The ollama provider serves local System One decision models (nimble, tev1, clef, clef-flash, laya) natively on POST {key url}/v1/systemone, in Typesafe's systemone shape plus Ollama's top-level images and keep_alive. Questions and state go through Typesafe's converter; keep_alive (a duration string or a number of seconds) and native images are lifted out of extra params into typed fields, so they reach Ollama without x-bf-passthrough-extra-params. A keep_alive that is neither a string nor a number is a local 400. Ollama's own errors, which arrive as {\"error\":\"...\"}, are passed through with their status and plain message.\n\nEvery case is [PREVIEW]: it needs a local Ollama (v0.35.0 or later) on localhost:11434 with tev1:0.8b-q8_0 pulled (`ollama pull tev1:0.8b-q8_0`, about 800 MB, text-only), which the harness cannot provision. Run with INCLUDE_PREVIEW=1. The shared profile's ollama key lists its models explicitly instead of *, so prefix-less requests are never routed to Ollama; tev1:bifrost-harness-missing is listed only so case 5 reaches Ollama and gets its 404.\n\nNot covered here: input_image parts (moved into Ollama's images array, data URLs sent as raw base64) need a vision model such as clef-flash, so they are pinned by Go unit tests in core/providers/ollama only. The native /typesafe/v1/systemone route answers in Typesafe's shape without extra_fields, so case 6 pins routing and the native answer; keep_alive on the wire is pinned by cases 2 and 3. /v1/responses and /v1/chat/completions do not serve decisions.",
+      "description": "The ollama provider serves local System One decision models (nimble, tev1, clef, clef-flash, laya) natively on POST {key url}/v1/systemone, in Typesafe's systemone shape plus Ollama's top-level images and keep_alive. Questions and state go through Typesafe's converter; keep_alive (a duration string or a number of seconds) and native images are lifted out of extra params into typed fields, so they reach Ollama without x-bf-passthrough-extra-params. A keep_alive that is neither a string nor a number is a local 400. Ollama's own errors, which arrive as {\"error\":\"...\"}, are passed through with their status and plain message.\n\nEvery case is [PREVIEW]: it needs a local Ollama (v0.40.4 or later) on localhost:11434 with tev1:0.8b-q8_0 pulled (`ollama pull tev1:0.8b-q8_0`, about 800 MB, text-only), which the harness cannot provision. Run with INCLUDE_PREVIEW=1. The shared profile's ollama key lists its models explicitly instead of *, so prefix-less requests are never routed to Ollama; tev1:bifrost-harness-missing is listed only so case 5 reaches Ollama and gets its 404.\n\nNot covered here: input_image parts (moved into Ollama's images array, data URLs sent as raw base64) need a vision model such as clef-flash, so they are pinned by Go unit tests in core/providers/ollama only. The native /typesafe/v1/systemone route answers in Typesafe's shape without extra_fields, so case 6 pins routing and the native answer; keep_alive on the wire is pinned by cases 2 and 3. /v1/responses and /v1/chat/completions do not serve decisions.",
       "item": [
         {
           "name": "[PREVIEW] /v1/decisions - mixed kinds return typed answers and usage - ollama/tev1:0.8b-q8_0",
@@ -372581,6 +372581,145 @@
               ]
             }
           }
+        }
+      ]
+    },
+    {
+      "name": "605. Ollama native model catalog metadata (#10804 / PR #10817)",
+      "description": "Issue #10804: Ollama's OpenAI-compatible /v1/models listing exposes only id/created/owned_by, while the native /api/tags catalog exposes modified_at, details.context_length, and capabilities. GET /v1/models?provider=ollama reaches OllamaProvider.listNativeModelsByKey, which now reads /api/tags and maps context length into context_length, callable capabilities (completion, embedding, decision) into supported_methods, tool/thinking capabilities into supported_parameters, and vision into input modalities before the gateway serializes the client response. tev1 is a decision model: Ollama lists it with only the decision capability, so its supported_methods is exactly ['decisions'], with no chat or text method.\n\nThe GenAI list and metadata routes translate supported methods to Gemini names. Neither route should advertise a generation method for tev1. Both return an empty supportedGenerationMethods array.\n\nThese [PREVIEW] cases need a local Ollama v0.40.4 or later on localhost:11434 with tev1:0.8b-q8_0 pulled (`ollama pull tev1:0.8b-q8_0`), matching the shared harness profile. Run with INCLUDE_PREVIEW=1. The fallback to /v1/models is covered by Go unit tests because a live native Ollama server always serves /api/tags.",
+      "item": [
+        {
+          "name": "[PREVIEW] /v1/models - native catalog exposes context length and the decisions method - ollama/tev1:0.8b-q8_0 - #10804",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Ollama native catalog metadata reaches the gateway model list', function () {",
+                  "  var text = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.eql(200);",
+                  "  var data = pm.response.json().data || [];",
+                  "  var byId = {};",
+                  "  data.forEach(function (model) { byId[model.id] = model; });",
+                  "  var model = byId['ollama/tev1:0.8b-q8_0'];",
+                  "  pm.expect(model, 'ollama/tev1:0.8b-q8_0 missing: ' + text).to.exist;",
+                  "  pm.expect(model.context_length, 'context length missing: ' + text).to.be.a('number').and.to.be.above(0);",
+                  "  pm.expect(model.supported_methods, 'a decision model lists only decisions: ' + text).to.eql(['decisions']);",
+                  "  pm.expect(model.created, 'modified time missing: ' + text).to.be.a('number').and.to.be.above(0);",
+                  "  pm.expect(model.owned_by, 'owner missing: ' + text).to.eql('library');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models?provider=ollama",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "ollama"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[PREVIEW] /genai/v1beta/models - GenAI model list omits decisions - ollama/tev1:0.8b-q8_0 - #10804",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('GenAI model list exposes no generation methods for a decision-only model', function () {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'GenAI model list failed: ' + text).to.eql(200);",
+                  "  var models = pm.response.json().models;",
+                  "  pm.expect(models, 'missing models: ' + text).to.be.an('array');",
+                  "  var model = models.filter(function (m) { return m.name === 'models/tev1:0.8b-q8_0'; })[0];",
+                  "  pm.expect(model, 'decision model missing: ' + text).to.exist;",
+                  "  pm.expect(model.name, 'unexpected model: ' + text).to.eql('models/tev1:0.8b-q8_0');",
+                  "  pm.expect(model.supportedGenerationMethods, 'unexpected generation methods: ' + text).to.eql([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-model-provider",
+                "value": "ollama"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[PREVIEW] /genai/v1beta/models/tev1:0.8b-q8_0 - GenAI model metadata omits decisions - ollama/tev1:0.8b-q8_0 - #10804",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('GenAI model metadata exposes no generation methods for a decision-only model', function () {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'GenAI model metadata failed: ' + text).to.eql(200);",
+                  "  var model = pm.response.json();",
+                  "  pm.expect(model.name, 'unexpected model: ' + text).to.eql('models/tev1:0.8b-q8_0');",
+                  "  pm.expect(model.supportedGenerationMethods, 'unexpected generation methods: ' + text).to.eql([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-model-provider",
+                "value": "ollama"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/tev1:0.8b-q8_0",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "tev1:0.8b-q8_0"
+              ]
+            }
+          },
+          "response": []
         }
       ]
     },
