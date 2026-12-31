@@ -2025,11 +2025,21 @@ func (h *HybridLogStore) CountUsageRows(ctx context.Context, table string, since
 var errHybridGovernanceDiagnosticsUnsupported = errors.New("log store does not support governance diagnostics queries")
 
 // GovernanceCounterUsage forwards to the inner store.
-func (h *HybridLogStore) GovernanceCounterUsage(ctx context.Context, counters []UsageCounter, limits GovernanceQueryLimits) ([]GovernanceUsageGroup, []GovernanceUsageFailure) {
+func (h *HybridLogStore) GovernanceCounterUsage(ctx context.Context, counters []UsageCounter, until time.Time, limits GovernanceQueryLimits) ([]GovernanceUsageGroup, []GovernanceUsageFailure) {
 	if inner, ok := h.inner.(GovernanceDiagnosticsReader); ok {
-		return inner.GovernanceCounterUsage(ctx, counters, limits)
+		return inner.GovernanceCounterUsage(ctx, counters, until, limits)
 	}
 	return nil, []GovernanceUsageFailure{{Table: "*", Kind: "*", Err: errHybridGovernanceDiagnosticsUnsupported.Error(), Cause: errHybridGovernanceDiagnosticsUnsupported}}
+}
+
+// GovernanceSlicedCounterUsage forwards to the inner store.
+func (h *HybridLogStore) GovernanceSlicedCounterUsage(ctx context.Context, table string, passes [][]UsageCounter, until time.Time, limits GovernanceQueryLimits) ([][]GovernanceUsageGroup, GovernanceSliceWalk) {
+	if inner, ok := h.inner.(GovernanceDiagnosticsReader); ok {
+		return inner.GovernanceSlicedCounterUsage(ctx, table, passes, until, limits)
+	}
+	// Like a walk the inner store refuses up front: nothing summed, stopped at the zero time.
+	var at time.Time
+	return make([][]GovernanceUsageGroup, len(passes)), GovernanceSliceWalk{Table: table, Until: until, To: &at, Err: errHybridGovernanceDiagnosticsUnsupported.Error(), Cause: errHybridGovernanceDiagnosticsUnsupported}
 }
 
 // GovernanceRootUsage forwards to the inner store.
@@ -2050,9 +2060,9 @@ func (h *HybridLogStore) GovernanceUsageRows(ctx context.Context, root Governanc
 }
 
 // GovernanceScopeUsage forwards to the inner store.
-func (h *HybridLogStore) GovernanceScopeUsage(ctx context.Context, counters []GovernanceScopeCounter, limits GovernanceQueryLimits) []GovernanceScopeUsage {
+func (h *HybridLogStore) GovernanceScopeUsage(ctx context.Context, counters []GovernanceScopeCounter, until time.Time, limits GovernanceQueryLimits) []GovernanceScopeUsage {
 	if inner, ok := h.inner.(GovernanceDiagnosticsReader); ok {
-		return inner.GovernanceScopeUsage(ctx, counters, limits)
+		return inner.GovernanceScopeUsage(ctx, counters, until, limits)
 	}
 	usages := make([]GovernanceScopeUsage, len(counters))
 	for i, counter := range counters {

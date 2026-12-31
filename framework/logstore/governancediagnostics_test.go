@@ -96,7 +96,7 @@ func checkGovernanceIDMatch(t *testing.T, store GovernanceDiagnosticsReader, log
 		log(fmt.Sprintf("row%d", i), since.Add(time.Duration(i+1)*time.Minute), "success", "n1", "u1", "vk1", 1, 10, named, named, false, false)
 	}
 	for i, id := range ids {
-		groups, failures := store.GovernanceCounterUsage(ctx, []UsageCounter{{Kind: UsageBudget, ID: id, Since: since}}, limits)
+		groups, failures := store.GovernanceCounterUsage(ctx, []UsageCounter{{Kind: UsageBudget, ID: id, Since: since}}, time.Now(), limits)
 		require.Empty(t, failures, id)
 		require.Equal(t, map[string]float64{"budget:" + id: 1}, governanceSums(groups), id)
 		for _, match := range [][2][]string{{{id}, nil}, {nil, {id}}} {
@@ -187,7 +187,7 @@ func TestGovernanceCounterUsageMatchesUsageTotals(t *testing.T) {
 				{Kind: UsageRateLimitRequests, ID: "r2", Since: since},
 			}
 
-			groups, failures := store.GovernanceCounterUsage(ctx, counters, GovernanceQueryLimits{PerQuery: 10 * time.Second})
+			groups, failures := store.GovernanceCounterUsage(ctx, counters, time.Now(), GovernanceQueryLimits{PerQuery: 10 * time.Second})
 			require.Empty(t, failures)
 			sums := map[string]float64{}
 			for _, group := range groups {
@@ -233,7 +233,7 @@ func TestGovernanceCounterUsageReportsFailedQueries(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 			counters := []UsageCounter{{Kind: UsageBudget, ID: "b1"}, {Kind: UsageRateLimitRequests, ID: "r1", Since: time.Now()}}
-			groups, failures := store.GovernanceCounterUsage(ctx, counters, GovernanceQueryLimits{PerQuery: time.Second})
+			groups, failures := store.GovernanceCounterUsage(ctx, counters, time.Now(), GovernanceQueryLimits{PerQuery: time.Second})
 			require.Empty(t, groups)
 			// Every table was tried for both windows: three for the budget, three for the requests window.
 			require.Len(t, failures, 6)
@@ -445,7 +445,7 @@ func TestGovernanceCounterUsageWindowStartsInsideAMillisecond(t *testing.T) {
 			groups, failures := store.GovernanceCounterUsage(context.Background(), []UsageCounter{
 				{Kind: UsageBudget, ID: "b1", Since: base.Add(500 * time.Microsecond)},
 				{Kind: UsageBudget, ID: "b2", Since: between},
-			}, GovernanceQueryLimits{PerQuery: 10 * time.Second})
+			}, time.Now(), GovernanceQueryLimits{PerQuery: 10 * time.Second})
 			require.Empty(t, failures)
 			require.Equal(t, map[string]float64{"budget:b1": 2, "budget:b2": 2}, governanceSums(groups))
 		})
@@ -474,7 +474,7 @@ func TestGovernanceCounterUsageSkipsWindowsBeforeTheInsertFloor(t *testing.T) {
 		{Kind: UsageBudget, ID: "b1", Since: base.Add(2 * time.Minute)},
 		{Kind: UsageBudget, ID: "b2", Since: base.Add(6 * time.Minute)},
 	}
-	groups, failures := store.GovernanceCounterUsage(ctx, counters, limits)
+	groups, failures := store.GovernanceCounterUsage(ctx, counters, time.Now(), limits)
 	require.Len(t, failures, 1)
 	require.Equal(t, "logs", failures[0].Table)
 	require.Equal(t, []string{"b1"}, failures[0].CounterIDs)
@@ -487,7 +487,7 @@ func TestGovernanceCounterUsageSkipsWindowsBeforeTheInsertFloor(t *testing.T) {
 	groups, failures = store.GovernanceCounterUsage(ctx, []UsageCounter{
 		{Kind: UsageBudget, ID: "b1", Since: base.Add(5 * time.Minute)},
 		{Kind: UsageBudget, ID: "b2", Since: base.Add(5*time.Minute + time.Millisecond)},
-	}, limits)
+	}, time.Now(), limits)
 	require.Len(t, failures, 1)
 	require.Equal(t, []string{"b1"}, failures[0].CounterIDs)
 	require.True(t, failures[0].Skipped)
@@ -498,13 +498,13 @@ func TestGovernanceCounterUsageSkipsWindowsBeforeTheInsertFloor(t *testing.T) {
 	for i := range GovernanceDiagnosticsMaxLikeIDs + 50 {
 		many = append(many, UsageCounter{Kind: UsageBudget, ID: fmt.Sprintf("pad%03d", i), Since: base.Add(7 * time.Minute)})
 	}
-	groups, failures = store.GovernanceCounterUsage(ctx, many, limits)
+	groups, failures = store.GovernanceCounterUsage(ctx, many, time.Now(), limits)
 	require.Len(t, failures, 1)
 	require.Equal(t, []string{"b1"}, failures[0].CounterIDs)
 	require.Equal(t, map[string]float64{"budget:b2": 4}, governanceSums(groups))
 
 	// Without the budget nothing is skipped, and the join's per-counter window starts still hold.
-	groups, failures = store.GovernanceCounterUsage(ctx, many, GovernanceQueryLimits{PerQuery: 10 * time.Second})
+	groups, failures = store.GovernanceCounterUsage(ctx, many, time.Now(), GovernanceQueryLimits{PerQuery: 10 * time.Second})
 	require.Empty(t, failures)
 	require.Equal(t, map[string]float64{"budget:b1": 8, "budget:b2": 4}, governanceSums(groups))
 
@@ -513,14 +513,14 @@ func TestGovernanceCounterUsageSkipsWindowsBeforeTheInsertFloor(t *testing.T) {
 	groups, failures = store.GovernanceCounterUsage(ctx, []UsageCounter{
 		{Kind: UsageBudget, ID: "b1", Since: base.Add(5 * time.Minute)},
 		{Kind: UsageBudget, ID: "b2", Since: base.Add(5*time.Minute + time.Millisecond)},
-	}, limits)
+	}, time.Now(), limits)
 	require.Len(t, failures, 1)
 	require.Equal(t, []string{"b1"}, failures[0].CounterIDs)
 	require.Equal(t, map[string]float64{"budget:b2": 4}, governanceSums(groups))
 
 	// Rows written before inc_number existed have none. The floor then comes from the timestamps, and is the same.
 	require.NoError(t, store.db.Exec("UPDATE logs SET inc_number = NULL WHERE id <> 'r9'").Error)
-	groups, failures = store.GovernanceCounterUsage(ctx, counters, limits)
+	groups, failures = store.GovernanceCounterUsage(ctx, counters, time.Now(), limits)
 	require.Len(t, failures, 1)
 	require.Equal(t, []string{"b1"}, failures[0].CounterIDs)
 	require.Contains(t, failures[0].Err, "before "+base.Add(5*time.Minute).Format(time.RFC3339Nano))
@@ -733,7 +733,7 @@ func TestClickHouseGovernanceCounterUsage(t *testing.T) {
 		{Kind: UsageRateLimitRequests, ID: "r2", Since: since},
 	}
 	limits := GovernanceQueryLimits{PerQuery: 10 * time.Second, MaxRows: 200000}
-	groups, failures := ch.GovernanceCounterUsage(ctx, counters, limits)
+	groups, failures := ch.GovernanceCounterUsage(ctx, counters, time.Now(), limits)
 	require.Empty(t, failures)
 	sums := governanceSums(groups)
 
@@ -764,7 +764,7 @@ func TestClickHouseGovernanceCounterUsage(t *testing.T) {
 	// rows, so they are read.
 	tight := limits
 	tight.MaxRows = 4
-	groups, failures = ch.GovernanceCounterUsage(ctx, counters, tight)
+	groups, failures = ch.GovernanceCounterUsage(ctx, counters, time.Now(), tight)
 	skipped := map[string]bool{}
 	for _, failure := range failures {
 		require.True(t, failure.Skipped, failure.Err)
@@ -786,7 +786,7 @@ func TestClickHouseGovernanceCounterUsage(t *testing.T) {
 	// A count that fails is a failure naming the chunk, never a zero: every table for both windows.
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	groups, failures = ch.GovernanceCounterUsage(cancelled, []UsageCounter{{Kind: UsageBudget, ID: "b1"}, {Kind: UsageRateLimitRequests, ID: "r1", Since: since}}, limits)
+	groups, failures = ch.GovernanceCounterUsage(cancelled, []UsageCounter{{Kind: UsageBudget, ID: "b1"}, {Kind: UsageRateLimitRequests, ID: "r1", Since: since}}, time.Now(), limits)
 	require.Empty(t, groups)
 	require.Len(t, failures, 6)
 	require.Equal(t, []string{"b1"}, failures[0].CounterIDs)
