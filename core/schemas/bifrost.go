@@ -69,6 +69,7 @@ const (
 	OpencodeGo     ModelProvider = "opencode-go"
 	OpencodeZen    ModelProvider = "opencode-zen"
 	Groq           ModelProvider = "groq"
+	Gnani          ModelProvider = "gnani"
 	SGL            ModelProvider = "sgl"
 	Parasail       ModelProvider = "parasail"
 	Perplexity     ModelProvider = "perplexity"
@@ -124,6 +125,7 @@ var StandardProviders = []ModelProvider{
 	Cohere,
 	DeepSeek,
 	Gemini,
+	Gnani,
 	Groq,
 	Mistral,
 	Ollama,

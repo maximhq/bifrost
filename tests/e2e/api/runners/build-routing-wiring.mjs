@@ -34,12 +34,15 @@ import {
   events,
   request,
   item,
+  providerStem,
   folderPrerequest,
   pollPrerequest,
   pollTest,
   singleTest,
   catalogReadyAssertLines,
   mutationTest,
+  nativeProviderCreateEvents,
+  skipUnownedProvider,
   cleanupTest,
   allowDirectKeysItems,
   restoreClientConfigItem,
@@ -70,6 +73,7 @@ const BEDROCK_S3_UNLISTED_BUCKET = `${BEDROCK_S3_MEDIA_BUCKET}-unlisted`;
 const s3Image = (url) => [{ type: "text", text: "describe" }, { type: "image_url", image_url: { url } }];
 
 const PROVIDERS = {
+  gnani: { base: "gnani", env: "GNANI_API_KEY", model: "evon-v3.5", standardOnly: true },
   openai: { base: "openai", env: "OPENAI_API_KEY", model: "gpt-4o-mini", altModel: "gpt-4o" },
   anthropic: { base: "anthropic", env: "ANTHROPIC_API_KEY", model: "claude-haiku-4-5", altModel: "claude-sonnet-4-5" },
   gemini: { base: "gemini", env: "GEMINI_API_KEY", model: "gemini-2.5-flash", altModel: "gemini-2.5-flash-lite" },
@@ -165,11 +169,9 @@ function keyBody(k, name, prov) {
 
 const keyNameSeg = (sid, kid) => `catwiring-rt-${sid}-${kid}-{{run_id}}`;
 const jsKeyName = (sid, kid) => `'catwiring-rt-${sid}-${kid}-' + pm.variables.get('run_id')`;
-// JS expression for a provider's run-scoped name (ref "self" = primary provider).
-const jsSegFor = (sid, ref) =>
-  !ref || ref === "self"
-    ? `'${NAME_PREFIX}${sid}-' + pm.variables.get('run_id')`
-    : `'${NAME_PREFIX}${sid}-${ref}-' + pm.variables.get('run_id')`;
+const stemFor = (sid, ref) => providerStem(NAME_PREFIX + sid + (!ref || ref === "self" ? "" : "-" + ref));
+const providerSeg = (sid, ref) => `${stemFor(sid, ref)}-{{run_id}}`;
+const jsSegFor = (sid, ref) => `'${stemFor(sid, ref)}-' + pm.variables.get('run_id')`;
 
 // A VK provider config. provider_ref 'self' targets this scenario's provider.
 function vkProvider({ providerRef = "self", keyIds = ["*"], allowedModels = ["*"], blacklistedModels = [], weight = 1 } = {}) {
@@ -177,8 +179,6 @@ function vkProvider({ providerRef = "self", keyIds = ["*"], allowedModels = ["*"
 }
 
 const keyId = (kid) => `${kid}-{{run_id}}`;
-const providerSeg = (sid) => NAME_PREFIX + sid + "-{{run_id}}";
-const jsProviderName = (sid) => `'${NAME_PREFIX}${sid}-' + pm.variables.get('run_id')`;
 
 // --------------------------------------------------------------------------- //
 // Assertion line builders
@@ -228,7 +228,9 @@ function routeAssertLines(sid, step, jsNameOf) {
     const lines = [
       "if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
       "var body = pm.response.json();",
-      "if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+      step.responses
+        ? "if (!Array.isArray(body.output) || body.output.length === 0) { throw new Error('no response output'); }"
+        : "if (!Array.isArray(body.choices) || body.choices.length === 0) { throw new Error('no choices'); }",
       "var ri = (body.extra_fields || {}).routing_info || {};",
       ...routeHeaderLines(step, jsNameOf),
     ];
@@ -247,6 +249,10 @@ function routeAssertLines(sid, step, jsNameOf) {
       lines.push(
         `if (!ri.resolved_key_alias || ri.resolved_key_alias.model_id !== ${JSON.stringify(step.expectResolvedModelId)}) { throw new Error('resolved_key_alias=' + JSON.stringify(ri.resolved_key_alias)); }`
       );
+    }
+    if (step.expectDirectModel) {
+      lines.push(`var directModel = pm.variables.replaceIn(${JSON.stringify(step.model)});`);
+      lines.push("if (ri.model !== directModel || ri.resolved_key_alias) { throw new Error('expected direct route for ' + directModel + ': ' + JSON.stringify(ri)); }");
     }
     if (step.expectIsFallback != null) {
       lines.push(`if (Boolean(ri.is_fallback) !== ${JSON.stringify(step.expectIsFallback)}) { throw new Error('is_fallback=' + ri.is_fallback); }`);
@@ -269,6 +275,17 @@ function routeAssertLines(sid, step, jsNameOf) {
     // Run variables such as {{run_id}} are not substituted inside script source, so resolve them here.
     lines.push(`var expectedSubstr = pm.variables.replaceIn(${JSON.stringify(step.expectErrorSubstr)});`);
     lines.push("if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }");
+  }
+  if (step.expectErrorMessage != null) {
+    lines.push(`var expectedMessage = pm.variables.replaceIn(${JSON.stringify(step.expectErrorMessage)});`);
+    lines.push("if (msg !== expectedMessage) { throw new Error('error message=' + msg + ' expected ' + expectedMessage); }");
+  }
+  if (step.expectErrorProviderRef != null) {
+    lines.push(`if ((body.extra_fields || {}).provider !== ${jsNameOf(step.expectErrorProviderRef)}) { throw new Error('error provider=' + (body.extra_fields || {}).provider); }`);
+  }
+  if (step.expectNoSelectedKey) {
+    lines.push("var ri = (body.extra_fields || {}).routing_info || {};");
+    lines.push("if (ri.key || pm.response.headers.get('x-bifrost-routing-info-key')) { throw new Error('unexpected selected key: ' + JSON.stringify(ri)); }");
   }
   if (step.expectErrorType) {
     lines.push(`if (body.type !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('error type=' + body.type + ' expected ${step.expectErrorType}'); }`);
@@ -421,7 +438,6 @@ function vkWeightAssertLines(step, jsNameOf) {
 
 function expandScenario(sc) {
   const sid = sc.id;
-  const seg = providerSeg(sid);
   const cleanupProvider = `cleanup: delete provider [${sid}]`;
   const cleanupVk = `cleanup: delete vk [${sid}]`;
   // A failing step jumps to the FIRST cleanup item so the whole teardown runs in
@@ -433,7 +449,7 @@ function expandScenario(sc) {
   // A scenario may stand up more than one provider (e.g. governance LB across
   // providers). ref "self" is the scenario's primary provider; any other ref
   // gets its own run-scoped name. All created providers are torn down.
-  const segFor = (ref) => (!ref || ref === "self" ? seg : `${NAME_PREFIX}${sid}-${ref}-{{run_id}}`);
+  const segFor = (ref) => providerSeg(sid, ref);
   // Resolve each provider ref (kind-aware). A "custom" provider is run-namespaced
   // (parallel-safe); a "standard" provider uses the fixed base-type name (e.g.
   // "openai") — a GLOBAL singleton, so standard-provider scenarios are NOT
@@ -506,12 +522,12 @@ function expandScenario(sc) {
         }
         const name = uniq("add provider" + plabel);
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
-          events(null, mutationTest(name, [200, 201], cleanupTarget))));
+          prov.base === "gnani" ? nativeProviderCreateEvents(name, cleanupTarget, "owns_" + pseg) : events(null, mutationTest(name, [200, 201], cleanupTarget))));
         for (const k of step.keys || []) {
           const kname = uniq("add key " + k.id + plabel);
           items.push(item(nextId("add-key"), kname,
             request("POST", url(["api", "providers", pseg, "keys"]), keyBody(k, keyNameSeg(sid, k.id), prov)),
-            events(null, mutationTest(kname, [200, 201], cleanupTarget))));
+            events(prov.base === "gnani" ? skipUnownedProvider("owns_" + pseg, cleanupTarget) : null, mutationTest(kname, [200, 201], cleanupTarget))));
         }
         catalogPending.push({ ref: step.ref || "self", keys: step.keys || [] });
         break;
@@ -560,8 +576,9 @@ function expandScenario(sc) {
           // specific provider in a multi-provider scenario (default: self).
           model: step.bareModel ? step.model : `${nameOf(step.routeRef)}/${step.model}`,
           // content replaces the prompt with content parts, for a step whose request names media.
-          messages: [{ role: "user", content: step.content || "Reply with the single word: ok." }],
-          max_tokens: 5,
+          ...(step.responses
+            ? { input: "Reply with the single word: ok.", max_output_tokens: 16 }
+            : { messages: [{ role: "user", content: step.content || "Reply with the single word: ok." }], max_tokens: 5 }),
         };
         // Request-level fallbacks. The /v1 OpenAI-compatible endpoint takes the
         // string "provider/model" form (not the {provider,model} object form).
@@ -570,7 +587,8 @@ function expandScenario(sc) {
         }
         // endpoint: "v1" (default) is /v1/chat/completions, "openai" the OpenAI drop-in route and
         // "anthropic" the Anthropic Messages route (same body: model, messages, max_tokens).
-        const path = { v1: ["v1", "chat", "completions"], openai: ["openai", "v1", "chat", "completions"], anthropic: ["anthropic", "v1", "messages"] }[step.endpoint || "v1"];
+        const operation = step.responses ? ["responses"] : ["chat", "completions"];
+        const path = { v1: ["v1", ...operation], openai: ["openai", "v1", ...operation], anthropic: ["anthropic", "v1", "messages"] }[step.endpoint || "v1"];
         // requestId sends a known x-request-id, kept as reqid_<sid>, so later steps can read this
         // request's own log row (its id) and its fallback attempts' rows (their parent_request_id).
         const pre = step.requestId ? [
@@ -603,9 +621,20 @@ function expandScenario(sc) {
         const ref = step.ref || "self";
         const name = uniq(step.label);
         const prov = PROVIDERS[providerByRef[ref].pt];
+        const body = keyBody(step.key, keyNameSeg(sid, step.key.id), prov);
+        if (step.clearBlacklist) body.blacklisted_models = [];
         items.push(item(nextId("update-key"), name,
-          request("PUT", url(["api", "providers", nameOf(ref), "keys", keyId(step.key.id)]), keyBody(step.key, keyNameSeg(sid, step.key.id), prov)),
-          events(null, mutationTest(name, [200], cleanupTarget))));
+          request("PUT", url(["api", "providers", nameOf(ref), "keys", keyId(step.key.id)]), body),
+          events(prov.base === "gnani" ? skipUnownedProvider("owns_" + nameOf(ref), cleanupTarget) : null, mutationTest(name, [200], cleanupTarget))));
+        break;
+      }
+      case "deleteKey": {
+        const ref = step.ref || "self";
+        const name = uniq(step.label);
+        const guard = nameOf(ref) === "gnani" ? skipUnownedProvider("owns_gnani", cleanupTarget) : null;
+        items.push(item(nextId("delete-key"), name,
+          request("DELETE", url(["api", "providers", nameOf(ref), "keys", keyId(step.id)]), null),
+          events(guard, mutationTest(name, [200, 204], cleanupTarget))));
         break;
       }
       case "aliasPricing": {
@@ -651,8 +680,11 @@ function expandScenario(sc) {
       }
       case "deleteProvider": {
         const name = uniq(step.label);
+        const native = nameOf(step.ref) === "gnani";
+        const verify = mutationTest(name, [200, 204], cleanupTarget);
+        if (native) verify.push("if ([200, 204, 404].includes(pm.response.code)) { pm.collectionVariables.unset('owns_gnani'); }");
         items.push(item(nextId("delete-provider"), name, request("DELETE", url(["api", "providers", nameOf(step.ref)]), null),
-          events(null, mutationTest(name, [200, 204], cleanupTarget))));
+          events(native ? skipUnownedProvider("owns_gnani", cleanupTarget) : null, verify)));
         // A deleted provider has no models left to wait for.
         catalogPending = catalogPending.filter((p) => p.ref !== step.ref);
         break;
@@ -812,20 +844,47 @@ function expandScenario(sc) {
     const cname = ref === "self" ? cleanupProvider : `cleanup: delete provider ${ref} [${sid}]`;
     cleanupItems.push(item(`rt-${sid}-cleanup-provider-${ref}`, cname,
       request("DELETE", url(["api", "providers", nameOf(ref)]), null),
-      events(null, cleanupTest(cname))));
+      events(nameOf(ref) === "gnani" ? skipUnownedProvider("owns_" + nameOf(ref)) : null, cleanupTest(cname))));
   }
 
   return {
     name: sc.title,
     description: sc.description,
     item: [...items, { name: "Cleanup", item: cleanupItems }],
-    event: events(folderPrerequest([]), null),
+    event: events(folderPrerequest(sc.requiredVars || []), null),
   };
 }
 
 // --------------------------------------------------------------------------- //
 // Scenarios — governance × model-catalog routing
 // --------------------------------------------------------------------------- //
+
+const GNANI_SIBLING = "catwiring-gnani-sibling-{{run_id}}";
+const GNANI_SHARED_ALIAS = "CatWiring-Gnani-{{run_id}}";
+const GNANI_PEER = providerSeg("gnani-bare-alias", "peer");
+const GNANI_ROUTE_ALIAS = "catwiring-{{run_id}}-evon";
+const GNANI_ROUTE_ALIASES = { "regex:^catwiring-{{run_id}}-(.+)$": "$1-v3.5" };
+
+function evonKey(enabled) {
+  return key({ id: "k1", enabled, models: [GNANI_ROUTE_ALIAS, PROVIDERS.gnani.model], blacklisted: [GNANI_ROUTE_ALIAS], aliases: GNANI_ROUTE_ALIASES });
+}
+
+function routeEntryPoints(step) {
+  return [
+    step,
+    { ...step, responses: true, label: step.label + " (Responses)" },
+    { ...step, endpoint: "openai", label: step.label + " (OpenAI chat)" },
+    { ...step, endpoint: "openai", responses: true, label: step.label + " (OpenAI Responses)" },
+  ];
+}
+
+function refusedGnaniRoute(model, label) {
+  return {
+    type: "route", model, label, useVk: false, expectStatus: 400,
+    expectErrorType: "no_key_supports_model", expectErrorMessage: `no keys found that support model: ${model}`,
+    expectErrorProviderRef: "self", expectNoSelectedKey: true,
+  };
+}
 
 const SCENARIOS = [
   {
@@ -907,6 +966,81 @@ const SCENARIOS = [
       { type: "addProvider", keys: [key({ id: "k1", models: ["catwiring-alias-{{run_id}}"], aliases: { "catwiring-alias-{{run_id}}": MODEL_B } })] },
       { type: "route", model: "catwiring-alias-{{run_id}}", useVk: false, expectStatus: 200, expectResolvedModelId: MODEL_B, label: "alias routes (resolves to the model id)" },
       { type: "route", model: MODEL_B, useVk: false, expectStatus: 400, expectErrorSubstr: "no keys found that support model", label: "resolved id routed directly → 400 (not in Models)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "gnani-key-mutations",
+    title: "Wildcard blacklist and key deletion take effect on the next Gnani request",
+    description: "A wildcard key serves Evon until it is blacklisted. After restoring direct access and deleting that key, only the sibling alias remains routable.",
+    requiredVars: ["gnaniConfigured"],
+    steps: [
+      { type: "addProvider", providerType: "gnani", keys: [
+        key({ id: "k1", models: ["*"] }),
+        key({ id: "k2", models: [GNANI_SIBLING], aliases: { [GNANI_SIBLING]: PROVIDERS.gnani.model } }),
+      ] },
+      { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 200, expectKeyId: "k1", expectDirectModel: true, label: "the wildcard key serves Evon" },
+      { type: "updateKey", key: key({ id: "k1", models: ["*"], blacklisted: [PROVIDERS.gnani.model] }), label: "blacklist Evon on the wildcard key" },
+      refusedGnaniRoute(PROVIDERS.gnani.model, "the blacklist overrides wildcard access"),
+      { type: "updateKey", key: key({ id: "k1", models: [PROVIDERS.gnani.model] }), clearBlacklist: true, label: "restore only direct Evon access" },
+      { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 200, expectKeyId: "k1", expectDirectModel: true, label: "the updated key serves Evon" },
+      { ...refusedGnaniRoute(GNANI_SIBLING, "the direct-only key refuses the sibling alias"), pinKey: "k1",
+        expectErrorMessage: `no supported key found with id "${keyId("k1")}" for provider: gnani and model: ${GNANI_SIBLING}` },
+      { type: "route", model: GNANI_SIBLING, useVk: false, expectStatus: 200, expectKeyId: "k2", expectResolvedModelId: PROVIDERS.gnani.model, label: "the sibling key serves its alias" },
+      { type: "deleteKey", id: "k1", label: "delete the direct Evon key" },
+      refusedGnaniRoute(PROVIDERS.gnani.model, "the deleted key can no longer serve Evon"),
+      { type: "route", model: GNANI_SIBLING, useVk: false, expectStatus: 200, expectKeyId: "k2", expectResolvedModelId: PROVIDERS.gnani.model, label: "the surviving key still serves its alias" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "gnani-pattern-alias-route",
+    title: "Gnani routes a concrete regex alias to Evon",
+    description: "A key initially serves Evon only through its regex alias. Blacklisting the alias, disabling the key and re-enabling it each affect the next request.",
+    requiredVars: ["gnaniConfigured"],
+    steps: [
+      { type: "addProvider", providerType: "gnani", keys: [
+        key({ id: "k1", models: [GNANI_ROUTE_ALIAS], aliases: GNANI_ROUTE_ALIASES }),
+      ] },
+      ...routeEntryPoints({ type: "route", model: GNANI_ROUTE_ALIAS, useVk: false, expectStatus: 200, expectKeyId: "k1", expectResolvedModelId: PROVIDERS.gnani.model, label: "key serves the expanded alias" }),
+      ...routeEntryPoints(refusedGnaniRoute(PROVIDERS.gnani.model, "key rejects a direct request for the target")),
+      { type: "updateKey", key: evonKey(true), label: "blacklist the alias and allow direct Evon requests" },
+      ...routeEntryPoints(refusedGnaniRoute(GNANI_ROUTE_ALIAS, "updated key rejects the blacklisted alias")),
+      { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 200, expectKeyId: "k1", expectDirectModel: true, label: "updated key serves Evon directly" },
+      { type: "updateKey", key: evonKey(false), label: "disable the Evon key" },
+      refusedGnaniRoute(PROVIDERS.gnani.model, "the disabled key immediately refuses Evon"),
+      { type: "updateKey", key: evonKey(true), label: "re-enable the Evon key" },
+      { type: "route", model: PROVIDERS.gnani.model, useVk: false, expectStatus: 200, expectKeyId: "k1", expectDirectModel: true, label: "the same key immediately serves Evon again" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    // This exercises catalog discovery. TestScenarioGnaniInferredFallback in
+    // core/bifrost_test.go controls peer errors and counts actual upstream calls
+    // for caller faults, retryable errors and a peer without a supporting key.
+    id: "gnani-bare-alias",
+    title: "A bare alias includes Gnani in catalog routing",
+    description: "The native provider resolves a literal alias case-insensitively. The catalog infers Gnani as the peer’s fallback until the provider is deleted.",
+    requiredVars: ["gnaniConfigured"],
+    steps: [
+      { type: "addProvider", providerType: "gnani", keys: [
+        key({ id: "k1", models: [GNANI_SHARED_ALIAS], aliases: { [GNANI_SHARED_ALIAS]: PROVIDERS.gnani.model } }),
+      ] },
+      { type: "route", model: GNANI_SHARED_ALIAS.toLowerCase(), useVk: false, expectStatus: 200, expectKeyId: "k1", expectResolvedModelId: PROVIDERS.gnani.model, label: "lowercase alias resolves to Evon" },
+      { type: "addProvider", ref: "peer", providerType: "openai", keys: [
+        key({ id: "k2", models: [GNANI_SHARED_ALIAS], aliases: { [GNANI_SHARED_ALIAS]: MODEL_B } }),
+      ] },
+      { type: "route", model: GNANI_SHARED_ALIAS, bareModel: true, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["peer"], expectIsFallback: false, expectKeyId: "k2", expectResolvedModelId: MODEL_B, label: "the bare alias routes through the catalog" },
+      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: [
+        "[model-catalog]",
+        "No provider specified for model " + GNANI_SHARED_ALIAS + ", found 2 options in model catalog: [" + GNANI_PEER + ", gnani], selected: " + GNANI_PEER,
+        "Added 1 catalog fallback provider(s) for model " + GNANI_SHARED_ALIAS + ": [gnani]",
+      ], label: "the catalog selects the peer and infers Gnani as its only fallback" },
+      { type: "deleteProvider", ref: "self", label: "remove Gnani from the catalog" },
+      { type: "route", model: GNANI_SHARED_ALIAS, bareModel: true, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["peer"], expectIsFallback: false, expectKeyId: "k2", expectResolvedModelId: MODEL_B, label: "the peer still serves the bare alias" },
+      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: [
+        "No provider specified for model " + GNANI_SHARED_ALIAS + ", found 1 options in model catalog: [" + GNANI_PEER + "], selected: " + GNANI_PEER,
+      ], expectAbsent: ["Added 1 catalog fallback provider(s) for model " + GNANI_SHARED_ALIAS], label: "the resolver no longer offers Gnani" },
       { type: "cleanup" },
     ],
   },
@@ -1192,14 +1326,20 @@ const SCENARIOS = [
   {
     id: "exhausted-fallback-headers",
     title: "An exhausted chain returns the primary's error and headers, on /v1 and /openai",
-    description: "The primary is an OpenAI-backed provider asked for a model that does not exist; its fallback is an Anthropic-backed provider asked for another missing model. Both fail, so the caller gets OpenAI's 404, the routing-info provider header names the primary, and no anthropic-* header from the fallback leaks into the response. The fallback's own log row, under the request as its parent, shows it was tried. Run on /v1/chat/completions and on the /openai drop-in route.",
+    description: "The primary is an OpenAI-backed provider asked for a model that does not exist; its fallback is an Anthropic-backed provider asked for another missing model. Both fail, so the caller gets OpenAI's 404, the routing-info provider header names the primary, and no anthropic-* header from the fallback leaks into the response. The fallback's own log row, under the request as its parent, shows it was tried. Run chat and Responses on both the native and OpenAI routes.",
     steps: [
       { type: "addProvider", ref: "self", providerType: "openai", keys: [key({ id: "ko", models: ["*"] })] },
       { type: "addProvider", ref: "b", providerType: "anthropic", keys: [key({ id: "ka", models: ["*"] })] },
-      { type: "route", model: "gpt-harness-missing-model", routeRef: "self", useVk: false, requestId: true, fallbacks: [{ providerRef: "b", model: "claude-harness-missing-model" }], expectStatus: 404, expectErrorSubstr: "gpt-harness-missing-model", expectHeaderProviderRef: "self", expectNoHeaderPrefix: "anthropic-", label: "/v1: both fail; OpenAI's 404 with the primary's headers and no anthropic-* header" },
-      { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "error", model: "claude-harness-missing-model", waitSeconds: 2, label: "/v1: the Anthropic fallback was tried and failed (fallback_index 1)" },
-      { type: "route", endpoint: "openai", model: "gpt-harness-missing-model", routeRef: "self", useVk: false, requestId: true, fallbacks: [{ providerRef: "b", model: "claude-harness-missing-model" }], expectStatus: 404, expectErrorSubstr: "gpt-harness-missing-model", expectHeaderProviderRef: "self", expectNoHeaderPrefix: "anthropic-", label: "/openai: both fail; OpenAI's 404 with the primary's headers and no anthropic-* header" },
-      { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "error", model: "claude-harness-missing-model", waitSeconds: 2, label: "/openai: the Anthropic fallback was tried and failed (fallback_index 1)" },
+      ...routeEntryPoints({
+        type: "route", model: "gpt-harness-missing-model", routeRef: "self", useVk: false, requestId: true,
+        fallbacks: [{ providerRef: "b", model: "claude-harness-missing-model" }],
+        expectStatus: 404, expectErrorSubstr: "gpt-harness-missing-model", expectHeaderProviderRef: "self",
+        expectNoHeaderPrefix: "anthropic-", label: "both fail with OpenAI's 404 and only the primary's headers",
+      }).flatMap((step) => [
+        step,
+        { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "error", model: "claude-harness-missing-model", waitSeconds: 2,
+          label: (step.endpoint || "v1") + (step.responses ? " Responses" : " chat") + ": the Anthropic fallback was tried and failed (fallback_index 1)" },
+      ]),
       { type: "cleanup" },
     ],
   },
@@ -1211,7 +1351,7 @@ const SCENARIOS = [
       { type: "addProvider", ref: "self", providerType: "openai", keys: [key({ id: "ka", models: ["catwiring-mce04-{{run_id}}"], aliases: { "catwiring-mce04-{{run_id}}": MODEL_B } })] },
       { type: "addProvider", ref: "b", providerType: "openai", keys: [key({ id: "kb", models: ["catwiring-mce04-{{run_id}}"], aliases: { "catwiring-mce04-{{run_id}}": MODEL_B } })] },
       { type: "route", endpoint: "anthropic", model: "catwiring-mce04-{{run_id}}", bareModel: true, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["self", "b"], label: "/anthropic resolves the alias to one of the two providers (Messages-shaped 200)" },
-      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["[model-catalog]", "No provider specified for model catwiring-mce04-{{run_id}}, found 2 options in model catalog: [", "catwiring-rt-anthropic-route-catalog-candidates-{{run_id}}", "catwiring-rt-anthropic-route-catalog-candidates-b-{{run_id}}"], waitSeconds: 2, label: "trail: the catalog's candidates are exactly the two providers, not Anthropic" },
+      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["[model-catalog]", "No provider specified for model catwiring-mce04-{{run_id}}, found 2 options in model catalog: [", providerSeg("anthropic-route-catalog-candidates"), providerSeg("anthropic-route-catalog-candidates", "b")], waitSeconds: 2, label: "trail: the catalog's candidates are exactly the two providers, not Anthropic" },
       { type: "cleanup" },
     ],
   },
@@ -1259,7 +1399,7 @@ const SCENARIOS = [
       { type: "addProvider", ref: "b", providerType: "openai", keys: [key({ id: "kb", models: ["*"] })] },
       { type: "createVK", providerConfigs: [vkProvider({ providerRef: "self", weight: 1, allowedModels: [MODEL_B] }), vkProvider({ providerRef: "b", weight: 1, allowedModels: [MODEL_A] })] },
       { type: "providerDistribution", model: MODEL_B, bareModel: true, n: 10, expectOnly: ["self"], expectNever: ["b"], label: "every request goes to A, the only provider the VK permits the model on" },
-      { type: "assertRoutingTrail", expectSubstrings: ["Provider catwiring-rt-vk-allowed-models-exclude-provider-b-{{run_id}} excluded: model gpt-4o-mini is not permitted", "(from 1 weighted:"], expectAbsent: ["fallback providers"], waitSeconds: 2, label: "trail: B excluded by allowed_models, the pick over A alone, no fallbacks attached" },
+      { type: "assertRoutingTrail", expectSubstrings: [`Provider ${providerSeg("vk-allowed-models-exclude-provider", "b")} excluded: model gpt-4o-mini is not permitted`, "(from 1 weighted:"], expectAbsent: ["fallback providers"], waitSeconds: 2, label: "trail: B excluded by allowed_models, the pick over A alone, no fallbacks attached" },
       { type: "cleanup" },
     ],
   },
@@ -1272,9 +1412,9 @@ const SCENARIOS = [
       { type: "addProvider", ref: "b", providerType: "openai", keys: [key({ id: "kb", models: ["*"] })] },
       { type: "createVK", providerConfigs: [vkProvider({ providerRef: "self", weight: 1 }), vkProvider({ providerRef: "b", weight: 1 })] },
       { type: "route", routeRef: "b", model: MODEL_B, requestId: true, expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: false, label: "B/m with the VK is served by B" },
-      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["Skipping load balancing for model gpt-4o-mini: provider catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}} already set"], expectAbsent: ["fallback providers", "Selected provider", "[model-catalog]"], waitSeconds: 2, label: "trail (with the VK): governance skips load balancing, attaches nothing, and the catalog writes nothing" },
+      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: [`Skipping load balancing for model gpt-4o-mini: provider ${providerSeg("named-provider-skips-load-balancing", "b")} already set`], expectAbsent: ["fallback providers", "Selected provider", "[model-catalog]"], waitSeconds: 2, label: "trail (with the VK): governance skips load balancing, attaches nothing, and the catalog writes nothing" },
       { type: "route", routeRef: "b", model: MODEL_B, useVk: false, requestId: true, expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: false, label: "B/m without a VK is served by B" },
-      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: ["Skipping load balancing for model gpt-4o-mini: provider catwiring-rt-named-provider-skips-load-balancing-b-{{run_id}} already set"], expectAbsent: ["fallback providers", "Selected provider", "[model-catalog]"], waitSeconds: 2, label: "trail (without a VK): governance skips load balancing, attaches nothing, and the catalog writes nothing" },
+      { type: "assertRoutingTrail", fromRequest: true, expectSubstrings: [`Skipping load balancing for model gpt-4o-mini: provider ${providerSeg("named-provider-skips-load-balancing", "b")} already set`], expectAbsent: ["fallback providers", "Selected provider", "[model-catalog]"], waitSeconds: 2, label: "trail (without a VK): governance skips load balancing, attaches nothing, and the catalog writes nothing" },
       { type: "cleanup" },
     ],
   },
@@ -1460,6 +1600,7 @@ const collection = buildCollection({
   extraVariables: [{ key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" }],
   // OSS locks /api behind the setup token until an admin exists; the e2e profile sets one.
   setupToken: true,
+  requireDisposableGateway: true,
 });
 
 writeCollection(resolveOutPath(DEFAULT_OUT), collection, SCENARIOS.map((s) => s.id));
