@@ -1422,7 +1422,56 @@ const (
 	ChatContentBlockTypeInputAudio ChatContentBlockType = "input_audio"
 	ChatContentBlockTypeFile       ChatContentBlockType = "file"
 	ChatContentBlockTypeRefusal    ChatContentBlockType = "refusal"
+	ChatContentBlockTypeThinking   ChatContentBlockType = "thinking"
 )
+
+// MistralThinkChunk keeps the original sequence of text, reference and tool
+// reference chunks intact, including the metadata required for signed replay.
+type MistralThinkChunk struct {
+	Thinking  json.RawMessage `json:"thinking"`
+	Signature json.RawMessage `json:"signature,omitempty"`
+	Closed    json.RawMessage `json:"closed,omitempty"`
+}
+
+// HasMistralThinking reports whether the chunk carries replayable text or
+// references. SDK callers can supply raw bytes without going through UnmarshalJSON.
+func (c *MistralThinkChunk) HasMistralThinking() bool {
+	if c == nil || !gjson.ValidBytes(c.Thinking) {
+		return false
+	}
+	// ParseBytes copies the entire trace. This read-only view and every
+	// result derived from it live only for this check.
+	parts := gjson.Parse(unsafe.String(unsafe.SliceData(c.Thinking), len(c.Thinking)))
+	if !parts.IsArray() {
+		return false
+	}
+	valid, nonempty := true, false
+	parts.ForEach(func(_, part gjson.Result) bool {
+		switch part.Get("type").Str {
+		case "text":
+			text := part.Get("text")
+			valid = text.Type == gjson.String
+			nonempty = nonempty || text.Str != ""
+		case "reference":
+			ids := part.Get("reference_ids")
+			valid = ids.IsArray()
+			if valid {
+				ids.ForEach(func(_, id gjson.Result) bool {
+					valid = id.Type == gjson.String || (id.Type == gjson.Number && !strings.ContainsAny(id.Raw, ".eE"))
+					nonempty = true
+					return valid
+				})
+			}
+		case "tool_reference":
+			valid = part.Get("tool").Type == gjson.String && part.Get("title").Type == gjson.String
+			nonempty = true
+		default:
+			valid = false
+		}
+		return valid
+	})
+	return valid && nonempty
+}
 
 // ChatContentBlock represents a content block in a message.
 type ChatContentBlock struct {
@@ -1446,6 +1495,8 @@ type ChatContentBlock struct {
 
 	// GuardContent marks this text or image block for selective guardrail evaluation (Bedrock).
 	GuardContent *GuardContent `json:"guard_content,omitempty"`
+
+	*MistralThinkChunk
 }
 
 // UnmarshalJSON normalizes Anthropic-style document content blocks
@@ -1478,6 +1529,15 @@ func (c *ChatContentBlock) UnmarshalJSON(data []byte) error {
 	var a alias
 	if err := Unmarshal(data, &a); err != nil {
 		return err
+	}
+	if a.MistralThinkChunk != nil {
+		if a.Type != ChatContentBlockTypeThinking || !a.HasMistralThinking() {
+			a.MistralThinkChunk = nil
+		} else {
+			a.Thinking = bytes.Clone(a.Thinking)
+			a.Signature = bytes.Clone(a.Signature)
+			a.Closed = bytes.Clone(a.Closed)
+		}
 	}
 	*c = ChatContentBlock(a)
 	return nil
@@ -1710,6 +1770,39 @@ type ChatAssistantMessage struct {
 	Annotations      []ChatAssistantMessageAnnotation `json:"annotations,omitempty"`
 	ToolCalls        []ChatAssistantMessageToolCall   `json:"tool_calls,omitempty"`
 	Context          json.RawMessage                  `json:"context,omitempty"` // Azure On Your Data citations and intent, passed through untouched
+
+	reasoningProjection *chatReasoningProjection
+}
+
+type chatReasoningProjection struct {
+	source      *string
+	original    string
+	detailsOnly bool
+}
+
+// ProjectReasoningFromDetails exposes the first detail to consumers of the
+// flat field, including provider checks that run before request conversion.
+// detailsOnly keeps the original details-only shape when storing history.
+func (cm *ChatAssistantMessage) ProjectReasoningFromDetails(detailsOnly bool) {
+	if cm.Reasoning != nil {
+		return
+	}
+	for _, detail := range cm.ReasoningDetails {
+		if detail.Text != nil {
+			cm.Reasoning = detail.Text
+			cm.reasoningProjection = &chatReasoningProjection{
+				source: detail.Text, original: *detail.Text, detailsOnly: detailsOnly,
+			}
+			return
+		}
+	}
+}
+
+// HasProjectedReasoning is false after the caller replaces the flat field
+// (even with equal text) or edits its value in place.
+func (cm *ChatAssistantMessage) HasProjectedReasoning() bool {
+	p := cm.reasoningProjection
+	return p != nil && cm.Reasoning == p.source && *cm.Reasoning == p.original
 }
 
 // MarshalJSON emits reasoning under both spellings the ecosystem uses.
@@ -1736,6 +1829,9 @@ type ChatAssistantMessage struct {
 // MarshalJSON to stop this one swallowing role/content/name. Same reason
 // ChatMessage.UnmarshalJSON exists. Do not remove one without the other.
 func (cm ChatAssistantMessage) MarshalJSON() ([]byte, error) {
+	if cm.HasProjectedReasoning() && cm.reasoningProjection.detailsOnly {
+		cm.Reasoning = nil
+	}
 	type Alias ChatAssistantMessage
 	if wire := customToolCallsWire(cm.ToolCalls); wire != nil {
 		return Marshal(struct {

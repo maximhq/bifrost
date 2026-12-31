@@ -153,7 +153,7 @@ func TestToolResultMediaFlattenedOnOpenAIWire(t *testing.T) {
 	}}
 	for name, converted := range map[string][]OpenAIMessage{
 		"exported":       ConvertBifrostMessagesToOpenAIMessages(input),
-		"hoist disabled": convertBifrostMessagesToOpenAIMessages(input, false),
+		"hoist disabled": convertBifrostMessagesToOpenAIMessages(input, false, false),
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Len(t, converted, 1, "no user turn may be added")
@@ -276,7 +276,7 @@ func TestToolResultImagesHoistedOnOpenAIWire(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			before, err := schemas.MarshalSorted(tt.input)
 			require.NoError(t, err)
-			converted := convertBifrostMessagesToOpenAIMessages(tt.input, true)
+			converted := convertBifrostMessagesToOpenAIMessages(tt.input, true, false)
 			wire, err := schemas.MarshalSorted(converted)
 			require.NoError(t, err)
 			var messages []OpenAIMessage
@@ -329,11 +329,11 @@ func TestToolResultImagesHoistedOnOpenAIWire(t *testing.T) {
 			after, err := schemas.MarshalSorted(tt.input)
 			require.NoError(t, err)
 			require.Equal(t, string(before), string(after), "caller input was mutated")
-			repeated, err := schemas.MarshalSorted(convertBifrostMessagesToOpenAIMessages(tt.input, true))
+			repeated, err := schemas.MarshalSorted(convertBifrostMessagesToOpenAIMessages(tt.input, true, false))
 			require.NoError(t, err)
 			require.Equal(t, string(wire), string(repeated), "serialization must be deterministic")
 			if len(tt.wantImages) > 0 {
-				roundTrip, err := schemas.MarshalSorted(convertBifrostMessagesToOpenAIMessages(ConvertOpenAIMessagesToBifrostMessages(messages), true))
+				roundTrip, err := schemas.MarshalSorted(convertBifrostMessagesToOpenAIMessages(ConvertOpenAIMessagesToBifrostMessages(messages), true, false))
 				require.NoError(t, err)
 				require.Equal(t, string(wire), string(roundTrip), "already hoisted images must not be duplicated")
 			}

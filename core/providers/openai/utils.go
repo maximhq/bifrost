@@ -290,6 +290,10 @@ func bareModelLower(model string) string {
 }
 
 func ConvertOpenAIMessagesToBifrostMessages(messages []OpenAIMessage) []schemas.ChatMessage {
+	return convertOpenAIMessagesToBifrostMessages(messages, false)
+}
+
+func convertOpenAIMessagesToBifrostMessages(messages []OpenAIMessage, mistral bool) []schemas.ChatMessage {
 	bifrostMessages := make([]schemas.ChatMessage, len(messages))
 	for i, message := range messages {
 		bifrostMessages[i] = schemas.ChatMessage{
@@ -299,28 +303,21 @@ func ConvertOpenAIMessagesToBifrostMessages(messages []OpenAIMessage) []schemas.
 			ChatToolMessage: message.ChatToolMessage,
 		}
 		if message.OpenAIChatAssistantMessage != nil {
-			// Callers replay assistant reasoning under any of three keys. Normalize them
-			// onto Reasoning so downstream provider logic sees replayed reasoning
-			// regardless of spelling — DeepSeek in particular gates thinking on it.
-			reasoning := message.OpenAIChatAssistantMessage.Reasoning
+			// Both flat spellings represent an explicit assistant trace.
+			reasoning := message.Reasoning
 			if reasoning == nil {
-				reasoning = message.OpenAIChatAssistantMessage.ReasoningAlias
-			}
-			if reasoning == nil {
-				for _, detail := range message.OpenAIChatAssistantMessage.ReasoningDetails {
-					if detail.Text != nil {
-						reasoning = detail.Text
-						break
-					}
-				}
+				reasoning = message.ReasoningAlias
 			}
 			bifrostMessages[i].ChatAssistantMessage = &schemas.ChatAssistantMessage{
-				Refusal:          message.OpenAIChatAssistantMessage.Refusal,
+				Refusal:          message.Refusal,
 				Reasoning:        reasoning,
-				ReasoningDetails: message.OpenAIChatAssistantMessage.ReasoningDetails,
-				Annotations:      message.OpenAIChatAssistantMessage.Annotations,
-				ToolCalls:        message.OpenAIChatAssistantMessage.ToolCalls,
+				ReasoningDetails: message.ReasoningDetails,
+				Annotations:      message.Annotations,
+				ToolCalls:        message.ToolCalls,
 			}
+			// A fallback can need the flat field (notably DeepSeek) even when
+			// Mistral is the original destination.
+			bifrostMessages[i].ProjectReasoningFromDetails(mistral)
 		}
 		bifrostMessages[i].AttachMessageCacheControl(message.CacheControl)
 	}
@@ -337,15 +334,16 @@ func ConvertOpenAIMessagesToBifrostMessages(messages []OpenAIMessage) []schemas.
 // instead when the destination model accepts images.
 // The caller's messages are never mutated: shared pointers are cloned before edit.
 func ConvertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage) []OpenAIMessage {
-	return convertBifrostMessagesToOpenAIMessages(messages, false)
+	return convertBifrostMessagesToOpenAIMessages(messages, false, false)
 }
 
 // convertBifrostMessagesToOpenAIMessages is ConvertBifrostMessagesToOpenAIMessages
 // with hoistToolImages choosing what happens to a tool's images. When it is
 // true they move into user content after the run of tool results; when false
 // they become placeholders, because a model without image input rejects an
-// image_url part outright and the placeholder keeps the request valid.
-func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hoistToolImages bool) []OpenAIMessage {
+// image_url part outright and the placeholder keeps the request valid. Only
+// Mistral destinations can receive native thinking chunks in assistant history.
+func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hoistToolImages, mistral bool) []OpenAIMessage {
 	hasToolImages := false
 	keepToolImage := func(block schemas.ChatContentBlock) bool {
 		if !hoistToolImages || !schemas.IsImageBlock(block) || block.ImageURLStruct.URL == "" {
@@ -366,6 +364,8 @@ func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hois
 		// Other media still becomes a text placeholder.
 		if message.Role == schemas.ChatMessageRoleTool {
 			openaiMessages[i].Content = schemas.FlattenToolResultMedia(message.Content, keepToolImage)
+		} else if mistral && message.Role == schemas.ChatMessageRoleAssistant {
+			openaiMessages[i].Content = mistralThinkingContent(message.Content, message.ChatAssistantMessage)
 		}
 		// Strip provider reasoning signatures (e.g. Gemini thoughtSignatures embedded in
 		// call_id as "<baseID>_ts_<sig>") from the tool result's tool_call_id, but only when it
@@ -412,9 +412,12 @@ func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hois
 			}
 			openaiMessages[i].OpenAIChatAssistantMessage = &OpenAIChatAssistantMessage{
 				Refusal:     message.ChatAssistantMessage.Refusal,
-				Reasoning:   message.ChatAssistantMessage.Reasoning,
 				Annotations: message.ChatAssistantMessage.Annotations,
 				ToolCalls:   toolCalls,
+			}
+			// Mistral accepts a thinking content part but rejects reasoning_content with 422.
+			if !mistral {
+				openaiMessages[i].Reasoning = message.Reasoning
 			}
 		}
 	}
