@@ -2115,6 +2115,9 @@ false
 {{- if $inputConfig.metrics_push_interval }}
 {{- $_ := set $otelConfig "metrics_push_interval" $inputConfig.metrics_push_interval }}
 {{- end }}
+{{- if $inputConfig.metrics_max_export_batch_size }}
+{{- $_ := set $otelConfig "metrics_max_export_batch_size" ($inputConfig.metrics_max_export_batch_size | int) }}
+{{- end }}
 {{- if $inputConfig.headers }}
 {{- $_ := set $otelConfig "headers" $inputConfig.headers }}
 {{- end }}
