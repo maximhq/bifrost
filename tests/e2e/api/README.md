@@ -811,7 +811,7 @@ pillar row through every proxy cell, with the profile's relays given each cell's
 |------|-------------|
 | `collections/bifrost-routing-wiring.postman_collection.json` | Generated collection for the routing path: how virtual keys, key and catalog gates, aliases, routing rules, fallbacks and governance load balancing pick the provider, model and key a request takes, the error on a refusal, and the stored log and routing trail. **Generated: do not hand-edit.** |
 | `runners/build-routing-wiring.mjs` | Generator for the collection above; its scenario table is the source of truth. |
-| `runners/individual/run-newman-routing-wiring-tests.sh` | Script to run the routing wiring collection; `--binary` boots a clean server for the run. |
+| `runners/individual/run-newman-routing-wiring-tests.sh` | Script to run the routing wiring collection; `--binary` boots a clean server for the run, `--folder` runs one scenario. |
 | `runners/lib/clean-bifrost.sh` | Boots that clean server for both wiring runners: no providers, sqlite stores in a throwaway app dir. |
 
 ### Semantic Cache Wiring Tests
@@ -1192,10 +1192,24 @@ azure, bedrock, vertex), so run it against a server nothing else has configured.
 one (no providers, sqlite stores in a throwaway app dir) and stops it afterwards;
 CI runs it this way from `.github/workflows/scripts/test-api-integrations.sh`.
 
+The retry scenarios point a provider at a scripted upstream, `runners/provider-error-fixture.mjs`,
+which answers by model name. The runner starts it on `PROVIDER_ERROR_FIXTURE_PORT` (default 8791)
+and stops it afterwards, so that port must be free and the server must reach it on 127.0.0.1.
+If the server cannot reach the runner's loopback address, set `PROVIDER_ERROR_FIXTURE_URL` to a
+running fixture that both Newman and the server can reach; the runner then skips the local start
+and the port check.
+
 ```bash
 ./runners/individual/run-newman-routing-wiring-tests.sh --binary /path/to/bifrost-http  # --port, default 8094
 node runners/build-routing-wiring.mjs                                                  # regenerate after editing scenarios
+
+# one scenario by its exact title (--folder, repeatable); this one uses only the scripted upstream, no real provider
+./runners/individual/run-newman-routing-wiring-tests.sh --binary /path/to/bifrost-http \
+  --folder "A Cloudflare 520 from the upstream is retried on the same key"
 ```
+
+`--folder` skips the setup folder that deletes every provider, so use it with `--binary` or on a server
+with no providers of its own. `--port` must differ from `PROVIDER_ERROR_FIXTURE_PORT`.
 
 It calls real providers through `env.<NAME>` keys, so the server's environment
 needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `AZURE_API_KEY` and

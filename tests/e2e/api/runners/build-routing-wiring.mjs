@@ -110,6 +110,15 @@ const PROVIDERS = {
       bedrock_key_config: { access_key: "env.AWS_ACCESS_KEY_ID", secret_key: "env.AWS_SECRET_ACCESS_KEY", region: "env.AWS_REGION" },
     },
   },
+  // The scripted upstream: runners/provider-error-fixture.mjs, which the runner starts and names in
+  // {{fixture_url}}. It answers in the OpenAI shape by model name, so a key reaches one of its
+  // behaviours through an alias, and it accepts only the key "test-key". The provider retries twice
+  // with a short backoff, so a scenario can script each attempt of one request.
+  fixture: {
+    base: "openai",
+    keyValue: "test-key",
+    networkConfig: { base_url: "{{fixture_url}}", max_retries: 2, retry_backoff_initial: 100, retry_backoff_max: 200, default_request_timeout_in_seconds: 30 },
+  },
 };
 const DEFAULT_PROVIDER = "openai";
 
@@ -147,7 +156,7 @@ function keyBody(k, name, prov) {
     // and capable of the model — only the credential is broken.
     out.value = "sk-deadbeef-invalid-000";
   } else if (prov.keyConfig) Object.assign(out, prov.keyConfig);
-  else out.value = `env.${prov.env}`;
+  else out.value = prov.keyValue || `env.${prov.env}`;
   if (k.batchS3Config) {
     if (!out.bedrock_key_config) throw new Error(`key ${k.id}: batchS3Config needs a bedrock provider`);
     // A copy, so the shared PROVIDERS entry never carries one key's bucket config into another.
@@ -228,7 +237,9 @@ function routeAssertLines(sid, step, jsNameOf) {
     const lines = [
       "if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
       "var body = pm.response.json();",
-      "if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+      step.endpoint === "responses"
+        ? "if (!Array.isArray(body.output) || body.output.length === 0) { throw new Error('no output: ' + pm.response.text()); }"
+        : "if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
       "var ri = (body.extra_fields || {}).routing_info || {};",
       ...routeHeaderLines(step, jsNameOf),
     ];
@@ -272,6 +283,14 @@ function routeAssertLines(sid, step, jsNameOf) {
   }
   if (step.expectErrorType) {
     lines.push(`if (body.type !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('error type=' + body.type + ' expected ${step.expectErrorType}'); }`);
+  }
+  if (step.expectFallbackAttempts) {
+    // extra_fields.fallback_attempts lists the fallbacks tried, in order, each under the model the
+    // request named (an alias stays an alias). Entries marked skipped were never attempted.
+    const want = step.expectFallbackAttempts.map((a) => `[${jsNameOf(a.providerRef)}, pm.variables.replaceIn(${JSON.stringify(a.model)}), ${a.statusCode}]`);
+    lines.push(`var wantAttempts = JSON.stringify([${want.join(", ")}]);`);
+    lines.push("var gotAttempts = JSON.stringify(((body.extra_fields || {}).fallback_attempts || []).filter(function (a) { return !a.skipped; }).map(function (a) { return [a.provider, a.model, a.status_code]; }));");
+    lines.push("if (gotAttempts !== wantAttempts) { throw new Error('fallback_attempts=' + gotAttempts + ' expected ' + wantAttempts); }");
   }
   return [...lines, ...routeHeaderLines(step, jsNameOf)];
 }
@@ -504,6 +523,7 @@ function expandScenario(sc) {
         if (!isStandard) {
           body.custom_provider_config = { base_provider_type: prov.base, is_key_less: false };
         }
+        if (prov.networkConfig) body.network_config = prov.networkConfig;
         const name = uniq("add provider" + plabel);
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
           events(null, mutationTest(name, [200, 201], cleanupTarget))));
@@ -545,6 +565,10 @@ function expandScenario(sc) {
         break;
       }
       case "route": {
+        // content is chat content parts, which the Responses input does not take.
+        if (step.endpoint === "responses" && step.content) {
+          throw new Error(`${sid}: route step "${step.label}" sets content, which endpoint "responses" does not send`);
+        }
         const name = uniq(step.label);
         const headers = step.useVk === false ? [] : [{ key: "x-bf-vk", value: `{{vkval_${sid}}}` }];
         // pinKey pins the request to one of the scenario's keys (x-bf-api-key-id), for a check that
@@ -559,9 +583,11 @@ function expandScenario(sc) {
           // layer (governance LB) resolves the provider. routeRef targets a
           // specific provider in a multi-provider scenario (default: self).
           model: step.bareModel ? step.model : `${nameOf(step.routeRef)}/${step.model}`,
+          // /v1/responses takes the Responses shape; every other route takes the chat shape.
           // content replaces the prompt with content parts, for a step whose request names media.
-          messages: [{ role: "user", content: step.content || "Reply with the single word: ok." }],
-          max_tokens: 5,
+          ...(step.endpoint === "responses"
+            ? { input: "Reply with the single word: ok.", max_output_tokens: 16 }
+            : { messages: [{ role: "user", content: step.content || "Reply with the single word: ok." }], max_tokens: 5 }),
         };
         // Request-level fallbacks. The /v1 OpenAI-compatible endpoint takes the
         // string "provider/model" form (not the {provider,model} object form).
@@ -569,8 +595,9 @@ function expandScenario(sc) {
           body.fallbacks = step.fallbacks.map((f) => `${nameOf(f.providerRef)}/${f.model}`);
         }
         // endpoint: "v1" (default) is /v1/chat/completions, "openai" the OpenAI drop-in route and
-        // "anthropic" the Anthropic Messages route (same body: model, messages, max_tokens).
-        const path = { v1: ["v1", "chat", "completions"], openai: ["openai", "v1", "chat", "completions"], anthropic: ["anthropic", "v1", "messages"] }[step.endpoint || "v1"];
+        // "anthropic" the Anthropic Messages route (same body: model, messages, max_tokens);
+        // "responses" is /v1/responses.
+        const path = { v1: ["v1", "chat", "completions"], openai: ["openai", "v1", "chat", "completions"], anthropic: ["anthropic", "v1", "messages"], responses: ["v1", "responses"] }[step.endpoint || "v1"];
         // requestId sends a known x-request-id, kept as reqid_<sid>, so later steps can read this
         // request's own log row (its id) and its fallback attempts' rows (their parent_request_id).
         const pre = step.requestId ? [
@@ -636,6 +663,9 @@ function expandScenario(sc) {
         // primary are logged under it as their parent_request_id.
         const name = uniq(step.label);
         const query = [{ key: "parent_request_id", value: `{{reqid_${sid}}}` }, { key: "limit", value: "10" }];
+        // A run-scoped model is resolved here: run variables are not substituted inside script source.
+        const model = JSON.stringify(step.model);
+        const wantModel = String(step.model).includes("{{") ? `pm.variables.replaceIn(${model})` : model;
         const lines = [
           "if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
           "var logs = (pm.response.json() || {}).logs || [];",
@@ -643,7 +673,7 @@ function expandScenario(sc) {
           `var row = logs.filter(function (l) { return l.provider === providerName && l.fallback_index === ${step.fallbackIndex}; })[0];`,
           `if (!row) { throw new Error('no fallback attempt on ' + providerName + ' at index ${step.fallbackIndex} among ' + JSON.stringify(logs.map(function (l) { return [l.provider, l.fallback_index, l.status]; }))); }`,
           `if (row.status !== ${JSON.stringify(step.expectStatus)}) { throw new Error('fallback attempt status=' + row.status); }`,
-          ...(step.model ? [`if (row.model !== ${JSON.stringify(step.model)}) { throw new Error('fallback attempt model=' + row.model); }`] : []),
+          ...(step.model ? [`if (row.model !== ${wantModel}) { throw new Error('fallback attempt model=' + row.model); }`] : []),
         ];
         items.push(item(nextId("assert-fallback-row"), name, request("GET", url(["api", "logs"], query), null),
           events(pollPrerequest(step.waitSeconds), pollTest(name, lines, cleanupTarget))));
@@ -786,6 +816,21 @@ function expandScenario(sc) {
         items.push(item(nextId("assert-trail"), trailName,
           request("GET", url(["api", "logs", `{{${logIdVar}}}`]), null),
           events(step.fromRequest ? pollPrerequest(step.waitSeconds) : null, pollTest(trailName, trailAssert, cleanupTarget))));
+        break;
+      }
+      case "assertUpstreamHits": {
+        // How many requests the scripted upstream received for one model, read from its hit counter:
+        // the attempts Bifrost made, which the answer to the client does not show.
+        const name = uniq(step.label);
+        const lines = [
+          "if (pm.response.code !== 200) { throw new Error('upstream hits status ' + pm.response.code + ' body ' + pm.response.text()); }",
+          `var model = pm.variables.replaceIn(${JSON.stringify(step.model)});`,
+          "var hits = ((((pm.response.json() || {}).data || [])[0] || {}).hits || {})[model] || 0;",
+          `if (hits !== ${JSON.stringify(step.expectHits)}) { throw new Error('the upstream received ' + hits + ' requests for ' + model + ', expected ${step.expectHits}'); }`,
+        ];
+        items.push(item(nextId("upstream-hits"), name,
+          request("GET", { raw: "{{fixture_url}}/__hits", host: ["{{fixture_url}}"], path: ["__hits"] }, null),
+          events(null, singleTest(name, lines, cleanupTarget))));
         break;
       }
       case "cleanup":
@@ -1192,7 +1237,7 @@ const SCENARIOS = [
   {
     id: "exhausted-fallback-headers",
     title: "An exhausted chain returns the primary's error and headers, on /v1 and /openai",
-    description: "The primary is an OpenAI-backed provider asked for a model that does not exist; its fallback is an Anthropic-backed provider asked for another missing model. Both fail, so the caller gets OpenAI's 404, the routing-info provider header names the primary, and no anthropic-* header from the fallback leaks into the response. The fallback's own log row, under the request as its parent, shows it was tried. Run on /v1/chat/completions and on the /openai drop-in route.",
+    description: "The primary is an OpenAI-backed provider asked for a model that does not exist; its fallback is an Anthropic-backed provider asked for another missing model. Both fail, so the caller gets OpenAI's 404, the routing-info provider header names the primary, and no anthropic-* header from the fallback leaks into the response. The fallback's own log row, under the request as its parent, shows it was tried. Run on /v1/chat/completions and on the /openai drop-in route. /v1/responses is covered by exhausted-fallback-responses on the scripted upstream.",
     steps: [
       { type: "addProvider", ref: "self", providerType: "openai", keys: [key({ id: "ko", models: ["*"] })] },
       { type: "addProvider", ref: "b", providerType: "anthropic", keys: [key({ id: "ka", models: ["*"] })] },
@@ -1200,6 +1245,20 @@ const SCENARIOS = [
       { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "error", model: "claude-harness-missing-model", waitSeconds: 2, label: "/v1: the Anthropic fallback was tried and failed (fallback_index 1)" },
       { type: "route", endpoint: "openai", model: "gpt-harness-missing-model", routeRef: "self", useVk: false, requestId: true, fallbacks: [{ providerRef: "b", model: "claude-harness-missing-model" }], expectStatus: 404, expectErrorSubstr: "gpt-harness-missing-model", expectHeaderProviderRef: "self", expectNoHeaderPrefix: "anthropic-", label: "/openai: both fail; OpenAI's 404 with the primary's headers and no anthropic-* header" },
       { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "error", model: "claude-harness-missing-model", waitSeconds: 2, label: "/openai: the Anthropic fallback was tried and failed (fallback_index 1)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "exhausted-fallback-responses",
+    title: "An exhausted chain returns the primary's error on /v1/responses",
+    description: "Two providers on the scripted upstream, each with one key whose alias sends it a different error that is not retried: the primary gets upstream-400-detail, the fallback upstream-404. Both fail, so /v1/responses answers the primary's 400 and its message, extra_fields.fallback_attempts lists the fallback with its 404, and the routing-info provider header names the primary. The fallback's own log row, under the request as its parent, shows it was tried, and the upstream counts one attempt for each model. The check that no anthropic-* header leaks from the fallback stays only in exhausted-fallback-headers, since it needs a real Anthropic answer.",
+    steps: [
+      { type: "addProvider", ref: "self", providerType: "fixture", keys: [key({ id: "kp", models: ["catwiring-exresp-primary"], aliases: { "catwiring-exresp-primary": "upstream-400-detail~exresp-{{run_id}}" } })] },
+      { type: "addProvider", ref: "b", providerType: "fixture", keys: [key({ id: "kf", models: ["catwiring-exresp-fallback"], aliases: { "catwiring-exresp-fallback": "upstream-404~exresp-{{run_id}}" } })] },
+      { type: "route", endpoint: "responses", model: "catwiring-exresp-primary", routeRef: "self", useVk: false, requestId: true, fallbacks: [{ providerRef: "b", model: "catwiring-exresp-fallback" }], expectStatus: 400, expectErrorSubstr: "The input exceeds context length.", expectHeaderProviderRef: "self", expectFallbackAttempts: [{ providerRef: "b", model: "catwiring-exresp-fallback", statusCode: 404 }], label: "/v1/responses: both fail; the primary's 400 with the primary's routing header" },
+      { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "error", model: "upstream-404~exresp-{{run_id}}", waitSeconds: 2, label: "/v1/responses: the fallback was tried and failed (fallback_index 1)" },
+      { type: "assertUpstreamHits", model: "upstream-400-detail~exresp-{{run_id}}", expectHits: 1, label: "the upstream received one primary attempt" },
+      { type: "assertUpstreamHits", model: "upstream-404~exresp-{{run_id}}", expectHits: 1, label: "the upstream received one fallback attempt" },
       { type: "cleanup" },
     ],
   },
@@ -1446,6 +1505,19 @@ const SCENARIOS = [
       { type: "cleanup" },
     ],
   },
+  {
+    id: "retry-cloudflare-520",
+    title: "A Cloudflare 520 from the upstream is retried on the same key",
+    description: "Cloudflare answers 520-523 when its edge gets no usable response from the origin, and a provider behind it passes that on as a plain-text body such as \"error code: 520\". The provider is on the scripted upstream with one key, whose aliases send upstream-520-once: a model's first attempt gets a plain-text 520 and its next an answer. On /v1/chat/completions and on /v1/responses, each with a model of its own, the request succeeds on that key and the upstream counts two attempts.",
+    steps: [
+      { type: "addProvider", providerType: "fixture", keys: [key({ id: "k1", models: ["catwiring-cf520-{{run_id}}", "catwiring-cf520-resp-{{run_id}}"], aliases: { "catwiring-cf520-{{run_id}}": "upstream-520-once~cf520-{{run_id}}", "catwiring-cf520-resp-{{run_id}}": "upstream-520-once~cf520-resp-{{run_id}}" } })] },
+      { type: "route", model: "catwiring-cf520-{{run_id}}", useVk: false, expectStatus: 200, expectKeyId: "k1", label: "/v1/chat/completions is answered after the 520 (routing_info.key=k1)" },
+      { type: "assertUpstreamHits", model: "upstream-520-once~cf520-{{run_id}}", expectHits: 2, label: "the upstream received two chat attempts" },
+      { type: "route", model: "catwiring-cf520-resp-{{run_id}}", endpoint: "responses", useVk: false, expectStatus: 200, expectKeyId: "k1", label: "/v1/responses is answered after the 520 (routing_info.key=k1)" },
+      { type: "assertUpstreamHits", model: "upstream-520-once~cf520-resp-{{run_id}}", expectHits: 2, label: "the upstream received two Responses attempts" },
+      { type: "cleanup" },
+    ],
+  },
 ];
 
 const collection = buildCollection({
@@ -1457,7 +1529,11 @@ const collection = buildCollection({
     "and asserts the route via extra_fields.routing_info (success), the error message (rejection), and " +
     "the stored log. Machine-generated by runners/build-routing-wiring.mjs — do not hand-edit.",
   expandedScenarios: SCENARIOS.map(expandScenario),
-  extraVariables: [{ key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" }],
+  extraVariables: [
+    // Where the scripted upstream listens; the runner starts it and sets this.
+    { key: "fixture_url", value: "http://127.0.0.1:8791", type: "string" },
+    { key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" },
+  ],
   // OSS locks /api behind the setup token until an admin exists; the e2e profile sets one.
   setupToken: true,
 });

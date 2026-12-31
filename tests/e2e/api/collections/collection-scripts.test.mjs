@@ -1210,6 +1210,76 @@ test("routing-wiring: a trail check resolves run variables in the lines it expec
   assert.throws(() => new Function("pm", probe)(pm), /should not contain/, "an absent line naming {{run_id}} was not resolved before the check");
 });
 
+// runRouting runs a routing-wiring request's test script against a response and reports whether its
+// pm.test passed and which request it jumped to next (the cleanup request on a failure; a polled
+// read's own name on its first miss, with passed still null).
+function runRouting(item, { code = 200, body, headers = {} }) {
+  const out = { passed: null, next: null };
+  const pm = {
+    response: { code, text: () => JSON.stringify(body), json: () => body, headers: { get: (name) => headers[name] } },
+    info: { requestName: item.name },
+    collectionVariables: { get: () => undefined, set: () => {} },
+    expect: () => ({ to: { be: { true: true } } }),
+    variables: { replaceIn: (v) => v.split("{{run_id}}").join("run7"), get: (k) => (k === "run_id" ? "run7" : undefined) },
+    test: (_, fn) => { try { fn(); out.passed = true; } catch { out.passed = false; } },
+    execution: { setNextRequest: (name) => { out.next = name; } },
+  };
+  new Function("pm", listenScript(item, "test"))(pm);
+  return out;
+}
+
+test("routing-wiring: the upstream-hits check accepts exactly two hits and cleans up otherwise", () => {
+  const item = routingWiringRequests().find((i) => /the upstream received two chat attempts \[retry-cloudflare-520\]/.test(i.name));
+  assert.ok(item, "no upstream-hits step found");
+  const model = "upstream-520-once~cf520-run7";
+  const hits = (n) => ({ data: [{ hits: n === undefined ? {} : { [model]: n } }] });
+  assert.deepStrictEqual(runRouting(item, { body: hits(2) }), { passed: true, next: null });
+  for (const bad of [hits(1), hits(3), hits(undefined), { data: [] }]) {
+    const r = runRouting(item, { body: bad });
+    assert.deepStrictEqual([r.passed, r.next], [false, "cleanup: delete provider [retry-cloudflare-520]"], JSON.stringify(bad));
+  }
+  const r = runRouting(item, { code: 500, body: hits(2) });
+  assert.deepStrictEqual([r.passed, r.next], [false, "cleanup: delete provider [retry-cloudflare-520]"], "a non-200 response must fail");
+});
+
+test("routing-wiring: the Responses route check needs a nonempty output", () => {
+  const item = routingWiringRequests().find((i) => /\/v1\/responses is answered after the 520/.test(i.name));
+  assert.ok(item, "no Responses route step found");
+  const ri = { provider: "catwiring-rt-retry-cloudflare-520-run7", key: "catwiring-rt-retry-cloudflare-520-k1-run7" };
+  const answer = { output: [{ type: "message" }], extra_fields: { routing_info: ri } };
+  assert.strictEqual(runRouting(item, { body: answer }).passed, true);
+  for (const bad of [{ ...answer, output: [] }, { choices: [{}], extra_fields: { routing_info: ri } }]) {
+    assert.strictEqual(runRouting(item, { body: bad }).passed, false, JSON.stringify(bad));
+  }
+});
+
+test("routing-wiring: a fallback row check resolves run variables in the model it expects", () => {
+  const item = routingWiringRequests().find((i) => /the fallback was tried and failed \(fallback_index 1\) \[exhausted-fallback-responses\]/.test(i.name));
+  assert.ok(item, "no fallback row step found");
+  const row = { provider: "catwiring-rt-exhausted-fallback-responses-b-run7", fallback_index: 1, status: "error", model: "upstream-404~exresp-run7" };
+  assert.strictEqual(runRouting(item, { body: { logs: [row] } }).passed, true);
+  for (const bad of [{ ...row, model: "upstream-404~exresp-{{run_id}}" }, { ...row, model: "upstream-400-detail~exresp-run7" }, { ...row, status: "success" }]) {
+    assert.deepStrictEqual(runRouting(item, { body: { logs: [bad] } }), { passed: null, next: item.name }, JSON.stringify(bad));
+  }
+});
+
+test("routing-wiring: an exhausted chain's route check needs exactly the fallback attempts it lists", () => {
+  const item = routingWiringRequests().find((i) => /both fail; the primary's 400 .* \[exhausted-fallback-responses\]/.test(i.name));
+  assert.ok(item, "no exhausted Responses route step found");
+  const attempt = { provider: "catwiring-rt-exhausted-fallback-responses-b-run7", model: "catwiring-exresp-fallback", status_code: 404, message: "the requested model does not exist" };
+  const headers = { "x-bifrost-routing-info-provider": "catwiring-rt-exhausted-fallback-responses-run7" };
+  const run = (attempts) => runRouting(item, {
+    code: 400,
+    headers,
+    body: { error: { message: "The input exceeds context length." }, extra_fields: { fallback_attempts: attempts } },
+  }).passed;
+  assert.strictEqual(run([attempt]), true);
+  assert.strictEqual(run([{ provider: "p", model: "m", skipped: true }, attempt]), true, "a skipped fallback was not attempted");
+  for (const bad of [undefined, [], [attempt, attempt], [{ ...attempt, status_code: 400 }], [{ ...attempt, status_code: undefined }], [{ ...attempt, model: "other" }], [{ ...attempt, provider: headers["x-bifrost-routing-info-provider"] }]]) {
+    assert.strictEqual(run(bad), false, JSON.stringify(bad));
+  }
+});
+
 // ── Model catalog wiring / list-models-timeout aggregate assertion ────────────
 const modelCatalogWiring = JSON.parse(
   readFileSync(join(here, "bifrost-model-catalog-wiring.postman_collection.json"), "utf8"),
