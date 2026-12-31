@@ -182,7 +182,7 @@ export default function LivePlayground() {
 												onChange={setClientModel}
 												disabled={busy || !clientProvider}
 												disableDeprecated={false}
-												allowCustomModel
+												allowCustomModel={false}
 												openWithEmptySearch
 											/>
 										</div>

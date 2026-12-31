@@ -214,8 +214,10 @@ func TestClientDelegation_RoutesDifferentConfiguredProvider(t *testing.T) {
 		// Only the voice model is permitted on OpenAI. The app selects a separate
 		// configured provider for text, with the same virtual key.
 		// OpenAI 仅允许语音模型；应用使用同一虚拟密钥调用独立配置的文字供应商。
-		vk := createVirtualKey(t, virtualKeySpec{allowedModels: []string{voiceModel}, alsoProviders: []string{"openai-nolive"}})
-		session := sessionFor(t, voiceModel, "", map[string]any{"delegation": map[string]any{"type": "client"}})
+		vk := createVirtualKey(t, virtualKeySpec{allowedModels: []string{voiceModel}, alsoProviders: []string{noLiveProvider}})
+		// Both transports must start the voice session on OpenAI, not rely on implicit provider selection.
+		// 两种传输都明确指定 OpenAI 为语音供应商，不依赖网关隐式选择。
+		session := sessionFor(t, "openai/"+voiceModel, "", map[string]any{"delegation": map[string]any{"type": "client"}})
 		c := openLive(t, tr, clientOptions{headers: vkHeaders(vk), session: session})
 		s := fake.WaitSession(t, session["instructions"].(string))
 		s.Transcript("user", "What is the weather in Paris?", 0, 1500)
@@ -227,7 +229,7 @@ func TestClientDelegation_RoutesDifferentConfiguredProvider(t *testing.T) {
 		headers := vkHeaders(vk)
 		headers["x-bf-session-id"] = c.ProviderSessionID
 		status, raw, err := apiCall("POST", "/v1/responses", map[string]any{
-			"model":        "openai-nolive/" + backendModel,
+			"model":        noLiveProvider + "/" + backendModel,
 			"instructions": "Answer briefly.",
 			"input":        []map[string]any{{"role": "user", "content": "What is the weather in Paris?"}},
 		}, headers)
@@ -243,7 +245,7 @@ func TestClientDelegation_RoutesDifferentConfiguredProvider(t *testing.T) {
 		c.CloseSession()
 
 		backendRow := findSessionRow(t, s.ID(), "responses")
-		assert.Equal(t, "openai-nolive", backendRow.Get("provider").Str)
+		assert.Equal(t, noLiveProvider, backendRow.Get("provider").Str)
 		assert.Equal(t, vk.ID, backendRow.Get("virtual_key_id").Str)
 		assert.Equal(t, float64(clientBackendInput+clientBackendOutput), backendRow.Get("token_usage.total_tokens").Float())
 	})
