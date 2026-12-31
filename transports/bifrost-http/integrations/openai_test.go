@@ -27,6 +27,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/plugins/semanticcache"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -1648,8 +1649,43 @@ func (a speechReplayAccount) GetConfigForProvider(p schemas.ModelProvider) (*sch
 
 // TestSpeechRoutesLabelAReplayByTheProviderThatMadeIt pins that a cached answer shared between providers
 // (cache_by_provider off) is labelled by the provider that made the audio, not the one asked for it, on
-// the OpenAI route and on both GenAI speech routes.
+// the OpenAI route and on both GenAI speech routes, for an exact repeat and for a semantic hit.
 func TestSpeechRoutesLabelAReplayByTheProviderThatMadeIt(t *testing.T) {
+	t.Run("direct", func(t *testing.T) {
+		testSpeechReplayLabels(t, semanticcache.Config{Dimension: 1})
+	})
+	t.Run("semantic", func(t *testing.T) {
+		testSpeechReplayLabels(t, semanticcache.Config{Dimension: 32, Provider: "embedder", EmbeddingModel: "fake"})
+	})
+}
+
+// speechReplayRewording marks an input as a rewording of the input it is appended to.
+const speechReplayRewording = " reworded"
+
+// speechReplayEmbeddings embeds each distinct input on its own axis and its rewording close to it.
+func speechReplayEmbeddings() semanticcache.EmbeddingRequestExecutor {
+	var mu sync.Mutex
+	axes := map[string]int{}
+	return func(_ *schemas.BifrostContext, req *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+		input, reworded := strings.CutSuffix(*req.Input[0].Content[0].Text, speechReplayRewording)
+		mu.Lock()
+		defer mu.Unlock()
+		if _, ok := axes[input]; !ok {
+			axes[input] = len(axes)
+		}
+		vector := make([]float64, 32)
+		vector[axes[input]] = 1
+		if reworded {
+			vector[31] = 0.3
+		}
+		return &schemas.BifrostEmbeddingResponse{
+			Data:  []schemas.EmbeddingData{{Embedding: schemas.EmbeddingStruct{EmbeddingArray: vector}}},
+			Usage: &schemas.BifrostLLMUsage{TotalTokens: 1},
+		}, nil
+	}
+}
+
+func testSpeechReplayLabels(t *testing.T, cacheConfig semanticcache.Config) {
 	const (
 		l16    = "audio/L16;codec=pcm;rate=24000"
 		mp3    = "ID3\x04\x00mp3-frames"
@@ -1679,8 +1715,11 @@ func TestSpeechRoutesLabelAReplayByTheProviderThatMadeIt(t *testing.T) {
 	log := bifrost.NewNoOpLogger()
 	store, err := vectorstore.NewVectorStore(t.Context(), &vectorstore.Config{Enabled: true, Type: vectorstore.VectorStoreTypeChromem, Config: vectorstore.ChromemConfig{}}, log)
 	require.NoError(t, err)
-	cache, err := semanticcache.Init(t.Context(), &semanticcache.Config{Dimension: 1, DefaultCacheKey: "speech", CacheByProvider: new(false)}, log, store)
+	cacheConfig.DefaultCacheKey, cacheConfig.CacheByProvider = "speech", new(false)
+	plugin, err := semanticcache.Init(t.Context(), &cacheConfig, log, store)
 	require.NoError(t, err)
+	cache := plugin.(*semanticcache.Plugin)
+	cache.SetEmbeddingRequestExecutor(speechReplayEmbeddings())
 	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{
 		Account:    speechReplayAccount{openAISpeechTestAccount{baseURL: upstream.URL}},
 		Logger:     log,
@@ -1729,8 +1768,8 @@ func TestSpeechRoutesLabelAReplayByTheProviderThatMadeIt(t *testing.T) {
 		} {
 			name := route.name + "/" + tc.maker + " for " + tc.asker
 			t.Run(name, func(t *testing.T) {
-				send := func(provider string) (*fasthttp.RequestCtx, []byte) {
-					uri, body := route.request(provider, name)
+				send := func(provider, input string) (*fasthttp.RequestCtx, []byte) {
+					uri, body := route.request(provider, input)
 					ctx := &fasthttp.RequestCtx{}
 					ctx.Request.Header.SetMethod(fasthttp.MethodPost)
 					ctx.Request.SetRequestURI(uri)
@@ -1741,13 +1780,23 @@ func TestSpeechRoutesLabelAReplayByTheProviderThatMadeIt(t *testing.T) {
 					require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", answer)
 					return ctx, answer
 				}
-				ctx, answer := send(tc.maker)
-				assert.Equal(t, tc.label, route.label(ctx, answer), "as made: %s", answer)
-				cache.(*semanticcache.Plugin).WaitForPendingOperations()
-				hits := upstreamCalls.Load()
-				ctx, answer = send(tc.asker)
-				require.Equal(t, hits, upstreamCalls.Load(), "the second answer comes from the cache")
-				assert.Equal(t, tc.label, route.label(ctx, answer), "replayed: %s", answer)
+				ctx, made := send(tc.maker, name)
+				assert.Equal(t, tc.label, route.label(ctx, made), "as made: %s", made)
+				cache.WaitForPendingOperations()
+				calls := upstreamCalls.Load()
+				replays := []struct{ hitType, input string }{{"direct", name}}
+				if cacheConfig.Provider != "" {
+					replays = append(replays, struct{ hitType, input string }{"semantic", name + speechReplayRewording})
+				}
+				for _, replay := range replays {
+					ctx, answer := send(tc.asker, replay.input)
+					require.Equal(t, calls, upstreamCalls.Load(), "the %s hit comes from the cache", replay.hitType)
+					assert.Equal(t, replay.hitType, string(ctx.Response.Header.Peek(lib.HeaderBifrostCacheHitType)))
+					assert.Equal(t, tc.label, route.label(ctx, answer), "%s hit: %s", replay.hitType, answer)
+					if route.name == "openai" {
+						assert.Equal(t, made, answer, "the %s hit replays the audio", replay.hitType)
+					}
+				}
 			})
 		}
 	}

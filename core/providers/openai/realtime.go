@@ -149,6 +149,7 @@ func (provider *OpenAIProvider) realtimeWebRTCUpstreamError(ctx *schemas.Bifrost
 	// populates RoutingInfo on this error. Set the supported field here and keep
 	// the deprecated Provider in sync per its backward-compatibility contract.
 	bifrostErr.ExtraFields.RoutingInfo.Provider = provider.GetProviderKey()
+	bifrostErr.ExtraFields.RoutingInfo.SetBaseProvider(schemas.OpenAI)
 	bifrostErr.ExtraFields.Provider = provider.GetProviderKey()
 	if !providerUtils.ShouldCaptureRawResponseOnError(ctx, provider.sendBackRawResponse) {
 		bifrostErr.ExtraFields.RawResponse = nil

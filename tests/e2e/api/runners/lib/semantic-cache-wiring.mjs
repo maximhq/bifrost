@@ -97,6 +97,11 @@ export function scwLib(pm) {
     var t = pm.response.text();
     return t === undefined || t === null ? "" : String(t);
   }
+  // The body's raw bytes, one character each: text() decodes them as UTF-8, where different invalid
+  // bytes in audio become the same replacement character.
+  function bodyBytes() {
+    return pm.response.stream && pm.response.stream.toString("latin1");
+  }
   function parseJson(text) {
     try {
       return JSON.parse(text);
@@ -506,7 +511,7 @@ export function scwLib(pm) {
     var fps = spec.fingerprint || [];
     for (var p = 0; p < fps.length; p++) {
       // A missing payload is not a payload: two responses that both lack it must not match.
-      var target = fps[p].path === undefined ? text : pathGet(json, fps[p].path);
+      var target = fps[p].path === undefined ? bodyBytes() : pathGet(json, fps[p].path);
       check(target !== undefined && target !== null && target !== "", (fps[p].path || "the response body") + " is missing, so there is nothing to fingerprint");
       if (fps[p].equals) {
         var fp = fingerprint(target);
@@ -542,7 +547,7 @@ export function scwLib(pm) {
     }
     var fps = spec.fingerprint || [];
     for (var j = 0; j < fps.length; j++) {
-      if (fps[j].save) setVar("fp_" + fps[j].save, fingerprint(fps[j].path === undefined ? res.text : pathGet(res.json, fps[j].path)));
+      if (fps[j].save) setVar("fp_" + fps[j].save, fingerprint(fps[j].path === undefined ? bodyBytes() : pathGet(res.json, fps[j].path)));
     }
   }
 

@@ -79,6 +79,7 @@ func (provider *OpenAIProvider) CreateLiveWebRTCSession(ctx *schemas.BifrostCont
 		upstreamErr := ParseOpenAIError(resp)
 		upstreamErr.ExtraFields.RequestType = schemas.LiveRequest
 		upstreamErr.ExtraFields.RoutingInfo.Provider = provider.GetProviderKey()
+		upstreamErr.ExtraFields.RoutingInfo.SetBaseProvider(schemas.OpenAI)
 		upstreamErr.ExtraFields.Provider = provider.GetProviderKey()
 		if !providerUtils.ShouldCaptureRawResponseOnError(ctx, provider.sendBackRawResponse) {
 			upstreamErr.ExtraFields.RawResponse = nil

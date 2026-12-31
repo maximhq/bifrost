@@ -1011,6 +1011,8 @@ function folderS() {
   const HISTORIAN =
     "You are a medieval historian. Answer every question with a detailed account of fourteenth-century European trade routes, guild politics and maritime law.";
   const NEAR_MISS = "What is the capital city of Germany in modern times?";
+  const tts = (provider, input) => ({ model: `${provider}/gemini-2.5-flash-preview-tts`, input, voice: "Kore" });
+  const PCM = { source: "headers", contentType: "audio/L16;codec=pcm;rate=24000" };
   return folder("S: semantic mode", [
     putPlugin("S0 semantic baseline", SEMANTIC()),
     getPlugin("S0 config is echoed", [
@@ -1366,6 +1368,12 @@ function folderS() {
       ...embedded,
       stream: { done: true, finalOnly: true },
     }),
+    // S35: with cache_by_provider off, speech made by a Gemini provider and asked for through an
+    // OpenAI one keeps the PCM label and the audio, on the exact repeat and on the paraphrase.
+    putPlugin("S35 cache_by_provider false", SEMANTIC({ cache_by_provider: false })),
+    write("S35 speech write on a custom Gemini provider", "speech", tts(GEMINI_ALT, IMAGE_PAIR.canonical), [H.key("s35")], { ...PCM, save: "s35", ...embedded, fingerprint: [{ save: "s35" }] }),
+    hit("S35 another provider's exact repeat is a direct hit with the same audio", "speech", tts(ALT, IMAGE_PAIR.canonical), [H.key("s35")], { ...PCM, same: "s35", fingerprint: [{ equals: "s35" }] }),
+    hit("S35 another provider's paraphrase is a semantic hit with the same audio", "speech", tts(ALT, IMAGE_PAIR.paraphrase), [H.key("s35")], { ...PCM, ...semanticHit("s35"), fingerprint: [{ equals: "s35" }] }),
     putPlugin("S cleanup: semantic baseline", SEMANTIC()),
   ]);
 }

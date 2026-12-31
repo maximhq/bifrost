@@ -29,6 +29,7 @@ import (
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -115,6 +116,78 @@ func TestWebRTCRealtimeProviderErrorPreserved(t *testing.T) {
 	messages.fromProvider(relay, webrtc.DataChannelMessage{Data: followup, IsString: true})
 	require.Len(t, relay.pendingToDownstream, 2)
 	require.Equal(t, string(followup), string(relay.pendingToDownstream[1].payload))
+}
+
+// TestWebRTCSetupErrorsNameTheBaseProvider pins that a refused SDP exchange reports base_provider in the
+// body and in the header on both WebRTC routes for a custom provider, and in neither for a built-in one.
+func TestWebRTCSetupErrorsNameTheBaseProvider(t *testing.T) {
+	SetLogger(&mockLogger{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"Invalid SDP offer."}}`))
+	}))
+	t.Cleanup(upstream.Close)
+	network := &schemas.NetworkConfig{BaseURL: upstream.URL, AllowPrivateNetwork: true}
+	providers := map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {NetworkConfig: network},
+		"my-openai":    {NetworkConfig: network, CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI}},
+	}
+	keys := map[schemas.ModelProvider][]schemas.Key{}
+	for name := range providers {
+		keys[name] = []schemas.Key{{ID: string(name), Name: string(name), Value: *schemas.NewSecretVar("sk-test"), Weight: 1, Models: schemas.WhiteList{"*"}}}
+	}
+	config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), providers, keys)
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{Account: lib.NewBaseAccount(config), Logger: bifrost.NewNoOpLogger()})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	realtime, err := NewWebRTCRealtimeHandler(client, config)
+	require.NoError(t, err)
+	t.Cleanup(realtime.Close)
+	live, err := NewWebRTCLiveHandler(client, config)
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+
+	browser := newWebRTCTestPeer(t)
+	_, err = browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+	_, err = browser.pc.CreateDataChannel("oai-events", nil)
+	require.NoError(t, err)
+	offer, err := browser.pc.CreateOffer(nil)
+	require.NoError(t, err)
+	sdp := gatheredSDP(t, browser.pc, offer)
+	liveBody := func(provider string) []byte {
+		body, err := json.Marshal(map[string]any{"session": map[string]any{"model": provider + "/gpt-live-1"}, "transport": map[string]any{"type": "webrtc", "sdp": sdp}})
+		require.NoError(t, err)
+		return body
+	}
+
+	for _, tc := range []struct{ provider, base string }{{"my-openai", "openai"}, {"openai", ""}} {
+		for _, route := range []struct {
+			name, uri, contentType string
+			body                   []byte
+			handle                 fasthttp.RequestHandler
+		}{
+			{"realtime", "/v1/realtime/calls?model=" + tc.provider + "/gpt-realtime", "application/sdp", []byte(sdp), realtime.handleRequest},
+			{"live", "/v1/live/sessions", "application/json", liveBody(tc.provider), live.handleCreate},
+		} {
+			t.Run(tc.provider+"/"+route.name, func(t *testing.T) {
+				ctx := &fasthttp.RequestCtx{}
+				ctx.Request.SetRequestURI(route.uri)
+				ctx.Request.Header.SetMethod(http.MethodPost)
+				ctx.Request.Header.SetContentType(route.contentType)
+				ctx.Request.SetBody(route.body)
+				route.handle(ctx)
+				body := ctx.Response.Body()
+				require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(body))
+				require.Equal(t, "Invalid SDP offer.", gjson.GetBytes(body, "error.message").String(), string(body))
+				require.Equal(t, tc.provider, gjson.GetBytes(body, "extra_fields.routing_info.provider").String(), string(body))
+				require.Equal(t, tc.base, gjson.GetBytes(body, "extra_fields.routing_info.base_provider").String(), string(body))
+				require.Equal(t, tc.base != "", gjson.GetBytes(body, "extra_fields.routing_info.base_provider").Exists(), string(body))
+				require.Equal(t, tc.base, string(ctx.Response.Header.Peek(lib.HeaderBifrostRoutingInfoBaseProvider)))
+			})
+		}
+	}
 }
 
 // realtimeKeysForTest returns a live store and the shared tables on it, as AttachLiveStore
