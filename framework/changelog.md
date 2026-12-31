@@ -35,3 +35,4 @@
 - fix: openapimcp - every tool argument gets a name clients accept
 - chore: upgraded Go to 1.27.4 and core to v1.16.0
 - fix: Responses traces keep reasoning_text thinking from Anthropic, Gemini and Bedrock, with several blocks joined by newlines
+- feat: configstore - providers carry metadata and tags, models carry tags (shared label validation, migrated, included in the provider config hash only when set) (thanks [@jimseiwert](https://github.com/jimseiwert)!)

@@ -886,10 +886,12 @@ type ProviderConfig struct {
 	InjectedTools            []schemas.InjectedTool            `json:"injected_tools,omitempty"`       // MCP tools injected and auto-executed server side
 	Passthrough              *schemas.PassthroughPolicy        `json:"passthrough,omitempty"`          // Routes the HTTP relays may forward
 	OnClientDisconnect       *schemas.ClientDisconnectPolicy   `json:"on_client_disconnect,omitempty"` // Whether upstream calls keep running after the client disconnects
-	ConfigHash               string                            `json:"config_hash,omitempty"`          // Hash of config.json version, used for change detection
-	Status                   string                            `json:"status,omitempty"`               // Model discovery status for keyless providers
-	Description              string                            `json:"description,omitempty"`          // Model discovery error message for keyless providers
-	Keys                     []schemas.Key                     `json:"keys,omitempty"`                 // Provider keys; used for in-memory provider lookup and alias resolution
+	Metadata                 map[string]string                 `json:"metadata,omitempty"`
+	Tags                     []string                          `json:"tags,omitempty"`
+	ConfigHash               string                            `json:"config_hash,omitempty"` // Hash of config.json version, used for change detection
+	Status                   string                            `json:"status,omitempty"`      // Model discovery status for keyless providers
+	Description              string                            `json:"description,omitempty"` // Model discovery error message for keyless providers
+	Keys                     []schemas.Key                     `json:"keys,omitempty"`        // Provider keys; used for in-memory provider lookup and alias resolution
 }
 
 // Redacted returns a redacted copy of the provider configuration: network and proxy secrets
@@ -913,6 +915,8 @@ func (p *ProviderConfig) Redacted() *ProviderConfig {
 		PromptCache:              p.PromptCache,
 		InjectedTools:            p.InjectedTools,
 		Passthrough:              p.Passthrough,
+		Metadata:                 maps.Clone(p.Metadata),
+		Tags:                     slices.Clone(p.Tags),
 		OnClientDisconnect:       p.OnClientDisconnect,
 		ConfigHash:               p.ConfigHash,
 		Status:                   p.Status,
@@ -1197,6 +1201,36 @@ func RedactedKeys(keys []schemas.Key) []schemas.Key {
 	return redactedKeys
 }
 
+// hashLabels writes metadata and tags into hash, each only when non-empty. Metadata is written as
+// JSON-encoded [key, value] pairs in key order and tags as a sorted, de-duplicated JSON list, so
+// neither map iteration order nor tag order can move the hash, and no boundary is ambiguous.
+func hashLabels(h hash.Hash, metadata map[string]string, tags []string) error {
+	if len(metadata) > 0 {
+		pairs := make([][2]string, 0, len(metadata))
+		for k, v := range metadata {
+			pairs = append(pairs, [2]string{k, v})
+		}
+		sort.Slice(pairs, func(i, j int) bool { return pairs[i][0] < pairs[j][0] })
+		data, err := sonic.Marshal(pairs)
+		if err != nil {
+			return err
+		}
+		h.Write([]byte("metadata:"))
+		h.Write(data)
+	}
+	if len(tags) > 0 {
+		sorted := slices.Clone(tags)
+		slices.Sort(sorted)
+		data, err := sonic.Marshal(slices.Compact(sorted))
+		if err != nil {
+			return err
+		}
+		h.Write([]byte("tags:"))
+		h.Write(data)
+	}
+	return nil
+}
+
 // GenerateConfigHash generates a SHA256 hash of the provider configuration.
 // This is used to detect changes between config.json and database config.
 // Keys are excluded as they are hashed separately.
@@ -1376,6 +1410,11 @@ func (p *ProviderConfig) generateConfigHash(providerName string, customProviderC
 			return "", err
 		}
 		hash.Write(data)
+	}
+
+	// Hash Metadata and Tags only when set, so every provider that predates them keeps its hash.
+	if err := hashLabels(hash, p.Metadata, p.Tags); err != nil {
+		return "", err
 	}
 
 	// Hash OnClientDisconnect
