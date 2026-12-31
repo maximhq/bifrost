@@ -4232,3 +4232,93 @@ func TestToOpenAIChatRequest_AlchemyCompatibility(t *testing.T) {
 		})
 	}
 }
+
+func TestCustomOpenAIProviderKeepsClientReasoningEffort(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider schemas.ModelProvider
+		base     schemas.ModelProvider
+		model    string
+		effort   string
+		want     string
+	}{
+		{"custom openai keeps max", "my-server", schemas.OpenAI, "my-model", "max", "max"},
+		{"custom openai keeps minimal", "my-server", schemas.OpenAI, "my-model", "minimal", "minimal"},
+		{"custom openai keeps max on an openai model name", "my-server", schemas.OpenAI, "gpt-5.1", "max", "max"},
+		{"custom openai keeps xhigh", "my-server", schemas.OpenAI, "my-model", "xhigh", "xhigh"},
+		{"custom openai keeps none", "my-server", schemas.OpenAI, "my-model", "none", "none"},
+		{"custom openai keeps unknown label", "my-server", schemas.OpenAI, "my-model", "ultra", "ultra"},
+		{"custom openai none on always-reasoning model is unchanged", "my-server", schemas.OpenAI, "o3", "none", "low"},
+		{"openai max", schemas.OpenAI, schemas.OpenAI, "gpt-5.1", "max", "high"},
+		{"openai minimal", schemas.OpenAI, schemas.OpenAI, "gpt-5.1", "minimal", "low"},
+		{"azure max", schemas.Azure, schemas.Azure, "gpt-5.1", "max", "high"},
+		{"azure minimal", schemas.Azure, schemas.Azure, "gpt-5.1", "minimal", "low"},
+		{"vllm max", schemas.VLLM, schemas.VLLM, "my-model", "max", "xhigh"},
+		{"ollama minimal", schemas.Ollama, schemas.Ollama, "my-model", "minimal", "low"},
+		{"groq max", schemas.Groq, schemas.Groq, "my-model", "max", "xhigh"},
+		{"custom vllm max", "my-server", schemas.VLLM, "my-model", "max", "xhigh"},
+		{"custom deepseek minimal", "my-server", schemas.DeepSeek, "my-model", "minimal", "low"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, tt.base)
+
+			chat, err := ToOpenAIChatRequest(ctx, &schemas.BifrostChatRequest{
+				Provider: tt.provider,
+				Model:    tt.model,
+				Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+				Params:   &schemas.ChatParameters{Reasoning: &schemas.ChatReasoning{Effort: schemas.Ptr(tt.effort)}},
+			}).MarshalJSON()
+			require.NoError(t, err)
+			require.Equal(t, tt.want, gjson.GetBytes(chat, "reasoning_effort").String(), "chat body: %s", chat)
+
+			responses, err := ToOpenAIResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+				Provider: tt.provider,
+				Model:    tt.model,
+				Input:    []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}},
+				Params:   &schemas.ResponsesParameters{Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr(tt.effort)}},
+			}).MarshalJSON()
+			require.NoError(t, err)
+			require.Equal(t, tt.want, gjson.GetBytes(responses, "reasoning.effort").String(), "responses body: %s", responses)
+		})
+	}
+}
+
+func TestCustomOpenAIProviderReasoningEffortFollowsDatasheet(t *testing.T) {
+	const model = "my-ranked-model"
+	for name, tc := range map[string]struct {
+		record *schemas.ModelCapabilities
+		want   string
+	}{
+		"levels": {&schemas.ModelCapabilities{ReasoningEffortLevels: []string{"low", "medium", "high"}}, "high"},
+		"rename": {&schemas.ModelCapabilities{ReasoningEffortRenames: map[string]string{"max": "top"}}, "top"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			installCapabilityRecord(t, model, tc.record)
+			caps := schemas.ResolveModelCaps(schemas.OpenAI, model)
+			require.Equal(t, tc.want, normalizeReasoningEffort("my-server", caps, schemas.ReasoningEffortMax))
+		})
+	}
+}
+
+func BenchmarkNormalizeReasoningEffortCustomProvider(b *testing.B) {
+	for _, tc := range []struct {
+		name     string
+		provider schemas.ModelProvider
+		effort   string
+	}{
+		{"custom-max", "my-server", schemas.ReasoningEffortMax},
+		{"custom-high", "my-server", schemas.ReasoningEffortHigh},
+		{"openai-max", schemas.OpenAI, schemas.ReasoningEffortMax},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			caps := schemas.ResolveModelCaps(schemas.OpenAI, "my-model")
+			b.ReportAllocs()
+			for b.Loop() {
+				normalizeReasoningEffort(tc.provider, caps, tc.effort)
+			}
+		})
+	}
+}
