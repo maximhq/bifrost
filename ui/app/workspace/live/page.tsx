@@ -164,7 +164,7 @@ export default function LivePlayground() {
 												inputId="live-client-provider"
 												data-testid="live-client-provider"
 												value={clientProvider}
-												onChange={(provider) => {
+												onChange={(provider: string) => {
 													setClientProvider(provider);
 													setClientModel("");
 												}}
