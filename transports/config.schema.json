@@ -10921,6 +10921,12 @@
     "provider_with_coreweave_forge_config": {
       "type": "object",
       "properties": {
+        "metadata": {
+          "$ref": "#/$defs/provider_metadata"
+        },
+        "tags": {
+          "$ref": "#/$defs/tags"
+        },
         "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",

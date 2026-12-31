@@ -5833,6 +5833,7 @@ func TestValidateConfigSchema_ProviderMetadataAndTags(t *testing.T) {
 	}{
 		{name: "metadata and tags", provider: "openai", labels: `"metadata": {"owner": "team-a", "region.primary": "eu-west-1"}, "tags": ["prod", "approved-for-pii"]`},
 		{name: "labels on a provider-specific definition", provider: "bedrock", key: `, "bedrock_key_config": {"region": "us-west-2"}`, labels: `"metadata": {"owner": "team-a"}, "tags": ["prod"]`},
+		{name: "labels on the CoreWeave Forge definition", provider: "coreweave_forge", labels: `"metadata": {"owner": "team-a"}, "tags": ["prod"]`},
 		{name: "empty labels", provider: "openai", labels: `"metadata": {}, "tags": []`},
 		{name: "non-string metadata value", provider: "openai", labels: `"metadata": {"owner": 42}`, wantErr: true},
 		{name: "metadata key with space", provider: "openai", labels: `"metadata": {"cost center": "x"}`, wantErr: true},
