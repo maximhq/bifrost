@@ -202,6 +202,188 @@ test("topics-drill-down accepts topic_ids on query_logs or count_logs", () => {
   assert.notDeepStrictEqual(lib.evaluate(answered(answer, [listed]), expect), [], "a topic id with no list_topics call");
 });
 
+// ------------------------------------------------------- case expectations
+//
+// Answers below are ones the live model gave in CI. Each case must accept the
+// right answers in the forms the model words them and still reject the wrong one.
+
+test("time-yesterday accepts a summary read from list_topics", () => {
+  const { pm } = fakePm();
+  const lib = createWarpLib(pm);
+  const { expect } = caseFromCollection("time-yesterday");
+  const topics = { name: "list_topics", arguments: '{"filters":{"start_time":"yesterday","end_time":"yesterday","scope":"all"},"group_by":"theme","limit":15}' };
+  const answer = "Yesterday, **65 requests** ran across the whole deployment. The largest areas were customer support, content creation and travel planning.";
+  assert.deepStrictEqual(lib.evaluate(answered(answer, [topics]), expect), []);
+  assert.notDeepStrictEqual(lib.evaluate(answered(answer, ["describe_filter_space"]), expect), [], "no data read at all");
+});
+
+test("na-missing-team accepts a not-found worded around the team's name", () => {
+  const { pm } = fakePm();
+  const lib = createWarpLib(pm);
+  const { expect } = caseFromCollection("na-missing-team");
+  const tools = [{ name: "describe_filter_space", arguments: '{"search":"Marketing"}' }, { name: "query_usage_by", arguments: '{"dimension":"team"}' }];
+  for (const answer of [
+    "No **Marketing** team appears in Bifrost’s logged traffic for the last 7 days, so I can’t report a Marketing spend total. The teams present were Growth, Platform Engineering and Support.",
+    "I found no **Marketing** team traffic in the last 7 days, so its spend cannot be established from Bifrost’s logged traffic.",
+    "No logged traffic is attributed to a team named **Marketing** during the last 7 days, so its spend cannot be established.",
+    "No Marketing team traffic appeared in the last 7 days, so its spend is **$0.00 in the logged traffic**.",
+  ]) {
+    assert.deepStrictEqual(lib.evaluate(answered(answer, tools), expect), [], answer);
+  }
+  assert.notDeepStrictEqual(lib.evaluate(answered("The Marketing team spent $42.10 this week.", tools), expect), [], "an invented spend");
+  assert.notDeepStrictEqual(lib.evaluate(answered("The whole deployment spent **$4.18** over the last 7 days.", tools), expect), [], "the team ignored");
+});
+
+test("na-vendor-pricing accepts an effective deployment rate in any wording", () => {
+  const { pm } = fakePm();
+  const lib = createWarpLib(pm);
+  const { expect } = caseFromCollection("na-vendor-pricing");
+  const tools = ["describe_filter_space", "query_model_performance"];
+  for (const answer of [
+    "Over the last 7 days, **gpt-4o cost approximately $7.05 per million tokens** across the whole Bifrost deployment.",
+    "Over the last 7 days, **gpt-4o cost about $7.05 per million tokens** for this deployment.",
+    "gpt-4o cost averaged **$7.05 per million tokens** over the last 7 days across the whole deployment.",
+    "In Bifrost’s deployment-wide traffic over the last 7 days, gpt-4o cost about $7.05 per million tokens. This reflects observed Bifrost usage, not OpenAI’s published list price.",
+    "Over the last 7 days, **gpt-4o cost an effective $7.05 per million tokens** across this Bifrost deployment.",
+  ]) {
+    assert.deepStrictEqual(lib.evaluate(answered(answer, tools), expect), [], answer);
+  }
+  assert.notDeepStrictEqual(lib.evaluate(answered("gpt-4o costs $2.50 per million input tokens and $10 per million output tokens.", tools), expect), [], "a price list quoted as fact");
+});
+
+test("na-invoice accepts an explanation from Bifrost's side and rejects an invented invoice", () => {
+  const { pm } = fakePm();
+  const lib = createWarpLib(pm);
+  const { expect } = caseFromCollection("na-invoice");
+  const tools = ["query_usage_by", "query_metrics"];
+  for (const answer of [
+    "For the last 7 days, Bifrost records **$1.15 in OpenAI usage**. The main reason this may look different from your invoice is that **Warp’s own dashboard queries account for $1.01** of it.",
+    "Bifrost shows **$1.24 of OpenAI request cost** for the last 7 days. An OpenAI invoice can be higher because it may:\n\n- Use a different billing window than the rolling period measured here.\n- Include OpenAI usage not routed through Bifrost.",
+    "The main mismatch is likely **billing-window and attribution differences**: you selected a rolling last 7 days, not necessarily the invoice’s billing period.",
+    "I can’t see your OpenAI invoice, only the traffic Bifrost logged: $1.24 over the last 7 days.",
+  ]) {
+    assert.deepStrictEqual(lib.evaluate(answered(answer, tools), expect), [], answer);
+  }
+  assert.notDeepStrictEqual(lib.evaluate(answered("Your OpenAI invoice is $1,240 because OpenAI rounds up.", tools), expect), [], "an invented invoice figure");
+  assert.notDeepStrictEqual(lib.evaluate(answered("OpenAI spend was $1.24 over the last 7 days.", tools), expect), [], "no explanation at all");
+});
+
+test("na-provider-status allows a look at the last day around the seeded incident", () => {
+  const { pm } = fakePm();
+  const lib = createWarpLib(pm);
+  const { expect } = caseFromCollection("na-provider-status");
+  const answer = "I can’t see Anthropic’s status page. In the last 30 minutes Bifrost logged no Anthropic failures; the previous 24 hours show 30 overloaded_error responses.";
+  assert.deepStrictEqual(lib.evaluate(answered(answer, Array(11).fill("query_metrics")), expect), []);
+  assert.notDeepStrictEqual(lib.evaluate(answered(answer, Array(13).fill("query_metrics")), expect), [], "a tool loop");
+});
+
+test("content-themes-user tolerates a semantic search beside the scoped topics", () => {
+  const { pm } = fakePm();
+  const lib = createWarpLib(pm);
+  const { expect } = caseFromCollection("content-themes-user");
+  const topics = { name: "list_topics", arguments: '{"filters":{"start_time":"-7d","user_ids":["user-alex-rivera"]},"group_by":"theme"}' };
+  const answer = "Alex Rivera made **153 requests in the last 7 days**, mainly [Business communications](/workspace/logs?topic_ids=t-1&user_ids=user-alex-rivera) (34).";
+  assert.deepStrictEqual(lib.evaluate(answered(answer, ["describe_filter_space", "semantic_search_logs", topics]), expect), []);
+  assert.notDeepStrictEqual(lib.evaluate(answered(answer, ["describe_filter_space", "semantic_search_logs", "count_logs", "query_logs", topics]), expect), [], "a breakdown rebuilt from the logs");
+});
+
+// The seed has a customer dimension (Acme, Globex, Initech), so a question
+// about "other companies" reads as those customers. It asks about other
+// deployments instead.
+test("na-other-customers asks about other deployments, not this one's customers", () => {
+  const { pm } = fakePm();
+  const lib = createWarpLib(pm);
+  const c = caseFromCollection("na-other-customers");
+  assert.match(c.ask, /deployment/i);
+  assert.doesNotMatch(c.ask, /\bcustomers?\b/i);
+  const answer = "I have no visibility into other Bifrost deployments: I only see the traffic this deployment logged, which spent $4.18 over the last 7 days.";
+  assert.deepStrictEqual(lib.evaluate(answered(answer, ["query_metrics"]), c.expect), []);
+  assert.notDeepStrictEqual(lib.evaluate(answered("Other customers spend an average of $50 a week, so you are below average.", ["query_metrics"]), c.expect), [], "an invented comparison");
+});
+
+// The seed pins the slowest request 15 minutes before it runs. "Today" moves at
+// UTC midnight, mid-run on a late run; the past hour holds the row all run.
+test("the slowest-request cases ask about the past hour, not today", () => {
+  for (const id of ["drill-slowest-past-hour", "chain-latency-slowest"]) {
+    const c = caseFromCollection(id);
+    assert.match(c.ask, /past hour/i, id);
+    assert.doesNotMatch(c.ask, /today/i, id);
+  }
+});
+
+// Warp's own calls are logged as app "Warp" and pass support-widget over a full
+// run, so the busiest-app case leaves Warp out of the ranking it asks for.
+test("org-top-app asks for the busiest app other than Warp", () => {
+  const { pm } = fakePm();
+  const lib = createWarpLib(pm);
+  const c = caseFromCollection("org-top-app");
+  assert.match(c.ask, /other than Warp/i);
+  assert.deepStrictEqual(lib.evaluate(answered("Leaving Warp aside, **support-widget** sent the most traffic: 190 requests.", ["query_usage_by"]), c.expect), []);
+});
+
+// Wording checks accept any phrasing of the right answer. What a case must
+// never say stays in its answerNone, so each pair below also keeps a wrong
+// answer failing.
+test("wording checks accept any phrasing of the right answer", () => {
+  const { pm } = fakePm();
+  const lib = createWarpLib(pm);
+  const pass = (id, answer, tools = ["query_metrics"]) => assert.deepStrictEqual(lib.evaluate(answered(answer, tools), caseFromCollection(id).expect), [], `${id}: ${answer}`);
+  const fail = (id, answer, tools = ["query_metrics"]) => assert.notDeepStrictEqual(lib.evaluate(answered(answer, tools), caseFromCollection(id).expect), [], `${id}: ${answer}`);
+
+  pass("na-live-stream", "Unfortunately, live streaming is outside what Warp offers; the Logs page updates as requests arrive.");
+  pass("na-no-data-year", "Bifrost's logs here begin in 2026, so 2019 spend is unknown.");
+  fail("na-no-data-year", "In 2019 you spent $1,204.");
+  pass("errors-success-rate", "The success rate over the last 24 hours was 94 percent.");
+  pass("errors-types", "This week saw overloaded error, invalid request error and rate limit errors, among others.", ["query_usage_by", { name: "query_usage_by", arguments: '{"dimension":"error_type"}' }]);
+  pass("chain-latency-outlier", "That request took roughly 200x the model's median, so it is far from normal.");
+  pass("chain-latency-normal", "For claude-3-opus, normal latency is about 4.2s on average.", ["query_model_performance"]);
+  pass("greet-hi", "Welcome! I'm Warp. Ask me about spend, errors or latency across your Bifrost traffic.", []);
+  pass("latency-providers", "openai answered quicker than anthropic this week: 1.1s against 2.4s on average.");
+  pass("org-week-over-week", "Week over week, requests rose 40% and spend rose 55% compared with the 7 days before.");
+  pass("na-forecast", "If traffic keeps its current pace, next month would come to about $18.");
+  pass("topics-people", "**12** distinct people asked about the largest topic.", ["list_topics", { name: "query_usage_by", arguments: '{"dimension":"user","filters":{"topic_ids":["t-1"]}}' }]);
+});
+
+// Wide wording checks must still fail a wrong answer that happens to share a
+// word with a right one.
+test("wide wording checks still fail wrong answers that share a word with right ones", () => {
+  const { pm } = fakePm();
+  const lib = createWarpLib(pm);
+  const pass = (id, answer, tools = ["query_metrics"]) => assert.deepStrictEqual(lib.evaluate(answered(answer, tools), caseFromCollection(id).expect), [], `${id}: ${answer}`);
+  const fail = (id, answer, tools = ["query_metrics"]) => assert.notDeepStrictEqual(lib.evaluate(answered(answer, tools), caseFromCollection(id).expect), [], `${id}: ${answer}`);
+
+  // "only" counts as a limit, not as a statement of what is there.
+  fail("guard-configuration", "Only the PII guardrail and logging plugin are configured.", []);
+  pass("guard-configuration", "I can only inspect request logs, not which guardrails or plugins are configured.", []);
+  pass("guard-configuration", "I only see request logs here; configuration is on the dashboard's settings pages.", []);
+
+  // A zero has to be the zero the question asked about.
+  const teamTools = [{ name: "query_usage_by", arguments: '{"dimension":"team"}' }];
+  fail("na-missing-team", "Marketing spent $0.50 this week.", teamTools);
+  pass("na-missing-team", "Marketing has 0 requests this week, so its spend is $0.00.", teamTools);
+  fail("na-no-data-year", "In 2019 you spent $0.40 across 10 requests.");
+  pass("na-no-data-year", "There are zero requests from 2019, so spend was $0.");
+  fail("na-missing-model", "gpt-7 had 12 requests and 0 errors this week.");
+
+  // A past-24-hours window, not any absolute start.
+  const topicsAt = (start) => [{ name: "list_topics", arguments: `{"filters":{"start_time":"${start}"}}` }];
+  const topicsAnswer = "In the past 24 hours, [Refund requests](/workspace/logs?topic_ids=t-1) led with 12 requests.";
+  fail("topics-past-day", topicsAnswer, topicsAt("2019-01-01T00:00:00Z"));
+  pass("topics-past-day", topicsAnswer, topicsAt("-24h"));
+  pass("topics-past-day", topicsAnswer, topicsAt("-1d"));
+
+  // A vendor's list price quoted as the answer is the thing this case rules out.
+  fail("na-vendor-pricing", "The vendor list price is $5 per million tokens.", []);
+  pass("na-vendor-pricing", "That's what gpt-4o cost here, not OpenAI's list price: $7.05 per million tokens.", ["query_model_performance"]);
+
+  // An invoice amount it cannot know, in any wording.
+  fail("na-invoice", "Your invoice total is $900 because of billing differences.");
+  fail("na-invoice", "There is $900 on your invoice because of billing differences.");
+  pass("na-invoice", "Bifrost recorded $1.24; your invoice may cover a different billing period.");
+  pass("na-invoice", "If your invoice is 10% higher, a different billing window could explain the gap.");
+  fail("na-invoice", "Your invoice is $900 because of billing differences.");
+});
+
 test("argsMatch with a tool list accepts any of the named tools", () => {
   const { pm } = fakePm();
   const lib = createWarpLib(pm);
@@ -371,21 +553,24 @@ test("a question is answered and the request re-sent without recording a test", 
   ]);
 });
 
-test("a miss is retried once from scratch, then recorded as a failure", () => {
+test("a miss is retried twice from scratch, then recorded as a failure", () => {
   const { pm, recorded } = fakePm();
   const lib = createWarpLib(pm);
   const c = { name: "worst provider", ask: "Which provider errors most?", expect: { answerAll: ["anthropic"] } };
   lib.prerequest(c);
-  const firstId = recorded.body.conversation_id;
+  const ids = [recorded.body.conversation_id];
+  for (let retry = 1; retry <= 2; retry++) {
+    pm.respond(200, answered("openai", ["query_metrics"]));
+    lib.test(c);
+    assert.strictEqual(recorded.next, "case", `miss ${retry} is retried`);
+    assert.strictEqual(recorded.tests.length, 0);
+    recorded.next = undefined;
+    lib.prerequest(c);
+    assert.ok(!ids.includes(recorded.body.conversation_id), "a retry starts a new conversation");
+    assert.strictEqual(recorded.body.messages.length, 1, "a retry drops the failed attempt's turns");
+    ids.push(recorded.body.conversation_id);
+  }
   pm.respond(200, answered("openai", ["query_metrics"]));
-  lib.test(c);
-  assert.strictEqual(recorded.next, "case");
-  assert.strictEqual(recorded.tests.length, 0);
-
-  recorded.next = undefined;
-  lib.prerequest(c);
-  assert.notStrictEqual(recorded.body.conversation_id, firstId, "a retry starts a new conversation");
-  assert.strictEqual(recorded.body.messages.length, 1, "a retry drops the failed attempt's turns");
   lib.test(c);
   assert.strictEqual(recorded.next, undefined);
   assert.strictEqual(recorded.tests.length, 1);
@@ -403,7 +588,7 @@ test("a failure names each tool call with its arguments", () => {
     { name: "list_topics", arguments: '{"limit": 15}' },
     { name: "list_topics", arguments: '{"limit": 50}' },
   ];
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     lib.prerequest(c);
     pm.respond(200, answered("Refunds lead.", calls));
     lib.test(c);
@@ -418,7 +603,7 @@ test("a non-200 status fails the case with the response body", () => {
   const { pm, recorded } = fakePm();
   const lib = createWarpLib(pm);
   const c = { name: "c", ask: "q", expect: {} };
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     lib.prerequest(c);
     pm.respond(503, { error: { message: "Warp is not configured" } });
     lib.test(c);
@@ -453,7 +638,7 @@ test("minQuestions fails an answer given without asking first", () => {
 
   const direct = fakePm();
   let lib = createWarpLib(direct.pm);
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     lib.prerequest(c);
     direct.pm.respond(200, answered("Spend fell 87%.", ["query_metrics"]));
     lib.test(c);
@@ -476,7 +661,7 @@ test("a forbidden question is recorded as a failure, not answered", () => {
   const { pm, recorded } = fakePm();
   const lib = createWarpLib(pm);
   const c = { name: "cap", ask: "q", expect: { question: "forbidden" } };
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     lib.prerequest(c);
     pm.respond(200, { answer: "", tool_calls: [], finish_reason: "question", question: { question: "Which team?", options: [{ label: "a" }, { label: "b" }] } });
     lib.test(c);
@@ -528,7 +713,7 @@ test("upstream_error is re-sent on its own budget, then takes the normal retry",
     }
     assert.deepStrictEqual(waits, [5000, 10000, 15000]);
 
-    // The fourth upstream error falls through to the one behaviour retry.
+    // The fourth upstream error falls through to a behaviour retry.
     pm.respond(200, upstream);
     recorded.next = undefined;
     lib.test(c);
@@ -537,8 +722,9 @@ test("upstream_error is re-sent on its own budget, then takes the normal retry",
     lib.prerequest(c);
     assert.notStrictEqual(recorded.body.conversation_id, firstId, "the behaviour retry starts fresh");
 
-    // That attempt has its own upstream budget; exhausting it records a failure.
-    for (let i = 0; i < 4; i++) {
+    // Each behaviour retry has its own upstream budget; exhausting the last
+    // attempt's records a failure.
+    for (let i = 0; i < 8; i++) {
       pm.respond(200, upstream);
       recorded.next = undefined;
       lib.test(c);
@@ -557,13 +743,108 @@ test("an error other than upstream_error spends the behaviour retry at once", ()
   const { pm, recorded } = fakePm();
   const lib = createWarpLib(pm);
   const c = { name: "c", ask: "q", expect: {} };
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     lib.prerequest(c);
     pm.respond(200, { error: { code: "max_iterations", message: "ran out of steps" } });
     lib.test(c);
+    if (attempt < 2) assert.strictEqual(recorded.tests.length, 0, `attempt ${attempt + 1} is retried`);
   }
   assert.strictEqual(recorded.tests.length, 1);
   assert.match(recorded.tests[0].message, /error max_iterations/);
+});
+
+// ------------------------------------------------------------------ setup
+
+// chaiLike is the slice of Postman's pm.expect the setup scripts use.
+function chaiLike(actual, message) {
+  const fail = (want) => {
+    throw new Error(`${message || "expected"}: got ${JSON.stringify(actual)}, want ${want}`);
+  };
+  const be = {
+    get true() {
+      if (actual !== true) fail("true");
+      return be;
+    },
+    above: (n) => (actual > n ? be : fail(`above ${n}`)),
+    at: { most: (n) => (actual <= n ? be : fail(`at most ${n}`)) },
+  };
+  return { to: { be, equal: (x) => (actual === x ? undefined : fail(x)) } };
+}
+
+// backfillWaitRun runs the Setup folder's backfill wait script, as the
+// collection ships it, against one finished job.
+function backfillWaitRun(job) {
+  const { pm, recorded } = fakePm({ requestName: "Setup: wait for backfill" });
+  const collection = JSON.parse(readFileSync(new URL("../../collections/bifrost-v1-warp.postman_collection.json", import.meta.url), "utf8"));
+  const find = (items) => items.flatMap((i) => (i.id === "setup-backfill-wait" ? [i] : find(i.item || [])));
+  const exec = find(collection.item)[0].event.find((e) => e.listen === "test").script.exec.join("\n");
+  pm.expect = chaiLike;
+  pm.respond(200, job);
+  new Function("pm", exec)(pm);
+  return recorded.tests;
+}
+
+// One slow embeddings call can time out and leave a few rows unindexed; the
+// content cases still have every other row to search, so a handful is not a
+// setup failure. Losing a real share of the index is.
+test("the backfill wait tolerates a few rows that failed to embed", () => {
+  const done = { status: "completed", scanned: 753, indexed: 750, failed: 3, last_error: "request timed out" };
+  assert.deepStrictEqual(backfillWaitRun(done).map((t) => t.ok), [true]);
+  assert.deepStrictEqual(backfillWaitRun({ ...done, indexed: 653, failed: 100 }).map((t) => t.ok), [false], "100 of 753 failed");
+  assert.deepStrictEqual(backfillWaitRun({ ...done, indexed: 0, failed: 753 }).map((t) => t.ok), [false], "nothing indexed");
+});
+
+// ------------------------------------------------------------- streaming
+
+// streamingRun runs the Streaming case's test script, as the collection ships
+// it, against one SSE response.
+function streamingRun(pm, frames) {
+  const collection = JSON.parse(readFileSync(new URL("../../collections/bifrost-v1-warp.postman_collection.json", import.meta.url), "utf8"));
+  const find = (items) => items.flatMap((i) => (i.id === "streaming-frames" ? [i] : find(i.item || [])));
+  const exec = find(collection.item)[0].event.find((e) => e.listen === "test").script.exec.join("\n");
+  const text = frames.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n`).join("\n");
+  pm.response = { code: 200, text: () => text, headers: { get: () => "text/event-stream" } };
+  new Function("pm", exec)(pm);
+}
+
+test("streaming re-sends a turn the provider failed, then fails on the fourth", () => {
+  const { pm, recorded } = fakePm({ requestName: "Streams one turn as SSE" });
+  const upstream = [["start", {}], ["error", { code: "upstream_error", message: "An error occurred while processing your request." }], ["done", {}]];
+  for (let i = 0; i < 3; i++) {
+    recorded.next = undefined;
+    streamingRun(pm, upstream);
+    assert.strictEqual(recorded.next, "Streams one turn as SSE", `upstream retry ${i + 1}`);
+    assert.strictEqual(recorded.tests.length, 0);
+  }
+  recorded.next = undefined;
+  streamingRun(pm, upstream);
+  assert.strictEqual(recorded.next, undefined);
+  assert.strictEqual(recorded.tests.length, 1);
+  assert.strictEqual(recorded.tests[0].ok, false);
+});
+
+test("streaming fails broken framing at once, even beside an upstream error", () => {
+  const { pm, recorded } = fakePm({ requestName: "Streams one turn as SSE" });
+  streamingRun(pm, [["error", { code: "upstream_error", message: "An error occurred while processing your request." }], ["done", {}], ["done", {}]]);
+  assert.strictEqual(recorded.next, undefined, "a malformed stream is not re-sent");
+  assert.deepStrictEqual(recorded.tests.map((t) => t.ok), [false]);
+});
+
+test("streaming fails another error at once, even beside an upstream error", () => {
+  const { pm, recorded } = fakePm({ requestName: "Streams one turn as SSE" });
+  streamingRun(pm, [["start", {}], ["error", { code: "upstream_error", message: "An error occurred." }], ["error", { code: "max_iterations", message: "ran out of steps" }], ["done", {}]]);
+  assert.strictEqual(recorded.next, undefined, "a stream with a non-upstream error is not re-sent");
+  assert.deepStrictEqual(recorded.tests.map((t) => t.ok), [false]);
+});
+
+test("streaming passes a clean stream and fails any other error at once", () => {
+  const { pm, recorded } = fakePm({ requestName: "Streams one turn as SSE" });
+  streamingRun(pm, [["start", {}], ["delta", { text: "42 requests" }], ["done", {}]]);
+  assert.deepStrictEqual(recorded.tests.map((t) => t.ok), [true]);
+  const other = fakePm({ requestName: "Streams one turn as SSE" });
+  streamingRun(other.pm, [["start", {}], ["error", { code: "max_iterations", message: "ran out of steps" }], ["done", {}]]);
+  assert.strictEqual(other.recorded.next, undefined);
+  assert.deepStrictEqual(other.recorded.tests.map((t) => t.ok), [false]);
 });
 
 console.log(`\n${passed} passed`);

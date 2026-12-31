@@ -334,43 +334,22 @@ walk:
 // for the tier. A conditional router's targets carry no tier, so its pick is
 // the one for the empty tier.
 func SelectModelRouterTarget(targets []configstoreTables.TableModelRouterTarget, tier string) (configstoreTables.TableModelRouterTarget, bool) {
-	candidates := make([]configstoreTables.TableModelRouterTarget, 0, len(targets))
+	// Filter by tier and weight together. A negative weight can only come
+	// from malformed stored data. Zero weights participate in the uniform
+	// pick when the whole tier has weight zero.
+	valid := make([]configstoreTables.TableModelRouterTarget, 0, len(targets))
 	for _, t := range targets {
-		if t.Tier == tier {
-			candidates = append(candidates, t)
-		}
-	}
-	return pickWeighted(candidates, func(t configstoreTables.TableModelRouterTarget) float64 { return t.Weight })
-}
-
-// pickWeighted picks one target from the slice using weighted random selection.
-// Each target's weight contributes proportionally to its probability of being chosen.
-// Weights do not need to be normalised to 100; the function normalises internally.
-// Returns ok=false only when len(targets)==0 or all targets have negative weights (filtered out).
-// When all valid targets have weight==0 the function falls back to uniform random selection
-// and still returns ok=true, so zero-weight targets are valid and handled.
-func pickWeighted[T any](targets []T, weight func(T) float64) (T, bool) {
-	var zero T
-	if len(targets) == 0 {
-		return zero, false
-	}
-
-	// Filter out negative weights as a precaution against malformed DB data.
-	// Negative weights are blocked at write time by validateRoutingTargets, but
-	// we guard here defensively so a bad row cannot corrupt the cumulative range.
-	valid := make([]T, 0, len(targets))
-	for _, t := range targets {
-		if weight(t) >= 0 {
+		if t.Tier == tier && t.Weight >= 0 {
 			valid = append(valid, t)
 		}
 	}
 	if len(valid) == 0 {
-		return zero, false
+		return configstoreTables.TableModelRouterTarget{}, false
 	}
 
 	total := 0.0
 	for _, t := range valid {
-		total += weight(t)
+		total += t.Weight
 	}
 
 	// All weights are 0 — select uniformly at random among valid targets.
@@ -385,7 +364,7 @@ func pickWeighted[T any](targets []T, weight func(T) float64) (T, bool) {
 	r := rand.Float64() * total
 	cumulative := 0.0
 	for _, t := range valid {
-		cumulative += weight(t)
+		cumulative += t.Weight
 		if r < cumulative {
 			return t, true
 		}

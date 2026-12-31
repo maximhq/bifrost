@@ -1245,13 +1245,23 @@ scim_provider_args() {
 }
 for provider in okta entra keycloak zitadel google sailpoint generic; do
   # shellcheck disable=SC2046 # the provider args are split into separate --set flags on purpose
-  check_config "scim: $provider renders minSessionDuration" \
-    'assert cfg["scim_config"]["config"]["minSessionDuration"] == "8h", "minSessionDuration changed: %r" % cfg["scim_config"]["config"].get("minSessionDuration")' \
+  check_config "scim: $provider renders minSessionDuration, disableClaimMerge and skipUsersWithoutRole" \
+    'assert cfg["scim_config"]["config"]["minSessionDuration"] == "8h", "minSessionDuration changed: %r" % cfg["scim_config"]["config"].get("minSessionDuration")
+assert cfg["scim_config"]["config"]["disableClaimMerge"] is True, "disableClaimMerge changed: %r" % cfg["scim_config"]["config"].get("disableClaimMerge")
+assert cfg["scim_config"]["config"]["skipUsersWithoutRole"] is True, "skipUsersWithoutRole changed: %r" % cfg["scim_config"]["config"].get("skipUsersWithoutRole")' \
     --set bifrost.scim.enabled=true --set bifrost.scim.provider="$provider" \
     --set bifrost.scim.config.clientId=bifrost --set bifrost.scim.config.clientSecret=env.SCIM_CLIENT_SECRET \
     $(scim_provider_args "$provider") \
-    --set bifrost.scim.config.minSessionDuration=8h
+    --set bifrost.scim.config.minSessionDuration=8h \
+    --set bifrost.scim.config.disableClaimMerge=true \
+    --set bifrost.scim.config.skipUsersWithoutRole=true
 done
+expect_render_failure "scim: schema rejects a string disableClaimMerge" "disableClaimMerge" \
+  "${OKTA_SCIM[@]}" \
+  --set-string bifrost.scim.config.disableClaimMerge=true
+expect_render_failure "scim: schema rejects a string skipUsersWithoutRole" "skipUsersWithoutRole" \
+  "${OKTA_SCIM[@]}" \
+  --set-string bifrost.scim.config.skipUsersWithoutRole=true
 check_config "scim: minSessionDuration renders with SCIM disabled" \
   'assert cfg["scim_config"]["enabled"] is False, "scim_config.enabled changed: %r" % cfg["scim_config"].get("enabled")
 assert cfg["scim_config"]["config"]["minSessionDuration"] == "1d", "minSessionDuration changed: %r" % cfg["scim_config"]["config"].get("minSessionDuration")' \

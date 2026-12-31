@@ -771,3 +771,73 @@ func TestRollingResetDue(t *testing.T) {
 	assert.True(t, due(created.Add(-hour), created.Add(time.Minute)), "exactly one window before creation has ended")
 	assert.False(t, RollingResetDue(created, created, created, hour), "a target equal to the last reset is never due")
 }
+
+// TestRollingWindowEnded: a budget's window has ended once its rolling schedule, anchored at its creation,
+// passes a boundary after the last reset, whatever its alignment flag says. A window still open, one whose
+// creation time is ahead of this clock, and one that never resets have not ended.
+func TestRollingWindowEnded(t *testing.T) {
+	now := time.Date(2026, time.December, 17, 12, 0, 0, 0, time.UTC)
+	nov16 := time.Date(2026, time.November, 16, 0, 0, 0, 0, time.UTC)
+	nov20 := time.Date(2026, time.November, 20, 0, 0, 0, 0, time.UTC)
+	dec1 := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name               string
+		duration           string
+		created, lastReset time.Time
+		want               bool
+	}{
+		{name: "a rolling month closed Dec 16", duration: "1M", created: nov16, lastReset: nov16, want: true},
+		{name: "a rolling month open to Dec 20", duration: "1M", created: nov20, lastReset: nov20},
+		{name: "the last reset is the rolling boundary", duration: "1d", created: nov20, lastReset: now.Truncate(24 * time.Hour)},
+		{name: "a creation stamped just after the opening reset is not a boundary", duration: "1M", created: nov20.Add(time.Second), lastReset: nov20},
+		{name: "a creation time ahead of this clock is not a window that ran out", duration: "1M", created: now.Add(time.Hour), lastReset: nov20},
+		{name: "a creation time a window after the last reset but ahead of this clock", duration: "1M", created: nov20.Add(30 * 24 * time.Hour), lastReset: nov20},
+		{name: "without a creation time the last reset is the anchor, open", duration: "1M", lastReset: dec1},
+		{name: "without a creation time the last reset is the anchor, ended", duration: "1w", lastReset: dec1, want: true},
+		{name: "a sub-day window", duration: "1h", created: nov16, lastReset: now.Add(-2 * time.Hour), want: true},
+		{name: "a window that never resets", duration: ResetDurationNever, created: nov16},
+		{name: "an unparseable duration", duration: "soon", created: nov16, lastReset: nov16},
+		{name: "a non-positive duration", duration: "0h", created: nov16, lastReset: nov16},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, aligned := range []bool{false, true} {
+				budget := &TableBudget{ID: "b", ResetDuration: tc.duration, IsCalendarAligned: aligned, CreatedAt: tc.created, LastReset: tc.lastReset}
+				assert.Equal(t, tc.want, budget.RollingWindowEnded(now), "aligned=%v", aligned)
+			}
+		})
+	}
+	assert.False(t, (*TableBudget)(nil).RollingWindowEnded(now))
+}
+
+// TestRollingWindowsEnded: a rate limit's token and request windows end apart, each on its own duration and
+// last reset, and a counter without a duration has no window to end.
+func TestRollingWindowsEnded(t *testing.T) {
+	now := time.Date(2026, time.December, 17, 12, 0, 0, 0, time.UTC)
+	monthEnded := time.Date(2026, time.November, 16, 0, 0, 0, 0, time.UTC)
+	monthOpen := time.Date(2026, time.November, 20, 0, 0, 0, 0, time.UTC)
+	month, week, day := "1M", "1w", "1d"
+	cases := []struct {
+		name                           string
+		tokenDuration, requestDuration *string
+		tokenReset, requestReset       time.Time
+		wantToken, wantRequest         bool
+	}{
+		{name: "token ended", tokenDuration: &month, tokenReset: monthEnded, requestDuration: &week, requestReset: time.Date(2026, time.December, 13, 12, 0, 0, 0, time.UTC), wantToken: true},
+		{name: "request ended", tokenDuration: &month, tokenReset: monthOpen, requestDuration: &day, requestReset: time.Date(2026, time.December, 15, 12, 0, 0, 0, time.UTC), wantRequest: true},
+		{name: "both ended", tokenDuration: &month, tokenReset: monthEnded, requestDuration: &day, requestReset: monthEnded, wantToken: true, wantRequest: true},
+		{name: "neither ended", tokenDuration: &month, tokenReset: monthOpen, requestDuration: &day, requestReset: now.Add(-time.Hour)},
+		{name: "no durations", tokenReset: monthEnded, requestReset: monthEnded},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rl := &TableRateLimit{ID: "rl", TokenResetDuration: tc.tokenDuration, TokenLastReset: tc.tokenReset,
+				RequestResetDuration: tc.requestDuration, RequestLastReset: tc.requestReset}
+			token, request := rl.RollingWindowsEnded(now)
+			assert.Equal(t, tc.wantToken, token, "token")
+			assert.Equal(t, tc.wantRequest, request, "request")
+		})
+	}
+	token, request := (*TableRateLimit)(nil).RollingWindowsEnded(now)
+	assert.False(t, token || request)
+}

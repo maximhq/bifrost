@@ -198,3 +198,27 @@ func TestGenerateKeyHash_BedrockKeyHashUnchangedOnUpgrade(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerateKeyHash_CoreWeaveForgeKeyConfig(t *testing.T) {
+	base := schemas.Key{ID: "k1", Name: "cw-key", Value: *schemas.NewSecretVar("sk-cw")}
+	baseHash, err := GenerateKeyHash(base)
+	require.NoError(t, err)
+
+	emptyCfg := base
+	emptyCfg.CoreWeaveForgeKeyConfig = &schemas.CoreWeaveForgeKeyConfig{}
+	emptyHash, err := GenerateKeyHash(emptyCfg)
+	require.NoError(t, err)
+	assert.Equal(t, baseHash, emptyHash, "empty project config must hash identically to nil")
+
+	projA := base
+	projA.CoreWeaveForgeKeyConfig = &schemas.CoreWeaveForgeKeyConfig{Project: "team-a/proj-1"}
+	hashA, err := GenerateKeyHash(projA)
+	require.NoError(t, err)
+	assert.NotEqual(t, baseHash, hashA, "setting project must change the key hash")
+
+	projB := base
+	projB.CoreWeaveForgeKeyConfig = &schemas.CoreWeaveForgeKeyConfig{Project: "team-a/proj-2"}
+	hashB, err := GenerateKeyHash(projB)
+	require.NoError(t, err)
+	assert.NotEqual(t, hashA, hashB, "changing project must change the key hash")
+}

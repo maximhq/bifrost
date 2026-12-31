@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"gopkg.in/yaml.v3"
 )
@@ -52,6 +53,9 @@ func verifyEdit(input, output []byte, p *plan, l layout) error {
 	}
 	if parent, key, ok := walk(root, l.governance); ok {
 		if governance, ok := parent[key].(map[string]any); ok {
+			if err := verifyRoleEdits(governance, p.roles); err != nil {
+				return err
+			}
 			delete(governance, l.rulesKey)
 			delete(governance, l.complexityKey)
 			if len(governance) == 0 {
@@ -89,6 +93,19 @@ func verifyEdit(input, output []byte, p *plan, l layout) error {
 				return err
 			}
 			routing["priority"] = value
+			if previous, ok := p.previousPriority[index]; ok {
+				if err := l.decode([]byte(fmt.Sprint(previous)), &value); err != nil {
+					return err
+				}
+				if _, exists := item["migration"]; !exists {
+					item["migration"] = map[string]any{}
+				}
+				migration, ok := item["migration"].(map[string]any)
+				if !ok {
+					return errEditMismatch
+				}
+				migration["previous_priority"] = value
+			}
 		}
 		for _, router := range p.routers {
 			data, err := routerJSON(router)
@@ -123,4 +140,43 @@ func walk(root map[string]any, path []string) (parent map[string]any, key string
 		current = next
 	}
 	return current, path[len(path)-1], true
+}
+
+// verifyRoleEdits applies just the planned permission and DAC edits to the
+// decoded input for verifyEdit's comparison with the written document.
+func verifyRoleEdits(governance map[string]any, edits []roleEdit) error {
+	roles, _ := governance["roles"].([]any)
+	for _, edit := range edits {
+		if edit.index >= len(roles) {
+			return errEditMismatch
+		}
+		role, _ := roles[edit.index].(map[string]any)
+		permissions, _ := role["permissions"].([]any)
+		for _, i := range edit.rename {
+			if i >= len(permissions) {
+				return errEditMismatch
+			}
+			permission, _ := permissions[i].(map[string]any)
+			if permission["resource"] != "RoutingRules" {
+				return errEditMismatch
+			}
+			permission["resource"] = "Routers"
+		}
+		for _, j := range edit.drop {
+			if j >= len(permissions) {
+				return errEditMismatch
+			}
+			permissions = slices.Delete(permissions, j, j+1)
+			role["permissions"] = permissions
+		}
+		scopes, _ := role["entity_dac"].(map[string]any)
+		delete(scopes, "RoutingRules")
+		if edit.scope != "" {
+			if scopes == nil {
+				return errEditMismatch
+			}
+			scopes["Routers"] = edit.scope
+		}
+	}
+	return nil
 }

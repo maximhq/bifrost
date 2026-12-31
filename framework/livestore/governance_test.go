@@ -435,9 +435,34 @@ func TestModelRoutersAreFoundByTheRoutingRulesTheyWereMadeFrom(t *testing.T) {
 	require.Equal(t, "promo", first.Router.ID, "the lowest ID first")
 	require.Empty(t, ids("support"), "a router not made from a rule is found by no rule")
 
+	before := s.Views.RouterRankingGroups()
+	owner, members := before.Resolve("tier-medium")
+	require.Equal(t, "tier-simple", owner)
+	require.Equal(t, []string{"tier-simple", "tier-medium"}, members)
+	require.Len(t, before, 2, "standalone IDs and split pieces with an exact owner need no mapping")
+	if !raceEnabled {
+		require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = s.Views.RouterRankingGroups().Resolve("tier-medium") }))
+	}
+
 	require.NoError(t, cs.DeleteModelRouter(ctx, "promo"))
 	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindModelRouter, ID: "promo"}}))
 	require.Equal(t, []string{"promo-2"}, ids("promo"), "a removed router leaves the index")
+
+	owner, members = s.Views.RouterRankingGroups().Resolve("promo")
+	require.Equal(t, "promo-2", owner, "deleting the exact owner transfers its rule to the remaining piece")
+	require.ElementsMatch(t, []string{"promo", "promo-2"}, members)
+	owner, members = before.Resolve("promo")
+	require.Equal(t, "promo", owner, "a request holding the old snapshot keeps its owner")
+	require.Nil(t, members)
+
+	for _, id := range []string{"promo", "tier-medium"} {
+		r := configstore.ModelRouter{ID: id, Name: id, Mode: tables.ModelRouterModeConditional}
+		require.NoError(t, cs.CreateModelRouter(ctx, &r))
+		require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindModelRouter, ID: id}}))
+	}
+	require.Empty(t, s.Views.RouterRankingGroups(), "exact IDs reclaim both rules and remove the last group")
+	_, members = before.Resolve("tier-medium")
+	require.Equal(t, []string{"tier-simple", "tier-medium"}, members)
 }
 
 // TestPromptVersionsAreFoundByNumberAndLatest checks that prompt versions load with their messages,

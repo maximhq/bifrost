@@ -41,6 +41,7 @@ type LoggingHandler struct {
 	config                         *lib.Config
 	logRedactionMappingResolver    LogRedactionMappingResolver
 	mcpLogRedactionMappingResolver MCPLogRedactionMappingResolver
+	logContentAccessChecker        LogContentAccessChecker
 
 	// filterDataCache memoizes /api/logs/filterdata response bodies. Filter
 	// dropdowns don't need request-fresh data and the underlying matview-backed
@@ -548,7 +549,7 @@ func (h *LoggingHandler) shouldHideDeletedVirtualKeysInFilters() bool {
 func (h *LoggingHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
 	configRoutes := append(slices.Clip(middlewares), RequireConfigStoreMiddleware(h.config.ConfigStore))
 	// LLM Log retrieval with filtering, search, and pagination
-	r.GET("/api/logs", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogs), middlewares...))
+	r.GET("/api/logs", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogs)), middlewares...))
 	r.GET("/api/logs/sessions/{session_id}/summary", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogSessionSummaryByID), middlewares...))
 	r.GET("/api/logs/sessions/{session_id}", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogSessionByID), middlewares...))
 	r.GET("/api/logs/user-agent-mappings", lib.ChainMiddlewares(h.listUserAgentMappings, middlewares...))
@@ -557,41 +558,42 @@ func (h *LoggingHandler) RegisterRoutes(r *router.Router, middlewares ...schemas
 	r.DELETE("/api/logs/user-agent-mappings/{id}", lib.ChainMiddlewares(h.deleteUserAgentMapping, middlewares...))
 	r.GET("/api/logs/app-icons", lib.ChainMiddlewares(h.listAppIcons, middlewares...))
 	r.GET("/api/logs/{id}", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogByID), middlewares...))
-	r.GET("/api/logs/search", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.searchLogs), middlewares...))
+	r.GET("/api/logs/search", lib.ChainMiddlewares(h.withContentSearchGate(h.requireContentAccess(h.withHiddenRequestTypes(h.searchLogs))), middlewares...))
 	r.GET("/api/logs/{id}/trace", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogTrace), middlewares...))
-	r.GET("/api/logs/stats", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsStats), middlewares...))
-	r.GET("/api/logs/histogram", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsHistogram), middlewares...))
-	r.GET("/api/logs/histogram/tokens", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsTokenHistogram), middlewares...))
-	r.GET("/api/logs/histogram/cost", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsCostHistogram), middlewares...))
-	r.GET("/api/logs/histogram/models", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsModelHistogram), middlewares...))
-	r.GET("/api/logs/histogram/latency", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsLatencyHistogram), middlewares...))
-	r.GET("/api/logs/histogram/cost/by-provider", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsProviderCostHistogram), middlewares...))
-	r.GET("/api/logs/histogram/tokens/by-provider", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsProviderTokenHistogram), middlewares...))
-	r.GET("/api/logs/histogram/latency/by-provider", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsProviderLatencyHistogram), middlewares...))
-	r.GET("/api/logs/histogram/throughput", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsThroughputHistogram), middlewares...))
-	r.GET("/api/logs/histogram/throughput/by-provider", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsProviderThroughputHistogram), middlewares...))
-	r.GET("/api/logs/histogram/cost/by-dimension", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsDimensionCostHistogram), middlewares...))
-	r.GET("/api/logs/histogram/tokens/by-dimension", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsDimensionTokenHistogram), middlewares...))
-	r.GET("/api/logs/histogram/latency/by-dimension", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogsDimensionLatencyHistogram), middlewares...))
+	r.GET("/api/logs/stats", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsStats)), middlewares...))
+	r.GET("/api/logs/histogram", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/tokens", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsTokenHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/cost", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsCostHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/models", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsModelHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/latency", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsLatencyHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/cost/by-provider", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsProviderCostHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/tokens/by-provider", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsProviderTokenHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/latency/by-provider", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsProviderLatencyHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/throughput", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsThroughputHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/throughput/by-provider", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsProviderThroughputHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/cost/by-dimension", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsDimensionCostHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/tokens/by-dimension", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsDimensionTokenHistogram)), middlewares...))
+	r.GET("/api/logs/histogram/latency/by-dimension", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getLogsDimensionLatencyHistogram)), middlewares...))
 	r.GET("/api/logs/dropped", lib.ChainMiddlewares(h.getDroppedRequests, middlewares...))
 	r.GET("/api/logs/filterdata", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getAvailableFilterData), middlewares...))
-	r.GET("/api/logs/rankings", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getModelRankings), middlewares...))
-	r.GET("/api/logs/rankings/by-dimension", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getDimensionRankings), middlewares...))
-	// Consolidated, public-facing dashboard payload (all of the above in one call)
-	r.GET("/api/logs/dashboard", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getDashboard), middlewares...))
+	r.GET("/api/logs/rankings", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getModelRankings)), middlewares...))
+	r.GET("/api/logs/rankings/by-dimension", lib.ChainMiddlewares(h.withContentSearchGate(h.withHiddenRequestTypes(h.getDimensionRankings)), middlewares...))
+	// Consolidated, public-facing dashboard payload (all of the above in one call). Its content_search
+	// filters the MCP sections too, so it needs both content permissions.
+	r.GET("/api/logs/dashboard", lib.ChainMiddlewares(h.withContentSearchGate(h.withMCPContentSearchGate(h.withHiddenRequestTypes(h.getDashboard))), middlewares...))
 	r.DELETE("/api/logs", lib.ChainMiddlewares(h.deleteLogs, middlewares...))
 	r.POST("/api/logs/recalculate-cost", lib.ChainMiddlewares(h.recalculateLogCosts, configRoutes...))
 	r.GET("/api/logs/recalculate-cost/status", lib.ChainMiddlewares(h.getRecalculateCostStatus, configRoutes...))
 	r.POST("/api/logs/recalculate-cost/cancel", lib.ChainMiddlewares(h.cancelRecalculateCost, configRoutes...))
 
 	// MCP Tool Log retrieval with filtering, search, and pagination
-	r.GET("/api/mcp-logs", lib.ChainMiddlewares(h.getMCPLogs, middlewares...))
-	r.GET("/api/mcp-logs/stats", lib.ChainMiddlewares(h.getMCPLogsStats, middlewares...))
+	r.GET("/api/mcp-logs", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPLogs), middlewares...))
+	r.GET("/api/mcp-logs/stats", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPLogsStats), middlewares...))
 	r.GET("/api/mcp-logs/filterdata", lib.ChainMiddlewares(h.getMCPLogsFilterData, middlewares...))
-	r.GET("/api/mcp-logs/histogram", lib.ChainMiddlewares(h.getMCPHistogram, middlewares...))
-	r.GET("/api/mcp-logs/histogram/cost", lib.ChainMiddlewares(h.getMCPCostHistogram, middlewares...))
-	r.GET("/api/mcp-logs/histogram/latency", lib.ChainMiddlewares(h.getMCPLatencyHistogram, middlewares...))
-	r.GET("/api/mcp-logs/histogram/top-tools", lib.ChainMiddlewares(h.getMCPTopTools, middlewares...))
+	r.GET("/api/mcp-logs/histogram", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPHistogram), middlewares...))
+	r.GET("/api/mcp-logs/histogram/cost", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPCostHistogram), middlewares...))
+	r.GET("/api/mcp-logs/histogram/latency", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPLatencyHistogram), middlewares...))
+	r.GET("/api/mcp-logs/histogram/top-tools", lib.ChainMiddlewares(h.withMCPContentSearchGate(h.getMCPTopTools), middlewares...))
 	r.GET("/api/mcp-logs/{id}", lib.ChainMiddlewares(h.getMCPLogByID, middlewares...))
 	r.DELETE("/api/mcp-logs", lib.ChainMiddlewares(h.deleteMCPLogs, middlewares...))
 }
@@ -840,6 +842,11 @@ func (h *LoggingHandler) getLogSessionByID(ctx *fasthttp.RequestCtx) {
 			result.Logs[i].VirtualKey = findRedactedVirtualKey(redactedVirtualKeys, *log.VirtualKeyID, *log.VirtualKeyName)
 		}
 		readRuleRowAsRouter(h.liveStore(), &result.Logs[i])
+	}
+	if h.contentWithheld(ctx) {
+		for i := range result.Logs {
+			result.Logs[i].WithholdContent()
+		}
 	}
 
 	SendJSON(ctx, result)
@@ -1102,6 +1109,11 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 		}
 		readRuleRowAsRouter(h.liveStore(), &result.Logs[i])
 	}
+	if h.contentWithheld(ctx) {
+		for i := range result.Logs {
+			result.Logs[i].WithholdContent()
+		}
+	}
 
 	SendJSON(ctx, result)
 }
@@ -1286,7 +1298,7 @@ func parseLogSearchFilters(ctx *fasthttp.RequestCtx) (*logstore.SearchFilters, b
 			return nil, false
 		}
 	}
-	filters := parseHistogramFilters(ctx)
+	filters := parseFilterArgs(ctx)
 	if filters == nil {
 		return nil, false
 	}
@@ -1316,7 +1328,11 @@ func (h *LoggingHandler) getLogTrace(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "log id is required")
 		return
 	}
-	trace, err := logstore.BuildRequestTrace(ctx, h.logManager, id)
+	var reader logstore.TraceReader = h.logManager
+	if h.contentWithheld(ctx) {
+		reader = withholdingTraceReader{reader}
+	}
+	trace, err := logstore.BuildRequestTrace(ctx, reader, id)
 	if errors.Is(err, logstore.ErrNotFound) {
 		SendError(ctx, fasthttp.StatusNotFound, err.Error())
 		return
@@ -1355,7 +1371,9 @@ func (h *LoggingHandler) getLogByID(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if h.logRedactionMappingResolver != nil && log.RedactionMapping != "" {
+	if h.contentWithheld(ctx) {
+		log.WithholdContent()
+	} else if h.logRedactionMappingResolver != nil && log.RedactionMapping != "" {
 		mapping, err := h.logRedactionMappingResolver.ResolveLogRedactionMapping(ctx, log)
 		if err != nil {
 			logger.Error("failed to resolve redaction mapping for log %s: %v", id, err)
@@ -1662,63 +1680,33 @@ func (h *LoggingHandler) withRouterRules(filters *logstore.SearchFilters) *logst
 	return WithRouterRules(h.liveStore(), filters)
 }
 
-// WithRouterRules resolves a router filter for the log store and returns filters, for any handler
-// that filters logs by router. Logs written before model routers replaced routing rules (or by a
-// node still on that release) name a routing rule and no router, and belong to the router
-// routerOfLogged finds for the rule. So a router asked for also asks for the rules whose rows belong
-// to it. A routing rule id a caller sends (an old routing_rule_ids link or body) is read as a
-// router id, since routerOfLogged finds a router by either. An id no router takes (a router since
-// deleted, or a rule no router was made from) is matched as a rule too. A router's own id is always
-// among the rules, since a router made from a rule keeps its id; the log list reads the router
-// column alone when none of the rules' rows falls in its window. A filter of blank ids only is
-// kept as sent, so it matches no row rather than resolving to no filter. Resolving filters it
-// already resolved gives the same filters.
+// WithRouterRules expands router filters and legacy routing_rule_ids links
+// using the same ownership snapshot as rankings. Each requested ID matches
+// its own logs and the rule IDs that belong to its router. Unknown IDs still
+// match historical rows, including those of deleted routers.
+//
+// A blank-only filter must keep matching nothing. Expanding an already
+// resolved filter leaves it unchanged.
 func WithRouterRules(live *livestore.Store, filters *logstore.SearchFilters) *logstore.SearchFilters {
 	if filters == nil || (len(filters.ModelRouterIDs) == 0 && len(filters.RoutingRuleIDs) == 0) || live == nil {
 		return filters
 	}
-	routers := live.Collections.ModelRouters
-	// Collected with repeats and made unique once at the end, so a long id list costs one pass,
-	// not one scan of the list per id.
+	groups := live.Views.RouterRankingGroups()
 	asked := append(slices.Clone(filters.ModelRouterIDs), filters.RoutingRuleIDs...)
 	if !slices.ContainsFunc(asked, func(id string) bool { return strings.TrimSpace(id) != "" }) {
 		return filters
 	}
 	var rules []string
-	for _, id := range slices.Clone(asked) {
-		if r, ok := routerOfLogged(routers, id); ok {
-			asked = append(asked, r.Router.ID)
-			rules = append(rules, routingRulesLoggedAs(routers, r)...)
+	for _, id := range asked {
+		if owner, ids := groups.Resolve(id); len(ids) > 0 {
+			asked = append(asked, owner)
+			rules = append(rules, ids...)
 		} else {
 			rules = append(rules, id)
 		}
 	}
 	filters.ModelRouterIDs, filters.RoutingRuleIDs = uniqueTrimmed(asked), uniqueTrimmed(rules)
 	return filters
-}
-
-// routerOfLogged returns the model router a log's router-or-rule id (logstore.ModelRouterOrRuleID)
-// belongs to: the router with that id, else the router made from the routing rule with that id, the
-// lowest id when the rule was split. ok is false when neither exists.
-func routerOfLogged(routers *livestore.Collection[registry.ModelRouter], id string) (*registry.ModelRouter, bool) {
-	if r, ok := routers.Get(id); ok {
-		return r, true
-	}
-	return routers.GetBy(registry.ModelRouterByRoutingRule, id)
-}
-
-// routingRulesLoggedAs returns the routing rules whose logged rows belong to r by routerOfLogged:
-// each rule in its meta that no other router takes first, and its own id, since a rule's rows go
-// with the router that has the rule's id whether or not that router was made from it.
-func routingRulesLoggedAs(routers *livestore.Collection[registry.ModelRouter], r *registry.ModelRouter) []string {
-	candidates := append(slices.Clone(registry.ModelRouterRoutingRules(r)), r.Router.ID)
-	var rules []string
-	for _, rule := range candidates {
-		if owner, ok := routerOfLogged(routers, rule); ok && owner.Router.ID == r.Router.ID {
-			rules = append(rules, rule)
-		}
-	}
-	return uniqueTrimmed(rules)
 }
 
 // parseComplexityFilters extracts the structured complexity and model routing
@@ -1782,15 +1770,24 @@ func parseTopicIDsFilter(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilte
 	return true
 }
 
-// histogramFilters parses the common filter parameters (parseHistogramFilters) and resolves the
-// router filter in them (withRouterRules).
+// histogramFilters parses the common filter parameters and the bucket zone (parseHistogramFilters)
+// and resolves the router filter in them (withRouterRules).
 func (h *LoggingHandler) histogramFilters(ctx *fasthttp.RequestCtx) *logstore.SearchFilters {
 	return h.withRouterRules(parseHistogramFilters(ctx))
 }
 
-// parseHistogramFilters extracts common filter parameters from query args. It
+// parseHistogramFilters extracts common filter parameters plus the bucket zone. It
 // returns nil after writing a 400 when a parameter is unusable.
 func parseHistogramFilters(ctx *fasthttp.RequestCtx) *logstore.SearchFilters {
+	if err := setHistogramTimezone(ctx); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return nil
+	}
+	return parseFilterArgs(ctx)
+}
+
+// parseFilterArgs extracts common filter parameters for routes that do not bucket by time.
+func parseFilterArgs(ctx *fasthttp.RequestCtx) *logstore.SearchFilters {
 	filters := &logstore.SearchFilters{}
 
 	if providers := string(ctx.QueryArgs().Peek("providers")); providers != "" {
@@ -2249,7 +2246,7 @@ func ParseModelGroupBy(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters
 
 // getModelRankings handles GET /api/logs/rankings - Get models ranked by usage with trends
 func (h *LoggingHandler) getModelRankings(ctx *fasthttp.RequestCtx) {
-	filters := h.histogramFilters(ctx)
+	filters := h.withRouterRules(parseFilterArgs(ctx))
 	if filters == nil {
 		return
 	}
@@ -2279,7 +2276,7 @@ func (h *LoggingHandler) getDimensionRankings(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	filters := h.histogramFilters(ctx)
+	filters := h.withRouterRules(parseFilterArgs(ctx))
 	if filters == nil {
 		return
 	}
@@ -2287,15 +2284,12 @@ func (h *LoggingHandler) getDimensionRankings(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	rank := func(f *logstore.SearchFilters) (*logstore.DimensionRankingResult, error) {
-		return h.logManager.GetDimensionRankings(ctx, f, dim)
-	}
 	var result *logstore.DimensionRankingResult
 	var err error
 	if dim == logstore.RankingDimensionModelRouter {
-		result, err = rankModelRouters(h.liveStore(), filters, rank)
+		result, err = rankModelRouters(ctx, h.logManager, h.liveStore(), filters)
 	} else {
-		result, err = rank(filters)
+		result, err = h.logManager.GetDimensionRankings(ctx, filters, dim)
 	}
 	if err != nil {
 		logger.Error("failed to get dimension rankings: %v", err)
@@ -2420,7 +2414,7 @@ func (h *LoggingHandler) liveStore() *livestore.Store {
 
 // currentModelRouterNames lists each model router the logs name once, under its
 // current name, with a routing rule's rows (from before model routers replaced
-// them) listed under the router they belong to (routerOfLogged). One no router
+// them) listed under the router they belong to. One no router
 // takes keeps the name it was last logged under, marked as deleted, so its logs
 // can still be filtered. Without a live store the logged names stay as they are.
 func currentModelRouterNames(live *livestore.Store, logged []logging.KeyPair) []logging.KeyPair {
@@ -2428,10 +2422,12 @@ func currentModelRouterNames(live *livestore.Store, logged []logging.KeyPair) []
 		return logged
 	}
 	routers := live.Collections.ModelRouters
+	groups := live.Views.RouterRankingGroups()
 	listed := make(map[string]struct{}, len(logged))
 	current := make([]logging.KeyPair, 0, len(logged))
 	for _, pair := range logged {
-		if r, ok := routerOfLogged(routers, pair.ID); ok {
+		owner, _ := groups.Resolve(pair.ID)
+		if r, ok := routers.Get(owner); ok {
 			pair = logging.KeyPair{ID: r.Router.ID, Name: r.Router.Name}
 		} else {
 			pair.Name += " (deleted)"
@@ -2447,7 +2443,7 @@ func currentModelRouterNames(live *livestore.Store, logged []logging.KeyPair) []
 
 // readRuleRowAsRouter shows a log written before model routers replaced routing
 // rules, which stores its rule and no router, under the router its rule's rows
-// belong to (routerOfLogged), so the row links to that router. Like every other
+// belong to, so the row links to that router. Like every other
 // name a log row shows, the router's is the one logged with the request: the
 // rule's. A rule no router takes, or a read without a live store, shows the
 // rule's id. A row a router took is left as logged. It sets the router fields
@@ -2462,132 +2458,46 @@ func readRuleRowAsRouter(live *livestore.Store, log *logstore.Log) {
 		name = *log.RoutingRuleName
 	}
 	if live != nil {
-		if r, ok := routerOfLogged(live.Collections.ModelRouters, id); ok {
-			id = r.Router.ID
-		}
+		id, _ = live.Views.RouterRankingGroups().Resolve(id)
 	}
 	log.ModelRouterID, log.ModelRouterName = &id, &name
 }
 
-// rankModelRouters ranks model routers through rank, which reads the log store. Each ranked
-// routing rule (a row from before model routers replaced them) is added to the router its rows
-// belong to (routerOfLogged) before the limit applies, so a router ranks by the sum of its rows;
-// the rows come under the router's current name, and one no router takes keeps its logged name.
-// A merged row's trend compares its summed totals with the sum of its rows' previous totals
-// (previousTotals); a row nothing was added to keeps the store's trend. Without a live store the
-// store's ranking is returned as it is.
-func rankModelRouters(live *livestore.Store, filters *logstore.SearchFilters, rank func(*logstore.SearchFilters) (*logstore.DimensionRankingResult, error)) (*logstore.DimensionRankingResult, error) {
-	if live == nil {
-		return rank(filters)
+// rankModelRouters shares the scoped log manager between the HTTP and Warp
+// readers. Only migrated routers can own multiple logged IDs. They must be
+// summed in both windows before the ranking limit is applied.
+func rankModelRouters(ctx context.Context, manager logging.LogManager, live *livestore.Store, filters *logstore.SearchFilters) (*logstore.DimensionRankingResult, error) {
+	const dimension = logstore.RankingDimensionModelRouter
+	if live == nil || filters == nil {
+		return manager.GetDimensionRankings(ctx, filters, dimension)
 	}
-	all := *filters
-	unlimited := 0
-	all.RankingLimit = &unlimited
-	result, err := rank(&all)
+	routers := live.Collections.ModelRouters
+	groups := live.Views.RouterRankingGroups()
+	query := filters
+	if len(groups) > 0 {
+		ctx = logstore.WithRouterRankingGroups(ctx, groups)
+		all := *filters
+		all.RankingLimit = schemas.Ptr(0)
+		query = &all
+	}
+	result, err := manager.GetDimensionRankings(ctx, query, dimension)
 	if err != nil || result == nil {
 		return result, err
 	}
-	routers := live.Collections.ModelRouters
-	merged := make([]logstore.DimensionRankingWithTrend, 0, len(result.Rankings))
-	previous := make([]rankingTotals, 0, len(result.Rankings))
-	added := make([]bool, 0, len(result.Rankings))
-	at := make(map[string]int, len(result.Rankings))
-	for _, row := range result.Rankings {
-		if r, ok := routerOfLogged(routers, row.ID); ok {
-			row.ID, row.Name = r.Router.ID, r.Router.Name
-		}
-		if i, ok := at[row.ID]; ok {
-			merged[i].TotalRequests += row.TotalRequests
-			merged[i].TotalTokens += row.TotalTokens
-			merged[i].TotalCost += row.TotalCost
-			previous[i] = previous[i].plus(previousTotals(row))
-			added[i] = true
-			continue
-		}
-		at[row.ID] = len(merged)
-		merged = append(merged, row)
-		previous = append(previous, previousTotals(row))
-		added = append(added, false)
-	}
-	for i := range merged {
-		if added[i] {
-			merged[i].Trend = previous[i].trendTo(merged[i].DimensionRankingEntry)
+	if len(groups) > 0 {
+		rows := result.Rankings
+		sort.SliceStable(rows, func(i, j int) bool { return rows[i].TotalRequests > rows[j].TotalRequests })
+		if limit := filters.EffectiveRankingLimit(logstore.DefaultRankingLimit); limit > 0 && len(rows) > limit {
+			result.Rankings = rows[:limit]
 		}
 	}
-	sort.SliceStable(merged, func(i, j int) bool { return merged[i].TotalRequests > merged[j].TotalRequests })
-	if limit := filters.EffectiveRankingLimit(logstore.DefaultRankingLimit); limit > 0 && len(merged) > limit {
-		merged = merged[:limit]
+	for i := range result.Rankings {
+		row := &result.Rankings[i]
+		if r, ok := routers.Get(row.ID); ok {
+			row.Name = r.Router.Name
+		}
 	}
-	result.Rankings = merged
 	return result, nil
-}
-
-// rankingTotals is a ranking row's requests, tokens and cost over one period.
-type rankingTotals struct {
-	requests, tokens int64
-	cost             float64
-}
-
-// plus adds o to t.
-func (t rankingTotals) plus(o rankingTotals) rankingTotals {
-	return rankingTotals{requests: t.requests + o.requests, tokens: t.tokens + o.tokens, cost: t.cost + o.cost}
-}
-
-// trendTo is the trend from t to current by the store's rules: none when t has no requests, and a
-// nil token or cost trend when t's total is zero and current's is not.
-func (t rankingTotals) trendTo(current logstore.DimensionRankingEntry) logstore.DimensionRankingTrend {
-	if t.requests <= 0 {
-		return logstore.DimensionRankingTrend{}
-	}
-	return logstore.DimensionRankingTrend{
-		HasPreviousPeriod: true,
-		RequestsTrend:     percentChange(float64(t.requests), float64(current.TotalRequests)),
-		TokensTrend:       percentChangeOrNil(float64(t.tokens), float64(current.TotalTokens)),
-		CostTrend:         percentChangeOrNil(t.cost, current.TotalCost),
-	}
-}
-
-// previousTotals is row's totals over the period before the ranking window, read back from its
-// trend: the store sets a trend only for a row with requests then, as a percent change. A token or
-// cost total with a nil trend was zero then, and one that fell to zero has no ratio to read back,
-// so both count as zero.
-func previousTotals(row logstore.DimensionRankingWithTrend) rankingTotals {
-	if !row.Trend.HasPreviousPeriod {
-		return rankingTotals{}
-	}
-	return rankingTotals{
-		requests: int64(math.Round(beforeChange(float64(row.TotalRequests), &row.Trend.RequestsTrend))),
-		tokens:   int64(math.Round(beforeChange(float64(row.TotalTokens), row.Trend.TokensTrend))),
-		cost:     beforeChange(row.TotalCost, row.Trend.CostTrend),
-	}
-}
-
-// beforeChange is the value a change of percent led from to current, or zero when there is none
-// to read back: a nil percent, or a fall of 100% or more.
-func beforeChange(current float64, percent *float64) float64 {
-	if percent == nil || *percent <= -100 {
-		return 0
-	}
-	return current / (1 + *percent/100)
-}
-
-// percentChange is the percent change from old to current, and zero when old is zero, as the log
-// store computes ranking trends.
-func percentChange(old, current float64) float64 {
-	if old == 0 {
-		return 0
-	}
-	return (current - old) / old * 100
-}
-
-// percentChangeOrNil is percentChange, but nil when old is zero and current is not, as the log
-// store reports a token or cost trend with no base.
-func percentChangeOrNil(old, current float64) *float64 {
-	if old == 0 && current != 0 {
-		return nil
-	}
-	change := percentChange(old, current)
-	return &change
 }
 
 // rankingNameLookupBatchSize bounds how many ids one ranking name lookup
@@ -2688,6 +2598,7 @@ func (h *LoggingHandler) getDashboard(ctx *fasthttp.RequestCtx) {
 			BucketSizeSeconds: bucketSizeSeconds,
 			StartTime:         filters.StartTime,
 			EndTime:           filters.EndTime,
+			Timezone:          logstore.BucketLocation(ctx).String(),
 		},
 		DimensionRankings: make(map[string]*logstore.DimensionRankingResult, len(dashboardRankingDimensions)),
 	}
@@ -3320,6 +3231,11 @@ func (h *LoggingHandler) recalculateLogCosts(ctx *fasthttp.RequestCtx) {
 	//   true  -> only logs that currently have no cost are recalculated
 	//   false -> every log matching the filters/time window is recalculated
 	missingCostOnly := filters.MissingCostOnly
+	// The job's match count would reveal which logs contain the searched text.
+	if filters.ContentSearch != "" && h.contentWithheld(ctx) {
+		SendError(ctx, fasthttp.StatusForbidden, "searching log content requires permission to view log content")
+		return
+	}
 
 	// Enforce a single in-flight recalculation. If one exists, return it so the
 	// caller polls that job instead of starting a duplicate.
@@ -3933,6 +3849,11 @@ func (h *LoggingHandler) getMCPLogs(ctx *fasthttp.RequestCtx) {
 			result.Logs[i].VirtualKey = findRedactedVirtualKey(redactedVirtualKeys, *log.VirtualKeyID, *log.VirtualKeyName)
 		}
 	}
+	if h.mcpContentWithheld(ctx) {
+		for i := range result.Logs {
+			result.Logs[i].WithholdContent()
+		}
+	}
 
 	SendJSON(ctx, result)
 }
@@ -3954,7 +3875,9 @@ func (h *LoggingHandler) getMCPLogByID(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get MCP log: %v", err))
 		return
 	}
-	if h.mcpLogRedactionMappingResolver != nil && log.RedactionMapping != "" {
+	if h.mcpContentWithheld(ctx) {
+		log.WithholdContent()
+	} else if h.mcpLogRedactionMappingResolver != nil && log.RedactionMapping != "" {
 		mapping, resolveErr := h.mcpLogRedactionMappingResolver.ResolveMCPLogRedactionMapping(ctx, log)
 		if resolveErr != nil {
 			logger.Error("failed to resolve redaction mapping for MCP log %s: %v", id, resolveErr)
@@ -4315,6 +4238,9 @@ func (h *LoggingHandler) deleteMCPLogs(ctx *fasthttp.RequestCtx) {
 
 // parseMCPHistogramFilters extracts time range and MCP-specific filters for histogram queries.
 func parseMCPHistogramFilters(ctx *fasthttp.RequestCtx) (*logstore.MCPToolLogSearchFilters, error) {
+	if err := setHistogramTimezone(ctx); err != nil {
+		return nil, err
+	}
 	return parseMCPFilters(ctx)
 }
 

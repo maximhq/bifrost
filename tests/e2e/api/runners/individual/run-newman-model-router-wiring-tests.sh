@@ -180,13 +180,14 @@ if [ -n "$BIFROST_BINARY" ]; then
   $(stores_json "$refused_dir"),
   $(datasheets_json),
   \"governance\": {
+    \"roles\": [{\"name\": \"editor\", \"permissions\": [{\"resource\": \"RoutingRules\", \"operation\": \"View\"}]}],
     \"routing_rules\": [ { \"id\": \"old-rule\", \"name\": \"Old rule\", \"cel_expression\": \"true\", \"targets\": [ { \"provider\": \"openai\", \"model\": \"gpt-4o-mini\", \"weight\": 1 } ] } ],
     \"complexity_analyzer_config\": { \"keywords\": { \"simple_keywords\": [\"hi\"], \"medium_keywords\": [\"build\"], \"complex_keywords\": [\"design a system\"] } }
   },
   \"model_routers\": [ { \"id\": \"old-router\", \"name\": \"Old router\", \"keywords\": { \"simple_keywords\": [\"hi\"], \"medium_keywords\": [\"build\"], \"complex_keywords\": [\"design a system\"] }, \"tier_boundaries\": { \"simple_medium\": 0.2, \"medium_complex\": 0.4 } } ]
 }" "$PORT"
     if [ "$BOOT_EXITED" != "1" ] \
-        || ! grep -q 'declares governance.routing_rules, governance.complexity_analyzer_config and tier_boundaries on model router .*old-router.*, which v3.0.0 removed' "$BOOT_DIR/server.log" \
+        || ! grep -q 'declares governance.routing_rules, governance.complexity_analyzer_config, RoutingRules in governance.roles\[0\] and tier_boundaries on model router .*old-router.*, which v3.0.0 removed' "$BOOT_DIR/server.log" \
         || ! grep -q "To update config.json, run: npx @maximhq/bifrost-migration-cli routers --config" "$BOOT_DIR/server.log"; then
         stop_boot
         echo -e "${RED}FAIL: a config.json with governance.routing_rules and tier_boundaries was not refused at boot with the migration command${NC}" >&2

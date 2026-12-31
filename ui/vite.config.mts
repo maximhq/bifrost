@@ -5,11 +5,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
-import { renderBuiltUrl } from "./lib/utils/builtUrl";
+import { hoistBuiltUrlBasePath, renderBuiltUrl } from "./lib/utils/builtUrl";
 import { devServerProxy } from "./viteDevProxy";
+import { precompress } from "./vitePrecompress";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isEnterpriseBuild = fs.existsSync(path.join(__dirname, "app", "enterprise"));
+
+// Same rule as uiDevServerAddr in handlers/ui.go: digits only, 1-65535, otherwise 3000.
+function uiDevPort(raw: string | undefined): number {
+	const value = raw?.trim() ?? "";
+	const port = /^\d+$/.test(value) ? Number(value) : 0;
+	return port >= 1 && port <= 65535 ? port : 3000;
+}
 
 export default defineConfig({
 	plugins: [
@@ -29,6 +37,22 @@ export default defineConfig({
 		}),
 		react(),
 		tailwindcss(),
+		{
+			name: "hoist-built-url-base-path",
+			enforce: "post",
+			generateBundle: {
+				order: "post",
+				handler(_options, bundle) {
+					for (const item of Object.values(bundle)) {
+						if (item.type === "chunk") {
+							item.code = hoistBuiltUrlBasePath(item.code);
+						}
+					}
+				},
+			},
+		},
+		// Brotli and gzip copies of each text asset; the Go server sends one when the browser accepts it.
+		precompress(),
 	],
 	resolve: {
 		// Enterprise UI source is symlinked into ./app/enterprise; preserving symlinks
@@ -53,12 +77,28 @@ export default defineConfig({
 		"process.env.BIFROST_PORT": JSON.stringify(process.env.BIFROST_PORT ?? ""),
 	},
 	server: {
-		port: 3000,
+		port: uiDevPort(process.env.BIFROST_UI_PORT),
+		// Fail on a busy port instead of drifting to another one the Go proxy does not know about.
+		strictPort: true,
 		proxy: devServerProxy(process.env.BIFROST_PORT || "8080"),
 	},
 	build: {
 		outDir: "out",
 		emptyOutDir: true,
+		rolldownOptions: {
+			output: {
+				codeSplitting: {
+					minSize: 20_000,
+					groups: [
+						{
+							name: "react-vendor",
+							test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+							priority: 30,
+						},
+					],
+				},
+			},
+		},
 	},
 	experimental: {
 		// Resolve chunk and asset URLs against the runtime base path; see lib/utils/builtUrl.ts.

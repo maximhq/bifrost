@@ -39,11 +39,13 @@ export const KnownProvidersNames = [
 	"machgen",
 	"baseten",
 	"kimchi",
+	"alchemy",
 	"databricks",
 	"cloudflare",
 	"github-copilot",
 	"typesafe",
 	"soniox",
+	"coreweave_forge",
 ] as const;
 
 // Local Provider type derived from KNOWN_PROVIDERS constant
@@ -209,11 +211,13 @@ export const ProviderLabels: Record<ProviderName, string> = {
 	machgen: "MachGen",
 	baseten: "Baseten",
 	kimchi: "Kimchi",
+	alchemy: "Alchemy",
 	databricks: "Databricks",
 	cloudflare: "Cloudflare",
 	"github-copilot": "GitHub Copilot",
 	typesafe: "TypeSafe",
 	soniox: "Soniox",
+	coreweave_forge: "CoreWeave Forge",
 } as const;
 
 // Helper function to get provider label, supporting custom providers

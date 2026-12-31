@@ -90,7 +90,7 @@ An incident **needs attention** when:
 |-----|------------|
 | The provider keeps rejecting the key | Replace the key in the provider's settings. A key change clears the hold and adaptive routing checks the new key on its own. Or release the key to check it now. |
 | The key is out of quota | Raise the quota with the provider, or release the key once it has room. |
-| Requests are failing with no healthy key or provider to send them to | Add another key to the provider, or a fallback provider to the requests or a routing rule. A provider that is down comes back on its own once it answers again. |
+| Requests are failing with no healthy key or provider to send them to | Add another key to the provider, or a fallback provider to the requests or a router target. A provider that is down comes back on its own once it answers again. |
 | Requests that name the provider keep failing because redirecting is off | Turn on **Redirect Away from Failing Providers** in the settings. |
 
 A held key stops needing attention once its hold is released.
@@ -214,7 +214,7 @@ Each case below is an illustration that puts the case's rows from the dashboard 
 
 **What it means:** the provider was down or erroring for the model. Requests that did not name a provider were sent to the other providers for the model. Requests that named it were moved only with redirecting on, and those count in **Requests saved**.
 
-**What to do:** nothing for requests adaptive routing could move. If the incident shows requests failing with nothing healthier to send them to, add another provider for the model, or a fallback to the requests or a routing rule.
+**What to do:** nothing for requests adaptive routing could move. If the incident shows requests failing with nothing healthier to send them to, add another provider for the model, or a fallback to the requests or a router target.
 
 ### Key out of quota, recovering
 
@@ -236,7 +236,7 @@ Each case below is an illustration that puts the case's rows from the dashboard 
 
 **What you see:** a provider is Failed, its incident **Needs attention**, **Requests failed** says how many were kept on a failing provider, and the incident counts them under **Kept on it**.
 
-**What it means:** these requests named the provider, by `provider/model`, a routing rule or the virtual key, and **Redirect Away from Failing Providers** is off, so adaptive routing left them on it.
+**What it means:** these requests named the provider, by `provider/model`, a router target or the virtual key, and **Redirect Away from Failing Providers** is off, so adaptive routing left them on it.
 
 **What to do:** turn on **Redirect Away from Failing Providers**, and **Add Fallbacks When a Provider Is Named** if you want those requests to fall back while the provider recovers. Or give the requests fallbacks of their own.
 
