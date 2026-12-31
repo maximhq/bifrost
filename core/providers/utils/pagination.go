@@ -58,7 +58,7 @@ func (h *SerialListHelper) GetCurrentKey() (schemas.Key, string, bool) {
 	}
 
 	// Check if key index is within bounds
-	if keyIndex >= len(h.Keys) {
+	if keyIndex < 0 || keyIndex >= len(h.Keys) {
 		return schemas.Key{}, "", false
 	}
 
@@ -81,6 +81,9 @@ func (h *SerialListHelper) BuildNextCursor(hasMore bool, nativeCursor string) (s
 	currentKeyIndex := 0
 	if h.Cursor != nil {
 		currentKeyIndex = h.Cursor.KeyIndex
+	}
+	if currentKeyIndex < 0 || currentKeyIndex >= len(h.Keys) {
+		return "", false
 	}
 
 	if hasMore {
@@ -115,12 +118,12 @@ func (h *SerialListHelper) HasMoreKeys() bool {
 	if h.Cursor != nil {
 		currentKeyIndex = h.Cursor.KeyIndex
 	}
-	return currentKeyIndex < len(h.Keys)-1
+	return currentKeyIndex >= 0 && currentKeyIndex < len(h.Keys)-1
 }
 
 // BuildNextCursorWithinKey builds the next cursor for a listing under one object (a container's files), which never moves to another key.
 func BuildNextCursorWithinKey(keyIndex int, hasMore bool, nativeCursor string) (string, bool) {
-	if !hasMore {
+	if !hasMore || keyIndex < 0 {
 		return "", false
 	}
 	return schemas.EncodeSerialCursor(schemas.NewSerialCursor(keyIndex, nativeCursor)), true

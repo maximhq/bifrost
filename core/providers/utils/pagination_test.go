@@ -62,6 +62,15 @@ func TestDecodeSerialCursor_InvalidVersion(t *testing.T) {
 	}
 }
 
+func TestDecodeSerialCursor_NegativeKeyIndex(t *testing.T) {
+	for _, keyIndex := range []int{-1, -100} {
+		encoded := schemas.EncodeSerialCursor(schemas.NewSerialCursor(keyIndex, ""))
+		if _, err := schemas.DecodeSerialCursor(encoded); err == nil {
+			t.Fatalf("expected error for negative key index %d", keyIndex)
+		}
+	}
+}
+
 // --- NewSerialListHelper ---
 
 func TestNewSerialListHelper_NilCursor(t *testing.T) {
@@ -133,6 +142,28 @@ func TestNewSerialListHelper_InvalidCursor_FallbackDisabled_MultiKey(t *testing.
 	}
 }
 
+func TestNewSerialListHelper_NegativeKeyIndexCursor(t *testing.T) {
+	encoded := schemas.EncodeSerialCursor(schemas.NewSerialCursor(-1, ""))
+
+	if _, err := NewSerialListHelper(makeKeys(2), &encoded, nil, true); err == nil {
+		t.Fatal("expected error for negative key index cursor with multiple keys")
+	}
+	if _, err := NewSerialListHelper(makeKeys(1), &encoded, nil, false); err == nil {
+		t.Fatal("expected error for negative key index cursor with fallback disabled")
+	}
+
+	helper, err := NewSerialListHelper(makeKeys(1), &encoded, nil, true)
+	if err != nil {
+		t.Fatalf("expected single-key fallback to handle rejected cursor safely, got error: %v", err)
+	}
+	if helper.Cursor == nil || helper.Cursor.KeyIndex != 0 || helper.Cursor.Cursor != encoded {
+		t.Fatalf("unexpected fallback cursor: %+v", helper.Cursor)
+	}
+	if _, nativeCursor, ok := helper.GetCurrentKey(); !ok || nativeCursor != encoded {
+		t.Fatalf("expected GetCurrentKey to succeed with fallback cursor, got ok=%v cursor=%q", ok, nativeCursor)
+	}
+}
+
 // --- GetCurrentKey ---
 
 func TestGetCurrentKey_NoCursor_ReturnsFirstKey(t *testing.T) {
@@ -176,6 +207,17 @@ func TestGetCurrentKey_EmptyKeyList(t *testing.T) {
 	_, _, ok := helper.GetCurrentKey()
 	if ok {
 		t.Fatal("expected no key for empty key list")
+	}
+}
+
+func TestGetCurrentKey_NegativeKeyIndex(t *testing.T) {
+	helper := &SerialListHelper{
+		Keys:   makeKeys(2),
+		Cursor: schemas.NewSerialCursor(-1, "native-token"),
+	}
+	_, _, ok := helper.GetCurrentKey()
+	if ok {
+		t.Fatal("expected no key when cursor key index is negative")
 	}
 }
 
@@ -233,6 +275,20 @@ func TestBuildNextCursor_EmptyKeyList(t *testing.T) {
 	}
 }
 
+func TestBuildNextCursor_OutOfBoundsKeyIndex(t *testing.T) {
+	for _, keyIndex := range []int{-2, -1, 2, 5} {
+		helper := &SerialListHelper{
+			Keys:   makeKeys(2),
+			Cursor: schemas.NewSerialCursor(keyIndex, ""),
+		}
+		for _, hasMore := range []bool{false, true} {
+			if next, more := helper.BuildNextCursor(hasMore, "native-next"); more || next != "" {
+				t.Fatalf("BuildNextCursor(keyIndex=%d, hasMore=%v) = (%q, %v), want (\"\", false)", keyIndex, hasMore, next, more)
+			}
+		}
+	}
+}
+
 // --- HasMoreKeys ---
 
 func TestHasMoreKeys(t *testing.T) {
@@ -246,12 +302,23 @@ func TestHasMoreKeys(t *testing.T) {
 	if helper2.HasMoreKeys() {
 		t.Fatal("expected HasMoreKeys=false when on last key")
 	}
+
+	negHelper := &SerialListHelper{
+		Keys:   makeKeys(3),
+		Cursor: schemas.NewSerialCursor(-1, ""),
+	}
+	if negHelper.HasMoreKeys() {
+		t.Fatal("expected HasMoreKeys=false when cursor key index is negative")
+	}
 }
 
 // TestBuildNextCursorWithinKey pins that a listing under one object never moves to another key.
 func TestBuildNextCursorWithinKey(t *testing.T) {
 	if cursor, more := BuildNextCursorWithinKey(2, false, "x"); cursor != "" || more {
 		t.Fatalf("exhausted listing returned cursor %q more=%v", cursor, more)
+	}
+	if cursor, more := BuildNextCursorWithinKey(-1, true, "x"); cursor != "" || more {
+		t.Fatalf("negative key index returned cursor %q more=%v", cursor, more)
 	}
 	cursor, more := BuildNextCursorWithinKey(2, true, "file-9")
 	if !more {
