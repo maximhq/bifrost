@@ -2787,6 +2787,38 @@ func DefaultSupportsDecisions(model string) bool {
 	return false
 }
 
+// ServesDecisionsNatively reports whether provider serves model on its native
+// decisions endpoint: the model catalog's supports_decisions row, or without a
+// row the decisions model families each provider recognizes by name
+// (gpt-6-luna on OpenAI and Azure, Typesafe's typesafe/ models, Clef on
+// Cloudflare, deciders on Perplexity, System One models on Ollama, Microsoft's
+// decision models on Azure, ai_decide and System One models on Databricks,
+// decision-models/ on Baseten, Gemini Decision models on Gemini and Vertex,
+// Rune on Fireworks). Alchemy's decision model IDs are not public, so only its
+// supports_decisions rows count: a typesafe/ name does not. Typesafe, vLLM and
+// SGLang serve every model natively. It is the
+// one rule both the compat plugin and core's internal decision calls use to
+// choose between the decisions endpoint and Responses emulation. Custom
+// providers have no catalog rows and are matched by their own name here.
+func ServesDecisionsNatively(provider ModelProvider, model string) bool {
+	if provider == Typesafe || provider == VLLM || provider == SGL {
+		return true
+	}
+	fallback := (provider == OpenAI && DefaultSupportsDecisions(model)) || IsTypesafeModel(model) ||
+		(provider == Cloudflare && IsClefModel(model)) ||
+		(provider == Perplexity && IsPerplexityDeciderModel(model)) ||
+		(provider == Ollama && IsOllamaDecisionModel(model)) ||
+		(provider == Azure && (IsMicrosoftDecisionModel(model) || DefaultSupportsDecisions(model))) ||
+		(provider == Databricks && IsDatabricksDecisionModel(model)) ||
+		(provider == Baseten && IsBasetenDecisionModel(model)) ||
+		((provider == Gemini || provider == Vertex) && IsGeminiDecisionModel(model)) ||
+		(provider == Fireworks && IsFireworksDecisionModel(model))
+	if provider == Alchemy {
+		fallback = false
+	}
+	return ResolveModelCaps(provider, model).SupportsDecisions(fallback)
+}
+
 // DefaultSupportsForcedToolChoice is the name-based fallback for
 // ModelCaps.SupportsForcedToolChoice, used when the datasheet says nothing.
 func DefaultSupportsForcedToolChoice(model string) bool {

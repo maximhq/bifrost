@@ -350,6 +350,7 @@ write_config() {
     "max_request_body_size_mb": 100,
     "bifrost_url": "http://127.0.0.1:$PORT"
   },
+  "server": { "read_buffer_size": 65536, "code_mode_discovery_ranker": { "decision_model": "openai/mock-model", "fallbacks": ["anthropic/mock-model"], "timeout_seconds": 10 } },
   "config_store": { "enabled": true, "type": "sqlite", "config": { "path": "$dir/config.db" } },
   "logs_store": { "enabled": true, "type": "sqlite", "config": { "path": "$dir/logs.db" } },
   "vector_store": { "enabled": true, "type": "chromem", "config": {} },
@@ -413,6 +414,7 @@ start_bifrost() {
     AWS_CONTAINER_CREDENTIALS_RELATIVE_URI="" AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE="" \
     AWS_CONTAINER_CREDENTIALS_FULL_URI="http://127.0.0.1:$CHAOS_PORT/aws/credentials" AWS_CONTAINER_AUTHORIZATION_TOKEN="chaos-pod-identity" \
     AWS_ENDPOINT_URL_STS="http://127.0.0.1:$CHAOS_PORT/aws/sts" AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=false \
+    BIFROST_CODE_MODE_DISCOVERY_RANKER_DECISION_MODEL="" \
     MCP_E2E_HEADER_KEY="mcp-e2e-header-key" BIFROST_SETUP_TOKEN="$SETUP_TOKEN" BIFROST_HARNESS_CLIENT_METADATA_PRIVATE_ALLOWLIST="127.0.0.1" BIFROST_HARNESS_OAUTH_HOSTS="private.proxy.test=127.0.0.1,chaos.proxy.test=,blocked.proxy.test=,dark.proxy.test=,doc.proxy.test=" "$BIFROST_BINARY" --app-dir "$SERVER_DIR" --host 127.0.0.1 --port "$PORT" --log-level info > "$log" 2>&1 &
     SERVER_PID=$!
     local elapsed=0

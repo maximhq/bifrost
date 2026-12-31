@@ -30,6 +30,9 @@ func (s *StarlarkCodeMode) createListToolFilesTool() schemas.ChatTool {
 		description = "Code mode, step 1 of 4. Lists the tools of the connected MCP servers that are reachable only through code mode. " + trigger +
 			"Returns one file per tool: servers/<server>/<tool>.pyi, where <tool> is the exact name to call. Next: readToolFile on the tool you need."
 	}
+	// The query parameter's own description carries the details, so this stays inside the
+	// description budget.
+	description += " Pass query for a ranked shortlist instead."
 
 	return schemas.ChatTool{
 		Type: schemas.ChatToolTypeFunction,
@@ -37,17 +40,41 @@ func (s *StarlarkCodeMode) createListToolFilesTool() schemas.ChatTool {
 			Name:        codemcp.ToolTypeListToolFiles,
 			Description: schemas.Ptr(description),
 			Parameters: &schemas.ToolFunctionParameters{
-				Type:       "object",
-				Properties: schemas.NewOrderedMap(),
-				Required:   []string{},
+				Type: "object",
+				Properties: schemas.NewOrderedMapFromPairs(
+					schemas.KV("query", map[string]interface{}{
+						"type":        "string",
+						"maxLength":   discoveryMaxQueryRunes,
+						"description": "Optional. Short intent to rank files by, e.g. 'create a github issue'. Returns a ranked shortlist of the most relevant files instead of the complete listing. A shortlist is not exhaustive: omit query for the complete listing before concluding a capability is absent.",
+					}),
+					schemas.KV("limit", map[string]interface{}{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     discoveryMaxLimit,
+						"description": fmt.Sprintf("Optional. Maximum files in a ranked shortlist, default %d. Ignored without query.", discoveryDefaultLimit),
+					}),
+				),
+				Required: []string{},
 			},
 		},
 	}
 }
 
-// handleListToolFiles handles the listToolFiles tool call.
-// It builds a tree structure listing all virtual .pyi files available for code mode clients.
+// handleListToolFiles handles the listToolFiles tool call. Without a query it
+// returns the complete listing; with one, a ranked shortlist.
 func (s *StarlarkCodeMode) handleListToolFiles(ctx context.Context, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error) {
+	query, limit, err := parseListToolFilesArgs(toolCall.Function.Arguments)
+	if err != nil {
+		return nil, err
+	}
+	if query != "" {
+		return s.handleRankedToolFiles(ctx, toolCall, query, limit)
+	}
+	return s.handleCompleteToolFiles(ctx, toolCall)
+}
+
+// handleCompleteToolFiles builds a tree structure listing all virtual .pyi files available for code mode clients.
+func (s *StarlarkCodeMode) handleCompleteToolFiles(ctx context.Context, toolCall schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, error) {
 	availableToolsPerClient := s.clientManager.GetToolPerClient(codemcp.WithModelToolsOnly(ctx))
 
 	if len(availableToolsPerClient) == 0 {

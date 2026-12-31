@@ -18,8 +18,10 @@ import (
 	"unicode/utf8"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	bifrost "github.com/maximhq/bifrost/core"
 	coremcp "github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/network/proxytest"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -2189,6 +2191,308 @@ func TestPostMCPHookDropsArgumentsWhenContentIsDisabledLate(t *testing.T) {
 	if logEntry.ArgumentsParsed != nil {
 		t.Fatalf("expected the arguments captured before the key was stamped to be dropped, got %#v", logEntry.ArgumentsParsed)
 	}
+}
+
+// TestPostMCPHookLogsDiscoveryRankerCalls pins that the decision calls the code
+// mode discovery ranker made for a listToolFiles call, which skip the plugin
+// pipeline, are each written as their own decision row with the model, tokens
+// and cost, while the code mode tool itself stays unlogged.
+func TestPostMCPHookLogsDiscoveryRankerCalls(t *testing.T) {
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 6), writerConfig: (&logstore.WriterConfig{}).WithDefaults(), pricingManager: newTestPricingManager(t)}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-list-tool-files")
+	ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-caller")
+	started := time.Now().Add(-2 * time.Second)
+	schemas.AppendMCPDiscoveryRankerCallOnContext(ctx, schemas.MCPDiscoveryRankerCall{
+		Provider:  "openai",
+		Model:     "gpt-4o-mini",
+		Usage:     &schemas.BifrostLLMUsage{PromptTokens: 412, CompletionTokens: 9, TotalTokens: 421},
+		StartedAt: started,
+		Latency:   1500 * time.Millisecond,
+	})
+	schemas.AppendMCPDiscoveryRankerCallOnContext(ctx, schemas.MCPDiscoveryRankerCall{
+		Provider:  "openai",
+		Model:     "gpt-4o-mini",
+		StartedAt: started,
+		Latency:   5 * time.Second,
+		Error:     &schemas.BifrostError{Error: &schemas.ErrorField{Message: "context deadline exceeded"}},
+	})
+	schemas.AppendMCPDiscoveryRankerCallOnContext(ctx, schemas.MCPDiscoveryRankerCall{
+		Provider: "openai",
+		Model:    "gpt-4o-mini",
+		Usage: &schemas.BifrostLLMUsage{
+			PromptTokens: 412, CompletionTokens: 9, TotalTokens: 421,
+			Cost: &schemas.BifrostCost{TotalCost: 0.0042},
+		},
+		StartedAt: started,
+		Latency:   time.Second,
+	})
+
+	result := "servers/github/create_issue.pyi"
+	resp := &schemas.BifrostMCPResponse{
+		ChatMessage: &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: &result}},
+		ExtraFields: schemas.BifrostMCPResponseExtraFields{MCPRequestType: schemas.MCPRequestTypeChatToolCall, ToolName: "listToolFiles"},
+	}
+	if _, _, err := plugin.PostMCPHook(ctx, resp, nil); err != nil {
+		t.Fatalf("PostMCPHook() error = %v", err)
+	}
+
+	// Queued rows are serialized with their parsed payloads cleared, so each is
+	// rebuilt from its columns as the store would read it.
+	var rows []*logstore.Log
+	for len(plugin.writeQueue) > 0 {
+		qe := <-plugin.writeQueue
+		if qe.mcpLog != nil {
+			t.Fatalf("the code mode tool call must stay unlogged, got MCP row %+v", qe.mcpLog)
+		}
+		if err := qe.log.DeserializeFields(); err != nil {
+			t.Fatalf("DeserializeFields() error = %v", err)
+		}
+		rows = append(rows, qe.log)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("expected one row per decision call, got %d", len(rows))
+	}
+	for _, row := range rows {
+		if row.Object != string(schemas.DecisionRequest) || row.Provider != "openai" || row.Model != "gpt-4o-mini" {
+			t.Fatalf("unexpected row %s %s/%s", row.Object, row.Provider, row.Model)
+		}
+		if row.ID == "" || row.ID == "req-list-tool-files" || !row.Timestamp.Equal(started.UTC()) {
+			t.Fatalf("row needs its own ID and the call's start time, got %q at %v", row.ID, row.Timestamp)
+		}
+		if row.MetadataParsed["mcp_request_id"] != "req-list-tool-files" || row.MetadataParsed["internal_request"] != "code_mode_discovery_ranker" {
+			t.Fatalf("row does not name its tool call: %v", row.MetadataParsed)
+		}
+		if row.VirtualKeyID != nil || row.VirtualKeyName != nil || row.UserID != nil || row.TeamID != nil {
+			t.Fatal("the row must not attribute the call to the caller")
+		}
+	}
+
+	answered := rows[0]
+	if answered.Status != logStatusSuccess || answered.Latency == nil || *answered.Latency != 1500 {
+		t.Fatalf("unexpected answered row status %q latency %v", answered.Status, answered.Latency)
+	}
+	if usage := answered.TokenUsageParsed; usage == nil || usage.PromptTokens != 412 || usage.CompletionTokens != 9 || usage.TotalTokens != 421 {
+		t.Fatalf("unexpected tokens %+v", answered.TokenUsageParsed)
+	}
+	// gpt-4o-mini has no decision rates, so the call is priced at its chat rates.
+	wantCost := 412*1.5e-07 + 9*6e-07
+	if answered.Cost == nil || math.Abs(*answered.Cost-wantCost) > 1e-12 {
+		t.Fatalf("cost = %v, want %v", answered.Cost, wantCost)
+	}
+	// The split columns add up to the cost, as on an ordinary row: the whole
+	// total on the input side would misreport what the output tokens cost.
+	if math.Abs(answered.InputCost-412*1.5e-07) > 1e-12 || math.Abs(answered.OutputCost-9*6e-07) > 1e-12 {
+		t.Fatalf("input cost = %v, output cost = %v, want %v and %v", answered.InputCost, answered.OutputCost, 412*1.5e-07, 9*6e-07)
+	}
+
+	failed := rows[1]
+	if failed.Status != logStatusError || failed.ErrorDetailsParsed == nil || failed.ErrorDetailsParsed.Error.Message != "context deadline exceeded" {
+		t.Fatalf("unexpected failed row status %q error %+v", failed.Status, failed.ErrorDetailsParsed)
+	}
+	if failed.TokenUsageParsed != nil || failed.Cost != nil {
+		t.Fatalf("a call with no reported usage has no tokens or cost, got %+v %v", failed.TokenUsageParsed, failed.Cost)
+	}
+
+	// A provider-reported cost is what the provider billed, so it wins over
+	// pricing the tokens at catalog rates.
+	if reported := rows[2]; reported.Cost == nil || math.Abs(*reported.Cost-0.0042) > 1e-12 {
+		t.Fatalf("cost = %v, want the provider-reported 0.0042", reported.Cost)
+	}
+
+	if _, _, err := plugin.PostMCPHook(ctx, resp, nil); err != nil {
+		t.Fatalf("PostMCPHook() error = %v", err)
+	}
+	if len(plugin.writeQueue) != 0 {
+		t.Fatal("each decision call must be logged once")
+	}
+}
+
+// A ranker call a key alias served on an opaque deployment ID is priced by
+// the alias's canonical model name, as an ordinary row is: the wire ID alone
+// has no catalog rates.
+func TestPostMCPHookPricesAliasedDiscoveryRankerCalls(t *testing.T) {
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 2), writerConfig: (&logstore.WriterConfig{}).WithDefaults(), pricingManager: newTestPricingManager(t)}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-list-tool-files")
+	schemas.AppendMCPDiscoveryRankerCallOnContext(ctx, schemas.MCPDiscoveryRankerCall{
+		Provider:  "openai",
+		Model:     "dep-01",
+		KeyAlias:  &schemas.ResolvedKeyAlias{ModelID: "dep-01", ModelName: schemas.Ptr("gpt-4o-mini")},
+		Usage:     &schemas.BifrostLLMUsage{PromptTokens: 412, CompletionTokens: 9, TotalTokens: 421},
+		StartedAt: time.Now(),
+		Latency:   time.Second,
+	})
+	result := "servers/github/create_issue.pyi"
+	resp := &schemas.BifrostMCPResponse{
+		ChatMessage: &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: &result}},
+		ExtraFields: schemas.BifrostMCPResponseExtraFields{MCPRequestType: schemas.MCPRequestTypeChatToolCall, ToolName: "listToolFiles"},
+	}
+	if _, _, err := plugin.PostMCPHook(ctx, resp, nil); err != nil {
+		t.Fatalf("PostMCPHook() error = %v", err)
+	}
+	if len(plugin.writeQueue) != 1 {
+		t.Fatalf("expected one decision row, got %d", len(plugin.writeQueue))
+	}
+	row := (<-plugin.writeQueue).log
+	if err := row.DeserializeFields(); err != nil {
+		t.Fatalf("DeserializeFields() error = %v", err)
+	}
+	if row.Model != "dep-01" {
+		t.Fatalf("the row names %q, want the wire model dep-01", row.Model)
+	}
+	wantCost := 412*1.5e-07 + 9*6e-07
+	if row.Cost == nil || math.Abs(*row.Cost-wantCost) > 1e-12 {
+		t.Fatalf("cost = %v, want %v from gpt-4o-mini's rates", row.Cost, wantCost)
+	}
+}
+
+// A ranker call sent to a data residency endpoint is priced with the region's
+// uplift, and its row keeps the region for repricing, as an ordinary row does. A
+// failed call the provider billed is priced the same way.
+func TestPostMCPHookPricesRegionalDiscoveryRankerCalls(t *testing.T) {
+	plugin := &LoggerPlugin{live: livestoretest.Loaded(t), logger: testLogger{}, writeQueue: make(chan *writeQueueEntry, 3), writerConfig: (&logstore.WriterConfig{}).WithDefaults(), pricingManager: newTestPricingManager(t)}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-list-tool-files")
+	base := 412*1.5e-07 + 9*6e-07
+	cases := []struct {
+		name     string
+		region   schemas.ProcessingRegion
+		err      *schemas.BifrostError
+		wantGeo  string
+		wantCost float64
+	}{
+		{name: "no region", wantCost: base},
+		{name: "EU endpoint", region: schemas.ProcessingRegionEU, wantGeo: schemas.InferenceGeoEU, wantCost: base * 1.1},
+		{name: "failed on an EU endpoint", region: schemas.ProcessingRegionEU, err: &schemas.BifrostError{Error: &schemas.ErrorField{Message: "boom"}}, wantGeo: schemas.InferenceGeoEU, wantCost: base * 1.1},
+	}
+	for _, tc := range cases {
+		schemas.AppendMCPDiscoveryRankerCallOnContext(ctx, schemas.MCPDiscoveryRankerCall{
+			Provider:         "openai",
+			Model:            "gpt-4o-mini",
+			ProcessingRegion: tc.region,
+			Usage:            &schemas.BifrostLLMUsage{PromptTokens: 412, CompletionTokens: 9, TotalTokens: 421},
+			StartedAt:        time.Now(),
+			Latency:          time.Second,
+			Error:            tc.err,
+		})
+	}
+	result := "servers/github/create_issue.pyi"
+	if _, _, err := plugin.PostMCPHook(ctx, &schemas.BifrostMCPResponse{
+		ChatMessage: &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: &result}},
+		ExtraFields: schemas.BifrostMCPResponseExtraFields{MCPRequestType: schemas.MCPRequestTypeChatToolCall, ToolName: "listToolFiles"},
+	}, nil); err != nil {
+		t.Fatalf("PostMCPHook() error = %v", err)
+	}
+	if len(plugin.writeQueue) != len(cases) {
+		t.Fatalf("expected %d decision rows, got %d", len(cases), len(plugin.writeQueue))
+	}
+	for _, tc := range cases {
+		row := (<-plugin.writeQueue).log
+		geo := ""
+		if row.InferenceGeo != nil {
+			geo = *row.InferenceGeo
+		}
+		if row.Cost == nil {
+			t.Fatalf("%s: the row has no cost", tc.name)
+		}
+		if math.Abs(*row.Cost-tc.wantCost) > 1e-12 {
+			t.Errorf("%s: cost = %v, want %v", tc.name, *row.Cost, tc.wantCost)
+		}
+		if geo != tc.wantGeo {
+			t.Errorf("%s: inference_geo = %q, want %q", tc.name, geo, tc.wantGeo)
+		}
+	}
+}
+
+// codeModeAccount is a streamAccount that configures one MCP client.
+type codeModeAccount struct {
+	*streamAccount
+	client *schemas.MCPClientConfig
+}
+
+func (a *codeModeAccount) GetConfiguredMCPClients() ([]string, error) {
+	return []string{a.client.ID}, nil
+}
+
+func (a *codeModeAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
+	return a.client, nil
+}
+
+func (a *codeModeAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return a.client, nil
+}
+
+// A listToolFiles query ranked by a model on an OpenAI data residency endpoint is logged with that
+// endpoint's region and priced with its uplift: the region comes from the provider's base URL and is
+// carried by the served answer through the ranker to the row.
+func TestDiscoveryRankerOnARegionalProviderLogsItsRegion(t *testing.T) {
+	const choice = "servers/alpha/echo.pyi"
+	args, err := json.Marshal(map[string]any{
+		"relevant_tool":       map[string]any{"choice": choice, "confidence": 0.9, "probabilities": map[string]float64{choice: 1}},
+		"tools_cover_request": map[string]any{"value": 0.9},
+	})
+	require.NoError(t, err)
+	answer, err := json.Marshal(map[string]any{
+		"id": "resp_1", "object": "response", "created_at": 1, "model": "gpt-4o-mini", "status": "completed",
+		"output": []any{map[string]any{"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "emit_decision", "arguments": string(args), "status": "completed"}},
+		"usage":  map[string]any{"input_tokens": 412, "output_tokens": 9, "total_tokens": 421},
+	})
+	require.NoError(t, err)
+	proxy := proxytest.ForwardProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Host != "eu.api.openai.com" || r.URL.Path != "/v1/responses" {
+			http.Error(w, "unexpected request to "+r.URL.String(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(answer)
+	})
+
+	logger, store := testLogger{}, newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, logger, store, nil, livestoretest.Loaded(t), newTestPricingManager(t), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+	upstream := server.NewMCPServer("alpha", "1.0.0", server.WithToolCapabilities(true))
+	upstream.AddTool(mcpgo.NewTool("echo", mcpgo.WithDescription("Echo a text")), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: &codeModeAccount{
+			streamAccount: &streamAccount{provider: schemas.OpenAI, config: schemas.ProviderConfig{
+				NetworkConfig:            schemas.NetworkConfig{BaseURL: "http://eu.api.openai.com", DefaultRequestTimeoutInSeconds: 30},
+				ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 16},
+				ProxyConfig:              &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(proxy.URL)},
+			}},
+			client: &schemas.MCPClientConfig{ID: "alpha", Name: "alpha", ConnectionType: schemas.MCPConnectionTypeInProcess, InProcessServer: upstream, ToolsToExecute: schemas.WhiteList{"*"}, IsCodeModeClient: true},
+		},
+		Logger: logger, MCPConfig: &schemas.MCPConfig{}, MCPPlugins: []schemas.MCPPlugin{plugin},
+		CodeModeDiscoveryRanker: &schemas.MCPCodeModeDiscoveryRanker{DecisionModel: "openai/gpt-4o-mini"},
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	client.ConnectConfiguredMCPClients(context.Background(), nil)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-ranked")
+	msg, bifrostErr := client.ExecuteChatMCPTool(ctx, &schemas.ChatAssistantMessageToolCall{
+		ID: new("c1"), Type: new("function"),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: new("listToolFiles"), Arguments: `{"query":"echo this text back"}`},
+	})
+	require.Nil(t, bifrostErr)
+	require.Contains(t, *msg.Content.ContentStr, "(discovery ranker)", "the regional model ranked the listing")
+
+	var row logstore.Log
+	require.Eventually(t, func() bool {
+		found, err := store.SearchLogs(context.Background(), logstore.SearchFilters{Objects: []string{string(schemas.DecisionRequest)}}, logstore.PaginationOptions{Limit: 10})
+		if err != nil || len(found.Logs) != 1 {
+			return false
+		}
+		row = found.Logs[0]
+		return true
+	}, 10*time.Second, 20*time.Millisecond, "the ranker call has one row")
+	require.Equal(t, new(schemas.InferenceGeoEU), row.InferenceGeo)
+	require.NotNil(t, row.Cost)
+	require.InDelta(t, (412*1.5e-07+9*6e-07)*1.1, *row.Cost, 1e-12)
 }
 
 // logMCPToolCall runs deploy-ask_environment through plugin's MCP hooks on ctx as logID, with upstream as

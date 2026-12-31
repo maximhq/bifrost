@@ -51,6 +51,53 @@
           "type": "boolean",
           "default": false,
           "description": "Allows Agent push delivery to loopback and private network destinations. Intended only for controlled development and test environments. Disabled by default; all other outbound SSRF protections are unchanged."
+        },
+        "code_mode_discovery_ranker": {
+          "type": "object",
+          "description": "Optional decision model that ranks Code Mode's listToolFiles(query=...) through Bifrost's decision API. Bifrost falls back to its built-in lexical ranking on any failure. Deploy-time only: read at startup, never stored in the config store; BIFROST_CODE_MODE_DISCOVERY_RANKER_DECISION_MODEL overrides decision_model. An invalid setting fails startup.",
+          "additionalProperties": false,
+          "properties": {
+            "decision_model": {
+              "type": "string",
+              "pattern": "^$|^[^/\\s]+/(?:\\S|\\S.*\\S)$",
+              "description": "The model that ranks the tools, as provider/model (e.g. openai/gpt-5-nano). Empty disables the ranker."
+            },
+            "fallbacks": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[^/\\s]+/(?:\\S|\\S.*\\S)$"
+              },
+              "description": "Fallback models, as provider/model, tried in order when decision_model fails or its answer does not pass validation. Requires decision_model."
+            },
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 30,
+              "description": "Bound on one ranking in seconds, fallbacks included. 0 uses the default of 5.",
+              "default": 0
+            }
+          },
+          "if": {
+            "required": [
+              "fallbacks"
+            ],
+            "properties": {
+              "fallbacks": {
+                "minItems": 1
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "decision_model"
+            ],
+            "properties": {
+              "decision_model": {
+                "minLength": 1
+              }
+            }
+          }
         }
       },
       "required": [
