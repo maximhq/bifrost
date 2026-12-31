@@ -86,3 +86,66 @@ func TestAddColumnIfNotExistsUnknownFieldReturnsError(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "failed to look up field")
 }
+
+type addColTestIndexed struct {
+	ID      uint    `gorm:"primaryKey"`
+	Indexed *string `gorm:"column:indexed;index;index:idx_addcol_test_pair,priority:1"`
+	Absent  *string `gorm:"column:absent;index:idx_addcol_test_pair,priority:2"`
+}
+
+func (addColTestIndexed) TableName() string { return "addcol_test" }
+
+func TestAddColumnIfNotExistsCreatesTagDeclaredIndex(t *testing.T) {
+	db := openAddColumnTestDB(t)
+	require.False(t, db.Migrator().HasIndex(&addColTestIndexed{}, "idx_addcol_test_indexed"))
+
+	require.NoError(t, AddColumnIfNotExists(db, nil, &addColTestIndexed{}, "Indexed"))
+
+	require.True(t, db.Migrator().HasColumn(&addColTestIndexed{}, "indexed"))
+	require.True(t, db.Migrator().HasIndex(&addColTestIndexed{}, "idx_addcol_test_indexed"))
+}
+
+func TestAddColumnIfNotExistsSkipsIndexWithAbsentColumn(t *testing.T) {
+	db := openAddColumnTestDB(t)
+
+	require.NoError(t, AddColumnIfNotExists(db, nil, &addColTestIndexed{}, "Indexed"))
+
+	require.False(t, db.Migrator().HasColumn(&addColTestIndexed{}, "absent"))
+	require.False(t, db.Migrator().HasIndex(&addColTestIndexed{}, "idx_addcol_test_pair"))
+}
+
+func TestAddColumnIfNotExistsCompletesCompositeIndexWithLastColumn(t *testing.T) {
+	db := openAddColumnTestDB(t)
+	require.NoError(t, AddColumnIfNotExists(db, nil, &addColTestIndexed{}, "Indexed"))
+
+	require.NoError(t, AddColumnIfNotExists(db, nil, &addColTestIndexed{}, "Absent"))
+
+	require.True(t, db.Migrator().HasIndex(&addColTestIndexed{}, "idx_addcol_test_pair"))
+}
+
+type addColTestUnique struct {
+	ID    uint    `gorm:"primaryKey"`
+	Plain *string `gorm:"column:plain;index"`
+	Code  string  `gorm:"column:code;default:shared;uniqueIndex"`
+}
+
+func (addColTestUnique) TableName() string { return "addcol_test" }
+
+func TestAddColumnIfNotExistsLeavesUniqueIndexToOwningMigration(t *testing.T) {
+	db := openAddColumnTestDB(t)
+	require.NoError(t, db.Exec("INSERT INTO addcol_test (id) VALUES (1), (2)").Error)
+
+	require.NoError(t, AddColumnIfNotExists(db, nil, &addColTestUnique{}, "Code"))
+
+	require.True(t, db.Migrator().HasColumn(&addColTestUnique{}, "code"))
+	require.False(t, db.Migrator().HasIndex(&addColTestUnique{}, "idx_addcol_test_code"))
+}
+
+func TestAddColumnIfNotExistsStillCreatesNonUniqueIndexBesideUnique(t *testing.T) {
+	db := openAddColumnTestDB(t)
+
+	require.NoError(t, AddColumnIfNotExists(db, nil, &addColTestUnique{}, "Plain"))
+
+	require.True(t, db.Migrator().HasIndex(&addColTestUnique{}, "idx_addcol_test_plain"))
+	require.False(t, db.Migrator().HasIndex(&addColTestUnique{}, "idx_addcol_test_code"))
+}
