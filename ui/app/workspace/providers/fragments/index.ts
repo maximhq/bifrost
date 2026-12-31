@@ -4,6 +4,7 @@ export { ApiKeyFormFragment } from "./apiKeysFormFragment";
 export { ApiStructureFormFragment } from "./apiStructureFormFragment";
 export { DebuggingFormFragment } from "./debuggingFormFragment";
 export { GovernanceFormFragment } from "./governanceFormFragment";
+export { LabelsFormFragment } from "./labelsFormFragment";
 export { InjectedToolsFormFragment } from "./injectedToolsFormFragment";
 export { OpenAIConfigFormFragment } from "./openaiConfigFormFragment";
 export { PassthroughFormFragment } from "./passthroughFormFragment";

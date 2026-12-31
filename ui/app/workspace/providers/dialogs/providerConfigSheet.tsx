@@ -9,6 +9,7 @@ import {
 	ApiStructureFormFragment,
 	BetaHeadersFormFragment,
 	GovernanceFormFragment,
+	LabelsFormFragment,
 	InjectedToolsFormFragment,
 	OpenAIConfigFormFragment,
 	PassthroughFormFragment,
@@ -103,6 +104,10 @@ export const availableTabs = (
 	tabs.push({
 		id: "debugging",
 		label: t("providers.debuggingTab"),
+	});
+	tabs.push({
+		id: "labels",
+		label: "Metadata & Tags",
 	});
 	if (openAIConfigTabLabel) {
 		tabs.push({
@@ -222,6 +227,9 @@ export default function ProviderConfigSheet({ show, onCancel, provider }: Props)
 							</TabsContent>
 							<TabsContent value="debugging">
 								<DebuggingFormFragment provider={provider} />
+							</TabsContent>
+							<TabsContent value="labels">
+								<LabelsFormFragment provider={provider} />
 							</TabsContent>
 						</Tabs>
 					</div>

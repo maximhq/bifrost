@@ -749,6 +749,9 @@ export interface ModelProviderConfig {
 	openai_config?: OpenAIConfig;
 	safeguards_classifier?: SafeguardsClassifier | null;
 	prompt_cache?: PromptCacheConfig;
+	// Operator-defined labels; omitted when the provider has none.
+	metadata?: Record<string, string>;
+	tags?: string[];
 	injected_tools?: InjectedTool[] | null;
 	passthrough?: PassthroughPolicy | null;
 	on_client_disconnect?: ClientDisconnectPolicy | null;
@@ -784,6 +787,8 @@ export interface AddProviderRequest {
 	openai_config?: OpenAIConfig;
 	safeguards_classifier?: SafeguardsClassifier | null;
 	prompt_cache?: PromptCacheConfig;
+	metadata?: Record<string, string>;
+	tags?: string[];
 	injected_tools?: InjectedTool[] | null;
 	passthrough?: PassthroughPolicy | null;
 	on_client_disconnect?: ClientDisconnectPolicy | null;
@@ -803,6 +808,9 @@ export interface UpdateProviderRequest {
 	openai_config?: OpenAIConfig;
 	safeguards_classifier?: SafeguardsClassifier | null;
 	prompt_cache?: PromptCacheConfig;
+	// Omit to leave unchanged; {} / [] clears.
+	metadata?: Record<string, string>;
+	tags?: string[];
 	injected_tools?: InjectedTool[] | null;
 	passthrough?: PassthroughPolicy | null;
 	on_client_disconnect?: ClientDisconnectPolicy | null;

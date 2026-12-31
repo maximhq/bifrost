@@ -18,6 +18,9 @@ export const buildProviderUpdatePayload = (provider: ModelProvider, updates: Par
 		openai_config: updates.openai_config ?? provider.openai_config,
 		safeguards_classifier: "safeguards_classifier" in updates ? updates.safeguards_classifier : provider.safeguards_classifier,
 		prompt_cache: updates.prompt_cache ?? provider.prompt_cache,
+		// Labels are only sent by the form that edits them; omitted leaves them unchanged.
+		...(updates.metadata !== undefined ? { metadata: updates.metadata } : {}),
+		...(updates.tags !== undefined ? { tags: updates.tags } : {}),
 		// null is how the tools tab clears the list, so presence decides, not ??.
 		injected_tools: "injected_tools" in updates ? updates.injected_tools : provider.injected_tools,
 		// null resets passthrough to the provider default, so presence decides here too.

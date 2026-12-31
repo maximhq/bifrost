@@ -5,7 +5,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { SecretVar } from "@/lib/types/mcp";
 import { cn } from "@/lib/utils";
 import { Trash } from "lucide-react";
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 // A key name a plain object cannot hold as an own entry (see handleKeyChange).
@@ -30,6 +30,11 @@ interface HeadersTableProps<T extends HeaderValue> {
 	valuePlaceholder?: string;
 	label?: string;
 	disabled?: boolean;
+	/**
+	 * Called with true while a row shows an unresolved duplicate key and false once none does.
+	 * A duplicate edit is shown but not passed to onChange, so forms can block saving meanwhile.
+	 */
+	onDuplicateKeysChange?: (hasDuplicates: boolean) => void;
 	useSecretVarInput?: boolean;
 	/**
 	 * When provided, the table renders exactly these keys as read-only,
@@ -161,6 +166,7 @@ export function HeadersTable<T extends HeaderValue>({
 	fixedKeys,
 	renderKeyInput,
 	renderValueInput,
+	onDuplicateKeysChange,
 	testIdPrefix,
 	keepClearedNames = false,
 	onConflictsChange,
@@ -174,6 +180,10 @@ export function HeadersTable<T extends HeaderValue>({
 
 	// Track duplicate key conflicts: maps rowIndex -> attempted duplicate key
 	const [duplicateConflicts, setDuplicateConflicts] = useState<Map<number, string>>(new Map());
+	const hasDuplicateConflicts = duplicateConflicts.size > 0;
+	useEffect(() => {
+		onDuplicateKeysChange?.(hasDuplicateConflicts);
+	}, [hasDuplicateConflicts, onDuplicateKeysChange]);
 	// Every conflict change goes through here, so onConflictsChange hears it before the matching onChange.
 	// Without that callback this is the plain functional update the table has always used.
 	// `headers` is what the indices refer to: the current value, or the remaining rows after a delete.

@@ -285,6 +285,29 @@ func TestPricingOverridesByIDReadsMoreIDsThanTheParameterLimit(t *testing.T) {
 	require.Equal(t, "po-1", PricingOverrideID(rows[0]))
 }
 
+// TestModelTagsByIDReadsMoreIDsThanTheParameterLimit checks that a refresh of more model tag row
+// IDs than one statement may bind still reads the tagged models that exist, and leaves out a row
+// whose tags were cleared.
+func TestModelTagsByIDReadsMoreIDsThanTheParameterLimit(t *testing.T) {
+	ctx := context.Background()
+	store := newProviderDB(t, map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: {key("k1")}})
+	require.NoError(t, store.SetModelTags(ctx, "openai", "gpt-5.1", []string{"prod"}))
+	require.NoError(t, store.SetModelTags(ctx, "openai", "cleared", []string{"temp"}))
+	require.NoError(t, store.SetModelTags(ctx, "openai", "cleared", nil))
+	all := []tables.TableModel{}
+	require.NoError(t, store.DB().Find(&all).Error)
+	require.Len(t, all, 2, "the cleared model keeps its row")
+	ids := make([]string, 0, len(all))
+	for _, m := range all {
+		ids = append(ids, m.ID)
+	}
+	rows, err := ModelTagsByID(ctx, store.DB(), withMissingIDs(ids...))
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, ModelTagKey("openai", "gpt-5.1"), ModelTagName(rows[0]))
+	require.Equal(t, []string{"prod"}, rows[0].Tags)
+}
+
 // TestWebhookEndpointsByIDReadsMoreIDsThanTheParameterLimit checks that a refresh of more webhook
 // endpoint IDs than one statement may bind still reads the endpoints that exist.
 func TestWebhookEndpointsByIDReadsMoreIDsThanTheParameterLimit(t *testing.T) {
