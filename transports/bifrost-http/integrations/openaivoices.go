@@ -1,7 +1,11 @@
 package integrations
 
 import (
+	"context"
 	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/bytedance/sonic"
@@ -16,9 +20,9 @@ import (
 )
 
 // OpenAI publishes the Live voice options in its documentation, not a list API.
-// This is the union of the documented voice table and the Live schema suggestions.
+// This bundled snapshot is the fallback before the first successful sync.
 // It is a catalog for discovery, never an inference allowlist.
-// 中文：官方文档音色表与会话 schema 的并集，仅供查询和选择，不限制未来音色。
+// 中文：首次同步前的内置备用目录，仅供查询和选择，不限制未来音色。
 // https://developers.openai.com/api/docs/guides/live-conversations#voice-options
 var liveBuiltInVoices = [...]string{
 	"aabha", "alloy", "ash", "bailin", "ballad", "beacon", "bossa", "brise", "calandria", "cedar", "cinder", "compas", "coral", "delta", "destello", "echo", "flitz", "gleam", "halo", "harema", "hornero", "juni", "lino", "luciernaga", "marin", "meridian", "nader", "nira", "noeul", "nuri", "orkun", "pearl", "quartz", "ripple", "sage", "sandeul", "senda", "shida", "shimmer", "sillage", "stone", "tanyang", "tempo", "verse", "vesper", "willow", "yaz", "yomna",
@@ -51,6 +55,7 @@ type voiceDirectory struct {
 	accessResolver AccessResolver
 	store          configstore.ConfigStore
 	logger         schemas.Logger
+	builtIn        liveVoiceCatalog
 }
 
 func newVoiceDirectory(client *bifrost.Bifrost, handlerStore lib.HandlerStore, access AccessResolver, logger schemas.Logger) *voiceDirectory {
@@ -124,7 +129,7 @@ func voiceIDValid(id string) bool {
 }
 
 func (d *voiceDirectory) list(ctx *schemas.BifrostContext, provider schemas.ModelProvider, owner string) (*liveVoiceDirectoryResponse, *schemas.BifrostError) {
-	result := &liveVoiceDirectoryResponse{BuiltIn: liveBuiltInVoices[:], Custom: []savedLiveVoice{}, Writable: d.store != nil}
+	result := &liveVoiceDirectoryResponse{BuiltIn: d.builtIn.list(), Custom: []savedLiveVoice{}, Writable: d.store != nil}
 	if d.store == nil {
 		return result, nil
 	}
@@ -297,6 +302,21 @@ func NewOpenAIVoiceRouter(client *bifrost.Bifrost, store lib.HandlerStore, acces
 		StreamingPath: func(string, string) bool { return false },
 		ExecuteUnary:  d.execute,
 	}, logger)}
+}
+
+// StartVoiceCatalogSync loads the public cache and starts one background worker.
+// The caller owns its lifetime; the catalog never blocks an inference request.
+// 中文：加载公开缓存并启动单个后台任务，任务由调用方管理，不阻塞推理请求。
+func (g *OpenAIVoiceRouter) StartVoiceCatalogSync(ctx context.Context, client *http.Client, appDir string) {
+	cachePath := filepath.Join(appDir, liveVoiceCacheFile)
+	if err := g.directory.builtIn.loadCache(cachePath); err != nil && !os.IsNotExist(err) {
+		g.logger.Warn("Live voice catalog cache could not be loaded: %v", err)
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("BIFROST_LIVE_VOICE_SYNC_ENABLED")), "false") {
+		g.logger.Info("Live voice catalog automatic sync disabled")
+		return
+	}
+	go g.directory.builtIn.run(ctx, client, g.logger, cachePath, liveVoiceSyncPeriod)
 }
 
 func (g *OpenAIVoiceRouter) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {

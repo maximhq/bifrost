@@ -3188,6 +3188,9 @@ func (s *BifrostHTTPServer) RegisterInferenceRoutes(ctx context.Context, middlew
 	if h, ok := CreateHandler(handlers.NewIntegrationHandler(s.Client, s.Config, s, wsResponsesHandler, wsRealtimeHandler, webrtcRealtimeHandler, realtimeClientSecretsHandler)); ok {
 		s.IntegrationHandler = h
 		h.RegisterRoutes(s.Router, middlewares...)
+		// Public docs sync uses the existing non-inference HTTP transport and global proxy.
+		// 中文：公开音色文档使用现有非推理 HTTP 传输及全局代理，不走模型请求。
+		h.StartLiveVoiceCatalog(ctx, &http.Client{Transport: network.DefaultTransport(network.ClientPurposeAPI)}, GetDefaultConfigDir(s.AppDir))
 	}
 	if h, ok := CreateHandler(handlers.NewWSLiveHandler(s.Client, s.Config, s.wsPool)); ok {
 		s.wsLiveHandler = h

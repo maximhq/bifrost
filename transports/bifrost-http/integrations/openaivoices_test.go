@@ -5,16 +5,18 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
+	"testing"
+	"time"
 
 	"github.com/bytedance/sonic"
-	"github.com/maximhq/bifrost/framework/configstore"
-	"github.com/maximhq/bifrost/framework/grant"
-	"testing"
-
 	"github.com/fasthttp/router"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -241,4 +243,161 @@ func TestOpenAIVoiceDirectorySync(t *testing.T) {
 	require.Empty(t, imported[0].KeyID)
 	require.Empty(t, list(a).Custom)
 	send("DELETE", "/bifrost/live/voices", b, "", 405)
+}
+
+// A transport stub intercepts only the two real documentation URLs; no model
+// request or provider API key is involved. 中文：只模拟两个真实文档地址，不调用模型。
+type liveVoiceDocTransport func(*http.Request) (*http.Response, error)
+
+func (f liveVoiceDocTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func liveVoiceGuideFixture(names ...string) string {
+	var b strings.Builder
+	b.WriteString("### Voice options\n\n| Voice | API name | Language |\n| --- | --- | --- |\n")
+	for _, name := range names {
+		b.WriteString("| Display | `" + name + "` | English |\n")
+	}
+	b.WriteString("\nMore information.\n\n### Custom voices\n`voice_example`\n")
+	return b.String()
+}
+
+func liveVoiceSchemaFixture(names ...string) string {
+	var b strings.Builder
+	b.WriteString("- `session: MediaSessionConfig`\n  - `model: string`\n")
+	b.WriteString("  - `audio: optional object { output }`\n    - `output: optional object { voice }`\n")
+	b.WriteString("      - `voice: optional string or CustomVoice`\n        - `string`\n        - `")
+	for i, name := range names {
+		if i != 0 {
+			b.WriteString(" or ")
+		}
+		b.WriteString("\"" + name + "\"")
+	}
+	b.WriteString("`\n")
+	for _, name := range names {
+		b.WriteString("          - `\"" + name + "\"`\n")
+	}
+	b.WriteString("        - `CustomVoice object { id }`\n          - `id: string`\n")
+	b.WriteString("  - `delegation: optional object`\n    - `type: \"client\"`\n")
+	return b.String()
+}
+
+// 中文：验证从两个来源取并集、实际新增及移除、错误保留旧快照、重启缓存以及接口读取。
+func TestOpenAIVoiceCatalogRefresh(t *testing.T) {
+	guide := liveVoiceGuideFixture("marin", "guide_only", "old")
+	schema := liveVoiceSchemaFixture("alloy", "marin", "old")
+	cache := filepath.Join(t.TempDir(), liveVoiceCacheFile)
+	logger := bifrost.NewNoOpLogger()
+	directory := &voiceDirectory{logger: logger}
+	// The response must read the live snapshot instead of a fixed slice.
+	before, denied := directory.list(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), schemas.OpenAI, "")
+	require.Nil(t, denied)
+	require.Len(t, before.BuiltIn, 48)
+
+	status := http.StatusOK
+	client := &http.Client{Transport: liveVoiceDocTransport(func(req *http.Request) (*http.Response, error) {
+		require.Equal(t, http.MethodGet, req.Method)
+		require.Equal(t, "text/markdown", req.Header.Get("Accept"))
+		require.Empty(t, req.Header.Get("Authorization"))
+		var body string
+		code := http.StatusOK
+		switch req.URL.String() {
+		case liveVoiceGuideURL:
+			body = guide
+		case liveVoiceSchemaURL:
+			body, code = schema, status
+		default:
+			t.Fatalf("unexpected URL %s", req.URL)
+		}
+		return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	ctx := context.Background()
+	require.NoError(t, directory.builtIn.refresh(ctx, client, logger, cache))
+	require.Equal(t, []string{"alloy", "guide_only", "marin", "old"}, directory.builtIn.list())
+	guide = liveVoiceGuideFixture("marin", "guide_only", "new")
+	schema = liveVoiceSchemaFixture("alloy", "marin", "new")
+	require.NoError(t, directory.builtIn.refresh(ctx, client, logger, cache))
+	want := []string{"alloy", "guide_only", "marin", "new"}
+	require.Equal(t, want, directory.builtIn.list())
+	result, denied := directory.list(schemas.NewBifrostContext(ctx, schemas.NoDeadline), schemas.OpenAI, "")
+	require.Nil(t, denied)
+	require.Equal(t, want, result.BuiltIn)
+	require.Empty(t, result.Custom)
+
+	// A failure from either source must not overwrite the last good cache.
+	status = http.StatusServiceUnavailable
+	guide = liveVoiceGuideFixture("marin")
+	require.Error(t, directory.builtIn.refresh(ctx, client, logger, cache))
+	require.Equal(t, want, directory.builtIn.list())
+	status = http.StatusOK
+	schema = liveVoiceSchemaFixture("marin", "another")
+	schema = strings.Replace(schema, "          - `\"another\"`\n", "", 1)
+	require.Error(t, directory.builtIn.refresh(ctx, client, logger, cache))
+	require.Equal(t, want, directory.builtIn.list())
+	guide = "<html>Access denied</html>"
+	require.Error(t, directory.builtIn.refresh(ctx, client, logger, cache))
+	require.Equal(t, want, directory.builtIn.list())
+	var restarted liveVoiceCatalog
+	require.NoError(t, restarted.loadCache(cache))
+	require.Equal(t, want, restarted.list())
+}
+
+func TestOpenAIVoiceCatalogParse(t *testing.T) {
+	guide := liveVoiceGuideFixture("marin", "foo")
+	voices, err := parseLiveVoiceGuide(guide)
+	require.NoError(t, err)
+	require.Equal(t, []string{"marin", "foo"}, voices)
+	_, err = parseLiveVoiceGuide(strings.Split(guide, "More information.")[0])
+	require.Error(t, err, "truncated guide")
+	_, err = parseLiveVoiceGuide(strings.Replace(guide, "`foo`", "broken name", 1))
+	require.Error(t, err)
+
+	schema := liveVoiceSchemaFixture("marin", "foo", "bar", "baz")
+	schema = strings.Replace(schema, "\"marin\" or \"foo\" or \"bar\" or \"baz\"", "\"marin\" or \"foo\" or 2 more", 1)
+	voices, err = parseLiveVoiceSchema(schema)
+	require.NoError(t, err)
+	require.Equal(t, []string{"marin", "foo", "bar", "baz"}, voices)
+	_, err = parseLiveVoiceSchema(strings.Replace(schema, "          - `\"baz\"`\n", "", 1))
+	require.Error(t, err, "the summary count detects truncated enumerations")
+	_, err = parseLiveVoiceSchema(strings.Replace(schema, "      - `voice:", "      - `not_voice:", 1))
+	require.Error(t, err, "do not use unrelated enums")
+}
+
+func TestOpenAIVoiceCatalogWorker(t *testing.T) {
+	var calls atomic.Int32
+	client := &http.Client{Transport: liveVoiceDocTransport(func(req *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		body := liveVoiceGuideFixture("marin")
+		if req.URL.String() == liveVoiceSchemaURL {
+			body = liveVoiceSchemaFixture("marin")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var catalog liveVoiceCatalog
+	cache := filepath.Join(t.TempDir(), liveVoiceCacheFile)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		catalog.run(ctx, client, bifrost.NewNoOpLogger(), cache, 10*time.Millisecond)
+	}()
+	require.Eventually(t, func() bool {
+		return calls.Load() >= 4
+	}, time.Second, time.Millisecond, "initial and periodic sync both run")
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("voice sync did not stop on cancellation")
+	}
+	require.FileExists(t, cache)
+	// The cache and fallback work without an upstream request after restart.
+	t.Setenv("BIFROST_LIVE_VOICE_SYNC_ENABLED", "false")
+	before := calls.Load()
+	router := &OpenAIVoiceRouter{GenericRouter: &GenericRouter{logger: bifrost.NewNoOpLogger()}, directory: &voiceDirectory{}}
+	router.StartVoiceCatalogSync(context.Background(), client, filepath.Dir(cache))
+	require.Equal(t, []string{"marin"}, router.directory.builtIn.list())
+	require.Equal(t, before, calls.Load())
 }
