@@ -1141,9 +1141,10 @@ func (req *AnthropicMessageRequest) UnmarshalJSON(data []byte) error {
 func extractAnthropicMessageRequestUnknownFields(data []byte, req *AnthropicMessageRequest) {
 	gjson.ParseBytes(data).ForEach(func(key, value gjson.Result) bool {
 		keyString := key.String()
-		// The decoder matches member names case-insensitively, so this does too; any
-		// non-null occurrence counts, which also covers duplicate keys.
-		if value.Type != gjson.Null && strings.EqualFold(keyString, "max_tokens") {
+		// The decoder folds member names by lowercasing, so this does too (EqualFold
+		// would also fold U+017F to "s", which the decoder does not bind). Any non-null
+		// occurrence counts, which also covers duplicate keys.
+		if value.Type != gjson.Null && strings.ToLower(keyString) == "max_tokens" {
 			req.maxTokensSent = true
 		}
 		if anthropicMessageRequestKnownFields[keyString] {

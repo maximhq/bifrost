@@ -253,6 +253,8 @@ func TestAnthropicMessageRequestMaxTokensSent(t *testing.T) {
 		{name: "zero", body: `{"model":"claude-sonnet-4-5","max_tokens":0,"messages":[{"role":"user","content":"hi"}]}`, wantSent: true, wantOutputs: ptrInt(0)},
 		{name: "positive", body: `{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, wantSent: true, wantMax: 64, wantOutputs: ptrInt(64)},
 		{name: "uppercase_key", body: `{"model":"claude-sonnet-4-5","MAX_TOKENS":0,"messages":[{"role":"user","content":"hi"}]}`, wantSent: true, wantOutputs: ptrInt(0)},
+		// U+017F folds to "s" under strings.EqualFold, but sonic does not bind it to max_tokens.
+		{name: "long_s_lookalike_key", body: `{"model":"claude-sonnet-4-5","max_tokenſ":64,"messages":[{"role":"user","content":"hi"}]}`},
 		{name: "null_then_value_duplicate", body: `{"model":"claude-sonnet-4-5","max_tokens":null,"max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`, wantSent: true, wantMax: 32, wantOutputs: ptrInt(32)},
 	}
 	for _, tc := range tests {

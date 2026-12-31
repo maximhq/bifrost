@@ -336,10 +336,18 @@ The Anthropic integration supports all features that are available in both the A
 
 ### `max_tokens` and request validation
 
-On `/anthropic/v1/messages`:
+On `/anthropic/v1/messages`, when Bifrost parses the request body (requests handled in large-payload mode are streamed through unparsed and skip both Bifrost checks below):
 
 | Request | Result |
 |---|---|
+| `max_tokens` omitted or `null` | Accepted. Bifrost fills in the model's default output budget when it converts the typed request. On the raw-body passthrough used for Claude Code, `null` is forwarded as sent. |
+| `max_tokens: 0` | For Anthropic models, sent as `0`. This is Anthropic's prompt-cache pre-warm: the response has empty `content` and `usage.output_tokens` of `0`. Anthropic itself refuses `0` together with `stream: true` or thinking, and Bifrost relays that error. Other providers handle `0` their own way (some raise it to a small minimum), so a no-output pre-warm is only guaranteed for Anthropic models. |
+| `max_tokens` below `0` | Refused by Bifrost with a `400` `invalid_request_error`. |
+| `messages` empty or missing | Refused by Bifrost with a `400` `invalid_request_error`. |
+
+Bifrost does not check message roles. A role the target provider does not accept may be rejected by that provider, or it may be converted to another role during translation (for example a text `tool` message becomes a `user` message), so do not rely on a role error.
+
+---|---|
 | `max_tokens` omitted or `null` | Accepted. Bifrost fills in the model's default output budget. |
 | `max_tokens: 0` | Sent to Anthropic as `0`. This is Anthropic's prompt-cache pre-warm: the response has empty `content` and `usage.output_tokens` of `0`. Anthropic itself refuses `0` together with `stream: true` or thinking, and Bifrost relays that error. |
 | `max_tokens` below `0` | Refused by Bifrost with a `400` `invalid_request_error`. |
