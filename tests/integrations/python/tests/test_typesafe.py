@@ -729,11 +729,15 @@ class TestDecisionEmulationMatrix:
         answers = r["answers"]
         tokens, cost = r["tokens"], r["cost"]
         # Emulation must answer every question, each with the right kind discriminator
-        # and a numeric confidence (a malformed response must not pass).
+        # and, for choice and score, a numeric confidence (a malformed response must
+        # not pass). A noul answer has none in the map form.
         assert len(answers) == total, f"{model_id} answered {len(answers)}/{total} questions: {answers}"
         for name, q in _MATRIX_QUESTIONS.items():
             assert answers[name].get("kind") == q["kind"], f"{name} kind = {answers[name].get('kind')}, expected {q['kind']}: {answers}"
-            assert isinstance(answers[name].get("confidence"), (int, float)), f"{name} confidence not numeric: {answers}"
+            if q["kind"] == "noul":
+                assert "confidence" not in answers[name], f"{name} is a noul answer with a confidence: {answers}"
+            else:
+                assert isinstance(answers[name].get("confidence"), (int, float)), f"{name} confidence not numeric: {answers}"
 
         matched, total, mismatches = _agreement(jev_reference, answers)
         ratio = matched / total

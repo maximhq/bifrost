@@ -803,8 +803,9 @@ func ToTypesafeNativeDecisionResponse(resp *schemas.BifrostDecisionResponse) (*T
 // ToTypesafeAnswers keys normalized answers by name (see
 // schemas.DecisionAnswerNames) in Typesafe's native answer shape: predicate as
 // noul, a choice as its option (a boolean as "true" or "false"), and
-// probabilities keyed by option or level index. A refusal keeps its type with
-// no value, so it is not dropped nor given one.
+// probabilities keyed by option or level index. A noul answer has no confidence
+// in Typesafe's schema, so a provider's is left out. A refusal keeps its type
+// with no value, so it is not dropped nor given one.
 func ToTypesafeAnswers(answers []schemas.DecisionAnswer) map[string]TypesafeAnswer {
 	names := schemas.DecisionAnswerNames(answers)
 	native := make(map[string]TypesafeAnswer, len(answers))
@@ -823,6 +824,7 @@ func ToTypesafeAnswers(answers []schemas.DecisionAnswer) map[string]TypesafeAnsw
 		case schemas.DecisionTypePredicate:
 			converted.Type = TypesafeQuestionTypeNoul
 			converted.Noul = answer.Probability
+			converted.Confidence = nil
 		case schemas.DecisionTypeChoice:
 			converted.Type = TypesafeQuestionTypeChoice
 			if answer.Choice != nil {
