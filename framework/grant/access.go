@@ -427,6 +427,17 @@ func (a *Access) RestrictsKeys(provider string) bool {
 	return slices.ContainsFunc(a.bases, restricts) || restricts(a.scoping)
 }
 
+// BlacklistsModel reports whether any permit of the access blocks model on provider: a granting one,
+// a capping one or the scoping one. DeniedPermitsForModel names only the permits that decided a
+// refusal, so a block on another permit does not show there.
+func (a *Access) BlacklistsModel(provider, model string) bool {
+	if a == nil {
+		return false
+	}
+	blocks := func(p schemas.Permit) bool { return blacklistsModel(p, provider, model) }
+	return slices.ContainsFunc(a.bases, blocks) || blocks(a.scoping)
+}
+
 // capKeys narrows the caller's keys by each capping level that restricts this provider's keys. A
 // level with no restriction for the provider leaves them alone.
 func (a *Access) capKeys(keys schemas.WhiteList, holds bool, provider string, model string) (schemas.WhiteList, bool) {

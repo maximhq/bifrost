@@ -1,4 +1,4 @@
-- fix: a realtime turn on a key alias is allowed for a virtual key that is given the alias but not the model it stands for; limits and pricing keep following that model (thanks [@Xytronix](https://github.com/Xytronix)!)
+- fix: a realtime turn on a key alias is allowed for a virtual key that is given the alias but not the model it stands for, unless any access the request answers to blocks that model; limits and pricing keep following that model (thanks [@Xytronix](https://github.com/Xytronix)!)
 - feat: a request whose access settles on a resolved virtual key is marked so providers can limit the storage locations its caller names to the ones a key allows
 - feat: the Codex passthrough model list is filtered to the caller's allowed models
 - feat: virtual keys are read from the `xi-api-key` header for ElevenLabs clients

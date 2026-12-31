@@ -457,8 +457,8 @@ func RecordedAccessReaches(ctx *schemas.BifrostContext, live *livestore.Store, c
 
 // grantedModelName is the name to ask access about model under. A realtime turn runs after key
 // selection, so it carries the model the key's alias stands for, while the caller may have been granted
-// the alias only. Such a turn is held to the alias it was admitted under, unless a permit blocks model
-// itself. Limits and pricing keep following model, which is what ran.
+// the alias only. Such a turn is held to the alias it was admitted under, unless any permit of the
+// access blocks model itself. Limits and pricing keep following model, which is what ran.
 func grantedModelName(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model string) string {
 	if ctx == nil {
 		return model
@@ -470,12 +470,8 @@ func grantedModelName(ctx *schemas.BifrostContext, access schemas.Access, provid
 	if alias == nil || alias.Config == nil || alias.Config.ModelID != model || access.IsModelAllowed(string(provider), model) || !access.IsModelAllowed(string(provider), alias.Key) {
 		return model
 	}
-	for _, permit := range access.DeniedPermitsForModel(string(provider), model) {
-		for _, pp := range permit.ProviderPermits() {
-			if pp.Provider == string(provider) && pp.BlacklistedModels.IsBlocked(model) {
-				return model
-			}
-		}
+	if full, ok := access.(*grant.Access); !ok || full.BlacklistsModel(string(provider), model) {
+		return model
 	}
 	return alias.Key
 }

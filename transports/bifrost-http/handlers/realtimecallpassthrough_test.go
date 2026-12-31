@@ -583,8 +583,7 @@ func TestRealtimeCallSidebandKeepsTheModelTheCallOpenedWith(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 	require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(`{"type":"response.create"}`)))
-	require.Eventually(t, func() bool { return tokens("vk-limit") == 30 }, 5*time.Second, 10*time.Millisecond)
-	require.Equal(t, int64(30), tokens("model-a"), "charged to the model the call was opened with")
+	require.Eventually(t, func() bool { return tokens("vk-limit") == 30 && tokens("model-a") == 30 }, 5*time.Second, 10*time.Millisecond, "charged to the model the call was opened with")
 	require.Zero(t, tokens("model-b"), "charged to the alias's new model")
 	g.far.mu.Lock()
 	require.Equal(t, []string{"model-a", "model-a"}, g.far.models)
@@ -653,6 +652,7 @@ func TestRealtimeCallResponseOverTheLimitEndsEverySideband(t *testing.T) {
 		_, _, err := conn.ReadMessage()
 		require.True(t, ws.IsCloseError(err, ws.ClosePolicyViolation), "the refusal ends sideband %d: %v", i, err)
 	}
+	require.Eventually(t, func() bool { return tokens("vk-limit") >= 60 }, 5*time.Second, 10*time.Millisecond, "the refused response is charged")
 	require.Never(t, func() bool { return tokens("vk-limit") != 60 }, 300*time.Millisecond, 10*time.Millisecond, "the refused response is charged once")
 }
 
