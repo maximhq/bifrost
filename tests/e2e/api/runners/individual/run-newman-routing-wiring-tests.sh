@@ -40,6 +40,9 @@ YELLOW='\033[1;33m'
 RED='\033[0;31m'
 NC='\033[0m'
 
+CLEAR_FOLDER="Setup: clear providers"
+CLEAR_NOTE="If the server detected providers from keys in its environment, a scenario that creates one of them fails with a 409. --folder \"$CLEAR_FOLDER\" prevents that, but it deletes ALL providers on that server."
+
 BIFROST_BINARY=""
 PORT="8094"
 FIXTURE_PORT="8798"
@@ -56,6 +59,8 @@ while [ $# -gt 0 ]; do
             echo "  --port <port>     Port for that server (default: 8094)"
             echo "  --fixture-port <port>  Port for the upstream fixture (default: 8798)"
             echo "  --folder <title>  Run only this scenario (repeatable)"
+            echo "                    Without --binary the server's providers are not cleared first."
+            echo "                    $CLEAR_NOTE"
             exit 0 ;;
         *) echo -e "${RED}Unknown option: $1${NC}" >&2; exit 1 ;;
     esac
@@ -183,7 +188,7 @@ if [ -n "$BIFROST_BINARY" ]; then
     BIFROST_BASE_URL="http://localhost:$PORT"
     # The server adds a provider for each provider key in its environment, which a full run clears first.
     if [ ${#FOLDERS[@]} -gt 0 ]; then
-        cmd+=(--folder "Setup: clear providers")
+        cmd+=(--folder "$CLEAR_FOLDER")
     fi
 fi
 if [ -n "${BIFROST_BASE_URL:-}" ]; then
@@ -193,6 +198,10 @@ fi
 # forward the server's own only when one is set.
 if [ -n "${BIFROST_SETUP_TOKEN:-}" ]; then
     cmd+=(--env-var "setup_token=$BIFROST_SETUP_TOKEN")
+fi
+
+if [ -z "$BIFROST_BINARY" ] && [ ${#FOLDERS[@]} -gt 0 ] && [[ "${FOLDERS[*]}" != *"$CLEAR_FOLDER"* ]]; then
+    echo -e "${YELLOW}Notice: --folder without --binary does not clear the server's providers first. $CLEAR_NOTE${NC}" >&2
 fi
 
 echo -e "Collection: ${YELLOW}$COLLECTION${NC}"
