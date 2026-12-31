@@ -372,7 +372,11 @@ func parseRequest(format wireFormat, requestType schemas.RequestType, body []byt
 			if err := sonic.Unmarshal(body, &native); err != nil {
 				return nil, err
 			}
-			return &schemas.BifrostRequest{RequestType: requestType, EmbeddingRequest: native.ToBifrostEmbeddingRequest(ctx)}, nil
+			embReq, err := native.ToBifrostEmbeddingRequest(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return &schemas.BifrostRequest{RequestType: requestType, EmbeddingRequest: embReq}, nil
 		case schemas.SpeechRequest:
 			var native openai.OpenAISpeechRequest
 			if err := sonic.Unmarshal(body, &native); err != nil {
