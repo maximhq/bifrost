@@ -2,6 +2,7 @@
 // `node provider-error-fixture.test.mjs`.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import http from "node:http";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -32,7 +33,7 @@ async function startFixture(t) {
       return await fetch(`http://127.0.0.1:${port}${path}`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...headers },
-        body: JSON.stringify(body),
+        body: typeof body === "string" ? body : JSON.stringify(body),
       });
     } catch (err) {
       assert.fail(`the fixture stopped answering (${err.cause?.code || err.message}): ${output}`);
@@ -173,4 +174,70 @@ test("a realtime client secret is minted, and a session create is not answered",
   assert.equal(secret.value, "ek_fixture");
   assert.ok(secret.expires_at > Date.now() / 1000, "the secret has not expired");
   assert.equal((await post({}, "/v1/realtime/calls")).status, 404);
+  assert.equal((await post({}, "/v1/realtime/calls?model=gpt-realtime")).status, 404);
+});
+
+// signalCall opens a call on model and startSession a WebSocket on url, each through the fixture.
+const KEY = { Authorization: "Bearer test-key" };
+const signalCall = (post, model, headers = KEY) => post("v=0", `/v1/realtime/calls?model=${model}`, { ...headers, "Content-Type": "application/sdp" });
+const startSession = (post, session) => post({ headers: KEY, until: "response.done", ...session }, "/__realtime");
+
+test("a realtime-ok model answers a call, its sideband and a session of its own", async (t) => {
+  const post = await startFixture(t);
+  const call = await signalCall(post, "realtime-ok~a");
+  assert.equal(call.status, 201);
+  assert.equal(await call.text(), "v=0\r\ns=realtime-ok~a\r\n");
+  const callID = call.headers.get("location").match(/^\/v1\/realtime\/calls\/(rtc_.+)$/)[1];
+
+  const run = async (query, session) => {
+    const url = `${call.url.split("/v1/")[0]}/v1/realtime?${query}`;
+    return (await (await startSession(post, { url, ...session })).json()).data[0];
+  };
+  for (const [query, attached] of [["model=realtime-ok~a", undefined], [`model=realtime-ok~a&call_id=${callID}`, callID]]) {
+    const ran = await run(query);
+    assert.equal(ran.status, 101, query);
+    assert.deepEqual(ran.events.map((e) => e.type), ["session.created", "response.created", "response.done"], query);
+    assert.equal(ran.events[0].session.model, "realtime-ok~a", query);
+    assert.equal(ran.events[0].session.call_id, attached, query);
+    assert.equal(ran.events[2].response.usage.total_tokens, 30, query);
+  }
+  for (const [query, status, session] of [
+    ["model=gpt-realtime", 404],
+    ["model=realtime-ok~a&call_id=rtc_unknown", 404],
+    ["model=realtime-ok~a&call_id=", 404],
+    ["model=realtime-ok~a", 401, { headers: {} }],
+  ]) {
+    const refused = await run(query, session);
+    assert.equal(refused.status, status, query);
+    assert.deepEqual(refused.events, [], query);
+  }
+  assert.equal((await signalCall(post, "realtime-ok~a", {})).status, 401);
+  assert.equal((await post({}, "/v1/realtime/calls?model=realtime-ok~a", KEY)).status, 400);
+});
+
+// A session that cannot run is answered, and the fixture, which other scenarios share, keeps running.
+test("a session that fails is answered and the fixture keeps serving", async (t) => {
+  const post = await startFixture(t);
+  const upstream = http.createServer().on("upgrade", (_req, socket) => {
+    socket.on("error", () => {});
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+    socket.write(Buffer.concat([Buffer.from([0x81, 1]), Buffer.from("{")]));
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => upstream.close());
+  const port = upstream.address().port;
+
+  for (const url of ["nope", "ws://127.0.0.1:1/"]) {
+    const res = await startSession(post, { url });
+    assert.equal(res.status, 400, url);
+    assert.match((await res.json()).error.message, /^the session did not start: /, url);
+  }
+  // The upstream speaks no TLS, so the https request reaches it and fails in the handshake.
+  const overTLS = (await (await startSession(post, { url: `https://127.0.0.1:${port}/` })).json()).data[0];
+  assert.equal(overTLS.status, 0);
+  assert.notEqual(overTLS.body, "");
+  const garbled = (await (await startSession(post, { url: `http://127.0.0.1:${port}/` })).json()).data[0];
+  assert.equal(garbled.status, 101);
+  assert.match(garbled.body, /JSON/);
+  assert.equal((await signalCall(post, "realtime-ok~a")).status, 201, "a call after the failed sessions");
 });

@@ -26,9 +26,11 @@ type WebRTCRealtimeHandler struct {
 	config       *lib.Config
 	handlerStore lib.HandlerStore
 	legacyRoutes map[string]schemas.ModelProvider // path → default provider (legacy raw-SDP routes)
+	calls        *realtimeCallPassthrough
 }
 
-// NewWebRTCRealtimeHandler creates the realtime WebRTC handler. client and config are required.
+// NewWebRTCRealtimeHandler creates the realtime WebRTC handler. client, config and its live store are
+// required.
 func NewWebRTCRealtimeHandler(client *bifrost.Bifrost, config *lib.Config) (*WebRTCRealtimeHandler, error) {
 	if client == nil {
 		return nil, MissingDependency("webrtc realtime", "client")
@@ -36,11 +38,15 @@ func NewWebRTCRealtimeHandler(client *bifrost.Bifrost, config *lib.Config) (*Web
 	if config == nil {
 		return nil, MissingDependency("webrtc realtime", "config")
 	}
+	if config.LiveStore == nil {
+		return nil, MissingDependency("webrtc realtime", "config.LiveStore")
+	}
 	return &WebRTCRealtimeHandler{
 		client:       client,
 		config:       config,
 		handlerStore: config,
 		legacyRoutes: make(map[string]schemas.ModelProvider),
+		calls:        newRealtimeCallPassthrough(client, config),
 	}, nil
 }
 
@@ -87,6 +93,11 @@ func (h *WebRTCRealtimeHandler) handleRequest(ctx *fasthttp.RequestCtx) {
 // Raw SDP bodies (application/sdp) fall back to ?model= for the legacy
 // raw-SDP path only; the multipart contract has no ?model= fallback.
 func (h *WebRTCRealtimeHandler) handleCallsRequest(ctx *fasthttp.RequestCtx) {
+	// A provider that signals calls itself receives the offer verbatim.
+	if target, ok := h.calls.target(ctx); ok {
+		h.calls.handleSignaling(ctx, target)
+		return
+	}
 	sdpOffer, providerKey, model, normalizedSession, transcriptionSession, bifrostErr := parseCallsWebRTCRequest(ctx, h.config)
 	if bifrostErr != nil {
 		SendBifrostError(ctx, bifrostErr)
@@ -281,55 +292,17 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 		bifrostCtx.SetValue(schemas.BifrostContextKeyIntegrationType, "openai")
 	}
 
-	// Admission check, before any key is selected: resolveRealtimeWebRTCKeys below reaches
-	// SelectKeyForProviderRequestType and hands the relay the operator's provider key. Covers
-	// both the GA /realtime/calls and the legacy raw-SDP routes, which funnel through here.
-	if authErr := refuseUnauthenticatedRealtime(
-		h.config.ClientSettings().EnforceAuthOnInference,
+	inboundToken, mapping, mapped, admitErr := admitRealtimeRequest(
+		h.client,
+		h.config,
+		h.handlerStore.GetSharedTables().RealtimeKeys,
 		bifrostCtx,
 		string(ctx.Request.Header.Peek("Authorization")),
-	); authErr != nil {
-		SendBifrostError(ctx, authErr)
-		return
-	}
-
-	// Resolve any Bifrost-minted ephemeral token mapping before the per-request pipeline runs,
-	// so governance resolves the originating virtual key rather than the opaque token string,
-	// and the resolution check below can refuse a mapped token whose virtual key has since been
-	// revoked before any key selection or relay work.
-	inboundToken := extractRealtimeBearerToken(ctx)
-	mapping, mapped := lookupRealtimeEphemeralKeyMapping(h.handlerStore.GetSharedTables().RealtimeKeys, inboundToken)
-	if mapped {
-		applyRealtimeEphemeralKeyMapping(bifrostCtx, mapping)
-	}
-
-	// Run the per-request pipeline so governance resolves the request's access onto the grant,
-	// exactly as the WebSocket path does before its upgrade. The request's provider and model
-	// are already resolved for WebRTC, so routing mutations are not read back; this exists so
-	// the resolution check below reads the same answer the per-turn pipeline will.
-	h.client.RunPreRequestHooks(bifrostCtx, &schemas.BifrostRequest{
-		RequestType: schemas.RealtimeRequest,
-		ResponsesRequest: &schemas.BifrostResponsesRequest{
-			Provider: providerKey,
-			Model:    model,
-		},
-	})
-	// Second admission question: a presented credential that resolved to nothing (forged or
-	// revoked sk-bf-*) is refused before any key is selected and before the SDP exchange
-	// reaches the provider.
-	if authErr := refuseUnresolvedRealtimeCredential(
-		h.config.ClientSettings().EnforceAuthOnInference,
-		bifrostCtx,
-		inboundToken,
-		mapped && mapping.VirtualKey != "",
-	); authErr != nil {
-		SendBifrostError(ctx, authErr)
-		return
-	}
-	// Third admission question: a key not granted this provider or model is refused before a
-	// provider key is selected and before the SDP exchange reaches the provider.
-	if modelErr := refuseUngrantedRealtimeModel(bifrostCtx, h.config, providerKey, model); modelErr != nil {
-		SendBifrostError(ctx, modelErr)
+		providerKey,
+		model,
+	)
+	if admitErr != nil {
+		SendBifrostError(ctx, admitErr)
 		return
 	}
 
@@ -816,22 +789,15 @@ func resolveRealtimeSDPTarget(ctx *fasthttp.RequestCtx, config *lib.Config, path
 		return "", "", nil, false, err
 	}
 
-	modelJSON, hasRootModel := root["model"]
-	transcriptionSession := false
-	if !hasRootModel {
-		modelJSON = nestedRealtimeTranscriptionModel(root)
-		transcriptionSession = len(modelJSON) > 0
+	rawModel, named, transcriptionSession, err := realtimeSessionModel(root)
+	if err != nil {
+		return "", "", nil, false, err
 	}
-	if len(modelJSON) == 0 {
+	if !named {
 		return "", "", nil, false, newRealtimeWebRTCError(fasthttp.StatusBadRequest, "invalid_request_error", "session.model or session.audio.input.transcription.model is required", nil)
 	}
 
-	var rawModel string
-	if err := json.Unmarshal(modelJSON, &rawModel); err != nil {
-		return "", "", nil, false, newRealtimeWebRTCError(fasthttp.StatusBadRequest, "invalid_request_error", "session.model must be a string", err)
-	}
-
-	providerKey, model := schemas.ParseModelString(strings.TrimSpace(rawModel), realtimeDefaultProviderForPath(path))
+	providerKey, model := schemas.ParseModelString(rawModel, realtimeDefaultProviderForPath(path))
 	// Model catalog auto-resolution for bare model names in session body
 	if providerKey == "" && strings.TrimSpace(model) != "" {
 		selected, candidates := modelcatalogresolver.ResolveProviderFromCatalog(nil, config.ModelCatalog, model)
@@ -867,6 +833,24 @@ func resolveRealtimeSDPTarget(ctx *fasthttp.RequestCtx, config *lib.Config, path
 	}
 
 	return providerKey, strings.TrimSpace(model), normalizedSession, transcriptionSession, nil
+}
+
+// realtimeSessionModel is the model a call's session is routed on: its root model, else, for a
+// transcription session, its input transcription model. named is false when it has neither. The call
+// passthrough check reads a session through this too, so it compares the model a receiving gateway
+// would route on.
+func realtimeSessionModel(root map[string]json.RawMessage) (model string, named, transcription bool, bifrostErr *schemas.BifrostError) {
+	modelJSON, hasRootModel := root["model"]
+	if !hasRootModel {
+		modelJSON = nestedRealtimeTranscriptionModel(root)
+	}
+	if len(modelJSON) == 0 {
+		return "", false, false, nil
+	}
+	if err := json.Unmarshal(modelJSON, &model); err != nil {
+		return "", false, false, newRealtimeWebRTCError(fasthttp.StatusBadRequest, "invalid_request_error", "session.model must be a string", err)
+	}
+	return strings.TrimSpace(model), true, !hasRootModel, nil
 }
 
 func nestedRealtimeTranscriptionModel(root map[string]json.RawMessage) json.RawMessage {

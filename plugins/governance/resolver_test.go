@@ -1356,6 +1356,77 @@ func TestBudgetResolver_evaluateAccessWithoutAKey(t *testing.T) {
 	})
 }
 
+// A realtime turn carries the model its key's alias stands for. A virtual key given only the alias may run
+// it; one that blocks the model may not, nor may one given neither, and any other request is held to
+// the model it names.
+func TestBudgetResolver_EvaluateRequest_RealtimeTurnOnAnAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		allowed     []string
+		blocked     schemas.BlackList
+		requestType schemas.RequestType
+		ran         string
+		want        Decision
+	}{
+		{"alias granted", []string{"voice"}, nil, schemas.RealtimeRequest, "model-a", DecisionAllow},
+		{"model blocked", []string{"voice"}, schemas.BlackList{"model-a"}, schemas.RealtimeRequest, "model-a", DecisionModelBlocked},
+		{"alias not granted", []string{"other"}, nil, schemas.RealtimeRequest, "model-a", DecisionModelBlocked},
+		{"another model than the alias's", []string{"voice"}, nil, schemas.RealtimeRequest, "model-b", DecisionModelBlocked},
+		{"not a realtime turn", []string{"voice"}, nil, schemas.ChatCompletionRequest, "model-a", DecisionModelBlocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := NewMockLogger()
+			config := buildProviderConfig("openai", tc.allowed)
+			config.BlacklistedModels = tc.blocked
+			vk := buildVirtualKeyWithProviders("vk1", "sk-bf-test", "Test VK", []configstoreTables.TableVirtualKeyProviderConfig{config})
+			store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{VirtualKeys: []configstoreTables.TableVirtualKey{*vk}}, nil, nil)
+			require.NoError(t, err)
+			ctx := resolverCtx(store, "sk-bf-test")
+			ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, tc.requestType)
+			ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: "voice", Config: &schemas.AliasConfig{ModelID: "model-a"}})
+			assertDecision(t, tc.want, evaluateVirtualKey(budgetResolverForTest(t, store, nil, logger), ctx, "sk-bf-test", schemas.OpenAI, tc.ran, tc.requestType, false, false))
+		})
+	}
+}
+
+// A realtime turn on an alias is refused when any permit of the access blocks the model that runs,
+// also a permit the refusal of that model does not name: the caller's own permit already refuses it,
+// being given the alias only. A permit that only leaves the model out of its allowed models does not
+// refuse the turn. The access resolves no alias, as after the alias was repointed while a call is open.
+func TestBudgetResolver_EvaluateRequest_RealtimeTurnOnAnAliasUnderSeveralPermits(t *testing.T) {
+	permit := func(id string, level int, allowed schemas.WhiteList, blocked ...string) schemas.Permit {
+		return grant.NewPermit(grant.PermitTeamAccessProfile, id, id, true, false, grant.WithLevel(level), grant.WithProviderPermits([]schemas.ProviderPermit{{
+			Provider: "openai", AllowedModels: allowed, BlacklistedModels: blocked, KeyIDs: schemas.WhiteList{"*"},
+		}}))
+	}
+	alias, all := schemas.WhiteList{"voice"}, schemas.WhiteList{"*"}
+	for _, tc := range []struct {
+		name  string
+		store permitStore
+		want  Decision
+	}{
+		{"scoping permit blocks the model", permitStore{scoping: permit("scope", 0, all, "model-a"), mode: grant.Intersect}, DecisionModelBlocked},
+		{"scoping permit is given the alias only", permitStore{scoping: permit("scope", 0, alias), mode: grant.Intersect}, DecisionAllow},
+		{"scoping permit blocks another model", permitStore{scoping: permit("scope", 0, all, "model-b"), mode: grant.Intersect}, DecisionAllow},
+		{"capping permit blocks the model", permitStore{above: []schemas.Permit{permit("cap", 1, all, "model-a")}, levelMode: grant.Intersect}, DecisionModelBlocked},
+		{"one of two capping permits blocks the model", permitStore{above: []schemas.Permit{permit("cap", 1, alias), permit("top", 2, all, "model-a")}, levelMode: grant.Intersect}, DecisionModelBlocked},
+		{"capping permits are given the alias only", permitStore{above: []schemas.Permit{permit("cap", 1, alias), permit("top", 2, alias)}, levelMode: grant.Intersect}, DecisionAllow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := NewMockLogger()
+			vk := buildVirtualKeyWithProviders("vk1", "sk-bf-test", "Test VK", []configstoreTables.TableVirtualKeyProviderConfig{buildProviderConfig("openai", alias)})
+			local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{VirtualKeys: []configstoreTables.TableVirtualKey{*vk}}, nil, nil)
+			require.NoError(t, err)
+			store := &tc.store
+			store.GovernanceStore = local
+			ctx := resolverCtx(store, "sk-bf-test")
+			ctx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.RealtimeRequest)
+			ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: "voice", Config: &schemas.AliasConfig{ModelID: "model-a"}})
+			assertDecision(t, tc.want, evaluateVirtualKey(budgetResolverForTest(t, store, nil, logger), ctx, "sk-bf-test", schemas.OpenAI, "model-a", schemas.RealtimeRequest, false, false))
+		})
+	}
+}
+
 // TestBudgetResolver_EvaluateRequest_SkipModelCheckAllowsBlockedModel verifies that
 // the skip-model-check context flag drops the virtual key model allowlist even for a
 // provider the key does configure. Callers that are evaluated but never routed (the

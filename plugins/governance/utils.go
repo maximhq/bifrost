@@ -455,6 +455,27 @@ func RecordedAccessReaches(ctx *schemas.BifrostContext, live *livestore.Store, c
 	return true, access.IsModelAllowed(string(provider), model)
 }
 
+// grantedModelName is the name to ask access about model under. A realtime turn runs after key
+// selection, so it carries the model the key's alias stands for, while the caller may have been granted
+// the alias only. Such a turn is held to the alias it was admitted under, unless any permit of the
+// access blocks model itself. Limits and pricing keep following model, which is what ran.
+func grantedModelName(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model string) string {
+	if ctx == nil {
+		return model
+	}
+	if requestType, _ := ctx.Value(schemas.BifrostContextKeyHTTPRequestType).(schemas.RequestType); requestType != schemas.RealtimeRequest {
+		return model
+	}
+	alias := schemas.GetResolvedAlias(ctx)
+	if alias == nil || alias.Config == nil || alias.Config.ModelID != model || access.IsModelAllowed(string(provider), model) || !access.IsModelAllowed(string(provider), alias.Key) {
+		return model
+	}
+	if full, ok := access.(*grant.Access); !ok || full.BlacklistsModel(string(provider), model) {
+		return model
+	}
+	return alias.Key
+}
+
 // ResolvedVirtualKeyID returns the id of the virtual key the request resolved to, or "" when it
 // presented none, presented one that matched no row, or matched a row whose access may not be used
 // (inactive or expired). Like PresentedCredentialResolved it reads what the per-request pipeline

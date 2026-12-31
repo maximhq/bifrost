@@ -107,10 +107,16 @@ func nativeCloseFrame(bifrostErr *schemas.BifrostError) (int, string) {
 	case 429:
 		code = ws.CloseTryAgainLater
 	}
+	return code, closeReason(message)
+}
+
+// closeReason is message cut to what a close frame's reason may hold, between characters: a peer refuses a
+// reason that is not valid UTF-8.
+func closeReason(message string) string {
 	message = strings.ToValidUTF8(message, "")
 	for len(message) > maxCloseReasonBytes {
 		_, size := utf8.DecodeLastRuneInString(message)
 		message = message[:len(message)-size]
 	}
-	return code, message
+	return message
 }

@@ -9770,6 +9770,18 @@ func (c *Config) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
 	return schemas.WhiteList{}
 }
 
+// IsRealtimeCallPassthrough reports whether the provider named by name is a custom provider with base
+// type openai that opted in to realtime call passthrough
+// (custom_provider_config.realtime_call_passthrough), read from the provider's live-store record.
+func (c *Config) IsRealtimeCallPassthrough(name string) bool {
+	provider, ok := c.LiveStore.Collections.Providers.Get(name)
+	if !ok {
+		return false
+	}
+	custom := provider.Config.CustomProviderConfig
+	return custom != nil && custom.RealtimeCallPassthrough && custom.BaseProviderType == schemas.OpenAI
+}
+
 // rebuildMCPHeaderAllowlist recomputes the MCP header allowlist view from the live store's MCP
 // clients: the clients' lists join, and a client allowing every header adds "*" once, last, so the
 // headers other clients name explicitly stay visible.

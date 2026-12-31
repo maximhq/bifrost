@@ -27,6 +27,11 @@
       "type": "string"
     },
     {
+      "key": "fixture_url",
+      "value": "http://127.0.0.1:8798",
+      "type": "string"
+    },
+    {
       "key": "bedrock_s3_media_bucket",
       "value": "bifrost-routing-listed",
       "type": "string"
@@ -29779,6 +29784,2057 @@
                     "api",
                     "providers",
                     "openai"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Realtime WebSocket: a VK given only a key alias runs it, not the model it stands for",
+      "description": "A VK whose allowed_models holds only a key alias opens a realtime WebSocket on the alias and gets a response from the model it stands for, whose limit is charged. The same VK naming that model is refused.",
+      "item": [
+        {
+          "id": "rt-realtime-alias-only-01-add-provider",
+          "name": "01. add provider [realtime-alias-only]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-alias-only]\";",
+                  "pm.test(\"01. add provider [realtime-alias-only]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-realtime-alias-only-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false},\"network_config\":{\"base_url\":\"{{fixture_url}}\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-alias-only-02-add-key",
+          "name": "02. add key k1 [realtime-alias-only]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-alias-only]\";",
+                  "pm.test(\"02. add key k1 [realtime-alias-only]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-realtime-alias-only-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-realtime-alias-only-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-realtime-alias-only-k1-{{run_id}}\",\"models\":[\"voice\"],\"enabled\":true,\"value\":\"test-key\",\"aliases\":{\"voice\":\"realtime-ok~a\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-alias-only-03-create-vk",
+          "name": "03. create vk [realtime-alias-only]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-alias-only]\";",
+                  "var ok = pm.response.code === 200 || pm.response.code === 201;",
+                  "pm.test(\"03. create vk [realtime-alias-only]\", function () {",
+                  "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (ok) {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  pm.collectionVariables.set('vkval_realtime-alias-only', vk.value || '');",
+                  "  pm.collectionVariables.set('vkid_realtime-alias-only', vk.id || '');",
+                  "  var pcIds = {};",
+                  "  (vk.provider_configs || []).forEach(function (pc) { pcIds[pc.provider] = pc.id; });",
+                  "  pm.collectionVariables.set('vkpc_realtime-alias-only', JSON.stringify(pcIds));",
+                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rtvk-realtime-alias-only-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-realtime-alias-only-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"voice\"],\"blacklisted_models\":[],\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-alias-only-04-limit-model",
+          "name": "04. limit realtime-ok~a to 1000 tokens [realtime-alias-only]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-alias-only]\";",
+                  "pm.test(\"04. limit realtime-ok~a to 1000 tokens [realtime-alias-only]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "if (acceptable.indexOf(pm.response.code) >= 0) { pm.collectionVariables.set('limit_realtime-alias-only_0', pm.response.json().model_config.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/model-configs",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "model-configs"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model_name\":\"realtime-ok~a\",\"provider\":\"catwiring-rt-realtime-alias-only-{{run_id}}\",\"rate_limit\":{\"token_max_limit\":1000,\"token_reset_duration\":\"1h\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-alias-only-05-await-catalog",
+          "name": "05. wait for the catalog to list the provider's models [realtime-alias-only]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-alias-only]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-rt-realtime-alias-only-' + pm.variables.get('run_id');",
+                  "  var expected = [\"voice\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [realtime-alias-only]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [realtime-alias-only]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-realtime-alias-only-{{run_id}}&limit=1000&include_deprecated=true",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-realtime-alias-only-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-alias-only-06-realtime-session",
+          "name": "06. the alias runs its model [realtime-alias-only]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-alias-only]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('the fixture answered ' + pm.response.code + ' ' + pm.response.text()); }",
+                  "  var seen = pm.response.json().data[0];",
+                  "  var got = JSON.stringify(seen);",
+                  "  if (seen.status !== 101 || seen.timed_out) { throw new Error('the session did not run: ' + got); }",
+                  "  if (JSON.stringify(seen.events.map(function (e) { return e.type; })) !== \"[\\\"session.created\\\",\\\"response.created\\\",\\\"response.done\\\"]\") { throw new Error('unexpected events: ' + got); }",
+                  "  if (seen.events[0].session.model !== \"realtime-ok~a\") { throw new Error('the session ran another model: ' + got); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"06. the alias runs its model [realtime-alias-only]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{fixture_url}}/__realtime",
+              "host": [
+                "{{fixture_url}}"
+              ],
+              "path": [
+                "__realtime"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"url\":\"{{base_url}}/v1/realtime?model=catwiring-rt-realtime-alias-only-{{run_id}}/voice\",\"headers\":{\"x-bf-vk\":\"{{vkval_realtime-alias-only}}\"},\"until\":\"response.done\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-alias-only-07-assert-tokens-used",
+          "name": "07. the model that ran is charged [realtime-alias-only]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-alias-only]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('model configs status ' + pm.response.code); }",
+                  "  var used = {};",
+                  "  ((pm.response.json() || {}).model_configs || []).forEach(function (c) { used[c.model_name] = c.rate_limit.token_current_usage; });",
+                  "  if (used[\"realtime-ok~a\"] !== 30) { throw new Error('expected 30 tokens on realtime-ok~a, used ' + JSON.stringify(used)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. the model that ran is charged [realtime-alias-only]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. the model that ran is charged [realtime-alias-only]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/governance/model-configs?from_memory=true&provider=catwiring-rt-realtime-alias-only-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "model-configs"
+              ],
+              "query": [
+                {
+                  "key": "from_memory",
+                  "value": "true"
+                },
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-realtime-alias-only-{{run_id}}"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-alias-only-08-realtime-session",
+          "name": "08. the model itself is refused [realtime-alias-only]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-alias-only]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('the fixture answered ' + pm.response.code + ' ' + pm.response.text()); }",
+                  "  var seen = pm.response.json().data[0];",
+                  "  var got = JSON.stringify(seen);",
+                  "  if (seen.status !== 403 || JSON.parse(seen.body).error.message.indexOf(\"Model 'realtime-ok~a' is not allowed\") < 0) { throw new Error('unexpected answer: ' + got); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"08. the model itself is refused [realtime-alias-only]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{fixture_url}}/__realtime",
+              "host": [
+                "{{fixture_url}}"
+              ],
+              "path": [
+                "__realtime"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"url\":\"{{base_url}}/v1/realtime?model=catwiring-rt-realtime-alias-only-{{run_id}}/realtime-ok~a\",\"headers\":{\"x-bf-vk\":\"{{vkval_realtime-alias-only}}\"},\"until\":\"close\"}"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-realtime-alias-only-cleanup-vk",
+              "name": "cleanup: delete vk [realtime-alias-only]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete vk [realtime-alias-only]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_realtime-alias-only}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "virtual-keys",
+                    "{{vkid_realtime-alias-only}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-realtime-alias-only-cleanup-limit-0",
+              "name": "cleanup: delete the limit on realtime-ok~a [realtime-alias-only]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete the limit on realtime-ok~a [realtime-alias-only]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/model-configs/{{limit_realtime-alias-only_0}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "model-configs",
+                    "{{limit_realtime-alias-only_0}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-realtime-alias-only-cleanup-provider-self",
+              "name": "cleanup: delete provider [realtime-alias-only]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [realtime-alias-only]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-realtime-alias-only-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-realtime-alias-only-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Realtime call passthrough: an alias edited while a call is open, and the limit of the model that ran",
+      "description": "A VK given only a key alias opens a call, the alias is pointed at another model, and the call's sideband still runs and charges the model the call was opened with. That model's limit then ends the sideband, though the other model has room. A new call runs the alias's new model.",
+      "item": [
+        {
+          "id": "rt-realtime-call-alias-edit-01-add-provider",
+          "name": "01. add provider [realtime-call-alias-edit]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-alias-edit]\";",
+                  "pm.test(\"01. add provider [realtime-call-alias-edit]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-realtime-call-alias-edit-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false,\"realtime_call_passthrough\":true},\"network_config\":{\"base_url\":\"{{fixture_url}}\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-alias-edit-02-add-key",
+          "name": "02. add key k1 [realtime-call-alias-edit]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-alias-edit]\";",
+                  "pm.test(\"02. add key k1 [realtime-call-alias-edit]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-realtime-call-alias-edit-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-realtime-call-alias-edit-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-realtime-call-alias-edit-k1-{{run_id}}\",\"models\":[\"voice\"],\"enabled\":true,\"value\":\"test-key\",\"aliases\":{\"voice\":\"realtime-ok~a\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-alias-edit-03-create-vk",
+          "name": "03. create vk [realtime-call-alias-edit]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-alias-edit]\";",
+                  "var ok = pm.response.code === 200 || pm.response.code === 201;",
+                  "pm.test(\"03. create vk [realtime-call-alias-edit]\", function () {",
+                  "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (ok) {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  pm.collectionVariables.set('vkval_realtime-call-alias-edit', vk.value || '');",
+                  "  pm.collectionVariables.set('vkid_realtime-call-alias-edit', vk.id || '');",
+                  "  var pcIds = {};",
+                  "  (vk.provider_configs || []).forEach(function (pc) { pcIds[pc.provider] = pc.id; });",
+                  "  pm.collectionVariables.set('vkpc_realtime-call-alias-edit', JSON.stringify(pcIds));",
+                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rtvk-realtime-call-alias-edit-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-realtime-call-alias-edit-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"voice\"],\"blacklisted_models\":[],\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-alias-edit-04-limit-model",
+          "name": "04. limit realtime-ok~a to 30 tokens [realtime-call-alias-edit]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-alias-edit]\";",
+                  "pm.test(\"04. limit realtime-ok~a to 30 tokens [realtime-call-alias-edit]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "if (acceptable.indexOf(pm.response.code) >= 0) { pm.collectionVariables.set('limit_realtime-call-alias-edit_0', pm.response.json().model_config.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/model-configs",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "model-configs"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model_name\":\"realtime-ok~a\",\"provider\":\"catwiring-rt-realtime-call-alias-edit-{{run_id}}\",\"rate_limit\":{\"token_max_limit\":30,\"token_reset_duration\":\"1h\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-alias-edit-05-limit-model",
+          "name": "05. limit realtime-ok~b to 1000 tokens [realtime-call-alias-edit]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-alias-edit]\";",
+                  "pm.test(\"05. limit realtime-ok~b to 1000 tokens [realtime-call-alias-edit]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }",
+                  "if (acceptable.indexOf(pm.response.code) >= 0) { pm.collectionVariables.set('limit_realtime-call-alias-edit_1', pm.response.json().model_config.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/model-configs",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "model-configs"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model_name\":\"realtime-ok~b\",\"provider\":\"catwiring-rt-realtime-call-alias-edit-{{run_id}}\",\"rate_limit\":{\"token_max_limit\":1000,\"token_reset_duration\":\"1h\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-alias-edit-06-await-catalog",
+          "name": "06. wait for the catalog to list the provider's models [realtime-call-alias-edit]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-alias-edit]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-rt-realtime-call-alias-edit-' + pm.variables.get('run_id');",
+                  "  var expected = [\"voice\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. wait for the catalog to list the provider's models [realtime-call-alias-edit]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. wait for the catalog to list the provider's models [realtime-call-alias-edit]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-realtime-call-alias-edit-{{run_id}}&limit=1000&include_deprecated=true",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-realtime-call-alias-edit-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-alias-edit-07-realtime-call",
+          "name": "07. the alias opens a call on its model [realtime-call-alias-edit]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-alias-edit]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 201) { throw new Error('expected status 201 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  if (pm.response.text().indexOf(\"s=realtime-ok~a\\r\\n\") < 0) { throw new Error('the call opened on another model: ' + pm.response.text()); }",
+                  "  pm.collectionVariables.set('callid_realtime-call-alias-edit', pm.response.headers.get('Location').split('/').pop());",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"07. the alias opens a call on its model [realtime-call-alias-edit]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_realtime-call-alias-edit}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/sdp"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/realtime/calls?model=catwiring-rt-realtime-call-alias-edit-{{run_id}}/voice",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "calls"
+              ],
+              "query": [
+                {
+                  "key": "model",
+                  "value": "catwiring-rt-realtime-call-alias-edit-{{run_id}}/voice"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "v=0\r\n"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-alias-edit-08-update-key",
+          "name": "08. point the alias at another model [realtime-call-alias-edit]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-alias-edit]\";",
+                  "pm.test(\"08. point the alias at another model [realtime-call-alias-edit]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-realtime-call-alias-edit-{{run_id}}/keys/k1-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-realtime-call-alias-edit-{{run_id}}",
+                "keys",
+                "k1-{{run_id}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-realtime-call-alias-edit-k1-{{run_id}}\",\"models\":[\"voice\"],\"enabled\":true,\"value\":\"test-key\",\"aliases\":{\"voice\":\"realtime-ok~b\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-alias-edit-09-realtime-session",
+          "name": "09. the sideband runs the model the call was opened with [realtime-call-alias-edit]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-alias-edit]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('the fixture answered ' + pm.response.code + ' ' + pm.response.text()); }",
+                  "  var seen = pm.response.json().data[0];",
+                  "  var got = JSON.stringify(seen);",
+                  "  if (seen.status !== 101 || seen.timed_out) { throw new Error('the session did not run: ' + got); }",
+                  "  if (JSON.stringify(seen.events.map(function (e) { return e.type; })) !== \"[\\\"session.created\\\",\\\"response.created\\\",\\\"response.done\\\"]\") { throw new Error('unexpected events: ' + got); }",
+                  "  var callID = pm.collectionVariables.get('callid_realtime-call-alias-edit');",
+                  "  if (!callID || seen.events[0].session.call_id !== callID) { throw new Error('the session is not attached to call ' + callID + ': ' + got); }",
+                  "  if (seen.events[0].session.model !== \"realtime-ok~a\") { throw new Error('the session ran another model: ' + got); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"09. the sideband runs the model the call was opened with [realtime-call-alias-edit]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{fixture_url}}/__realtime",
+              "host": [
+                "{{fixture_url}}"
+              ],
+              "path": [
+                "__realtime"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"url\":\"{{base_url}}/v1/realtime?model=catwiring-rt-realtime-call-alias-edit-{{run_id}}/voice&call_id={{callid_realtime-call-alias-edit}}\",\"headers\":{\"x-bf-vk\":\"{{vkval_realtime-call-alias-edit}}\"},\"until\":\"response.done\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-alias-edit-10-assert-tokens-used",
+          "name": "10. the model that ran is charged, not the alias's new one [realtime-call-alias-edit]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-alias-edit]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('model configs status ' + pm.response.code); }",
+                  "  var used = {};",
+                  "  ((pm.response.json() || {}).model_configs || []).forEach(function (c) { used[c.model_name] = c.rate_limit.token_current_usage; });",
+                  "  if (used[\"realtime-ok~a\"] !== 30) { throw new Error('expected 30 tokens on realtime-ok~a, used ' + JSON.stringify(used)); }",
+                  "  if (used[\"realtime-ok~b\"] !== 0) { throw new Error('expected 0 tokens on realtime-ok~b, used ' + JSON.stringify(used)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"10. the model that ran is charged, not the alias's new one [realtime-call-alias-edit]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"10. the model that ran is charged, not the alias's new one [realtime-call-alias-edit]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/governance/model-configs?from_memory=true&provider=catwiring-rt-realtime-call-alias-edit-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "model-configs"
+              ],
+              "query": [
+                {
+                  "key": "from_memory",
+                  "value": "true"
+                },
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-realtime-call-alias-edit-{{run_id}}"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-alias-edit-11-realtime-session",
+          "name": "11. the limit of the model that ran ends the sideband [realtime-call-alias-edit]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-alias-edit]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('the fixture answered ' + pm.response.code + ' ' + pm.response.text()); }",
+                  "  var seen = pm.response.json().data[0];",
+                  "  var got = JSON.stringify(seen);",
+                  "  if (seen.status !== 101 || seen.timed_out) { throw new Error('the session did not run: ' + got); }",
+                  "  if (JSON.stringify(seen.events.map(function (e) { return e.type; })) !== \"[\\\"session.created\\\",\\\"response.created\\\",\\\"response.done\\\",\\\"error\\\"]\") { throw new Error('unexpected events: ' + got); }",
+                  "  var callID = pm.collectionVariables.get('callid_realtime-call-alias-edit');",
+                  "  if (!callID || seen.events[0].session.call_id !== callID) { throw new Error('the session is not attached to call ' + callID + ': ' + got); }",
+                  "  if (seen.events[0].session.model !== \"realtime-ok~a\") { throw new Error('the session ran another model: ' + got); }",
+                  "  if (seen.events[seen.events.length - 1].error.message.indexOf(\"token limit exceeded\") < 0) { throw new Error('unexpected error: ' + got); }",
+                  "  if (seen.close_code !== 1008) { throw new Error('unexpected close code: ' + got); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"11. the limit of the model that ran ends the sideband [realtime-call-alias-edit]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{fixture_url}}/__realtime",
+              "host": [
+                "{{fixture_url}}"
+              ],
+              "path": [
+                "__realtime"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"url\":\"{{base_url}}/v1/realtime?model=catwiring-rt-realtime-call-alias-edit-{{run_id}}/voice&call_id={{callid_realtime-call-alias-edit}}\",\"headers\":{\"x-bf-vk\":\"{{vkval_realtime-call-alias-edit}}\"},\"until\":\"close\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-alias-edit-12-assert-tokens-used",
+          "name": "12. the response over the limit is charged [realtime-call-alias-edit]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-alias-edit]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('model configs status ' + pm.response.code); }",
+                  "  var used = {};",
+                  "  ((pm.response.json() || {}).model_configs || []).forEach(function (c) { used[c.model_name] = c.rate_limit.token_current_usage; });",
+                  "  if (used[\"realtime-ok~a\"] !== 60) { throw new Error('expected 60 tokens on realtime-ok~a, used ' + JSON.stringify(used)); }",
+                  "  if (used[\"realtime-ok~b\"] !== 0) { throw new Error('expected 0 tokens on realtime-ok~b, used ' + JSON.stringify(used)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"12. the response over the limit is charged [realtime-call-alias-edit]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"12. the response over the limit is charged [realtime-call-alias-edit]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/governance/model-configs?from_memory=true&provider=catwiring-rt-realtime-call-alias-edit-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "model-configs"
+              ],
+              "query": [
+                {
+                  "key": "from_memory",
+                  "value": "true"
+                },
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-realtime-call-alias-edit-{{run_id}}"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-alias-edit-13-realtime-call",
+          "name": "13. a new call runs the alias's new model [realtime-call-alias-edit]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-alias-edit]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 201) { throw new Error('expected status 201 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  if (pm.response.text().indexOf(\"s=realtime-ok~b\\r\\n\") < 0) { throw new Error('the call opened on another model: ' + pm.response.text()); }",
+                  "  pm.collectionVariables.set('callid_realtime-call-alias-edit', pm.response.headers.get('Location').split('/').pop());",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"13. a new call runs the alias's new model [realtime-call-alias-edit]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_realtime-call-alias-edit}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/sdp"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/realtime/calls?model=catwiring-rt-realtime-call-alias-edit-{{run_id}}/voice",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "calls"
+              ],
+              "query": [
+                {
+                  "key": "model",
+                  "value": "catwiring-rt-realtime-call-alias-edit-{{run_id}}/voice"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "v=0\r\n"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-realtime-call-alias-edit-cleanup-vk",
+              "name": "cleanup: delete vk [realtime-call-alias-edit]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete vk [realtime-call-alias-edit]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_realtime-call-alias-edit}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "virtual-keys",
+                    "{{vkid_realtime-call-alias-edit}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-realtime-call-alias-edit-cleanup-limit-0",
+              "name": "cleanup: delete the limit on realtime-ok~a [realtime-call-alias-edit]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete the limit on realtime-ok~a [realtime-call-alias-edit]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/model-configs/{{limit_realtime-call-alias-edit_0}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "model-configs",
+                    "{{limit_realtime-call-alias-edit_0}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-realtime-call-alias-edit-cleanup-limit-1",
+              "name": "cleanup: delete the limit on realtime-ok~b [realtime-call-alias-edit]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete the limit on realtime-ok~b [realtime-call-alias-edit]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/model-configs/{{limit_realtime-call-alias-edit_1}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "model-configs",
+                    "{{limit_realtime-call-alias-edit_1}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-realtime-call-alias-edit-cleanup-provider-self",
+              "name": "cleanup: delete provider [realtime-call-alias-edit]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [realtime-call-alias-edit]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-realtime-call-alias-edit-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-realtime-call-alias-edit-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Realtime call passthrough: a VK that blocks the model an alias stands for",
+      "description": "A VK given a key alias opens a call. Its model is then blocked on the VK: a new call on the alias is refused, and once the alias is pointed at a model that is not blocked, the open call's sideband, which still runs the blocked model, is ended at its first response.",
+      "item": [
+        {
+          "id": "rt-realtime-call-blocked-target-01-add-provider",
+          "name": "01. add provider [realtime-call-blocked-target]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-blocked-target]\";",
+                  "pm.test(\"01. add provider [realtime-call-blocked-target]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-realtime-call-blocked-target-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false,\"realtime_call_passthrough\":true},\"network_config\":{\"base_url\":\"{{fixture_url}}\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-blocked-target-02-add-key",
+          "name": "02. add key k1 [realtime-call-blocked-target]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-blocked-target]\";",
+                  "pm.test(\"02. add key k1 [realtime-call-blocked-target]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-realtime-call-blocked-target-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-realtime-call-blocked-target-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-realtime-call-blocked-target-k1-{{run_id}}\",\"models\":[\"voice\"],\"enabled\":true,\"value\":\"test-key\",\"aliases\":{\"voice\":\"realtime-ok~a\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-blocked-target-03-create-vk",
+          "name": "03. create vk [realtime-call-blocked-target]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-blocked-target]\";",
+                  "var ok = pm.response.code === 200 || pm.response.code === 201;",
+                  "pm.test(\"03. create vk [realtime-call-blocked-target]\", function () {",
+                  "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (ok) {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  pm.collectionVariables.set('vkval_realtime-call-blocked-target', vk.value || '');",
+                  "  pm.collectionVariables.set('vkid_realtime-call-blocked-target', vk.id || '');",
+                  "  var pcIds = {};",
+                  "  (vk.provider_configs || []).forEach(function (pc) { pcIds[pc.provider] = pc.id; });",
+                  "  pm.collectionVariables.set('vkpc_realtime-call-blocked-target', JSON.stringify(pcIds));",
+                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rtvk-realtime-call-blocked-target-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"catwiring-rt-realtime-call-blocked-target-{{run_id}}\",\"key_ids\":[\"*\"],\"allowed_models\":[\"voice\"],\"blacklisted_models\":[],\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-blocked-target-04-await-catalog",
+          "name": "04. wait for the catalog to list the provider's models [realtime-call-blocked-target]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-blocked-target]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-rt-realtime-call-blocked-target-' + pm.variables.get('run_id');",
+                  "  var expected = [\"voice\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. wait for the catalog to list the provider's models [realtime-call-blocked-target]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. wait for the catalog to list the provider's models [realtime-call-blocked-target]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-realtime-call-blocked-target-{{run_id}}&limit=1000&include_deprecated=true",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-realtime-call-blocked-target-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-blocked-target-05-realtime-call",
+          "name": "05. the alias opens a call on its model [realtime-call-blocked-target]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-blocked-target]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 201) { throw new Error('expected status 201 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  if (pm.response.text().indexOf(\"s=realtime-ok~a\\r\\n\") < 0) { throw new Error('the call opened on another model: ' + pm.response.text()); }",
+                  "  pm.collectionVariables.set('callid_realtime-call-blocked-target', pm.response.headers.get('Location').split('/').pop());",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"05. the alias opens a call on its model [realtime-call-blocked-target]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_realtime-call-blocked-target}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/sdp"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/realtime/calls?model=catwiring-rt-realtime-call-blocked-target-{{run_id}}/voice",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "calls"
+              ],
+              "query": [
+                {
+                  "key": "model",
+                  "value": "catwiring-rt-realtime-call-blocked-target-{{run_id}}/voice"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "v=0\r\n"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-blocked-target-06-update-vk",
+          "name": "06. block the model on the VK [realtime-call-blocked-target]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pcIds = JSON.parse(pm.collectionVariables.get('vkpc_realtime-call-blocked-target') || '{}');",
+                  "pm.request.body.update(JSON.stringify({ provider_configs: [{ provider: 'catwiring-rt-realtime-call-blocked-target-' + pm.variables.get('run_id'), allowed_models: [\"voice\"], blacklisted_models: [\"realtime-ok~a\"], key_ids: [\"*\"], id: pcIds['catwiring-rt-realtime-call-blocked-target-' + pm.variables.get('run_id')] != null ? pcIds['catwiring-rt-realtime-call-blocked-target-' + pm.variables.get('run_id')] : undefined }] }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-blocked-target]\";",
+                  "pm.test(\"06. block the model on the VK [realtime-call-blocked-target]\", function () {",
+                  "  pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_realtime-call-blocked-target}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "{{vkid_realtime-call-blocked-target}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-blocked-target-07-realtime-call",
+          "name": "07. the alias of a blocked model is refused [realtime-call-blocked-target]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-blocked-target]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 403) { throw new Error('expected status 403 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"Model 'voice' is not allowed\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"07. the alias of a blocked model is refused [realtime-call-blocked-target]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_realtime-call-blocked-target}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/sdp"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/realtime/calls?model=catwiring-rt-realtime-call-blocked-target-{{run_id}}/voice",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "calls"
+              ],
+              "query": [
+                {
+                  "key": "model",
+                  "value": "catwiring-rt-realtime-call-blocked-target-{{run_id}}/voice"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "v=0\r\n"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-blocked-target-08-update-key",
+          "name": "08. point the alias at a model that is not blocked [realtime-call-blocked-target]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-blocked-target]\";",
+                  "pm.test(\"08. point the alias at a model that is not blocked [realtime-call-blocked-target]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-realtime-call-blocked-target-{{run_id}}/keys/k1-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-realtime-call-blocked-target-{{run_id}}",
+                "keys",
+                "k1-{{run_id}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-realtime-call-blocked-target-k1-{{run_id}}\",\"models\":[\"voice\"],\"enabled\":true,\"value\":\"test-key\",\"aliases\":{\"voice\":\"realtime-ok~b\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-call-blocked-target-09-realtime-session",
+          "name": "09. the open call's sideband on the blocked model is ended [realtime-call-blocked-target]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [realtime-call-blocked-target]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('the fixture answered ' + pm.response.code + ' ' + pm.response.text()); }",
+                  "  var seen = pm.response.json().data[0];",
+                  "  var got = JSON.stringify(seen);",
+                  "  if (seen.status !== 101 || seen.timed_out) { throw new Error('the session did not run: ' + got); }",
+                  "  if (JSON.stringify(seen.events.map(function (e) { return e.type; })) !== \"[\\\"session.created\\\",\\\"response.created\\\",\\\"response.done\\\",\\\"error\\\"]\") { throw new Error('unexpected events: ' + got); }",
+                  "  var callID = pm.collectionVariables.get('callid_realtime-call-blocked-target');",
+                  "  if (!callID || seen.events[0].session.call_id !== callID) { throw new Error('the session is not attached to call ' + callID + ': ' + got); }",
+                  "  if (seen.events[0].session.model !== \"realtime-ok~a\") { throw new Error('the session ran another model: ' + got); }",
+                  "  if (seen.events[seen.events.length - 1].error.message.indexOf(\"Model 'realtime-ok~a' is not allowed\") < 0) { throw new Error('unexpected error: ' + got); }",
+                  "  if (seen.close_code !== 1008) { throw new Error('unexpected close code: ' + got); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"09. the open call's sideband on the blocked model is ended [realtime-call-blocked-target]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{fixture_url}}/__realtime",
+              "host": [
+                "{{fixture_url}}"
+              ],
+              "path": [
+                "__realtime"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"url\":\"{{base_url}}/v1/realtime?model=catwiring-rt-realtime-call-blocked-target-{{run_id}}/voice&call_id={{callid_realtime-call-blocked-target}}\",\"headers\":{\"x-bf-vk\":\"{{vkval_realtime-call-blocked-target}}\"},\"until\":\"close\"}"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-realtime-call-blocked-target-cleanup-vk",
+              "name": "cleanup: delete vk [realtime-call-blocked-target]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete vk [realtime-call-blocked-target]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_realtime-call-blocked-target}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "virtual-keys",
+                    "{{vkid_realtime-call-blocked-target}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-realtime-call-blocked-target-cleanup-provider-self",
+              "name": "cleanup: delete provider [realtime-call-blocked-target]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [realtime-call-blocked-target]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-realtime-call-blocked-target-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-realtime-call-blocked-target-{{run_id}}"
                   ]
                 }
               }

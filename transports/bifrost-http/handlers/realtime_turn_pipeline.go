@@ -803,13 +803,29 @@ func finalizeRealtimeTurnHooks(
 
 	startedAt := time.Now()
 	storeRaw := shouldStoreRealtimeRawPayloads(baseCtx)
-	preCtx := newRealtimeTurnContext(baseCtx, "", session.ID(), session.ProviderSessionID(), realtimeTurnSourceEI, "", key)
-	applyRealtimeRawStorageContext(preCtx, storeRaw)
-	setRealtimeTurnStreamContext(preCtx, startedAt, false)
-	preReq := buildRealtimeTurnPreRequest(provider, model, turnInputs, session.RealtimeSessionTools(), nil)
-	hooks, bifrostErr := client.RunRealtimeTurnPreHooks(preCtx, preReq)
-	if bifrostErr != nil {
-		return bifrostErr
+	runPreHooks := func(skipLimits bool) (*schemas.BifrostContext, *bifrost.RealtimeTurnHooks, *schemas.BifrostError) {
+		preCtx := newRealtimeTurnContext(baseCtx, "", session.ID(), session.ProviderSessionID(), realtimeTurnSourceEI, "", key)
+		applyRealtimeRawStorageContext(preCtx, storeRaw)
+		setRealtimeTurnStreamContext(preCtx, startedAt, false)
+		if skipLimits {
+			preCtx.SetValue(schemas.BifrostContextKeySkipBudgetAndRateLimits, true)
+		}
+		preReq := buildRealtimeTurnPreRequest(provider, model, turnInputs, session.RealtimeSessionTools(), nil)
+		hooks, bifrostErr := client.RunRealtimeTurnPreHooks(preCtx, preReq)
+		return preCtx, hooks, bifrostErr
+	}
+	preCtx, hooks, refusal := runPreHooks(false)
+	if refusal != nil {
+		// The provider already produced this response, so one over a budget or rate limit is still
+		// charged: the turn runs again without the limit checks, and the refusal is what the caller
+		// gets. Any other refusal, such as a plugin's own, cannot be passed by skipping limits.
+		if refusal.ExtraFields.ErrorType != schemas.ErrorTypePolicyBudgetExceeded && refusal.ExtraFields.ErrorType != schemas.ErrorTypePolicyRateLimited {
+			return refusal
+		}
+		var chargeErr *schemas.BifrostError
+		if preCtx, hooks, chargeErr = runPreHooks(true); chargeErr != nil {
+			return refusal
+		}
 	}
 	preHookValues := preCtx.GetUserValues()
 	if hooks.Cleanup != nil {
@@ -837,8 +853,11 @@ func finalizeRealtimeTurnHooks(
 	restoreRealtimeTurnTraceContext(postCtx, traceID, preHookValues)
 	applyRealtimeRawStorageContext(postCtx, storeRaw)
 	setRealtimeTurnStreamContext(postCtx, startedAt, true)
-	_, bifrostErr = hooks.PostHookRunner(postCtx, postResponse, nil)
+	_, bifrostErr := hooks.PostHookRunner(postCtx, postResponse, nil)
 	completeRealtimeTurnTrace(postCtx)
+	if refusal != nil {
+		return refusal
+	}
 	return bifrostErr
 }
 

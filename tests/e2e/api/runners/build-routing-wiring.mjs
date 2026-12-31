@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Generate the governance × model-catalog routing Postman collection.
 //
-// Each scenario stands up an isolated custom provider (backed by real OpenAI),
+// Each scenario stands up an isolated custom provider (backed by real OpenAI, or by
+// provider-error-fixture.mjs for realtime),
 // adds gated keys, optionally creates a virtual key (VK) with provider/model/key
 // restrictions, then drives inference and asserts the route taken. Two gates
 // compose, evaluated in order:
@@ -71,6 +72,8 @@ const s3Image = (url) => [{ type: "text", text: "describe" }, { type: "image_url
 
 const PROVIDERS = {
   openai: { base: "openai", env: "OPENAI_API_KEY", model: "gpt-4o-mini", altModel: "gpt-4o" },
+  // provider-error-fixture.mjs, which the runner starts: scenarios on it are offline and need no key.
+  fixture: { base: "openai", keyConfig: { value: "test-key" }, baseUrl: "{{fixture_url}}" },
   anthropic: { base: "anthropic", env: "ANTHROPIC_API_KEY", model: "claude-haiku-4-5", altModel: "claude-sonnet-4-5" },
   gemini: { base: "gemini", env: "GEMINI_API_KEY", model: "gemini-2.5-flash", altModel: "gemini-2.5-flash-lite" },
   // Vertex is config-heavy and standard-only (no custom_provider_config). Its key
@@ -122,6 +125,10 @@ const MODEL_A = PROVIDERS.openai.altModel; // gpt-4o
 const MODEL_B = PROVIDERS.openai.model; // gpt-4o-mini
 
 // Models of the caller-credential scenario.
+// Models provider-error-fixture.mjs serves realtime on.
+const REALTIME_A = "realtime-ok~a";
+const REALTIME_B = "realtime-ok~b";
+
 const CLAUDE_A = "claude-sonnet-5-5";
 const CLAUDE_B = "claude-haiku-5-5";
 
@@ -392,7 +399,7 @@ function vkUpdatePrerequest(sid, configs, jsNameOf) {
   const literals = configs.map((pc) => {
     const name = jsNameOf(pc.providerRef);
     const weight = pc.weight === undefined ? "" : `, weight: ${JSON.stringify(pc.weight)}`;
-    return `{ provider: ${name}, allowed_models: ${JSON.stringify(pc.allowedModels || ["*"])}, key_ids: ["*"], id: pcIds[${name}] != null ? pcIds[${name}] : undefined${weight} }`;
+    return `{ provider: ${name}, allowed_models: ${JSON.stringify(pc.allowedModels || ["*"])}, ${pc.blacklistedModels ? `blacklisted_models: ${JSON.stringify(pc.blacklistedModels)}, ` : ""}key_ids: ["*"], id: pcIds[${name}] != null ? pcIds[${name}] : undefined${weight} }`;
   });
   return [
     `var pcIds = JSON.parse(pm.collectionVariables.get('vkpc_${sid}') || '{}');`,
@@ -462,6 +469,7 @@ function expandScenario(sc) {
   let ordinal = 0;
   let hasVk = false;
   let directKeys = false;
+  const limitedModels = [];
   const nextId = (tag) => `rt-${sid}-${String(++counter).padStart(2, "0")}-${tag}`;
   const uniq = (label) => `${String(++ordinal).padStart(2, "0")}. ${label} [${sid}]`;
 
@@ -488,7 +496,7 @@ function expandScenario(sc) {
     }
     catalogPending = [];
   };
-  const inferenceSteps = new Set(["route", "storageRoute", "keyDistribution", "providerDistribution"]);
+  const inferenceSteps = new Set(["route", "storageRoute", "keyDistribution", "providerDistribution", "realtimeCall", "realtimeSession"]);
 
   for (const step of sc.steps) {
     if (inferenceSteps.has(step.type) && catalogPending.length) awaitCatalog();
@@ -503,6 +511,8 @@ function expandScenario(sc) {
         const body = { provider: pseg };
         if (!isStandard) {
           body.custom_provider_config = { base_provider_type: prov.base, is_key_less: false };
+          if (step.realtimeCallPassthrough) body.custom_provider_config.realtime_call_passthrough = true;
+          if (prov.baseUrl) body.network_config = { base_url: prov.baseUrl };
         }
         const name = uniq("add provider" + plabel);
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
@@ -647,6 +657,80 @@ function expandScenario(sc) {
         ];
         items.push(item(nextId("assert-fallback-row"), name, request("GET", url(["api", "logs"], query), null),
           events(pollPrerequest(step.waitSeconds), pollTest(name, lines, cleanupTarget))));
+        break;
+      }
+      case "limitModel": {
+        // A token limit on one model of the scenario's provider, for every caller.
+        const slot = limitedModels.push(step.model) - 1;
+        const name = uniq(`limit ${step.model} to ${step.tokens} tokens`);
+        const body = { model_name: step.model, provider: seg, rate_limit: { token_max_limit: step.tokens, token_reset_duration: "1h" } };
+        items.push(item(nextId("limit-model"), name, request("POST", url(["api", "governance", "model-configs"]), body),
+          events(null, [
+            ...mutationTest(name, [200, 201], cleanupTarget),
+            `if (acceptable.indexOf(pm.response.code) >= 0) { pm.collectionVariables.set('limit_${sid}_${slot}', pm.response.json().model_config.id); }`,
+          ])));
+        break;
+      }
+      case "assertTokensUsed": {
+        // What each model's limit was charged. Charging is asynchronous, so this read polls.
+        const name = uniq(step.label);
+        const query = [{ key: "from_memory", value: "true" }, { key: "provider", value: seg }];
+        const lines = [
+          "if (pm.response.code !== 200) { throw new Error('model configs status ' + pm.response.code); }",
+          "var used = {};",
+          "((pm.response.json() || {}).model_configs || []).forEach(function (c) { used[c.model_name] = c.rate_limit.token_current_usage; });",
+          ...Object.entries(step.tokens).map(([model, tokens]) =>
+            `if (used[${JSON.stringify(model)}] !== ${tokens}) { throw new Error('expected ${tokens} tokens on ${model}, used ' + JSON.stringify(used)); }`),
+        ];
+        items.push(item(nextId("assert-tokens-used"), name, request("GET", url(["api", "governance", "model-configs"], query), null),
+          events(pollPrerequest(0), pollTest(name, lines, cleanupTarget))));
+        break;
+      }
+      case "realtimeCall": {
+        // Signals a realtime call on a call passthrough provider and keeps its call id as callid_<sid>.
+        // expectRan is the model the provider was asked for, which the fixture names in its SDP answer.
+        const name = uniq(step.label);
+        const req = request("POST", url(["v1", "realtime", "calls"], [{ key: "model", value: `${seg}/${step.model}` }]), null,
+          [{ key: "x-bf-vk", value: `{{vkval_${sid}}}` }, { key: "Content-Type", value: "application/sdp" }]);
+        req.body = { mode: "raw", raw: "v=0\r\n" };
+        const lines = step.expectRan == null ? routeAssertLines(sid, step, jsNameOf) : [
+          "if (pm.response.code !== 201) { throw new Error('expected status 201 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+          `if (pm.response.text().indexOf(${JSON.stringify(`s=${step.expectRan}\r\n`)}) < 0) { throw new Error('the call opened on another model: ' + pm.response.text()); }`,
+          `pm.collectionVariables.set('callid_${sid}', pm.response.headers.get('Location').split('/').pop());`,
+        ];
+        items.push(item(nextId("realtime-call"), name, req, events(null, singleTest(name, lines, cleanupTarget))));
+        break;
+      }
+      case "realtimeSession": {
+        // Opens /v1/realtime through the fixture's WebSocket client, on the call realtimeCall opened when
+        // sideband is set, and asks for one response. expectRan is the model the provider was asked for
+        // (its session.created, which for a sideband also has to name that call); expectEvents the event
+        // types in order; expectError part of the error event's message; expectClose the close code. With
+        // expectStatus the handshake is refused with that status, and expectError is part of the refusal's
+        // message.
+        const name = uniq(step.label);
+        const until = step.expectStatus || step.expectClose != null ? "close" : step.expectEvents[step.expectEvents.length - 1];
+        const req = request("POST", { raw: "{{fixture_url}}/__realtime", host: ["{{fixture_url}}"], path: ["__realtime"] }, {
+          url: `{{base_url}}/v1/realtime?model=${seg}/${step.model}${step.sideband ? `&call_id={{callid_${sid}}}` : ""}`,
+          headers: { "x-bf-vk": `{{vkval_${sid}}}` },
+          until,
+        });
+        const lines = [
+          "if (pm.response.code !== 200) { throw new Error('the fixture answered ' + pm.response.code + ' ' + pm.response.text()); }",
+          "var seen = pm.response.json().data[0];",
+          "var got = JSON.stringify(seen);",
+          ...(step.expectStatus ? [
+            `if (seen.status !== ${step.expectStatus} || JSON.parse(seen.body).error.message.indexOf(${JSON.stringify(step.expectError)}) < 0) { throw new Error('unexpected answer: ' + got); }`,
+          ] : [
+            "if (seen.status !== 101 || seen.timed_out) { throw new Error('the session did not run: ' + got); }",
+            `if (JSON.stringify(seen.events.map(function (e) { return e.type; })) !== ${JSON.stringify(JSON.stringify(step.expectEvents))}) { throw new Error('unexpected events: ' + got); }`,
+            ...(step.sideband ? [`var callID = pm.collectionVariables.get('callid_${sid}');`, "if (!callID || seen.events[0].session.call_id !== callID) { throw new Error('the session is not attached to call ' + callID + ': ' + got); }"] : []),
+            ...(step.expectRan ? [`if (seen.events[0].session.model !== ${JSON.stringify(step.expectRan)}) { throw new Error('the session ran another model: ' + got); }`] : []),
+            ...(step.expectError ? [`if (seen.events[seen.events.length - 1].error.message.indexOf(${JSON.stringify(step.expectError)}) < 0) { throw new Error('unexpected error: ' + got); }`] : []),
+            ...(step.expectClose != null ? [`if (seen.close_code !== ${step.expectClose}) { throw new Error('unexpected close code: ' + got); }`] : []),
+          ]),
+        ];
+        items.push(item(nextId("realtime-session"), name, req, events(null, singleTest(name, lines, cleanupTarget))));
         break;
       }
       case "deleteProvider": {
@@ -805,6 +889,12 @@ function expandScenario(sc) {
     const name = `cleanup: restore the client config [${sid}]`;
     cleanupItems.push(restoreClientConfigItem({ sid, prefix: "rtdk", id: `rt-${sid}-cleanup-client-config`, name }));
   }
+  limitedModels.forEach((model, slot) => {
+    const name = `cleanup: delete the limit on ${model} [${sid}]`;
+    cleanupItems.push(item(`rt-${sid}-cleanup-limit-${slot}`, name,
+      request("DELETE", url(["api", "governance", "model-configs", `{{limit_${sid}_${slot}}}`]), null),
+      events(null, cleanupTest(name))));
+  });
   // Delete every provider the scenario created (the primary plus any extra refs).
   // The primary keeps the canonical cleanup name so failing-step jumps still hit it.
   const refsToClean = providerRefs.length ? providerRefs : ["self"];
@@ -1446,6 +1536,54 @@ const SCENARIOS = [
       { type: "cleanup" },
     ],
   },
+  {
+    id: "realtime-alias-only",
+    title: "Realtime WebSocket: a VK given only a key alias runs it, not the model it stands for",
+    description: "A VK whose allowed_models holds only a key alias opens a realtime WebSocket on the alias and gets a response from the model it stands for, whose limit is charged. The same VK naming that model is refused.",
+    steps: [
+      { type: "addProvider", providerType: "fixture", keys: [key({ id: "k1", models: ["voice"], aliases: { voice: REALTIME_A } })] },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: ["voice"] })] },
+      { type: "limitModel", model: REALTIME_A, tokens: 1000 },
+      { type: "realtimeSession", model: "voice", expectRan: REALTIME_A, expectEvents: ["session.created", "response.created", "response.done"], label: "the alias runs its model" },
+      { type: "assertTokensUsed", tokens: { [REALTIME_A]: 30 }, label: "the model that ran is charged" },
+      { type: "realtimeSession", model: REALTIME_A, expectStatus: 403, expectError: `Model '${REALTIME_A}' is not allowed`, label: "the model itself is refused" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "realtime-call-alias-edit",
+    title: "Realtime call passthrough: an alias edited while a call is open, and the limit of the model that ran",
+    description: "A VK given only a key alias opens a call, the alias is pointed at another model, and the call's sideband still runs and charges the model the call was opened with. That model's limit then ends the sideband, though the other model has room. A new call runs the alias's new model.",
+    steps: [
+      { type: "addProvider", providerType: "fixture", realtimeCallPassthrough: true, keys: [key({ id: "k1", models: ["voice"], aliases: { voice: REALTIME_A } })] },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: ["voice"] })] },
+      { type: "limitModel", model: REALTIME_A, tokens: 30 },
+      { type: "limitModel", model: REALTIME_B, tokens: 1000 },
+      { type: "realtimeCall", model: "voice", expectRan: REALTIME_A, label: "the alias opens a call on its model" },
+      { type: "updateKey", key: key({ id: "k1", models: ["voice"], aliases: { voice: REALTIME_B } }), label: "point the alias at another model" },
+      { type: "realtimeSession", sideband: true, model: "voice", expectRan: REALTIME_A, expectEvents: ["session.created", "response.created", "response.done"], label: "the sideband runs the model the call was opened with" },
+      { type: "assertTokensUsed", tokens: { [REALTIME_A]: 30, [REALTIME_B]: 0 }, label: "the model that ran is charged, not the alias's new one" },
+      { type: "realtimeSession", sideband: true, model: "voice", expectRan: REALTIME_A, expectEvents: ["session.created", "response.created", "response.done", "error"], expectError: "token limit exceeded", expectClose: 1008, label: "the limit of the model that ran ends the sideband" },
+      { type: "assertTokensUsed", tokens: { [REALTIME_A]: 60, [REALTIME_B]: 0 }, label: "the response over the limit is charged" },
+      { type: "realtimeCall", model: "voice", expectRan: REALTIME_B, label: "a new call runs the alias's new model" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "realtime-call-blocked-target",
+    title: "Realtime call passthrough: a VK that blocks the model an alias stands for",
+    description: "A VK given a key alias opens a call. Its model is then blocked on the VK: a new call on the alias is refused, and once the alias is pointed at a model that is not blocked, the open call's sideband, which still runs the blocked model, is ended at its first response.",
+    steps: [
+      { type: "addProvider", providerType: "fixture", realtimeCallPassthrough: true, keys: [key({ id: "k1", models: ["voice"], aliases: { voice: REALTIME_A } })] },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: ["voice"] })] },
+      { type: "realtimeCall", model: "voice", expectRan: REALTIME_A, label: "the alias opens a call on its model" },
+      { type: "updateVK", expectStatus: 200, providerConfigs: [{ providerRef: "self", allowedModels: ["voice"], blacklistedModels: [REALTIME_A] }], label: "block the model on the VK" },
+      { type: "realtimeCall", model: "voice", expectStatus: 403, expectErrorSubstr: "Model 'voice' is not allowed", label: "the alias of a blocked model is refused" },
+      { type: "updateKey", key: key({ id: "k1", models: ["voice"], aliases: { voice: REALTIME_B } }), label: "point the alias at a model that is not blocked" },
+      { type: "realtimeSession", sideband: true, model: "voice", expectRan: REALTIME_A, expectEvents: ["session.created", "response.created", "response.done", "error"], expectError: `Model '${REALTIME_A}' is not allowed`, expectClose: 1008, label: "the open call's sideband on the blocked model is ended" },
+      { type: "cleanup" },
+    ],
+  },
 ];
 
 const collection = buildCollection({
@@ -1457,7 +1595,7 @@ const collection = buildCollection({
     "and asserts the route via extra_fields.routing_info (success), the error message (rejection), and " +
     "the stored log. Machine-generated by runners/build-routing-wiring.mjs — do not hand-edit.",
   expandedScenarios: SCENARIOS.map(expandScenario),
-  extraVariables: [{ key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" }],
+  extraVariables: [{ key: "fixture_url", value: "http://127.0.0.1:8798", type: "string" }, { key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" }],
   // OSS locks /api behind the setup token until an admin exists; the e2e profile sets one.
   setupToken: true,
 });

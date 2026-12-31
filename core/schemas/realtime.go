@@ -346,6 +346,14 @@ type RealtimeLegacyWebRTCProvider interface {
 	ExchangeLegacyRealtimeWebRTCSDP(ctx *BifrostContext, key Key, sdp string, session json.RawMessage, model string) (string, *BifrostError)
 }
 
+// RealtimeCallSignaler is an optional interface for a provider that forwards a WebRTC call offer to an
+// upstream that signals calls itself (custom_provider_config.realtime_call_passthrough). The body is
+// sent as given, under contentType, and the upstream's answer is returned as it came, whatever its
+// status.
+type RealtimeCallSignaler interface {
+	SignalRealtimeCall(ctx *BifrostContext, key Key, model string, contentType string, body []byte) (*BifrostPassthroughResponse, *BifrostError)
+}
+
 // RealtimeNativeProvider is an optional interface for a provider whose Live endpoint a client may speak to
 // directly, such as the Google GenAI SDK. The gateway relays the client's frames as they are and only
 // addresses the first one, the setup, to the model it resolved on the key it selected.

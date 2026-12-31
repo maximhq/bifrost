@@ -3828,7 +3828,7 @@ func (gs *LocalGovernanceStore) GatherLimits(ctx *schemas.BifrostContext, access
 		budgets = append(budgets, modelBudgets...)
 		rateLimits = append(rateLimits, modelRateLimits...)
 	}
-	for _, permit := range access.PermitsForModel(string(provider), model) {
+	for _, permit := range access.PermitsForModel(string(provider), grantedModelName(ctx, access, provider, model)) {
 		providerBudgets, providerRateLimits := gs.PermitProviderLimits(ctx, permit, provider)
 		budgets = append(budgets, providerBudgets...)
 		rateLimits = append(rateLimits, providerRateLimits...)

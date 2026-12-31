@@ -1188,9 +1188,39 @@ test("routing-wiring: a virtual key update builds its provider configs as litera
     const configs = JSON.parse(body).provider_configs;
     assert.ok(Array.isArray(configs) && configs.length > 0, `${item.name} sent no provider configs: ${body}`);
     for (const cfg of configs) {
-      const order = ["provider", "allowed_models", "key_ids", "id", "weight"];
+      const order = ["provider", "allowed_models", "blacklisted_models", "key_ids", "id", "weight"];
       const keys = Object.keys(cfg);
       assert.deepStrictEqual(keys, order.filter((k) => keys.includes(k)), `${item.name} config fields out of order: ${JSON.stringify(cfg)}`);
+    }
+  }
+});
+
+// A sideband step accepts only a session attached to the call its scenario opened: one the gateway dialed
+// without the call_id is a session of its own, on the same model and with the same events.
+test("routing-wiring: a sideband check fails on a session that is not attached to the call", () => {
+  const sidebands = routingWiringRequests().filter((item) => /call_id=/.test((item.request.body || {}).raw || ""));
+  assert.ok(sidebands.length > 0, "no sideband step found");
+  for (const item of sidebands) {
+    const src = listenScript(item, "test");
+    const list = (pattern) => JSON.parse(JSON.parse(src.match(pattern)[1]));
+    const types = list(/!== ("\[.*?\]")\) \{ throw new Error\('unexpected events/);
+    const message = (src.match(/error\.message\.indexOf\("(.*?)"\)/) || [])[1];
+    const model = src.match(/session\.model !== "(.*?)"/)[1];
+    const close = Number((src.match(/close_code !== (\d+)/) || [])[1]);
+    const failure = (session, callID) => {
+      let failed = null;
+      const events = types.map((type) => ({ type, session, error: { message } }));
+      new Function("pm", src)({
+        response: { code: 200, json: () => ({ data: [{ status: 101, events, close_code: close }] }) },
+        collectionVariables: { get: () => callID },
+        execution: { setNextRequest: () => {} },
+        test: (_name, fn) => { try { fn(); } catch (err) { failed = err.message; } },
+      });
+      return failed;
+    };
+    assert.strictEqual(failure({ model, call_id: "rtc_a" }, "rtc_a"), null, item.name);
+    for (const [session, callID] of [[{ model }, "rtc_a"], [{ model, call_id: "rtc_b" }, "rtc_a"], [{ model }, undefined]]) {
+      assert.match(String(failure(session, callID)), /not attached to call/, item.name);
     }
   }
 });
