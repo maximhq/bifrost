@@ -2,6 +2,7 @@ package coreweaveforge_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/internal/llmtests"
 	"github.com/maximhq/bifrost/core/providers/coreweaveforge"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -223,6 +225,39 @@ func TestCoreWeaveForgeBaseURL(t *testing.T) {
 			t.Fatalf("BaseURL = %q, want https://my-gw.my-org.gw.cwinference.com", config.NetworkConfig.BaseURL)
 		}
 	})
+}
+
+func TestCoreWeaveForgeUnaryRejectionIdleTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1024")
+		w.WriteHeader(http.StatusBadRequest)
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}))
+	defer server.Close()
+	provider, err := coreweaveforge.NewCoreWeaveForgeProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{
+			BaseURL:                    server.URL,
+			AllowPrivateNetwork:        true,
+			StreamIdleTimeoutInSeconds: 1,
+		},
+	}, bifrost.NewNoOpLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stream the unary body without a context override. The provider's idle timeout
+	// must interrupt the stalled read before the request deadline.
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ctx.SetValue(schemas.BifrostContextKeyLargeResponseThreshold, int64(16))
+	_, got := provider.ChatCompletion(ctx, testKey(""), chatRequest())
+	if got == nil || got.Error == nil || !errors.Is(got.Error.Error, providerUtils.ErrStreamIdleTimeout) || got.EffectiveHTTPStatus() != http.StatusGatewayTimeout {
+		t.Fatalf("error = %v, want HTTP 504 with a stream idle timeout", got)
+	}
 }
 
 func TestCoreWeaveForgeRequestPathsAndHeaders(t *testing.T) {

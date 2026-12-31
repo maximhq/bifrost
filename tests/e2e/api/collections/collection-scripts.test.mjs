@@ -1307,6 +1307,22 @@ const providerHarness = JSON.parse(readFileSync(join(here, "provider-harness.jso
 const idleFolder = providerHarness.item.find((f) => f.name.includes("Stream idle timeout excludes consumer processing"));
 assert.ok(idleFolder, "stream idle regression folder missing");
 
+for (const id of ["154.11", "154.12"]) {
+  test(`${id} requires the Gemini timeout before the fixture releases its error body`, () => {
+    const folder = providerHarness.item.find((f) => f.name.startsWith("154. "));
+    const item = folder.item.find((i) => i.name.startsWith(id + " "));
+    const check = new Function("pm", listenScript(item, "test"));
+    for (const [responseTime, shouldPass] of [[3999, true], [4000, false]]) {
+      const { pm, state } = sandbox({ responseCode: 504, responseBody: "request timed out" });
+      pm.expect = streamExpect;
+      pm.response.responseTime = responseTime;
+      check(pm);
+      assert.ok(state.tests.length > 0);
+      assert.equal(state.tests.every((result) => result.passed), shouldPass);
+    }
+  });
+}
+
 // A model router has no fallbacks of its own: each target carries them, and the router API refuses
 // an unknown field with a 400. Every provider-harness script that creates a router must put its
 // fallbacks on the targets.

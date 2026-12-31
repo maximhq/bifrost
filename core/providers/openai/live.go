@@ -76,7 +76,10 @@ func (provider *OpenAIProvider) CreateLiveWebRTCSession(ctx *schemas.BifrostCont
 		return nil, bifrostErr
 	}
 	if resp.StatusCode() < fasthttp.StatusOK || resp.StatusCode() >= fasthttp.StatusMultipleChoices {
-		upstreamErr := ParseOpenAIError(resp)
+		upstreamErr := providerUtils.MaterializeStreamErrorBody(ctx, resp)
+		if upstreamErr == nil {
+			upstreamErr = ParseOpenAIError(resp)
+		}
 		upstreamErr.ExtraFields.RequestType = schemas.LiveRequest
 		upstreamErr.ExtraFields.RoutingInfo.Provider = provider.GetProviderKey()
 		upstreamErr.ExtraFields.Provider = provider.GetProviderKey()
@@ -132,15 +135,17 @@ func (provider *OpenAIProvider) LiveSessionContent(ctx *schemas.BifrostContext, 
 	}
 
 	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.streamingClient, req, resp)
-	defer wait()
+	wait() // The request worker must finish before the pooled response can be released.
 	if bifrostErr != nil {
 		providerUtils.ReleaseStreamingResponse(ctx, resp)
 		return nil, bifrostErr
 	}
 	if resp.StatusCode() != fasthttp.StatusOK {
 		defer providerUtils.ReleaseStreamingResponse(ctx, resp)
-		providerUtils.MaterializeStreamErrorBody(ctx, resp)
-		upstreamErr := ParseOpenAIError(resp)
+		upstreamErr := providerUtils.MaterializeStreamErrorBody(ctx, resp)
+		if upstreamErr == nil {
+			upstreamErr = ParseOpenAIError(resp)
+		}
 		upstreamErr.ExtraFields.RequestType = schemas.LiveRequest
 		upstreamErr.ExtraFields.RoutingInfo.Provider = provider.GetProviderKey()
 		upstreamErr.ExtraFields.Provider = provider.GetProviderKey()

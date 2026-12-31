@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -209,6 +210,54 @@ func TestLiveSessionContent(t *testing.T) {
 	if _, bifrostErr = provider.LiveSessionContent(newCtx(), key, "../files"); bifrostErr == nil {
 		t.Fatal("an unsafe session id must be refused before any request is made")
 	}
+}
+
+type pausedLiveDownload struct {
+	ready  chan struct{}
+	finish chan struct{}
+}
+
+func (d pausedLiveDownload) RoundTrip(_ *fasthttp.HostClient, _ *fasthttp.Request, resp *fasthttp.Response) (bool, error) {
+	resp.SetBodyStream(bytes.NewReader([]byte("wav")), 3)
+	close(d.ready)
+	<-d.finish
+	return false, nil
+}
+
+func TestLiveSessionContentWaitsForWorkerOnCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		download := pausedLiveDownload{ready: make(chan struct{}), finish: make(chan struct{})}
+		provider := &OpenAIProvider{
+			streamingClient: &fasthttp.Client{Transport: download},
+			networkConfig:   schemas.NetworkConfig{BaseURL: "http://fixture.test"},
+		}
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		done := make(chan *schemas.BifrostError, 1)
+		go func() {
+			_, err := provider.LiveSessionContent(ctx, testKey(), "live_123")
+			done <- err
+		}()
+		<-download.ready
+		ctx.Cancel()
+		synctest.Wait()
+		if ctx.Value(schemas.BifrostContextKeyConnectionClosed) == true {
+			t.Error("recording response released while the worker still owns it")
+		}
+		close(download.finish)
+		select {
+		case err := <-done:
+			if err == nil || err.Error == nil || !errors.Is(err.Error.Error, context.Canceled) {
+				t.Fatalf("download error = %v, want cancellation", err)
+			}
+			if ctx.Value(schemas.BifrostContextKeyConnectionClosed) != true {
+				t.Error("recording response was not released after the worker finished")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("download did not return after the worker finished")
+		}
+		// Let fasthttp retire the idle host client on its next virtual tick.
+		time.Sleep(time.Second)
+	})
 }
 
 // TestLiveSessionContentStalledUpstreamTimesOut: a recording whose upstream stops mid-body must
