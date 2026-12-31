@@ -328,6 +328,8 @@ curl --location 'http://localhost:8080/api/providers/acme-llm/keys' \
 
 <Tab title="Using config.json">
 
+With the default OpenAI request paths, omit the trailing `/v1` from `base_url` because Bifrost appends `/v1/chat/completions` for chat requests.
+
 ```json
 {
   "providers": {
@@ -336,7 +338,7 @@ curl --location 'http://localhost:8080/api/providers/acme-llm/keys' \
         "base_provider_type": "openai"
       },
       "network_config": {
-        "base_url": "https://llm.acme.example/v1"
+        "base_url": "https://llm.acme.example"
       },
       "keys": [
         {
