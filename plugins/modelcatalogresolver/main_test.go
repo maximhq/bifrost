@@ -541,6 +541,35 @@ func TestKeySelectionBypass(t *testing.T) {
 	})
 }
 
+// BenchmarkKeySelectionBypass is the cost of deciding whether to pin a request the catalog left
+// unresolved to its route's provider: for a request with the caller's own credential, and for one
+// that uses a configured key, which is never pinned.
+func BenchmarkKeySelectionBypass(b *testing.B) {
+	for _, bc := range []struct {
+		name    string
+		set     func(ctx *schemas.BifrostContext)
+		allowed []schemas.ModelProvider
+	}{
+		{name: "subscription/allowed", set: func(ctx *schemas.BifrostContext) { ctx.SetValue(schemas.BifrostContextKeySkipKeySelection, true) }, allowed: []schemas.ModelProvider{schemas.Anthropic}},
+		{name: "subscription/excluded", set: func(ctx *schemas.BifrostContext) { ctx.SetValue(schemas.BifrostContextKeySkipKeySelection, true) }, allowed: []schemas.ModelProvider{}},
+		{name: "direct key/allowed", set: func(ctx *schemas.BifrostContext) {
+			ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct"})
+		}, allowed: []schemas.ModelProvider{schemas.Anthropic}},
+		{name: "configured key", set: func(*schemas.BifrostContext) {}, allowed: []schemas.ModelProvider{schemas.Anthropic}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			ctx := newTestContext()
+			ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+			ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, bc.allowed)
+			bc.set(ctx)
+			b.ReportAllocs()
+			for b.Loop() {
+				keySelectionBypassProvider(ctx)
+			}
+		})
+	}
+}
+
 // catalogForTest returns a test model catalog that is cleaned up when the test
 // ends, failing the test if it cannot be built.
 func catalogForTest(t testing.TB, baseModelIndex map[string]string) *modelcatalog.ModelCatalog {

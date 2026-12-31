@@ -270,7 +270,7 @@ function routeAssertLines(sid, step, jsNameOf) {
     lines.push(`var expectedSubstr = pm.variables.replaceIn(${JSON.stringify(step.expectErrorSubstr)});`);
     lines.push("if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }");
   }
-  if (step.expectErrorType && step.endpoint === "anthropic") {
+  if (step.expectErrorType && (step.endpoint || "").startsWith("anthropic")) {
     lines.push("if (body.type !== 'error') { throw new Error('expected Anthropic error envelope, got ' + body.type); }");
     lines.push(`if (!body.error || body.error.type !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('expected error.type=${step.expectErrorType}, got ' + pm.response.text()); }`);
   } else if (step.expectErrorType) {
@@ -557,15 +557,17 @@ function expandScenario(sc) {
         }
         // headers adds the request's own, such as a credential the caller brings.
         for (const [key, value] of Object.entries(step.headers || {})) headers.push({ key, value });
-        const body = {
-          // bareModel routes without a provider prefix so an upstream routing
-          // layer (governance LB) resolves the provider. routeRef targets a
-          // specific provider in a multi-provider scenario (default: self).
-          model: step.bareModel ? step.model : `${nameOf(step.routeRef)}/${step.model}`,
-          // content replaces the prompt with content parts, for a step whose request names media.
-          messages: [{ role: "user", content: step.content || "Reply with the single word: ok." }],
-          max_tokens: 5,
+        // bareModel routes without a provider prefix so an upstream routing
+        // layer (governance LB) resolves the provider. routeRef targets a
+        // specific provider in a multi-provider scenario (default: self).
+        const model = step.bareModel ? step.model : `${nameOf(step.routeRef)}/${step.model}`;
+        // content replaces the prompt with content parts, for a step whose request names media.
+        const messages = [{ role: "user", content: step.content || "Reply with the single word: ok." }];
+        const bodies = {
+          "anthropic-count-tokens": { model, messages },
+          "anthropic-complete": { model, prompt: "\n\nHuman: Reply with the single word: ok.\n\nAssistant:", max_tokens_to_sample: 5 },
         };
+        const body = bodies[step.endpoint] || { model, messages, max_tokens: 5 };
         if (step.stream) body.stream = true;
         // Request-level fallbacks. The /v1 OpenAI-compatible endpoint takes the
         // string "provider/model" form (not the {provider,model} object form).
@@ -574,7 +576,15 @@ function expandScenario(sc) {
         }
         // endpoint: "v1" (default) is /v1/chat/completions, "openai" the OpenAI drop-in route and
         // "anthropic" the Anthropic Messages route (same body: model, messages, max_tokens).
-        const path = { v1: ["v1", "chat", "completions"], openai: ["openai", "v1", "chat", "completions"], anthropic: ["anthropic", "v1", "messages"] }[step.endpoint || "v1"];
+        // "anthropic-count-tokens" and "anthropic-complete" are Anthropic's token counting and legacy
+        // text completion routes, each with a body of its own (above).
+        const path = {
+          v1: ["v1", "chat", "completions"],
+          openai: ["openai", "v1", "chat", "completions"],
+          anthropic: ["anthropic", "v1", "messages"],
+          "anthropic-count-tokens": ["anthropic", "v1", "messages", "count_tokens"],
+          "anthropic-complete": ["anthropic", "v1", "complete"],
+        }[step.endpoint || "v1"];
         // requestId sends a known x-request-id, kept as reqid_<sid>, so later steps can read this
         // request's own log row (its id) and its fallback attempts' rows (their parent_request_id).
         const pre = step.requestId ? [
@@ -831,18 +841,28 @@ function expandScenario(sc) {
 // Scenarios — governance × model-catalog routing
 // --------------------------------------------------------------------------- //
 
-// subscriptionRoutes sends a Claude Code subscription request for Haiku, unstreamed and streamed,
+// SUBSCRIPTION_ROUTES is every /anthropic route that takes a Claude Code subscription token in place
+// of a configured key, streamed as well where the route can stream.
+const SUBSCRIPTION_ROUTES = [
+  { endpoint: "anthropic", name: "messages", stream: false },
+  { endpoint: "anthropic", name: "messages", stream: true },
+  { endpoint: "anthropic-count-tokens", name: "count_tokens", stream: false },
+  { endpoint: "anthropic-complete", name: "complete", stream: false },
+  { endpoint: "anthropic-complete", name: "complete", stream: true },
+];
+
+// subscriptionRoutes sends a Claude Code subscription request for Haiku on each of SUBSCRIPTION_ROUTES,
 // each expecting the answer given.
 function subscriptionRoutes(expected, label) {
-  return [false, true].map((stream) => ({
+  return SUBSCRIPTION_ROUTES.map(({ endpoint, name, stream }) => ({
     type: "route",
-    endpoint: "anthropic",
+    endpoint,
     model: PROVIDERS.anthropic.model,
     bareModel: true,
     stream,
     headers: CLAUDE_CODE_OAUTH,
     ...expected,
-    label: `${stream ? "streaming" : "non-streaming"} subscription request ${label}`,
+    label: `${name}: ${stream ? "streaming" : "non-streaming"} subscription request ${label}`,
   }));
 }
 
@@ -1256,7 +1276,7 @@ const SCENARIOS = [
   {
     id: "anthropic-subscription-vk-refusal",
     title: "A Claude Code subscription request for a model its VK does not permit is refused by the VK",
-    description: "Anthropic is configured without keys. A subscription request on /anthropic with a fresh VK is refused for the provider. After the VK allows only Sonnet, the same Haiku request is refused for the model. Both refusals name the VK and return a 403 permission_error before streaming starts. Once the VK allows Haiku again, the next request reaches Anthropic, which refuses the made-up token with its own 401.",
+    description: "Anthropic is configured without keys. A subscription request on the /anthropic messages, count_tokens and complete routes with a fresh VK is refused for the provider. After the VK allows only Sonnet, the same Haiku request is refused for the model. Both refusals name the VK and return a 403 permission_error before streaming starts. Once the VK allows Haiku again, the next request reaches Anthropic, which refuses the made-up token with its own 401.",
     steps: [
       { type: "addProvider", providerKind: "standard", providerType: "anthropic", keys: [] },
       { type: "createVK", providerConfigs: [] },
