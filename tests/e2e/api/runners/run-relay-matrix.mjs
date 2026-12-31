@@ -21,8 +21,9 @@
 //   proxy       a relay's proxy_config (http, socks5, none, credentials, an https upstream through
 //               a CONNECT tunnel) and the inherited global proxy, against local proxies that
 //               record every target; proxy/run-proxy-matrix.sh covers squid/stunnel/microsocks
-//   hybrid      object storage offload, previews, hydration, hidden retention, exclusions and
-//               deletes (LLM vs relay); runs only when the gateway has object storage
+//   hybrid      object storage offload, previews, hydration, hidden retention (of bodies and of a
+//               failed request's error), exclusions and deletes (LLM vs relay); runs only when the
+//               gateway has object storage
 //
 // Every upstream is local: a programmable relay upstream, an echo server that answers both the LLM
 // provider and an echo relay, and an HTTPS twin for the TLS cases. No credentials, no paid calls.
@@ -1612,6 +1613,93 @@ async function suiteHybrid(ctx) {
 		else if (!relayObj.text.includes(`hidden-${runTag}`)) failures.push("the retained relay object lacks the content");
 		if (!llmObj) failures.push("no LLM object retained (parity twin)");
 		record("hybrid", "hidden content retained in object storage", failures);
+	} finally {
+		await api.putClientConfig(snapshot, {});
+	}
+
+	// Hidden retention of a failed request: the row keeps a trimmed error (message, type, status) so
+	// it still says why the call failed, without the parts that can carry content (the param, the
+	// wrapped Go error, raw bodies); the retained object keeps the full error. The relay fails to
+	// reach a closed port (a Bifrost connection error wrapping the dial error); the LLM twin gets a
+	// 500 from the echo upstream that names a param.
+	try {
+		await api.putClientConfig(snapshot, { disable_content_logging: true, retain_content_in_object_storage: true });
+		await sleep(500);
+		const closed = http.createServer();
+		const port = await listen(closed);
+		await closeServer(closed);
+		const deadRelay = `${runTag}-hy-dead`;
+		await createRelay({ name: deadRelay, base_url: `http://127.0.0.1:${port}`, auth: { type: "none" }, routes: [{ method: "POST", path: "/**" }] });
+		const marker = `hiddenerr-${runTag}`;
+		const lid = rid("hy", "hiddenerr", "llm");
+		const relayID = rid("hy", "hiddenerr", "relay");
+		const llmRes = await api.request("POST", "/v1/chat/completions", { model: `${echo.provider}/${ECHO_FAIL_MODEL}`, messages: [{ role: "user", content: `prompt-${marker}` }] }, { "x-request-id": lid, "x-bf-vk": vk.value });
+		const relayRes = await relayRequest(deadRelay, "POST", "/call", { body: JSON.stringify({ prompt: `prompt-${marker}` }), headers: { "x-request-id": relayID } });
+		const relay = await relayRowWhere(relayID, (r) => !!r.error_details?.error?.message);
+		const llm = await poll(`LLM row ${lid} with its error`, 60000, async () => {
+			const row = await llmRow(lid);
+			return row?.error_details?.error?.message ? row : null;
+		}).catch(() => llmRow(lid));
+		const parseError = (v) => {
+			if (!v) return null;
+			if (typeof v !== "string") return v;
+			try {
+				return JSON.parse(v);
+			} catch {
+				return null;
+			}
+		};
+		// The trimmed error a hidden row keeps: a message and status, none of the content-bearing parts.
+		const checkTrimmed = (failures, label, err, wantStatus) => {
+			if (!err?.error?.message) failures.push(`${label} keeps no error message: ${JSON.stringify(err)}`);
+			expectEqual(failures, `${label} status_code`, err?.status_code, wantStatus);
+			if (err?.error?.param !== undefined) failures.push(`${label} keeps error.param ${JSON.stringify(err.error.param)}`);
+			if (err?.error?.error !== undefined) failures.push(`${label} keeps the wrapped error ${JSON.stringify(err.error.error)}`);
+			for (const f of ["raw_request", "raw_response"]) if (err?.extra_fields?.[f] != null) failures.push(`${label} keeps extra_fields.${f}`);
+			if (JSON.stringify(err ?? "").includes(marker)) failures.push(`${label} carries the prompt`);
+		};
+		// The full error the retained object keeps, read once the object has it.
+		const retainedError = (kind, id) =>
+			poll(`${kind} object error for ${id}`, 30000, async () => {
+				const obj = await objectFor(kind, id).catch(() => null);
+				if (!obj) return null;
+				let payload;
+				try {
+					payload = JSON.parse(obj.text);
+				} catch {
+					return null;
+				}
+				return parseError(payload.error_details);
+			}).catch(() => null);
+
+		const failures = [];
+		if (relayRes.status < 500) failures.push(`relay caller got ${relayRes.status}, want a 5xx: ${String(relayRes.text ?? "").slice(0, 600)}`);
+		expectEqual(failures, "relay status", relay.status, "error");
+		expectEqual(failures, "relay content_hidden", relay.content_hidden, true);
+		checkTrimmed(failures, "relay API error_details", relay.error_details, 502);
+		if (JSON.stringify(relay).includes(marker)) failures.push("API served hidden relay content");
+		const raw = await ctx.logsDb.read("relay_logs", "id", relay.id);
+		if (JSON.stringify(raw).includes(marker)) failures.push("the relay database row holds hidden content");
+		checkTrimmed(failures, "relay database error_details", parseError(raw?.error_details), 502);
+		const relayFull = await retainedError("relay", relay.id);
+		if (!relayFull?.error?.message) failures.push(`the retained relay object has no error: ${JSON.stringify(relayFull)}`);
+		else if (!relayFull.error.error) failures.push(`the retained relay error lacks the wrapped dial error: ${JSON.stringify(relayFull.error)}`);
+		record("hybrid", "hidden failed request keeps a trimmed error, object the full one", failures);
+
+		const lf = [];
+		if (llmRes.status < 500) lf.push(`LLM caller got ${llmRes.status}, want a 5xx: ${String(llmRes.text ?? "").slice(0, 600)}`);
+		expectEqual(lf, "LLM status", llm.status, "error");
+		expectEqual(lf, "LLM content_hidden", llm.content_hidden, true);
+		checkTrimmed(lf, "LLM API error_details", llm.error_details, 500);
+		if (llm.error_details?.error?.message && !llm.error_details.error.message.includes("echo upstream failure")) lf.push(`LLM error message ${JSON.stringify(llm.error_details.error.message)} is not the upstream's`);
+		if (JSON.stringify(llm).includes(marker)) lf.push("API served hidden LLM content");
+		const rawLLM = await ctx.logsDb.read("logs", "id", lid);
+		if (JSON.stringify(rawLLM).includes(marker)) lf.push("the LLM database row holds hidden content");
+		checkTrimmed(lf, "LLM database error_details", parseError(rawLLM?.error_details), 500);
+		const llmFull = await retainedError("llm", lid);
+		if (!llmFull?.error?.message) lf.push(`the retained LLM object has no error: ${JSON.stringify(llmFull)}`);
+		else expectEqual(lf, "retained LLM error.param", llmFull.error.param, "messages");
+		record("hybrid", "hidden failed LLM request keeps a trimmed error (parity twin)", lf);
 	} finally {
 		await api.putClientConfig(snapshot, {});
 	}

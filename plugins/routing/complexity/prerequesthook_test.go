@@ -406,6 +406,52 @@ func TestPreRequestHook_SessionContinuationReusesOrClassifiesRecoveredTask(t *te
 	require.Nil(t, continuationCtx.Value(schemas.BifrostContextKeyGovernanceComplexityScore))
 }
 
+// A WebSocket Responses connection sends a human turn and then, with previous_response_id, a turn
+// that carries only the tool output. With a session the tool-only turn keeps the tier the human
+// turn set; without one it has nothing to classify and publishes no tier.
+func TestPreRequestHook_WebSocketToolOutputTurnKeepsTheSessionTier(t *testing.T) {
+	plugin := newSessionTierRouterFixture(t)
+	plugin.SetEmbeddingRequestExecutor(testEmbeddingExecutor)
+	require.NoError(t, reloadTierRouter(plugin, sessionAnalyzerConfig()))
+	waitForSemanticClassifier(t, plugin)
+
+	userRole := schemas.ResponsesInputMessageRoleUser
+	humanTurn := &schemas.BifrostRequest{
+		RequestType: schemas.WebSocketResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-5.5",
+			Input: []schemas.ResponsesMessage{
+				{Role: &userRole, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("a medium request")}},
+			},
+		},
+	}
+	toolOutputTurn := func() *schemas.BifrostRequest {
+		itemType := schemas.ResponsesMessageTypeFunctionCallOutput
+		return &schemas.BifrostRequest{
+			RequestType: schemas.WebSocketResponsesRequest,
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    "gpt-5.5",
+				Input:    []schemas.ResponsesMessage{{Type: &itemType}},
+			},
+		}
+	}
+
+	humanCtx := complexitySessionContext("ws-session")
+	require.NoError(t, plugin.PreRequestHook(humanCtx, humanTurn))
+	require.Equal(t, complexity.TierMedium, humanCtx.Value(schemas.BifrostContextKeyGovernanceComplexityTier))
+
+	toolCtx := complexitySessionContext("ws-session")
+	require.NoError(t, plugin.PreRequestHook(toolCtx, toolOutputTurn()))
+	require.Equal(t, complexity.TierMedium, toolCtx.Value(schemas.BifrostContextKeyGovernanceComplexityTier))
+	require.Equal(t, complexity.MechanismSession, toolCtx.Value(schemas.BifrostContextKeyGovernanceComplexityMechanism))
+
+	sessionlessCtx := complexitySessionContext("")
+	require.NoError(t, plugin.PreRequestHook(sessionlessCtx, toolOutputTurn()))
+	require.Nil(t, sessionlessCtx.Value(schemas.BifrostContextKeyGovernanceComplexityTier))
+}
+
 // newTieredRouterFixture gives each tier its own target, so a test can tell from the routed model
 // which tier the request was routed on.
 func newTieredRouterFixture(t *testing.T) *routing.RoutingPlugin {

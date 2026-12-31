@@ -3,7 +3,7 @@ import { LanguageSelect } from "@/components/language-switcher";
 import PageTitle from "@/components/pageTitle";
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
 import { Button } from "@/components/ui/button";
-import { ClassifierFields, completeClassifier } from "@/components/classifierFields";
+import { ClassifierFields, completeClassifier, validThresholds } from "@/components/classifierFields";
 import { Input } from "@/components/ui/input";
 import { SecretVarInput } from "@/components/ui/secretVarInput";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -129,6 +129,8 @@ export default function ClientSettingsView() {
 			!!localConfig.disable_bifrost_user_agent !== !!config.disable_bifrost_user_agent ||
 			localConfig.async_job_result_ttl !== config.async_job_result_ttl ||
 			JSON.stringify(localConfig.safeguards_classifier ?? null) !== JSON.stringify(config.safeguards_classifier ?? null) ||
+			(localConfig.safeguards_classifier_threshold ?? null) !== (config.safeguards_classifier_threshold ?? null) ||
+			(localConfig.safeguards_reviewer_threshold ?? null) !== (config.safeguards_reviewer_threshold ?? null) ||
 			(localConfig.extra_fields_placement ?? "body") !== (config.extra_fields_placement ?? "body") ||
 			!secretVarEquals(localConfig.bifrost_url, config.bifrost_url) ||
 			openAPIURL.trim() !== storedOpenAPIURL ||
@@ -421,6 +423,10 @@ export default function ClientSettingsView() {
 					value={localConfig.safeguards_classifier}
 					disabled={!hasSettingsUpdateAccess}
 					onChange={(value) => setLocalConfig((prev) => ({ ...prev, safeguards_classifier: value }))}
+					thresholds={{ classifier: localConfig.safeguards_classifier_threshold, reviewer: localConfig.safeguards_reviewer_threshold }}
+					onThresholdsChange={({ classifier, reviewer }) =>
+						setLocalConfig((prev) => ({ ...prev, safeguards_classifier_threshold: classifier, safeguards_reviewer_threshold: reviewer }))
+					}
 				/>
 
 				{/* Bifrost User-Agent */}
@@ -801,6 +807,10 @@ export default function ClientSettingsView() {
 						onClick={handleSave}
 						disabled={
 							!completeClassifier(localConfig.safeguards_classifier) ||
+							!validThresholds({
+								classifier: localConfig.safeguards_classifier_threshold,
+								reviewer: localConfig.safeguards_reviewer_threshold,
+							}) ||
 							!hasChanges ||
 							hasURLError ||
 							isLoading ||
