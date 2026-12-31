@@ -7530,8 +7530,9 @@ func convertAnthropicContentBlocksToResponsesMessagesGrouped(contentBlocks []Ant
 				if isOutputMessage {
 					// For output messages, accumulate text blocks (don't emit immediately)
 					accumulatedTextContent = append(accumulatedTextContent, schemas.ResponsesMessageContentBlock{
-						Type: schemas.ResponsesOutputMessageContentTypeText,
-						Text: block.Text,
+						Type:         schemas.ResponsesOutputMessageContentTypeText,
+						Text:         block.Text,
+						CacheControl: block.CacheControl,
 						ResponsesOutputMessageContentText: &schemas.ResponsesOutputMessageContentText{
 							LogProbs:    []schemas.ResponsesOutputMessageContentTextLogProb{},
 							Annotations: []schemas.ResponsesOutputMessageContentTextAnnotation{},
