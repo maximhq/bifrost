@@ -53,10 +53,10 @@ type liveItem struct {
 	Type      string     `json:"type"`
 	Status    string     `json:"status"`
 	Role      string     `json:"role,omitempty"`
-	Content   []livePart `json:"content,omitempty"`
+	Content   []livePart `json:"content,omitzero"`
 	Name      string     `json:"name,omitempty"`
 	CallID    string     `json:"call_id,omitempty"`
-	Arguments string     `json:"arguments,omitempty"`
+	Arguments *string    `json:"arguments,omitempty"`
 	Output    string     `json:"output,omitempty"`
 }
 

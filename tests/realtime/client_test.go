@@ -389,6 +389,22 @@ func findType(frames []gjson.Result, eventType string) gjson.Result {
 	return gjson.Result{}
 }
 
+// requireInProgressItem returns the item from the first in_progress frame of eventType and itemType.
+func requireInProgressItem(t *testing.T, frames []gjson.Result, eventType, itemType string) gjson.Result {
+	t.Helper()
+	for _, frame := range frames {
+		if frame.Get("type").Str != eventType {
+			continue
+		}
+		item := frame.Get("item")
+		if item.Get("status").Str == "in_progress" && item.Get("type").Str == itemType {
+			return item
+		}
+	}
+	t.Fatalf("no in_progress %s on %s among %s", itemType, eventType, typesOf(frames))
+	return gjson.Result{}
+}
+
 // countType counts the frames of one type.
 func countType(frames []gjson.Result, eventType string) int {
 	n := 0
