@@ -405488,6 +405488,239 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "605. Chat-fallback reasoning summary part lifecycle (#11732 / PR #11733) (chat-fallback-reasoning-summary) [PROVIDER:groq]",
+      "description": "Responses streams converted from Chat Completions (Groq, DeepSeek, Ollama, Mistral and the other\nchat-fallback providers) sent reasoning as response.reasoning_summary_text.delta events with no\nsummary_index and no response.reasoning_summary_part.added before them, and never closed the part.\nClients that accumulate the stream, such as the official OpenAI SDKs, found no summary part at\nsummary_index 0 and aborted on the first delta with \"missing content at index undefined\".\n\nProduction path: /v1/responses (and the /openai drop-in) -> chat-fallback provider streams Chat\nCompletions -> BifrostChatResponse.ToBifrostResponsesStreamResponse (core/schemas/mux.go).\nFolder 72 pins the same events on the native converters (Gemini, Vertex, Anthropic, Bedrock).\n\nWhat each case pins, on Groq gpt-oss (which streams reasoning in delta.reasoning):\n  1  /v1/responses: the reasoning item opens with summary [], reasoning_summary_part.added\n     (summary_index 0, same item_id) precedes the first delta, every delta carries\n     summary_index 0, and text.done and part.done carry the full text before output_item.done,\n     whose summary holds the same text\n  2  the same on /openai/v1/responses, the route the OpenAI SDKs call\nBoth also require response.completed and no error event, so a stream that fails after the\nreasoning item still fails the case. Tagged [PROVIDER:groq] so OpenAI-only runs skip them.",
+      "item": [
+        {
+          "name": "groq/openai/gpt-oss-120b /v1/responses streaming (chat-completions fallback): reasoning summary part opens before its deltas and closes with the full text - chat-fallback-reasoning-summary - #11732",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'request failed: ' + pm.response.text()).to.equal(200);",
+                  "var frames = [];",
+                  "(pm.response.text() || '').split('\\n').forEach(function (line) {",
+                  "  var t = line.replace(/\\r$/, '');",
+                  "  if (t.indexOf('data:') !== 0) { return; }",
+                  "  var payload = t.slice(5).trim();",
+                  "  if (!payload || payload === '[DONE]') { return; }",
+                  "  try { frames.push(JSON.parse(payload)); } catch (e) {}",
+                  "});",
+                  "function isReasoningItem(f) { return f && f.item && f.item.type === 'reasoning'; }",
+                  "pm.test('groq gpt-oss: the stream completes without an error event', function () {",
+                  "  var failed = frames.filter(function (f) { return f && (f.type === 'error' || f.type === 'response.failed' || f.type === 'response.incomplete' || f.error); });",
+                  "  pm.expect(failed, 'the stream carried an error event: ' + JSON.stringify(failed).slice(0, 500)).to.be.empty;",
+                  "  var completed = frames.filter(function (f) { return f && f.type === 'response.completed'; });",
+                  "  pm.expect(completed, 'the stream ended without response.completed: ' + pm.response.text().slice(-500)).to.have.lengthOf(1);",
+                  "});",
+                  "var deltas =frames.filter(function (f) { return f && f.type === 'response.reasoning_summary_text.delta'; });",
+                  "pm.test('groq gpt-oss: the stream emitted reasoning summary deltas', function () {",
+                  "  pm.expect(deltas, 'no reasoning_summary_text.delta was emitted, so every assertion below would pass having tested nothing: ' + pm.response.text().slice(0, 500)).to.not.be.empty;",
+                  "});",
+                  "if (deltas.length === 0) { return; }",
+                  "var itemId = deltas[0].item_id;",
+                  "var firstDelta = frames.indexOf(deltas[0]);",
+                  "var added = frames.filter(function (f) { return f && f.type === 'response.output_item.added' && isReasoningItem(f); });",
+                  "pm.test('groq gpt-oss: the reasoning item opens with an empty summary array', function () {",
+                  "  pm.expect(added, 'no output_item.added for the reasoning item').to.have.lengthOf(1);",
+                  "  pm.expect(added[0].item.summary, 'output_item.added reasoning item must carry summary: []').to.eql([]);",
+                  "  pm.expect(added[0].item.id, 'output_item.added id must match the deltas item_id').to.eql(itemId);",
+                  "});",
+                  "pm.test('groq gpt-oss: reasoning_summary_part.added opens summary_index 0 before the first delta', function () {",
+                  "  var partAdded = -1;",
+                  "  frames.forEach(function (f, i) {",
+                  "    if (partAdded === -1 && f && f.type === 'response.reasoning_summary_part.added') { partAdded = i; }",
+                  "  });",
+                  "  pm.expect(partAdded, 'no reasoning_summary_part.added was emitted, so clients have no part to write the deltas to').to.not.equal(-1);",
+                  "  pm.expect(partAdded, 'reasoning_summary_part.added must come before the first reasoning_summary_text.delta').to.be.below(firstDelta);",
+                  "  var part = frames[partAdded];",
+                  "  pm.expect(part.item_id, 'part.added item_id must match the deltas').to.eql(itemId);",
+                  "  pm.expect(part.summary_index, 'part.added summary_index').to.equal(0);",
+                  "  pm.expect(part.part, 'part.added must carry part').to.be.an('object');",
+                  "  pm.expect(part.part.type, 'part.added part.type').to.eql('summary_text');",
+                  "});",
+                  "pm.test('groq gpt-oss: every reasoning_summary_text.delta carries summary_index 0', function () {",
+                  "  deltas.forEach(function (f) {",
+                  "    pm.expect(f.summary_index, 'reasoning_summary_text.delta is missing summary_index (required, non-nullable)').to.equal(0);",
+                  "    pm.expect(f.item_id, 'reasoning_summary_text.delta item_id').to.eql(itemId);",
+                  "  });",
+                  "});",
+                  "var text = deltas.map(function (f) { return typeof f.delta === 'string' ? f.delta : ''; }).join('');",
+                  "pm.test('groq gpt-oss: text.done and part.done close the part with the full text before output_item.done', function () {",
+                  "  var textDone = -1, partDone = -1, itemDone = -1;",
+                  "  frames.forEach(function (f, i) {",
+                  "    if (!f) { return; }",
+                  "    if (textDone === -1 && f.type === 'response.reasoning_summary_text.done') { textDone = i; }",
+                  "    if (partDone === -1 && f.type === 'response.reasoning_summary_part.done') { partDone = i; }",
+                  "    if (itemDone === -1 && f.type === 'response.output_item.done' && isReasoningItem(f)) { itemDone = i; }",
+                  "  });",
+                  "  pm.expect(textDone, 'no reasoning_summary_text.done was emitted').to.not.equal(-1);",
+                  "  pm.expect(partDone, 'no reasoning_summary_part.done was emitted').to.not.equal(-1);",
+                  "  pm.expect(itemDone, 'no output_item.done for the reasoning item').to.not.equal(-1);",
+                  "  pm.expect(textDone, 'text.done must follow the last delta').to.be.above(frames.indexOf(deltas[deltas.length - 1]));",
+                  "  pm.expect(partDone, 'part.done must follow text.done').to.be.above(textDone);",
+                  "  pm.expect(itemDone, 'output_item.done must follow part.done').to.be.above(partDone);",
+                  "  pm.expect(frames[textDone].summary_index, 'text.done summary_index').to.equal(0);",
+                  "  pm.expect(frames[textDone].text, 'text.done text must equal the streamed deltas').to.eql(text);",
+                  "  pm.expect(frames[partDone].summary_index, 'part.done summary_index').to.equal(0);",
+                  "  pm.expect(frames[partDone].part && frames[partDone].part.text, 'part.done part.text must equal the streamed deltas').to.eql(text);",
+                  "  var summary = frames[itemDone].item.summary || [];",
+                  "  pm.expect(summary, 'output_item.done reasoning item must carry the streamed summary').to.have.lengthOf(1);",
+                  "  pm.expect(summary[0].text, 'output_item.done summary text').to.eql(text);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"groq/openai/gpt-oss-120b\",\n  \"input\": \"What is 17 minus 8? Think it through briefly, then answer with the number.\",\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"max_output_tokens\": 1024,\n  \"stream\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "groq/openai/gpt-oss-120b /openai/v1/responses streaming (chat-completions fallback): reasoning summary part opens before its deltas and closes with the full text - chat-fallback-reasoning-summary - #11732",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'request failed: ' + pm.response.text()).to.equal(200);",
+                  "var frames = [];",
+                  "(pm.response.text() || '').split('\\n').forEach(function (line) {",
+                  "  var t = line.replace(/\\r$/, '');",
+                  "  if (t.indexOf('data:') !== 0) { return; }",
+                  "  var payload = t.slice(5).trim();",
+                  "  if (!payload || payload === '[DONE]') { return; }",
+                  "  try { frames.push(JSON.parse(payload)); } catch (e) {}",
+                  "});",
+                  "function isReasoningItem(f) { return f && f.item && f.item.type === 'reasoning'; }",
+                  "pm.test('groq gpt-oss: the stream completes without an error event', function () {",
+                  "  var failed = frames.filter(function (f) { return f && (f.type === 'error' || f.type === 'response.failed' || f.type === 'response.incomplete' || f.error); });",
+                  "  pm.expect(failed, 'the stream carried an error event: ' + JSON.stringify(failed).slice(0, 500)).to.be.empty;",
+                  "  var completed = frames.filter(function (f) { return f && f.type === 'response.completed'; });",
+                  "  pm.expect(completed, 'the stream ended without response.completed: ' + pm.response.text().slice(-500)).to.have.lengthOf(1);",
+                  "});",
+                  "var deltas =frames.filter(function (f) { return f && f.type === 'response.reasoning_summary_text.delta'; });",
+                  "pm.test('groq gpt-oss: the stream emitted reasoning summary deltas', function () {",
+                  "  pm.expect(deltas, 'no reasoning_summary_text.delta was emitted, so every assertion below would pass having tested nothing: ' + pm.response.text().slice(0, 500)).to.not.be.empty;",
+                  "});",
+                  "if (deltas.length === 0) { return; }",
+                  "var itemId = deltas[0].item_id;",
+                  "var firstDelta = frames.indexOf(deltas[0]);",
+                  "var added = frames.filter(function (f) { return f && f.type === 'response.output_item.added' && isReasoningItem(f); });",
+                  "pm.test('groq gpt-oss: the reasoning item opens with an empty summary array', function () {",
+                  "  pm.expect(added, 'no output_item.added for the reasoning item').to.have.lengthOf(1);",
+                  "  pm.expect(added[0].item.summary, 'output_item.added reasoning item must carry summary: []').to.eql([]);",
+                  "  pm.expect(added[0].item.id, 'output_item.added id must match the deltas item_id').to.eql(itemId);",
+                  "});",
+                  "pm.test('groq gpt-oss: reasoning_summary_part.added opens summary_index 0 before the first delta', function () {",
+                  "  var partAdded = -1;",
+                  "  frames.forEach(function (f, i) {",
+                  "    if (partAdded === -1 && f && f.type === 'response.reasoning_summary_part.added') { partAdded = i; }",
+                  "  });",
+                  "  pm.expect(partAdded, 'no reasoning_summary_part.added was emitted, so clients have no part to write the deltas to').to.not.equal(-1);",
+                  "  pm.expect(partAdded, 'reasoning_summary_part.added must come before the first reasoning_summary_text.delta').to.be.below(firstDelta);",
+                  "  var part = frames[partAdded];",
+                  "  pm.expect(part.item_id, 'part.added item_id must match the deltas').to.eql(itemId);",
+                  "  pm.expect(part.summary_index, 'part.added summary_index').to.equal(0);",
+                  "  pm.expect(part.part, 'part.added must carry part').to.be.an('object');",
+                  "  pm.expect(part.part.type, 'part.added part.type').to.eql('summary_text');",
+                  "});",
+                  "pm.test('groq gpt-oss: every reasoning_summary_text.delta carries summary_index 0', function () {",
+                  "  deltas.forEach(function (f) {",
+                  "    pm.expect(f.summary_index, 'reasoning_summary_text.delta is missing summary_index (required, non-nullable)').to.equal(0);",
+                  "    pm.expect(f.item_id, 'reasoning_summary_text.delta item_id').to.eql(itemId);",
+                  "  });",
+                  "});",
+                  "var text = deltas.map(function (f) { return typeof f.delta === 'string' ? f.delta : ''; }).join('');",
+                  "pm.test('groq gpt-oss: text.done and part.done close the part with the full text before output_item.done', function () {",
+                  "  var textDone = -1, partDone = -1, itemDone = -1;",
+                  "  frames.forEach(function (f, i) {",
+                  "    if (!f) { return; }",
+                  "    if (textDone === -1 && f.type === 'response.reasoning_summary_text.done') { textDone = i; }",
+                  "    if (partDone === -1 && f.type === 'response.reasoning_summary_part.done') { partDone = i; }",
+                  "    if (itemDone === -1 && f.type === 'response.output_item.done' && isReasoningItem(f)) { itemDone = i; }",
+                  "  });",
+                  "  pm.expect(textDone, 'no reasoning_summary_text.done was emitted').to.not.equal(-1);",
+                  "  pm.expect(partDone, 'no reasoning_summary_part.done was emitted').to.not.equal(-1);",
+                  "  pm.expect(itemDone, 'no output_item.done for the reasoning item').to.not.equal(-1);",
+                  "  pm.expect(textDone, 'text.done must follow the last delta').to.be.above(frames.indexOf(deltas[deltas.length - 1]));",
+                  "  pm.expect(partDone, 'part.done must follow text.done').to.be.above(textDone);",
+                  "  pm.expect(itemDone, 'output_item.done must follow part.done').to.be.above(partDone);",
+                  "  pm.expect(frames[textDone].summary_index, 'text.done summary_index').to.equal(0);",
+                  "  pm.expect(frames[textDone].text, 'text.done text must equal the streamed deltas').to.eql(text);",
+                  "  pm.expect(frames[partDone].summary_index, 'part.done summary_index').to.equal(0);",
+                  "  pm.expect(frames[partDone].part && frames[partDone].part.text, 'part.done part.text must equal the streamed deltas').to.eql(text);",
+                  "  var summary = frames[itemDone].item.summary || [];",
+                  "  pm.expect(summary, 'output_item.done reasoning item must carry the streamed summary').to.have.lengthOf(1);",
+                  "  pm.expect(summary[0].text, 'output_item.done summary text').to.eql(text);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"groq/openai/gpt-oss-120b\",\n  \"input\": \"What is 17 minus 8? Think it through briefly, then answer with the number.\",\n  \"reasoning\": {\n    \"effort\": \"low\"\n  },\n  \"max_output_tokens\": 1024,\n  \"stream\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }
