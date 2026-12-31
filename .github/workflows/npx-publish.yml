@@ -156,7 +156,8 @@ jobs:
       - name: Create GitHub Release
         if: steps.check-bifrost.outputs.changed == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          # Creating the tag can need the Workflows permission, which github.token cannot have.
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
           VERSION: ${{ steps.extract-version.outputs.version }}
           FULL_TAG: ${{ steps.extract-version.outputs.full-tag }}
         run: bash .github/workflows/scripts/create-npx-release.sh "$VERSION" "$FULL_TAG"
@@ -274,7 +275,8 @@ jobs:
       - name: Create GitHub Release
         if: steps.check-cli.outputs.changed == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          # Creating the tag can need the Workflows permission, which github.token cannot have.
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
           VERSION: ${{ steps.extract-version.outputs.version }}
           FULL_TAG: ${{ steps.extract-version.outputs.full-tag }}
         run: |
@@ -286,11 +288,9 @@ jobs:
             echo "Release $FULL_TAG already exists. Skipping."
             exit 0
           fi
-          if ! git rev-parse "$FULL_TAG" >/dev/null 2>&1; then
-            git tag "$FULL_TAG"
-            git push origin "$FULL_TAG"
-          fi
+          # --target creates the tag with GH_TOKEN; it is ignored when the tag exists.
           gh release create "$FULL_TAG" \
+            --target "$GITHUB_SHA" \
             --title "Bifrost CLI v$VERSION" \
             --notes "## Bifrost CLI v$VERSION
 

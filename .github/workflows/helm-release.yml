@@ -109,7 +109,8 @@ jobs:
             --title "Helm Chart v${{ steps.chart-version.outputs.version }}" \
             --notes "Helm chart release for Bifrost v${{ steps.chart-version.outputs.version }}"
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Creating the tag can need the Workflows permission, which GITHUB_TOKEN cannot have.
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
 
       - name: Update Helm repository index
         run: |

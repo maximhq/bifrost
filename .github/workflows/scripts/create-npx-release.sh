@@ -73,19 +73,11 @@ if gh release view "$FULL_TAG" >/dev/null 2>&1; then
   exit 0
 fi
 
-# Check if tag already exists
-echo "🔍 Checking if tag $FULL_TAG exists..."
-if git rev-parse "$FULL_TAG" >/dev/null 2>&1; then
-  echo "✅ Tag $FULL_TAG already exists."
-else
-  echo "🏷️ Creating tag $FULL_TAG..."
-  git tag "$FULL_TAG"
-  git push origin "$FULL_TAG"
-fi
-
-# Create release
+# Create release. --target creates the tag with GH_TOKEN, where a git push would
+# use the checkout credentials; it is ignored when the tag already exists.
 echo "🎉 Creating GitHub release for $TITLE..."
 gh release create "$FULL_TAG" \
+  --target "${GITHUB_SHA:-$(git rev-parse HEAD)}" \
   --title "$TITLE" \
   --notes "$BODY" \
   --latest=false \
