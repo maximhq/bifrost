@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -1809,23 +1810,37 @@ const (
 // getAdminPasswordAction distinguishes a new password from an echoed secret
 // when disabling auth. The old reference may no longer resolve, or its value
 // may predate the current password policy.
-func getAdminPasswordAction(password, stored *schemas.SecretVar, enabled bool) adminPasswordAction {
+func getAdminPasswordAction(auth *authConfigWithSetupToken, stored *schemas.SecretVar, body []byte) adminPasswordAction {
+	password := auth.AdminPassword
 	if shouldPreserveAdminPassword(password) {
 		return adminPasswordPreserve
 	}
-	if enabled || !password.IsFromSecret() {
+	if auth.IsEnabled || !password.IsFromSecret() {
 		return adminPasswordReplace
 	}
 	value := password.GetValue()
 	if value == "" {
-		return adminPasswordPreserve
+		// SecretVar has already resolved the reference and discarded its wire value.
+		// Only a fixed placeholder echoed by the dashboard signals preservation.
+		// A newly supplied reference that fails to resolve must be rejected.
+		var raw struct {
+			Auth struct {
+				Password struct {
+					Value string `json:"value"`
+				} `json:"admin_password"`
+			} `json:"auth_config"`
+		}
+		if json.Unmarshal(body, &raw) == nil && schemas.IsRedactionSentinel(raw.Auth.Password.Value) {
+			return adminPasswordPreserve
+		}
+		return adminPasswordReplace
 	}
 	saved := stored.GetValue()
 	if encrypt.IsPasswordHash(saved) {
 		if match, err := encrypt.CompareHash(saved, value); err == nil && match {
 			return adminPasswordPreserve
 		}
-	} else if saved == value {
+	} else if subtle.ConstantTimeCompare([]byte(saved), []byte(value)) == 1 {
 		return adminPasswordRehashLegacy
 	}
 	return adminPasswordReplace
@@ -1854,7 +1869,7 @@ func (h *ConfigHandler) prepareAuthConfig(ctx *fasthttp.RequestCtx, auth *authCo
 			}
 			auth.AdminUserName = stored.AdminUserName
 		}
-		action = getAdminPasswordAction(auth.AdminPassword, stored.AdminPassword, auth.IsEnabled)
+		action = getAdminPasswordAction(auth, stored.AdminPassword, ctx.PostBody())
 		credentialsReplaced := action == adminPasswordReplace || !auth.AdminUserName.Equals(stored.AdminUserName)
 		// A bypassed request must prove control to re-enable auth or replace
 		// credentials. Rehashing the same legacy password changes only its storage.

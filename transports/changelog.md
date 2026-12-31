@@ -85,7 +85,7 @@
 ## 🐞 Fixed
 
 - **Dashboard admin passwords** - First setup and password changes now accept valid passwords that match the 32-character secret mask. Invalid passwords are rejected before other settings are saved (thanks [@G-XD](https://github.com/G-XD)!) (#6414)
-- **Disabling dashboard auth** - An unresolved or unchanged secret reference keeps the stored password. New passwords are validated and hashed, and replacing credentials while auth is off still requires proof of control (thanks [@G-XD](https://github.com/G-XD)!) (#6414)
+- **Disabling dashboard auth** - An unchanged secret or a redacted reference that no longer resolves keeps the stored password. New passwords must resolve and pass validation before hashing. Replacing credentials while auth is off still requires proof of control (thanks [@G-XD](https://github.com/G-XD)!) (#6414)
 - **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
 - **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
 

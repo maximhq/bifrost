@@ -1992,6 +1992,7 @@ func TestUpdateConfig_RejectsInvalidAdminPasswordBeforeSaving(t *testing.T) {
 		{name: "first admin cannot use a placeholder", first: true, enabled: true, password: "<REDACTED>", message: "auth username and password must be provided"},
 		{name: "short mask", enabled: true, password: "****", message: "auth password must include"},
 		{name: "unresolved secret", enabled: true, password: "env.BIFROST_TEST_EMPTY_PASSWORD", message: "resolved to an empty value"},
+		{name: "disabling with a new unresolved reference", password: "env.BIFROST_TEST_EMPTY_PASSWORD", message: "resolved to an empty value"},
 		{name: "disabling with weak password", password: "weak", message: "auth password must include"},
 		{name: "disabling with weak secret", password: "env.BIFROST_TEST_WEAK_PASSWORD", message: "auth password must include"},
 	} {
@@ -2038,7 +2039,7 @@ func TestUpdateConfig_AdminPasswordWhileDisablingAuth(t *testing.T) {
 		name, password, resolved  string
 		disabled, legacy, replace bool
 	}{
-		{name: "unresolved secret", password: ref},
+		{name: "unresolved reference echoed with redaction placeholder", password: ref},
 		{name: "unchanged secret predating password policy", password: ref, resolved: "old"},
 		{name: "legacy plaintext needs no proof or logout", password: ref, resolved: "old", disabled: true, legacy: true},
 		{name: "new plaintext", password: `"` + newPass + `"`, replace: true},
