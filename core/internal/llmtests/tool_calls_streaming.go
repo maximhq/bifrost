@@ -351,7 +351,8 @@ func RunToolCallsStreamingTest(t *testing.T, client *bifrost.Bifrost, ctx contex
 			Model:    testConfig.ChatModel,
 			Input:    responsesMessages,
 			Params: &schemas.ResponsesParameters{
-				Tools: []schemas.ResponsesTool{*responsesTool},
+				MaxOutputTokens: testConfig.ResponsesMaxOutputTokens,
+				Tools:           []schemas.ResponsesTool{*responsesTool},
 			},
 			Fallbacks: testConfig.Fallbacks,
 		}

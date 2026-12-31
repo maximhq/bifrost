@@ -26,6 +26,8 @@
 
 ## ✨ Features
 
+- **Gnani AI** - Configure Gnani in the gateway and dashboard. [@ANAMASGARD](https://github.com/ANAMASGARD)
+- **Realtime WebSocket sessions** - Pass initial transcription settings to providers during the handshake. [@ANAMASGARD](https://github.com/ANAMASGARD)
 - **CoreWeave Forge provider** - Added `coreweave_forge` provider config, key schema (`coreweave_forge_key_config.project`), and per-key API/config.json persistence
 - **Alchemy Provider** - New `alchemy` provider for chat, Responses, text completions, audio transcriptions, Decisions and list models
 

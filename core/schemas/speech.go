@@ -19,6 +19,7 @@ func (r *BifrostSpeechRequest) GetRawRequestBody() []byte {
 }
 
 type BifrostSpeechResponse struct {
+	ResponseFormat      string                     `json:"-"` // Actual audio format when the provider resolves a container or codec alias.
 	Audio               []byte                     `json:"audio"`
 	Usage               *SpeechUsage               `json:"usage"`
 	Alignment           *SpeechAlignment           `json:"alignment,omitempty"`            // Character-level timing information

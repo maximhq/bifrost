@@ -98,6 +98,7 @@ jobs:
             api.groq.com:443
             api.mistral.ai:443
             api.openai.com:443
+            api.vachana.ai:443
             api.parasail.io:443
             api.perplexity.ai:443
             api.replicate.com:443
@@ -237,6 +238,7 @@ jobs:
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
           COREWEAVE_FORGE_API_KEY: ${{ secrets.COREWEAVE_FORGE_API_KEY }}
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
+          GNANI_API_KEY: ${{ secrets.GNANI_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}

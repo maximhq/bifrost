@@ -31,6 +31,9 @@ func TestSpeechContentType(t *testing.T) {
 		{"elevenlabs ulaw format", "ulaw_8000", raw, "application/octet-stream"},
 		{"empty format keeps the mp3 default", "", raw, "audio/mpeg"},
 		{"unknown format keeps the mp3 default", "weird", raw, "audio/mpeg"},
+		{"raw PCM", "raw", raw, "application/octet-stream"},
+		{"mu-law", "mulaw", raw, "application/octet-stream"},
+		{"Ogg container", "ogg", raw, "audio/ogg"},
 		{"empty audio", "wav", nil, "audio/wav"},
 		{"RIFF that is not WAVE", "", []byte("RIFF\x24\x00\x00\x00AVI "), "audio/mpeg"},
 	} {
@@ -42,6 +45,7 @@ func TestSpeechContentType(t *testing.T) {
 
 func TestSpeechAttachmentFilename(t *testing.T) {
 	for format, want := range map[string]string{
+		"raw": "speech.pcm", "mulaw": "speech.ulaw", "ogg": "speech.ogg",
 		"": "speech.mp3", "mp3": "speech.mp3", "mp3_22050_32": "speech.mp3", "opus": "speech.opus", "aac": "speech.aac",
 		"flac": "speech.flac", "wav": "speech.wav", "pcm_16000": "speech.pcm", "ulaw_8000": "speech.ulaw", "alaw_8000": "speech.alaw", "weird": "speech.mp3",
 	} {

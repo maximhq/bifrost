@@ -159,6 +159,11 @@ for v in e2e_seed_prefix; do
     add_env_var_if_set "$v"
 done
 
+# Only pass a readiness marker to Newman. Bifrost resolves the provider key.
+if [ -n "${GNANI_API_KEY:-}" ] || [ "${GNANI_CONFIGURED:-}" = "1" ]; then
+    cmd+=(--env-var "gnaniConfigured=1")
+fi
+
 # The live-model cache populates with one upstream round-trip's latency, and the
 # in-collection poll loop can busy-wait up to ~4s per attempt. Give scripts and
 # requests generous ceilings.
@@ -207,10 +212,11 @@ if [ -n "$BIFROST_BINARY" ]; then
         exit 1
     fi
     boot_clean_bifrost "$BIFROST_BINARY" "$PORT" || exit 1
-    BIFROST_BASE_URL="http://localhost:$PORT"
+    BIFROST_BASE_URL="http://127.0.0.1:$PORT"
     # Only a server booted clean holds no other providers that could delay the
     # aggregate listing, so the list-models-timeout upper bound applies only here.
     cmd+=(--env-var "clean_server=true")
+    cmd+=(--env-var "wiring_disposable_gateway=1")
 fi
 cmd+=(--env-var "vllm_fixture_url=$VLLM_FIXTURE_URL")
 if [ -n "${BIFROST_BASE_URL:-}" ]; then
