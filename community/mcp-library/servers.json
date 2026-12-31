@@ -2537,6 +2537,24 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "RPG AI Selfie",
+      "description": "Connect AI tools to RPG AI Selfie to browse character races, classes, scenes, and poses, manage selfie pools, check your gold balance, generate fantasy RPG portraits, and monitor portrait orders and job outputs. Hosted remotely by Peacekeeper Enterprises, LLC; requires an RPG AI Selfie account.",
+      "category": "AI Tools",
+      "connection_type": "http",
+      "connection_url": "https://rpgaiselfie.com/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://rpgaiselfie.com/connect",
+      "publisher": "Peacekeeper Enterprises, LLC",
+      "tags": [
+        "rpg-ai-selfie",
+        "rpg",
+        "portraits",
+        "image-generation",
+        "fantasy"
+      ],
+      "icon_url": "https://raw.githubusercontent.com/PeacekeeperMCP/rpg-ai-selfie-mcp/main/assets/icon.png"
     }
   ]
 }
