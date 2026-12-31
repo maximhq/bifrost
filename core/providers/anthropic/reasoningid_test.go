@@ -1022,3 +1022,168 @@ func TestToAnthropicResponsesResponseKeepsThinkingAfterComputerCall(t *testing.T
 		t.Fatalf("block order = %v, want %v", got, want)
 	}
 }
+
+func TestToAnthropicResponsesRequestKeepsThinkingBeforeMCPResult(t *testing.T) {
+	userMsg := schemas.ResponsesMessage{
+		Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("run tools")},
+	}
+	reasoning := func(sig string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+				{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("think " + sig), Signature: schemas.Ptr(sig)},
+			}},
+		}
+	}
+	mcpCall := func(id, name string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			ID:   schemas.Ptr(id),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeMCPCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID:    schemas.Ptr(id),
+				Name:      schemas.Ptr(name),
+				Arguments: schemas.Ptr(`{}`),
+			},
+		}
+	}
+	mcpResult := func(id, out string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeMCPCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr(id),
+				Output: &schemas.ResponsesToolMessageOutputStruct{
+					ResponsesToolCallOutputStr: schemas.Ptr(out),
+				},
+			},
+		}
+	}
+	fnCall := func(id, name string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			ID:   schemas.Ptr(id),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID:    schemas.Ptr(id),
+				Name:      schemas.Ptr(name),
+				Arguments: schemas.Ptr(`{}`),
+			},
+		}
+	}
+
+	describeBlocks := func(blocks []AnthropicContentBlock) []string {
+		out := make([]string, 0, len(blocks))
+		for _, b := range blocks {
+			switch b.Type {
+			case AnthropicContentBlockTypeThinking:
+				sig := ""
+				if b.Signature != nil {
+					sig = *b.Signature
+				}
+				out = append(out, "thinking:"+sig)
+			case AnthropicContentBlockTypeMCPToolUse:
+				id := ""
+				if b.ID != nil {
+					id = *b.ID
+				}
+				out = append(out, "mcp_tool_use:"+id)
+			case AnthropicContentBlockTypeToolUse:
+				id := ""
+				if b.ID != nil {
+					id = *b.ID
+				}
+				out = append(out, "tool_use:"+id)
+			case AnthropicContentBlockTypeMCPToolResult:
+				id := ""
+				if b.ToolUseID != nil {
+					id = *b.ToolUseID
+				}
+				out = append(out, "mcp_tool_result:"+id)
+			case AnthropicContentBlockTypeToolResult:
+				id := ""
+				if b.ToolUseID != nil {
+					id = *b.ToolUseID
+				}
+				out = append(out, "tool_result:"+id)
+			default:
+				out = append(out, string(b.Type))
+			}
+		}
+		return out
+	}
+
+	cases := []struct {
+		name          string
+		input         []schemas.ResponsesMessage
+		wantAssistant []string
+		wantResult    []string
+	}{
+		{
+			name: "mcp only with closing thinking",
+			input: []schemas.ResponsesMessage{
+				userMsg,
+				reasoning("sig-A"),
+				mcpCall("mcp_1", "lookup"),
+				reasoning("sig-B"),
+				mcpResult("mcp_1", "ok"),
+			},
+			wantAssistant: []string{"thinking:sig-A", "mcp_tool_use:mcp_1", "thinking:sig-B"},
+			wantResult:    []string{"mcp_tool_result:mcp_1"},
+		},
+		{
+			name: "mixed mcp and function calls with closing thinking",
+			input: []schemas.ResponsesMessage{
+				userMsg,
+				reasoning("sig-A"),
+				mcpCall("mcp_1", "lookup"),
+				fnCall("fn_1", "get_weather"),
+				reasoning("sig-B"),
+				mcpResult("mcp_1", "ok"),
+				toolOutputItem(schemas.ResponsesMessageTypeFunctionCallOutput, "fn_1"),
+			},
+			wantAssistant: []string{"thinking:sig-A", "mcp_tool_use:mcp_1", "tool_use:fn_1", "thinking:sig-B"},
+			wantResult:    []string{"mcp_tool_result:mcp_1", "tool_result:fn_1"},
+		},
+		{
+			name: "mcp only without closing thinking",
+			input: []schemas.ResponsesMessage{
+				userMsg,
+				reasoning("sig-A"),
+				mcpCall("mcp_1", "lookup"),
+				mcpResult("mcp_1", "ok"),
+			},
+			wantAssistant: []string{"thinking:sig-A", "mcp_tool_use:mcp_1"},
+			wantResult:    []string{"mcp_tool_result:mcp_1"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &schemas.BifrostContext{}
+			req := &schemas.BifrostResponsesRequest{
+				Model: "claude-opus-5-5",
+				Input: tc.input,
+			}
+			got, err := ToAnthropicResponsesRequest(ctx, req)
+			if err != nil {
+				t.Fatalf("ToAnthropicResponsesRequest: %v", err)
+			}
+			if len(got.Messages) != 3 {
+				t.Fatalf("len(Messages) = %d, want 3 (user, assistant, user-result)", len(got.Messages))
+			}
+			if got.Messages[1].Role != AnthropicMessageRoleAssistant {
+				t.Fatalf("Messages[1].Role = %q, want assistant", got.Messages[1].Role)
+			}
+			if gotBlocks := describeBlocks(got.Messages[1].Content.ContentBlocks); !reflect.DeepEqual(gotBlocks, tc.wantAssistant) {
+				t.Fatalf("assistant blocks = %v, want %v", gotBlocks, tc.wantAssistant)
+			}
+			if got.Messages[2].Role != AnthropicMessageRoleUser {
+				t.Fatalf("Messages[2].Role = %q, want user", got.Messages[2].Role)
+			}
+			if gotRes := describeBlocks(got.Messages[2].Content.ContentBlocks); !reflect.DeepEqual(gotRes, tc.wantResult) {
+				t.Fatalf("result blocks = %v, want %v", gotRes, tc.wantResult)
+			}
+		})
+	}
+}

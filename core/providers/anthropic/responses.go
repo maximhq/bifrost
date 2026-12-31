@@ -6973,6 +6973,9 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 						}
 					}
 				} else if msg.ResponsesToolMessage.CallID != nil {
+					// Close the assistant turn before processing MCP tool results (with tracking)
+					closeToolCallTurn()
+
 					// This is a tool result (user providing result of tool execution)
 					// Accumulate with other tool results
 					mcpToolResultBlock := convertBifrostMCPCallOutputToAnthropicToolResultBlock(&msg)
