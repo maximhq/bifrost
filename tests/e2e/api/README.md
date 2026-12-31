@@ -1197,7 +1197,11 @@ CI runs it this way from `.github/workflows/scripts/test-api-integrations.sh`.
 node runners/build-routing-wiring.mjs                                                  # regenerate after editing scenarios
 ```
 
-It calls real providers through `env.<NAME>` keys, so the server's environment
+The realtime scenarios run on `runners/provider-error-fixture.mjs`, which the
+runner starts (`--fixture-port`, default 8798), and need no provider key;
+`--folder "<scenario title>"` (repeatable) runs only the scenarios it names.
+
+The other scenarios call real providers through `env.<NAME>` keys, so the server's environment
 needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `AZURE_API_KEY` and
 `AZURE_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION`,
 and `VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS`. Both wiring collections send the

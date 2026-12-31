@@ -1,4 +1,5 @@
 import http from "node:http";
+import { acceptRealtime, answerCall, runSession, servesRealtime } from "./lib/realtime-fixture.mjs";
 
 const port = Number(process.env.PROVIDER_ERROR_FIXTURE_PORT || "8791");
 
@@ -221,10 +222,21 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
-	// Minting a realtime client secret, so a case can open a session with one. There is no /v1/realtime/calls:
-	// a create that gets past the gateway is answered 404.
+	// Minting a realtime client secret, so a case can open a session with one. /v1/realtime/calls answers only a
+	// "realtime-ok" model in the query: any other create that gets past the gateway is answered 404.
 	if (req.method === "POST" && path === "/v1/realtime/client_secrets") {
 		return send(200, {}, JSON.stringify({ value: "ek_fixture", expires_at: Math.floor(Date.now() / 1000) + 600 }));
+	}
+	const callModel = new URL(req.url, "http://localhost").searchParams.get("model");
+	if (req.method === "POST" && path === "/v1/realtime/calls" && servesRealtime(callModel)) {
+		return answerCall(req, res, callModel);
+	}
+	// Opens a realtime WebSocket for a collection, which cannot, and answers with what its client saw.
+	if (req.method === "POST" && path === "/__realtime") {
+		const chunks = [];
+		req.on("data", (c) => chunks.push(c));
+		req.on("end", async () => send(200, {}, JSON.stringify({ data: [await runSession(JSON.parse(Buffer.concat(chunks)))] })));
+		return;
 	}
 	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages" && path !== "/v1/embeddings" && path !== "/v1/decisions")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
@@ -415,6 +427,7 @@ const server = http.createServer((req, res) => {
 	});
 });
 
+server.on("upgrade", acceptRealtime);
 server.listen(port, "127.0.0.1", () => {
 	console.log(`provider-error-fixture listening on http://127.0.0.1:${port}`);
 });

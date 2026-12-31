@@ -1188,7 +1188,7 @@ test("routing-wiring: a virtual key update builds its provider configs as litera
     const configs = JSON.parse(body).provider_configs;
     assert.ok(Array.isArray(configs) && configs.length > 0, `${item.name} sent no provider configs: ${body}`);
     for (const cfg of configs) {
-      const order = ["provider", "allowed_models", "key_ids", "id", "weight"];
+      const order = ["provider", "allowed_models", "blacklisted_models", "key_ids", "id", "weight"];
       const keys = Object.keys(cfg);
       assert.deepStrictEqual(keys, order.filter((k) => keys.includes(k)), `${item.name} config fields out of order: ${JSON.stringify(cfg)}`);
     }

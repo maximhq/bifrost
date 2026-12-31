@@ -173,4 +173,26 @@ test("a realtime client secret is minted, and a session create is not answered",
   assert.equal(secret.value, "ek_fixture");
   assert.ok(secret.expires_at > Date.now() / 1000, "the secret has not expired");
   assert.equal((await post({}, "/v1/realtime/calls")).status, 404);
+  assert.equal((await post({}, "/v1/realtime/calls?model=gpt-realtime")).status, 404);
+});
+
+test("a realtime-ok model answers a call and a session, and any other model is refused", async (t) => {
+  const post = await startFixture(t);
+  const call = await post({}, "/v1/realtime/calls?model=realtime-ok~a");
+  assert.equal(call.status, 201);
+  assert.match(call.headers.get("location"), /^\/v1\/realtime\/calls\/rtc_/);
+  assert.equal(await call.text(), "v=0\r\ns=realtime-ok~a\r\n");
+
+  const session = async (model) => {
+    const url = `${call.url.split("/v1/")[0]}/v1/realtime?model=${model}`;
+    return (await (await post({ url, until: "response.done" }, "/__realtime")).json()).data[0];
+  };
+  const ran = await session("realtime-ok~a");
+  assert.equal(ran.status, 101);
+  assert.deepEqual(ran.events.map((e) => e.type), ["session.created", "response.created", "response.done"]);
+  assert.equal(ran.events[0].session.model, "realtime-ok~a");
+  assert.equal(ran.events[2].response.usage.total_tokens, 30);
+  const refused = await session("gpt-realtime");
+  assert.equal(refused.status, 404);
+  assert.deepEqual(refused.events, []);
 });
