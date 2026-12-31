@@ -132,6 +132,205 @@ func TestToChatMessages_AttachesReasoningToNextAssistantMessage(t *testing.T) {
 	}
 }
 
+func TestToChatMessages_KeepsReasoningThatClosesTheTurn(t *testing.T) {
+	text := "closing thought"
+	signature := "sig_last"
+
+	chatMessages := ToChatMessages([]ResponsesMessage{
+		{Role: Ptr(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: Ptr("hi")}},
+		{Role: Ptr(ResponsesInputMessageRoleAssistant), Content: &ResponsesMessageContent{ContentStr: Ptr("Hello!")}},
+		{
+			Type: Ptr(ResponsesMessageTypeReasoning),
+			Role: Ptr(ResponsesInputMessageRoleAssistant),
+			Content: &ResponsesMessageContent{
+				ContentBlocks: []ResponsesMessageContentBlock{
+					{Type: ResponsesOutputMessageContentTypeReasoning, Text: &text, Signature: &signature},
+				},
+			},
+		},
+	}, nil)
+
+	if len(chatMessages) != 2 {
+		t.Fatalf("expected user + assistant, got %d messages", len(chatMessages))
+	}
+	assistant := chatMessages[1].ChatAssistantMessage
+	if assistant == nil || assistant.Reasoning == nil || *assistant.Reasoning != text {
+		t.Fatalf("trailing reasoning was dropped: %#v", assistant)
+	}
+	if len(assistant.ReasoningDetails) != 1 || assistant.ReasoningDetails[0].Signature == nil || *assistant.ReasoningDetails[0].Signature != signature {
+		t.Fatalf("trailing reasoning signature not kept: %#v", assistant.ReasoningDetails)
+	}
+}
+
+func TestToChatMessages_KeepsClosingReasoningBeforeNextUserTurn(t *testing.T) {
+	reasoning := func(text, signature string) ResponsesMessage {
+		return ResponsesMessage{
+			Type: Ptr(ResponsesMessageTypeReasoning),
+			Role: Ptr(ResponsesInputMessageRoleAssistant),
+			Content: &ResponsesMessageContent{
+				ContentBlocks: []ResponsesMessageContentBlock{
+					{Type: ResponsesOutputMessageContentTypeReasoning, Text: &text, Signature: &signature},
+				},
+			},
+		}
+	}
+	user := func(text string) ResponsesMessage {
+		return ResponsesMessage{Role: Ptr(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: Ptr(text)}}
+	}
+
+	t.Run("after assistant text", func(t *testing.T) {
+		var sources []int
+		chatMessages := ToChatMessages([]ResponsesMessage{
+			user("hi"),
+			{Role: Ptr(ResponsesInputMessageRoleAssistant), Content: &ResponsesMessageContent{ContentStr: Ptr("Hello!")}},
+			reasoning("closing", "sig_a"),
+			user("next"),
+		}, &sources)
+
+		if len(chatMessages) != 3 {
+			t.Fatalf("expected user + assistant + user, got %d messages: %#v", len(chatMessages), chatMessages)
+		}
+		if chatMessages[1].Role != ChatMessageRoleAssistant || chatMessages[2].Role != ChatMessageRoleUser {
+			t.Fatalf("closing reasoning moved past the next user turn: roles %s, %s", chatMessages[1].Role, chatMessages[2].Role)
+		}
+		assistant := chatMessages[1].ChatAssistantMessage
+		if assistant == nil || assistant.Reasoning == nil || *assistant.Reasoning != "closing" {
+			t.Fatalf("closing reasoning not on the assistant turn it closes: %#v", assistant)
+		}
+		if len(sources) != len(chatMessages) {
+			t.Fatalf("sources %v not aligned with %d messages", sources, len(chatMessages))
+		}
+	})
+
+	t.Run("reasoning-only turn", func(t *testing.T) {
+		var sources []int
+		chatMessages := ToChatMessages([]ResponsesMessage{
+			user("hi"),
+			reasoning("only thought", "sig_b"),
+			user("next"),
+		}, &sources)
+
+		if len(chatMessages) != 3 {
+			t.Fatalf("expected user + assistant + user, got %d messages: %#v", len(chatMessages), chatMessages)
+		}
+		roles := []ChatMessageRole{chatMessages[0].Role, chatMessages[1].Role, chatMessages[2].Role}
+		if roles[0] != ChatMessageRoleUser || roles[1] != ChatMessageRoleAssistant || roles[2] != ChatMessageRoleUser {
+			t.Fatalf("expected user, assistant, user; got %v", roles)
+		}
+		details := chatMessages[1].ChatAssistantMessage.ReasoningDetails
+		if len(details) != 1 || details[0].Signature == nil || *details[0].Signature != "sig_b" {
+			t.Fatalf("reasoning-only turn lost its signature: %#v", details)
+		}
+		if want := []int{0, -1, 2}; len(sources) != 3 || sources[0] != want[0] || sources[1] != want[1] || sources[2] != want[2] {
+			t.Fatalf("sources = %v, want %v", sources, want)
+		}
+	})
+}
+
+func TestToChatMessages_MergesClosingReasoningIntoExistingReasoning(t *testing.T) {
+	reasoning := func(text, signature string) ResponsesMessage {
+		return ResponsesMessage{
+			Type: Ptr(ResponsesMessageTypeReasoning),
+			Role: Ptr(ResponsesInputMessageRoleAssistant),
+			Content: &ResponsesMessageContent{
+				ContentBlocks: []ResponsesMessageContentBlock{
+					{Type: ResponsesOutputMessageContentTypeReasoning, Text: &text, Signature: &signature},
+				},
+			},
+		}
+	}
+
+	chatMessages := ToChatMessages([]ResponsesMessage{
+		{Role: Ptr(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: Ptr("hi")}},
+		reasoning("opening", "sig_a"),
+		{Role: Ptr(ResponsesInputMessageRoleAssistant), Content: &ResponsesMessageContent{ContentStr: Ptr("Hello!")}},
+		reasoning("closing", "sig_b"),
+	}, nil)
+
+	if len(chatMessages) != 2 {
+		t.Fatalf("expected user + assistant, got %d messages", len(chatMessages))
+	}
+	assistant := chatMessages[1].ChatAssistantMessage
+	if assistant == nil || assistant.Reasoning == nil || *assistant.Reasoning != "opening\nclosing" {
+		t.Fatalf("closing reasoning missing from Reasoning: %#v", assistant)
+	}
+	if len(assistant.ReasoningDetails) != 2 {
+		t.Fatalf("expected both reasoning runs in ReasoningDetails, got %#v", assistant.ReasoningDetails)
+	}
+	for i, d := range assistant.ReasoningDetails {
+		if d.Index != i {
+			t.Fatalf("reasoning detail %d has index %d, want sequential indexes: %#v", i, d.Index, assistant.ReasoningDetails)
+		}
+	}
+}
+
+// Two reasoning runs can join one chat message: one before its text and one after its tool
+// call, or one that closes the turn. Reasoning is all that chat upstreams receive, so it must
+// hold each run's text exactly once.
+func TestToChatMessages_KeepsEveryReasoningRunTextOnce(t *testing.T) {
+	reasoning := func(text string) ResponsesMessage {
+		return ResponsesMessage{
+			Type: Ptr(ResponsesMessageTypeReasoning),
+			Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{
+				{Type: ResponsesOutputMessageContentTypeReasoning, Text: &text, Signature: Ptr("sig-" + text)},
+			}},
+		}
+	}
+	message := func(role ResponsesMessageRoleType, text string) ResponsesMessage {
+		return ResponsesMessage{Type: Ptr(ResponsesMessageTypeMessage), Role: &role, Content: &ResponsesMessageContent{ContentStr: &text}}
+	}
+	user := message(ResponsesInputMessageRoleUser, "go")
+	text := message(ResponsesInputMessageRoleAssistant, "X")
+	call := ResponsesMessage{Type: Ptr(ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &ResponsesToolMessage{
+		CallID: Ptr("c1"), Name: Ptr("get_weather"), Arguments: Ptr("{}"),
+	}}
+	output := ResponsesMessage{Type: Ptr(ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &ResponsesToolMessage{
+		CallID: Ptr("c1"), Output: &ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: Ptr("ok")},
+	}}
+
+	for _, tc := range []struct {
+		name      string
+		input     []ResponsesMessage
+		wantRoles []ChatMessageRole
+		wantCalls int
+	}{
+		{"run after the tool call", []ResponsesMessage{user, reasoning("AAA"), text, call, reasoning("BBB"), output},
+			[]ChatMessageRole{ChatMessageRoleUser, ChatMessageRoleAssistant, ChatMessageRoleTool}, 1},
+		{"run that closes the turn", []ResponsesMessage{user, reasoning("AAA"), text, reasoning("BBB"), user},
+			[]ChatMessageRole{ChatMessageRoleUser, ChatMessageRoleAssistant, ChatMessageRoleUser}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ToChatMessages(tc.input, nil)
+			var roles []ChatMessageRole
+			for _, m := range got {
+				roles = append(roles, m.Role)
+			}
+			if !slices.Equal(roles, tc.wantRoles) {
+				t.Fatalf("roles = %v, want %v", roles, tc.wantRoles)
+			}
+			assistant := got[1].ChatAssistantMessage
+			if assistant == nil || len(assistant.ToolCalls) != tc.wantCalls {
+				t.Fatalf("assistant message = %#v, want %d tool calls", assistant, tc.wantCalls)
+			}
+			if len(assistant.ReasoningDetails) != 2 {
+				t.Fatalf("got %d reasoning details, want 2: %#v", len(assistant.ReasoningDetails), assistant.ReasoningDetails)
+			}
+			for i, want := range []string{"AAA", "BBB"} {
+				d := assistant.ReasoningDetails[i]
+				if d.Index != i || d.Text == nil || *d.Text != want || d.Signature == nil || *d.Signature != "sig-"+want {
+					t.Fatalf("reasoning detail %d = %#v, want text %s at index %d", i, d, want, i)
+				}
+			}
+			if assistant.Reasoning == nil {
+				t.Fatal("assistant message has no reasoning text")
+			}
+			if want := "AAA\nBBB"; *assistant.Reasoning != want {
+				t.Fatalf("Reasoning = %q, want %q", *assistant.Reasoning, want)
+			}
+		})
+	}
+}
+
 func TestToChatMessages_AttachesReasoningToToolCallAssistantMessage(t *testing.T) {
 	reasoningText := "I need to call the search tool."
 
@@ -3180,6 +3379,122 @@ func TestToolChoiceAllowedTools_CustomEntryNameSurvivesResponses(t *testing.T) {
 	back := rtc.ToChatToolChoice().ChatToolChoiceStruct.AllowedTools.Tools[0]
 	if back.Type != "custom" || back.Custom == nil || back.Custom.Name != "exec" || back.Function.Name != "" {
 		t.Fatalf("chat entry = %+v", back)
+	}
+}
+
+func reasoningOnlyResponse() []ResponsesMessage {
+	return []ResponsesMessage{{
+		Type: Ptr(ResponsesMessageTypeReasoning),
+		Role: Ptr(ResponsesInputMessageRoleAssistant),
+		Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{
+			{Type: ResponsesOutputMessageContentTypeReasoning, Text: Ptr("thinking"), Signature: Ptr("sig-only")},
+		}},
+	}}
+}
+
+func TestToChatMessages_KeepsReasoningOnlyTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		history []ResponsesMessage
+	}{
+		{"only output", nil},
+		{"after user message", []ResponsesMessage{{Role: Ptr(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: Ptr("hi")}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sources []int
+			got := ToChatMessages(append(tc.history, reasoningOnlyResponse()...), &sources)
+			if len(got) != len(tc.history)+1 {
+				t.Fatalf("got %d messages, want %d", len(got), len(tc.history)+1)
+			}
+			msg := got[len(got)-1]
+			assistant := msg.ChatAssistantMessage
+			if msg.Role != ChatMessageRoleAssistant || assistant == nil || assistant.Reasoning == nil || *assistant.Reasoning != "thinking" {
+				t.Fatalf("reasoning-only assistant message missing: %#v", msg)
+			}
+			if len(assistant.ReasoningDetails) != 1 || assistant.ReasoningDetails[0].Signature == nil || *assistant.ReasoningDetails[0].Signature != "sig-only" {
+				t.Fatalf("reasoning signature missing: %#v", assistant.ReasoningDetails)
+			}
+		})
+	}
+}
+
+func TestToChatRequest_DropsOrphanReasoning(t *testing.T) {
+	encryptedOnly := ResponsesMessage{
+		Type: Ptr(ResponsesMessageTypeReasoning),
+		ResponsesReasoning: &ResponsesReasoning{
+			EncryptedContent: Ptr("enc-blob"),
+		},
+	}
+	userHi := ResponsesMessage{
+		Role:    Ptr(ResponsesInputMessageRoleUser),
+		Content: &ResponsesMessageContent{ContentStr: Ptr("hi")},
+	}
+	userAgain := ResponsesMessage{
+		Role:    Ptr(ResponsesInputMessageRoleUser),
+		Content: &ResponsesMessageContent{ContentStr: Ptr("again")},
+	}
+	assistantHello := ResponsesMessage{
+		Type:    Ptr(ResponsesMessageTypeMessage),
+		Role:    Ptr(ResponsesInputMessageRoleAssistant),
+		Content: &ResponsesMessageContent{ContentStr: Ptr("hello")},
+	}
+
+	t.Run("reasoning between two user messages does not synthesize empty assistant", func(t *testing.T) {
+		chatReq := (&BifrostResponsesRequest{
+			Input: []ResponsesMessage{userHi, encryptedOnly, userAgain},
+		}).ToChatRequest()
+		if len(chatReq.Input) != 2 {
+			t.Fatalf("got %d messages, want 2: %#v", len(chatReq.Input), chatReq.Input)
+		}
+		if chatReq.Input[0].Role != ChatMessageRoleUser || chatReq.Input[1].Role != ChatMessageRoleUser {
+			t.Fatalf("unexpected roles: %#v", chatReq.Input)
+		}
+	})
+
+	t.Run("trailing reasoning after user message does not synthesize empty assistant prefill", func(t *testing.T) {
+		chatReq := (&BifrostResponsesRequest{
+			Input: []ResponsesMessage{userHi, encryptedOnly},
+		}).ToChatRequest()
+		if len(chatReq.Input) != 1 || chatReq.Input[0].Role != ChatMessageRoleUser {
+			t.Fatalf("got %d messages, want 1 user message: %#v", len(chatReq.Input), chatReq.Input)
+		}
+	})
+
+	t.Run("reasoning after existing assistant message still merges into it", func(t *testing.T) {
+		chatReq := (&BifrostResponsesRequest{
+			Input: []ResponsesMessage{userHi, assistantHello, encryptedOnly, userAgain},
+		}).ToChatRequest()
+		if len(chatReq.Input) != 3 {
+			t.Fatalf("got %d messages, want 3: %#v", len(chatReq.Input), chatReq.Input)
+		}
+		assistant := chatReq.Input[1].ChatAssistantMessage
+		if chatReq.Input[1].Role != ChatMessageRoleAssistant || assistant == nil || len(assistant.ReasoningDetails) != 1 {
+			t.Fatalf("expected reasoning merged into existing assistant message, got %#v", chatReq.Input[1])
+		}
+	})
+}
+
+func TestToBifrostChatResponse_ReasoningOnlyOutput(t *testing.T) {
+	chatResp := (&BifrostResponsesResponse{
+		Status: Ptr(ResponsesResponseStatusCompleted),
+		Output: reasoningOnlyResponse(),
+	}).ToBifrostChatResponse()
+
+	if chatResp == nil || len(chatResp.Choices) != 1 {
+		t.Fatalf("expected one choice, got %#v", chatResp)
+	}
+	msg := chatResp.Choices[0].Message
+	if msg == nil || msg.ChatAssistantMessage == nil || msg.ChatAssistantMessage.Reasoning == nil || *msg.ChatAssistantMessage.Reasoning != "thinking" {
+		t.Fatalf("reasoning-only choice missing reasoning: %#v", msg)
+	}
+}
+
+func BenchmarkToChatMessagesReasoningOnly(b *testing.B) {
+	input := reasoningOnlyResponse()
+	var sources []int
+	for b.Loop() {
+		sources = sources[:0]
+		ToChatMessages(input, &sources)
 	}
 }
 

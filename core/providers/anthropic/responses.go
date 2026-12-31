@@ -5242,9 +5242,9 @@ func (req *AnthropicMessageRequest) ToBifrostResponsesRequest(ctx *schemas.Bifro
 	var bifrostMessages []schemas.ResponsesMessage
 
 	// Convert regular messages using the new conversion method
-	// A bare Claude id converts before governance picks a provider, so it may still be routed
-	// to Bedrock; keep signed thinking blocks where the client sent them for every Claude id.
-	convertedMessages := convertAnthropicMessagesToBifrostMessages(ctx, req.Messages, req.System, false, provider == schemas.Bedrock, schemas.IsAnthropicModel(model))
+	// Keep each thinking run where the client sent it, whatever the model id: a signed block
+	// that moved is rejected, and the id does not say which provider will serve the turn.
+	convertedMessages := convertAnthropicMessagesToBifrostMessages(ctx, req.Messages, req.System, false, provider == schemas.Bedrock, true)
 	bifrostMessages = append(bifrostMessages, convertedMessages...)
 
 	// Convert tools if present
@@ -6089,10 +6089,10 @@ func (response *AnthropicMessageResponse) ToBifrostResponsesResponse(ctx *schema
 				ContentBlocks: response.Content,
 			},
 		}
-		// A Claude turn keeps each thinking run at its position, so the output replayed as
-		// the next request's input (or returned on /anthropic/v1/messages) keeps every
-		// signed thinking block after the content it was produced after.
-		outputMessages := providerUtils.ClaudeThinkingOutputItems(convertAnthropicMessagesToBifrostMessages(ctx, []AnthropicMessage{tempMsg}, nil, true, false, schemas.IsAnthropicModel(response.Model)))
+		// Keep each thinking run at its wire position: a client replays this turn, and
+		// Anthropic rejects thinking blocks that moved. The backend already produced this
+		// order, so emitting it as-is is always the faithful translation (no model gate).
+		outputMessages := providerUtils.ClaudeThinkingOutputItems(convertAnthropicMessagesToBifrostMessages(ctx, []AnthropicMessage{tempMsg}, nil, true, false, true))
 		if len(outputMessages) > 0 {
 			// Lift the response-level code-execution container onto every
 			// code_interpreter_call so it round-trips (id is neutral; expiry is carried).
@@ -6625,6 +6625,16 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 		}
 	}
 
+	// closeToolCallTurn flushes the tool calls of the assistant turn a tool output ends.
+	// Reasoning still buffered arrived after those calls and belongs to the same turn, so it
+	// goes out after them; with no turn being built it stays buffered.
+	closeToolCallTurn := func() {
+		if currentAssistantMessage != nil && len(pendingToolCalls) > 0 {
+			queuePendingReasoning()
+		}
+		flushPendingToolCallsWithTracking()
+	}
+
 	trimIndex := len(bifrostMessages)
 	if isRequestMessage && ctx.Value(schemas.BifrostContextKeySupportsAssistantPrefill) == false {
 		for trimIndex > 0 {
@@ -6884,8 +6894,8 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 			}
 
 		case schemas.ResponsesMessageTypeFunctionCallOutput:
-			// Flush any pending tool calls first before processing tool results (with tracking)
-			flushPendingToolCallsWithTracking()
+			// Close the assistant turn before processing tool results (with tracking)
+			closeToolCallTurn()
 
 			// Accumulate tool result blocks - they will be merged into a single user message
 			// This is required because Anthropic/Bedrock expect all tool results for parallel
@@ -6963,6 +6973,9 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 						}
 					}
 				} else if msg.ResponsesToolMessage.CallID != nil {
+					// Close the assistant turn before processing MCP tool results (with tracking)
+					closeToolCallTurn()
+
 					// This is a tool result (user providing result of tool execution)
 					// Accumulate with other tool results
 					mcpToolResultBlock := convertBifrostMCPCallOutputToAnthropicToolResultBlock(&msg)
@@ -7136,8 +7149,8 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 			}
 
 		case schemas.ResponsesMessageTypeComputerCallOutput:
-			// Flush any pending tool calls first before processing tool results (with tracking)
-			flushPendingToolCallsWithTracking()
+			// Close the assistant turn before processing tool results (with tracking)
+			closeToolCallTurn()
 
 			// Accumulate computer call output with other tool results
 			computerResultBlock := convertBifrostComputerCallOutputToAnthropicToolResultBlock(&msg)
@@ -7156,7 +7169,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 			schemas.ResponsesMessageTypeShellCallOutput,
 			schemas.ResponsesMessageTypeApplyPatchCallOutput,
 			schemas.ResponsesMessageTypeCustomToolCallOutput:
-			flushPendingToolCallsWithTracking()
+			closeToolCallTurn()
 
 			// Held until the next flush so a later function_call_output still leads the turn.
 			toolOutputMsg := convertBifrostToolOutputToAnthropicMessage(&msg)
@@ -7178,8 +7191,8 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 
 	// A response can end in thinking (a max_tokens stop after the model thought), and that
 	// reasoning has no later item to join. It goes out last, after every committed block, so
-	// the response keeps what the model produced in order. A request leaves it out: a
-	// replayed turn may not end in thinking. Signature-only items after the answer's text
+	// the response keeps what the model produced in order. A request leaves it out: the
+	// input may not end in thinking. Signature-only items after the answer's text
 	// carry no thinking and would end the answer in redacted_thinking, so they are left out,
 	// as the stream drops them. Encrypted content stays with the thinking of its own item.
 	if !isRequestMessage && len(pendingReasoningContentBlocks) > pendingThroughThinking && hasAnthropicText(anthropicMessages) {

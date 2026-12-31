@@ -639,3 +639,551 @@ func TestOrderedConversionKeepsEmbeddedReasoningIDsPerRun(t *testing.T) {
 		t.Fatalf("different-id redacted block not kept as its own item: %+v", other)
 	}
 }
+
+// outputKinds names each Responses output item by kind, so the /v1/responses output
+// shape can be pinned directly.
+func outputKinds(msgs []schemas.ResponsesMessage) []string {
+	var out []string
+	for _, m := range msgs {
+		switch {
+		case m.Type != nil && *m.Type == schemas.ResponsesMessageTypeReasoning:
+			out = append(out, "reasoning")
+		case m.Type != nil && *m.Type == schemas.ResponsesMessageTypeFunctionCall:
+			out = append(out, "function_call")
+		default:
+			out = append(out, "message")
+		}
+	}
+	return out
+}
+
+// A non-streaming response is converted to Responses and back before the client sees it
+// on /anthropic/v1/messages. Claude's thinking blocks must come back where it wrote them,
+// or replaying the turn is rejected as a modified thinking block.
+func TestResponsesRoundTripKeepsInterleavedThinkingOrder(t *testing.T) {
+	ctx := &schemas.BifrostContext{}
+	resp := &AnthropicMessageResponse{
+		ID:      "msg_1",
+		Type:    "message",
+		Role:    "assistant",
+		Model:   "claude-opus-5-5",
+		Content: interleavedThinkingTurn(),
+	}
+
+	bifrostResp := resp.ToBifrostResponsesResponse(ctx)
+	back := ToAnthropicResponsesResponse(ctx, bifrostResp)
+
+	got, want := blockLabels(back.Content), blockLabels(resp.Content)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("block order changed:\n got  %v\n want %v", got, want)
+	}
+
+	// /v1/responses sees the same split: a reasoning item per thinking run (the redacted
+	// block with its own id is a separate item), each between the message and
+	// function_call items it sits between.
+	wantKinds := []string{"reasoning", "message", "function_call", "reasoning", "reasoning", "message", "function_call", "reasoning", "function_call"}
+	if kinds := outputKinds(bifrostResp.Output); !reflect.DeepEqual(kinds, wantKinds) {
+		t.Fatalf("output item kinds = %v, want %v", kinds, wantKinds)
+	}
+}
+
+// Vertex and Bedrock InvokeModel decode the provider body into the same
+// AnthropicMessageResponse and call the same converter. The response is converted in wire
+// order whatever model id it reports: the backend already produced that order, and a
+// missing model id must not be treated as a third-party backend.
+func TestToBifrostResponsesResponseThinkingOrderByModelID(t *testing.T) {
+	wireOrder := []string{"reasoning", "message", "function_call", "reasoning", "reasoning", "message", "function_call", "reasoning", "function_call"}
+	cases := []struct {
+		name  string
+		model string
+		want  []string
+	}{
+		{"anthropic", "claude-opus-5-5", wireOrder},
+		{"vertex", "claude-opus-5-5@20261001", wireOrder},
+		{"bedrock invoke", "anthropic.claude-opus-5-5-v1:0", wireOrder},
+		{"compatible third party", "glm-5", wireOrder},
+		{"empty model", "", wireOrder},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &AnthropicMessageResponse{ID: "msg_1", Type: "message", Role: "assistant", Model: tc.model, Content: interleavedThinkingTurn()}
+			got := outputKinds(resp.ToBifrostResponsesResponse(&schemas.BifrostContext{}).Output)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("output item kinds = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// chatAssistantTurn is what one assistant Chat message carries, in a comparable form.
+type chatAssistantTurn struct {
+	text       string
+	callIDs    []string
+	signatures []string
+}
+
+// chatAssistantTurns lists every assistant message with its text, tool call ids and
+// reasoning detail signatures.
+func chatAssistantTurns(t *testing.T, messages []schemas.ChatMessage) []chatAssistantTurn {
+	t.Helper()
+	var turns []chatAssistantTurn
+	for _, m := range messages {
+		if m.Role != schemas.ChatMessageRoleAssistant {
+			continue
+		}
+		if m.ChatAssistantMessage == nil {
+			t.Fatalf("assistant message without an assistant body: %+v", m)
+		}
+		var turn chatAssistantTurn
+		if m.Content != nil {
+			if m.Content.ContentStr != nil {
+				turn.text = *m.Content.ContentStr
+			}
+			for _, block := range m.Content.ContentBlocks {
+				if block.Text != nil {
+					turn.text += *block.Text
+				}
+			}
+		}
+		for _, call := range m.ChatAssistantMessage.ToolCalls {
+			if call.ID == nil {
+				t.Fatalf("tool call without an id: %+v", call)
+			}
+			turn.callIDs = append(turn.callIDs, *call.ID)
+		}
+		for _, d := range m.ChatAssistantMessage.ReasoningDetails {
+			if d.Signature != nil {
+				turn.signatures = append(turn.signatures, *d.Signature)
+			}
+		}
+		turns = append(turns, turn)
+	}
+	return turns
+}
+
+// The Responses->Chat fallback buffers each reasoning item and attaches it to the next
+// assistant message it flushes. Placement is per Chat message, not per run: the tool call
+// that precedes a run is still buffered when the run arrives, so the run rides on the
+// message containing that tool call (a limit of the Chat shape, out of scope here).
+func TestInterleavedThinkingOutputToChatMessagesAttachesRunsToFlushingMessage(t *testing.T) {
+	resp := &AnthropicMessageResponse{ID: "msg_1", Type: "message", Role: "assistant", Model: "claude-opus-5-5", Content: interleavedThinkingTurn()}
+	chat := schemas.ToChatMessages(resp.ToBifrostResponsesResponse(&schemas.BifrostContext{}).Output, nil)
+
+	want := []chatAssistantTurn{
+		{text: "x0", callIDs: []string{"toolu_0"}, signatures: []string{"sig-1"}},
+		{text: "x1", callIDs: []string{"toolu_1", "toolu_2"}, signatures: []string{"sig-2"}},
+	}
+	if got := chatAssistantTurns(t, chat); !reflect.DeepEqual(got, want) {
+		t.Fatalf("assistant messages:\n got  %+v\n want %+v", got, want)
+	}
+}
+
+// replayAfterResponse converts a non-streaming response, replays its output between a user
+// message and the items that follow it, and returns the labels of each assistant message the
+// Anthropic request carries.
+func replayAfterResponse(t *testing.T, model string, content []AnthropicContentBlock, after ...schemas.ResponsesMessage) [][]string {
+	t.Helper()
+	ctx := &schemas.BifrostContext{}
+	resp := &AnthropicMessageResponse{ID: "msg_1", Type: "message", Role: "assistant", Model: model, Content: content}
+	input := []schemas.ResponsesMessage{{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("go")},
+	}}
+	input = append(input, resp.ToBifrostResponsesResponse(ctx).Output...)
+	input = append(input, after...)
+	out, err := ToAnthropicResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: schemas.Anthropic, Model: model, Input: input})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var turns [][]string
+	for _, m := range out.Messages {
+		if m.Role == AnthropicMessageRoleAssistant {
+			turns = append(turns, blockLabels(m.Content.ContentBlocks))
+		}
+	}
+	return turns
+}
+
+// toolOutputItem is the item a client sends back for a tool call.
+func toolOutputItem(itemType schemas.ResponsesMessageType, callID string) schemas.ResponsesMessage {
+	return schemas.ResponsesMessage{
+		Type: schemas.Ptr(itemType),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID: schemas.Ptr(callID),
+			Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("ok")},
+		},
+	}
+}
+
+// Thinking can close a turn that called tools. The tool result ends that turn, so the
+// thinking stays in it after the calls, whichever kind of tool result ends it.
+func TestToAnthropicResponsesRequestKeepsThinkingBeforeToolResult(t *testing.T) {
+	th := func(sig string) AnthropicContentBlock {
+		return AnthropicContentBlock{Type: AnthropicContentBlockTypeThinking, Thinking: schemas.Ptr("t"), Signature: schemas.Ptr(sig)}
+	}
+	tool := AnthropicContentBlock{Type: AnthropicContentBlockTypeToolUse, ID: schemas.Ptr("toolu_0"), Name: schemas.Ptr("get_weather"), Input: []byte(`{}`)}
+	computer := AnthropicContentBlock{Type: AnthropicContentBlockTypeToolUse, ID: schemas.Ptr("toolu_0"), Name: schemas.Ptr("computer"), Input: []byte(`{"action":"screenshot"}`)}
+	functionOutput := toolOutputItem(schemas.ResponsesMessageTypeFunctionCallOutput, "toolu_0")
+	computerOutput := schemas.ResponsesMessage{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeComputerCallOutput),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID: schemas.Ptr("toolu_0"),
+			Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesComputerToolCallOutput: &schemas.ResponsesComputerToolCallOutputData{
+				Type: "computer_screenshot", ImageURL: schemas.Ptr("data:image/png;base64,aGk="),
+			}},
+		},
+	}
+	closing := []AnthropicContentBlock{th("sig-A"), tool, th("sig-B")}
+	kept := [][]string{{"thinking:sig-A", "tool:toolu_0", "thinking:sig-B"}}
+	for _, model := range []string{"glm-5", "claude-opus-5-5"} {
+		for _, tc := range []struct {
+			name    string
+			content []AnthropicContentBlock
+			after   []schemas.ResponsesMessage
+			want    [][]string
+		}{
+			{"function output", closing, []schemas.ResponsesMessage{functionOutput}, kept},
+			{"computer output", []AnthropicContentBlock{th("sig-A"), computer, th("sig-B")}, []schemas.ResponsesMessage{computerOutput}, kept},
+			{"custom tool output first", closing, []schemas.ResponsesMessage{toolOutputItem(schemas.ResponsesMessageTypeCustomToolCallOutput, "call_custom"), functionOutput}, kept},
+			{"nothing pending", []AnthropicContentBlock{th("sig-A"), tool}, []schemas.ResponsesMessage{functionOutput}, [][]string{{"thinking:sig-A", "tool:toolu_0"}}},
+			// Nothing ends the turn, and a request may not end in thinking.
+			{"thinking ends the input", closing, nil, [][]string{{"thinking:sig-A", "tool:toolu_0"}}},
+			{"thinking after the result ends the input", []AnthropicContentBlock{th("sig-A"), tool}, []schemas.ResponsesMessage{functionOutput, {
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+					{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("t"), Signature: schemas.Ptr("sig-C")},
+				}},
+			}}, [][]string{{"thinking:sig-A", "tool:toolu_0"}}},
+		} {
+			t.Run(model+"/"+tc.name, func(t *testing.T) {
+				if got := replayAfterResponse(t, model, tc.content, tc.after...); !reflect.DeepEqual(got, tc.want) {
+					t.Fatalf("assistant messages:\n got  %v\n want %v", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// A model served over the Anthropic wire shape gets its replayed turn back in the order the
+// client sent it, whatever family the model id names.
+func TestThirdPartyAssistantTurnKeepsOrderThroughAnthropicFormatEgress(t *testing.T) {
+	th := func(sig string) AnthropicContentBlock {
+		return AnthropicContentBlock{Type: AnthropicContentBlockTypeThinking, Thinking: schemas.Ptr("t"), Signature: schemas.Ptr(sig)}
+	}
+	tool := func(id string) AnthropicContentBlock {
+		return AnthropicContentBlock{Type: AnthropicContentBlockTypeToolUse, ID: schemas.Ptr(id), Name: schemas.Ptr("get_weather"), Input: []byte(`{}`)}
+	}
+	blocks := []AnthropicContentBlock{th("sig-A"), tool("t0"), th("sig-B"), tool("t1")}
+	want := []string{"thinking:sig-A", "tool:t0", "thinking:sig-B", "tool:t1"}
+	for _, stream := range []bool{false, true} {
+		if got := assistantTurnAfterEgress(t, "glm-5", stream, schemas.Anthropic, blocks); !reflect.DeepEqual(got, want) {
+			t.Errorf("stream=%v:\n got  %v\n want %v", stream, got, want)
+		}
+	}
+}
+
+// A model without the Anthropic wire shape is served over Chat Completions, which carries one
+// reasoning text per assistant message. A replayed turn keeps its thinking runs apart up to that
+// conversion, and the message they join must hold the text of each.
+func TestReplayedThinkingRunsReachChatReasoningText(t *testing.T) {
+	th := func(text, sig string) AnthropicContentBlock {
+		return AnthropicContentBlock{Type: AnthropicContentBlockTypeThinking, Thinking: schemas.Ptr(text), Signature: schemas.Ptr(sig)}
+	}
+	req := &AnthropicMessageRequest{Model: "deepseek/deepseek-reasoner", Messages: []AnthropicMessage{
+		{Role: AnthropicMessageRoleUser, Content: AnthropicContent{ContentStr: schemas.Ptr("go")}},
+		{Role: AnthropicMessageRoleAssistant, Content: AnthropicContent{ContentBlocks: []AnthropicContentBlock{
+			th("AAA", "sig-A"),
+			{Type: AnthropicContentBlockTypeText, Text: schemas.Ptr("X")},
+			{Type: AnthropicContentBlockTypeToolUse, ID: schemas.Ptr("toolu_0"), Name: schemas.Ptr("get_weather"), Input: []byte(`{}`)},
+			th("BBB", "sig-B"),
+		}}},
+		{Role: AnthropicMessageRoleUser, Content: AnthropicContent{ContentBlocks: []AnthropicContentBlock{
+			{Type: AnthropicContentBlockTypeToolResult, ToolUseID: schemas.Ptr("toolu_0"), Content: &AnthropicContent{ContentStr: schemas.Ptr("ok")}},
+		}}},
+	}}
+	chat := schemas.ToChatMessages(req.ToBifrostResponsesRequest(&schemas.BifrostContext{}).Input, nil)
+
+	want := []chatAssistantTurn{{text: "X", callIDs: []string{"toolu_0"}, signatures: []string{"sig-A", "sig-B"}}}
+	if got := chatAssistantTurns(t, chat); !reflect.DeepEqual(got, want) {
+		t.Fatalf("assistant messages:\n got  %+v\n want %+v", got, want)
+	}
+	for _, m := range chat {
+		if m.Role != schemas.ChatMessageRoleAssistant {
+			continue
+		}
+		if m.ChatAssistantMessage.Reasoning == nil {
+			t.Fatal("assistant message has no reasoning text")
+		}
+		if got := *m.ChatAssistantMessage.Reasoning; got != "AAA\nBBB" {
+			t.Fatalf("Reasoning = %q, want both thinking runs", got)
+		}
+	}
+}
+
+// A thinking run can close the turn. The Responses->Chat fallback has no later assistant
+// message to attach it to, so it must stay on the last one rather than disappear.
+func TestInterleavedThinkingOutputToChatMessagesKeepsClosingRun(t *testing.T) {
+	str := func(s string) *string { return &s }
+	resp := &AnthropicMessageResponse{ID: "msg_1", Type: "message", Role: "assistant", Model: "claude-opus-5-5", Content: []AnthropicContentBlock{
+		{Type: AnthropicContentBlockTypeText, Text: str("x0")},
+		{Type: AnthropicContentBlockTypeThinking, Thinking: str("closing"), Signature: str("sig-last")},
+	}}
+	chat := schemas.ToChatMessages(resp.ToBifrostResponsesResponse(&schemas.BifrostContext{}).Output, nil)
+
+	if len(chat) == 0 || chat[len(chat)-1].ChatAssistantMessage == nil {
+		t.Fatalf("expected a trailing assistant message, got %+v", chat)
+	}
+	details := chat[len(chat)-1].ChatAssistantMessage.ReasoningDetails
+	if len(details) != 1 || details[0].Signature == nil || *details[0].Signature != "sig-last" {
+		t.Fatalf("closing thinking run was dropped: %+v", details)
+	}
+}
+
+func TestResponsesRoundTripKeepsTrailingThinking(t *testing.T) {
+	ctx := &schemas.BifrostContext{}
+	trailing := AnthropicContentBlock{Type: AnthropicContentBlockTypeThinking, Thinking: schemas.Ptr("closing"), Signature: schemas.Ptr("sig-closing")}
+	for _, tc := range []struct {
+		name    string
+		content []AnthropicContentBlock
+	}{
+		{"after tool calls", append(interleavedThinkingTurn(), trailing)},
+		{"thinking only", []AnthropicContentBlock{trailing}},
+		{"redacted thinking only", []AnthropicContentBlock{{Type: AnthropicContentBlockTypeRedactedThinking, Data: schemas.Ptr("closing-redacted")}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &AnthropicMessageResponse{Model: "claude-opus-5-5", Content: tc.content}
+			back := ToAnthropicResponsesResponse(ctx, resp.ToBifrostResponsesResponse(ctx))
+			if got, want := blockLabels(back.Content), blockLabels(resp.Content); !reflect.DeepEqual(got, want) {
+				t.Fatalf("content blocks = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func BenchmarkToAnthropicResponsesResponseTrailingThinking(b *testing.B) {
+	ctx := &schemas.BifrostContext{}
+	resp := &AnthropicMessageResponse{Model: "claude-opus-5-5", Content: append(interleavedThinkingTurn(),
+		AnthropicContentBlock{Type: AnthropicContentBlockTypeThinking, Thinking: schemas.Ptr("closing"), Signature: schemas.Ptr("sig-closing")})}
+	converted := resp.ToBifrostResponsesResponse(ctx)
+	for b.Loop() {
+		ToAnthropicResponsesResponse(ctx, converted)
+	}
+}
+
+// A Claude model ID is the common case. An empty ID covers the models that used to
+// take the grouped conversion.
+func BenchmarkToBifrostResponsesResponseInterleavedThinking(b *testing.B) {
+	for _, bc := range []struct{ name, model string }{{"claude", "claude-opus-5-5"}, {"no_model", ""}} {
+		b.Run(bc.name, func(b *testing.B) {
+			ctx := &schemas.BifrostContext{}
+			resp := &AnthropicMessageResponse{Model: bc.model, Content: interleavedThinkingTurn()}
+			b.ReportAllocs()
+			for b.Loop() {
+				resp.ToBifrostResponsesResponse(ctx)
+			}
+		})
+	}
+}
+
+// Computer calls follow the same rule as function calls: a thinking run that arrives after
+// a computer call stays after it, so a signed interleaved turn replays unchanged.
+func TestToAnthropicResponsesResponseKeepsThinkingAfterComputerCall(t *testing.T) {
+	reasoning := func(sig string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+				{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("think " + sig), Signature: schemas.Ptr(sig)},
+			}},
+		}
+	}
+	computerCall := func(id string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			ID:     schemas.Ptr(id),
+			Type:   schemas.Ptr(schemas.ResponsesMessageTypeComputerCall),
+			Status: schemas.Ptr("completed"),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr(id),
+				ResponsesComputerToolCall: &schemas.ResponsesComputerToolCall{
+					Actions: []schemas.ResponsesComputerToolCallAction{{Type: "screenshot"}},
+				},
+			},
+		}
+	}
+	ctx := &schemas.BifrostContext{}
+	bifrostResp := &schemas.BifrostResponsesResponse{
+		Model:  "claude-opus-5-5",
+		Output: []schemas.ResponsesMessage{reasoning("sig-a"), computerCall("cu_1"), reasoning("sig-b"), computerCall("cu_2")},
+	}
+	back := ToAnthropicResponsesResponse(ctx, bifrostResp)
+
+	want := []string{"thinking:sig-a", "tool:cu_1", "thinking:sig-b", "tool:cu_2"}
+	if got := blockLabels(back.Content); !reflect.DeepEqual(got, want) {
+		t.Fatalf("block order = %v, want %v", got, want)
+	}
+}
+
+func TestToAnthropicResponsesRequestKeepsThinkingBeforeMCPResult(t *testing.T) {
+	userMsg := schemas.ResponsesMessage{
+		Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("run tools")},
+	}
+	reasoning := func(sig string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+				{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("think " + sig), Signature: schemas.Ptr(sig)},
+			}},
+		}
+	}
+	mcpCall := func(id, name string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			ID:   schemas.Ptr(id),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeMCPCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID:    schemas.Ptr(id),
+				Name:      schemas.Ptr(name),
+				Arguments: schemas.Ptr(`{}`),
+			},
+		}
+	}
+	mcpResult := func(id, out string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeMCPCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr(id),
+				Output: &schemas.ResponsesToolMessageOutputStruct{
+					ResponsesToolCallOutputStr: schemas.Ptr(out),
+				},
+			},
+		}
+	}
+	fnCall := func(id, name string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			ID:   schemas.Ptr(id),
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID:    schemas.Ptr(id),
+				Name:      schemas.Ptr(name),
+				Arguments: schemas.Ptr(`{}`),
+			},
+		}
+	}
+
+	describeBlocks := func(blocks []AnthropicContentBlock) []string {
+		out := make([]string, 0, len(blocks))
+		for _, b := range blocks {
+			switch b.Type {
+			case AnthropicContentBlockTypeThinking:
+				sig := ""
+				if b.Signature != nil {
+					sig = *b.Signature
+				}
+				out = append(out, "thinking:"+sig)
+			case AnthropicContentBlockTypeMCPToolUse:
+				id := ""
+				if b.ID != nil {
+					id = *b.ID
+				}
+				out = append(out, "mcp_tool_use:"+id)
+			case AnthropicContentBlockTypeToolUse:
+				id := ""
+				if b.ID != nil {
+					id = *b.ID
+				}
+				out = append(out, "tool_use:"+id)
+			case AnthropicContentBlockTypeMCPToolResult:
+				id := ""
+				if b.ToolUseID != nil {
+					id = *b.ToolUseID
+				}
+				out = append(out, "mcp_tool_result:"+id)
+			case AnthropicContentBlockTypeToolResult:
+				id := ""
+				if b.ToolUseID != nil {
+					id = *b.ToolUseID
+				}
+				out = append(out, "tool_result:"+id)
+			default:
+				out = append(out, string(b.Type))
+			}
+		}
+		return out
+	}
+
+	cases := []struct {
+		name          string
+		input         []schemas.ResponsesMessage
+		wantAssistant []string
+		wantResult    []string
+	}{
+		{
+			name: "mcp only with closing thinking",
+			input: []schemas.ResponsesMessage{
+				userMsg,
+				reasoning("sig-A"),
+				mcpCall("mcp_1", "lookup"),
+				reasoning("sig-B"),
+				mcpResult("mcp_1", "ok"),
+			},
+			wantAssistant: []string{"thinking:sig-A", "mcp_tool_use:mcp_1", "thinking:sig-B"},
+			wantResult:    []string{"mcp_tool_result:mcp_1"},
+		},
+		{
+			name: "mixed mcp and function calls with closing thinking",
+			input: []schemas.ResponsesMessage{
+				userMsg,
+				reasoning("sig-A"),
+				mcpCall("mcp_1", "lookup"),
+				fnCall("fn_1", "get_weather"),
+				reasoning("sig-B"),
+				mcpResult("mcp_1", "ok"),
+				toolOutputItem(schemas.ResponsesMessageTypeFunctionCallOutput, "fn_1"),
+			},
+			wantAssistant: []string{"thinking:sig-A", "mcp_tool_use:mcp_1", "tool_use:fn_1", "thinking:sig-B"},
+			wantResult:    []string{"mcp_tool_result:mcp_1", "tool_result:fn_1"},
+		},
+		{
+			name: "mcp only without closing thinking",
+			input: []schemas.ResponsesMessage{
+				userMsg,
+				reasoning("sig-A"),
+				mcpCall("mcp_1", "lookup"),
+				mcpResult("mcp_1", "ok"),
+			},
+			wantAssistant: []string{"thinking:sig-A", "mcp_tool_use:mcp_1"},
+			wantResult:    []string{"mcp_tool_result:mcp_1"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &schemas.BifrostContext{}
+			req := &schemas.BifrostResponsesRequest{
+				Model: "claude-opus-5-5",
+				Input: tc.input,
+			}
+			got, err := ToAnthropicResponsesRequest(ctx, req)
+			if err != nil {
+				t.Fatalf("ToAnthropicResponsesRequest: %v", err)
+			}
+			if len(got.Messages) != 3 {
+				t.Fatalf("len(Messages) = %d, want 3 (user, assistant, user-result)", len(got.Messages))
+			}
+			if got.Messages[1].Role != AnthropicMessageRoleAssistant {
+				t.Fatalf("Messages[1].Role = %q, want assistant", got.Messages[1].Role)
+			}
+			if gotBlocks := describeBlocks(got.Messages[1].Content.ContentBlocks); !reflect.DeepEqual(gotBlocks, tc.wantAssistant) {
+				t.Fatalf("assistant blocks = %v, want %v", gotBlocks, tc.wantAssistant)
+			}
+			if got.Messages[2].Role != AnthropicMessageRoleUser {
+				t.Fatalf("Messages[2].Role = %q, want user", got.Messages[2].Role)
+			}
+			if gotRes := describeBlocks(got.Messages[2].Content.ContentBlocks); !reflect.DeepEqual(gotRes, tc.wantResult) {
+				t.Fatalf("result blocks = %v, want %v", gotRes, tc.wantResult)
+			}
+		})
+	}
+}

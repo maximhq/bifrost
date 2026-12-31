@@ -936,19 +936,56 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 	var pendingReasoningDetails []ChatReasoningDetails
 
 	// attachPendingReasoning carries the buffered reasoning onto the next assistant turn so multi-turn flows via the Responses→Chat fallback don't 400 on DeepSeek thinking mode.
+	// A message that already carries reasoning keeps it and gains the buffered text after it, since the text is all most chat upstreams receive.
 	attachPendingReasoning := func(msg *ChatAssistantMessage) {
 		if pendingReasoning.Len() == 0 && len(pendingReasoningDetails) == 0 {
 			return
 		}
-		if msg.Reasoning == nil && pendingReasoning.Len() > 0 {
+		if pendingReasoning.Len() > 0 {
 			text := pendingReasoning.String()
+			if msg.Reasoning != nil {
+				text = *msg.Reasoning + "\n" + text
+			}
 			msg.Reasoning = &text
 		}
 		if len(pendingReasoningDetails) > 0 {
+			// Keep detail indexes sequential when the message already carries details.
+			offset := len(msg.ReasoningDetails)
+			for i := range pendingReasoningDetails {
+				pendingReasoningDetails[i].Index += offset
+			}
 			msg.ReasoningDetails = append(msg.ReasoningDetails, pendingReasoningDetails...)
 		}
 		pendingReasoning.Reset()
 		pendingReasoningDetails = nil
+	}
+
+	// closeReasoningTurn puts reasoning that no assistant message followed on the
+	// assistant turn it closes. When converting response output (sources != nil),
+	// a turn that contains reasoning only gets its own assistant message; on
+	// request input (sources == nil), orphan reasoning with no preceding assistant
+	// message is dropped so OpenAI-compatible chat upstreams do not receive an
+	// empty assistant message with null content and no tool_calls. Called before
+	// a non-assistant message and at the end of the input, so the reasoning keeps
+	// its place instead of moving past a later user turn.
+	closeReasoningTurn := func() {
+		if pendingReasoning.Len() == 0 && len(pendingReasoningDetails) == 0 {
+			return
+		}
+		if len(chatMessages) == 0 || chatMessages[len(chatMessages)-1].Role != ChatMessageRoleAssistant {
+			if sources == nil {
+				pendingReasoning.Reset()
+				pendingReasoningDetails = nil
+				return
+			}
+			chatMessages = append(chatMessages, ChatMessage{Role: ChatMessageRoleAssistant})
+			*sources = append(*sources, -1)
+		}
+		last := &chatMessages[len(chatMessages)-1]
+		if last.ChatAssistantMessage == nil {
+			last.ChatAssistantMessage = &ChatAssistantMessage{}
+		}
+		attachPendingReasoning(last.ChatAssistantMessage)
 	}
 
 	// textTurn is the index of an assistant text turn that the calls right after it belong to, or -1.
@@ -1275,6 +1312,8 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 				cm.ChatAssistantMessage = &ChatAssistantMessage{}
 			}
 			attachPendingReasoning(cm.ChatAssistantMessage)
+		} else if cm.Role != ChatMessageRoleAssistant {
+			closeReasoningTurn()
 		}
 
 		// A role:"tool" message carries a tool's result, so unlike an assistant
@@ -1309,6 +1348,8 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 
 	// Handle any remaining tool calls at the end
 	flushToolCalls()
+
+	closeReasoningTurn()
 
 	return chatMessages
 }
