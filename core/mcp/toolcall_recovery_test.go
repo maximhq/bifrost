@@ -107,7 +107,7 @@ func TestExecuteTool_DeadSession_SalvagesTheCallForARetryableTool(t *testing.T) 
 	t.Cleanup(func() { _ = m.Cleanup() })
 	config := newRecoveryClientConfig("client-dead-session-salvage", "salvage-client", ts.URL)
 	accountOf(m).set(config)
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 	toolName := config.Name + "-echo"
 
 	_, bErr := executeEchoTool(m, toolName)
@@ -148,7 +148,7 @@ func TestExecuteTool_DeadSession_HealsEvenWhenTheRetryIsSuppressed(t *testing.T)
 	t.Cleanup(func() { _ = m.Cleanup() })
 	config := newRecoveryClientConfig("client-dead-session-heal", "heal-client", ts.URL)
 	accountOf(m).set(config)
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 	toolName := config.Name + "-echo"
 
 	_, bErr := executeEchoTool(m, toolName)
@@ -227,7 +227,7 @@ func TestExecuteTool_DeadSession_RecoveryHonoursTheToolExecutionTimeout(t *testi
 	config := newRecoveryClientConfig("client-dead-session-deadline", "deadline-client", ts.URL)
 	config.ToolExecutionTimeout = toolBudget
 	accountOf(m).set(config)
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 	toolName := config.Name + "-echo"
 
 	_, bErr := executeEchoTool(m, toolName)
@@ -281,7 +281,7 @@ func TestExecuteTool_TimeoutNamesTheDeadlineThatApplied(t *testing.T) {
 	config := newRecoveryClientConfig("client-timeout-message", "timeoutclient", ts.URL)
 	config.ToolExecutionTimeout = 30 * time.Second
 	accountOf(m).set(config)
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 	toolName := config.Name + "-slow"
 
 	// call runs the slow tool under a caller deadline at the given offset from now.
@@ -456,7 +456,7 @@ func TestExecuteTool_ToolErrorMentioningSession_DoesNotTriggerRecovery(t *testin
 	t.Cleanup(func() { _ = m.Cleanup() })
 	config := newRecoveryClientConfig("client-tool-error-near-miss", "near-miss-client", ts.URL)
 	accountOf(m).set(config)
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 	toolName := config.Name + "-lookup"
 
 	before, ok := snapshotClientState(m, config.ID)
@@ -505,7 +505,7 @@ func TestExecuteTool_404OnModernConnection_DoesNotTriggerDeadSessionRecovery(t *
 	t.Cleanup(func() { _ = m.Cleanup() })
 	config := newRecoveryClientConfig("client-modern-404", "modern-404-client", ts.URL)
 	accountOf(m).set(config)
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 	toolName := config.Name + "-echo"
 
 	before, ok := snapshotClientState(m, config.ID)

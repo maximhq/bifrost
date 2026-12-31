@@ -364,7 +364,7 @@ func TestClientConnectionChecker_KickChecksAheadOfTheTimer(t *testing.T) {
 		ConnectionString: schemas.NewSecretVar(ts.URL), NeedsSessionStickiness: schemas.Ptr(true), ToolsToExecute: []string{"*"},
 	}
 	accountOf(m).set(config)
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 	// Settle any re-list the connect itself triggers (the 2026-07-28 listen stream's acknowledgement).
 	time.Sleep(200 * time.Millisecond)
 	before := counter.count("tools/list")

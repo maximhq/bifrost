@@ -1377,7 +1377,7 @@ func TestExecuteTool_UpstreamNeedsUserInput_ExplainsWhy(t *testing.T) {
 			ConnectionString: schemas.NewSecretVar(ts.URL), NeedsSessionStickiness: schemas.Ptr(true), ToolsToExecute: []string{"*"},
 		}
 		accountOf(m).set(config)
-		require.NoError(t, m.connectToMCPClient(context.Background(), config))
+		require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 		return m
 	}
 	modern := connect(t, "needs-input-modern")
@@ -1611,7 +1611,7 @@ func TestExecuteTool_PassesInputRequestsToGatewayCaller(t *testing.T) {
 		ConnectionString: schemas.NewSecretVar(ts.URL), NeedsSessionStickiness: schemas.Ptr(true), ToolsToExecute: []string{"*"},
 	}
 	accountOf(m).set(config)
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 
 	call := func(t *testing.T, tool string, caller *mcpgo.ClientCapabilities, resume *mcpgo.MultiRoundTripParams) (*schemas.ChatMessage, *schemas.BifrostError) {
 		t.Helper()
@@ -1703,7 +1703,7 @@ func TestExecuteTool_DeclaresRelayableCallerCapabilitiesUpstream(t *testing.T) {
 			ConnectionString: schemas.NewSecretVar(ts.URL), NeedsSessionStickiness: schemas.Ptr(sticky), ToolsToExecute: []string{"*"},
 		}
 		accountOf(m).set(config)
-		require.NoError(t, m.connectToMCPClient(context.Background(), config))
+		require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 		cases := []struct {
 			name   string
 			caller *mcpgo.ClientCapabilities
@@ -1782,7 +1782,7 @@ func TestGetToolPerClient_AppOnlyToolsReachOnlySlugAppsCallers(t *testing.T) {
 		ConnectionString: schemas.NewSecretVar(ts.URL), ToolsToExecute: []string{"*"},
 	}
 	accountOf(m).set(config)
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 
 	appsCaller := &mcpgo.ClientCapabilities{Extensions: map[string]any{schemas.MCPAppsExtension: map[string]any{}}}
 	// client is the /mcp/<slug> server; "" is aggregate /mcp.

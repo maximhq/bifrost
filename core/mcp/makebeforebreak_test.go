@@ -199,7 +199,7 @@ func TestConnectToMCPClient_MakeBeforeBreak_ServesDuringDialAndClosesOldConn(t *
 	accountOf(m).set(config)
 	toolName := config.Name + "-echo"
 
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 
 	before, ok := snapshotClientState(m, config.ID)
 	require.True(t, ok)
@@ -211,7 +211,7 @@ func TestConnectToMCPClient_MakeBeforeBreak_ServesDuringDialAndClosesOldConn(t *
 	gate.enable()
 	reconnectDone := make(chan error, 1)
 	go func() {
-		reconnectDone <- m.connectToMCPClient(context.Background(), config)
+		reconnectDone <- m.connectToMCPClient(context.Background(), config, nil)
 	}()
 
 	select {
@@ -261,7 +261,7 @@ func TestConnectToMCPClient_MakeBeforeBreak_ConcurrentCallsAcrossSwap(t *testing
 	accountOf(m).set(config)
 	toolName := config.Name + "-echo"
 
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 
 	// Hammer the tool from many goroutines while several reconnect swaps run.
 	// Calls racing the instant the old connection closes may see close-time
@@ -295,7 +295,7 @@ func TestConnectToMCPClient_MakeBeforeBreak_ConcurrentCallsAcrossSwap(t *testing
 	}
 
 	for range 3 {
-		require.NoError(t, m.connectToMCPClient(context.Background(), config))
+		require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 		time.Sleep(50 * time.Millisecond)
 	}
 
@@ -387,14 +387,14 @@ func TestConnectToMCPClient_MakeBeforeBreak_DialFailure_PostFailureState(t *test
 			config := newMakeBeforeBreakConfig("dial-failure", ts.URL)
 			accountOf(m).set(config)
 
-			require.NoError(t, m.connectToMCPClient(context.Background(), config))
+			require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 
 			before, ok := snapshotClientState(m, config.ID)
 			require.True(t, ok)
 			require.NotNil(t, before.Conn)
 			oldConn := before.Conn
 
-			require.Error(t, m.connectToMCPClient(context.Background(), config))
+			require.Error(t, m.connectToMCPClient(context.Background(), config, nil))
 
 			after, ok := snapshotClientState(m, config.ID)
 			require.True(t, ok, "the entry must survive a failed re-dial")
@@ -437,7 +437,7 @@ func TestConnectToMCPClient_MakeBeforeBreak_DialFailure_PostFailureState(t *test
 			// classification the entry still holds its connection, so this is
 			// make-before-break again and must keep it a second time rather
 			// than eventually giving it up.
-			require.Error(t, m.connectToMCPClient(context.Background(), config))
+			require.Error(t, m.connectToMCPClient(context.Background(), config, nil))
 
 			afterSecondFailure, ok := snapshotClientState(m, config.ID)
 			require.True(t, ok, "the entry must survive a second failed re-dial")
@@ -473,14 +473,14 @@ func TestConnectToMCPClient_MakeBeforeBreak_DialFailure_KeepsLiveConnectionServi
 	accountOf(m).set(config)
 	toolName := config.Name + "-echo"
 
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 
 	before, ok := snapshotClientState(m, config.ID)
 	require.True(t, ok)
 	require.NotNil(t, before.Conn)
 	require.Equal(t, schemas.MCPConnectionStateHealthy, before.State)
 
-	require.Error(t, m.connectToMCPClient(context.Background(), config), "the re-dial must still fail")
+	require.Error(t, m.connectToMCPClient(context.Background(), config, nil), "the re-dial must still fail")
 
 	after, ok := snapshotClientState(m, config.ID)
 	require.True(t, ok)
@@ -507,7 +507,7 @@ func TestUpdateClientCredentials_FailedTLSApplyKeepsConnectionAndStoresSettings(
 	config := newMakeBeforeBreakConfig("failed-tls-apply", ts.URL)
 	config.Name = "mbb_failed_tls_apply" // UpdateClient refuses a hyphenated name
 	accountOf(m).set(config)
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 	before, ok := snapshotClientState(m, config.ID)
 	require.True(t, ok)
 	require.NotNil(t, before.Conn)
@@ -577,7 +577,7 @@ func TestConnectionChecker_PerformCheck_StaleGenerationWriteDropped(t *testing.T
 	config := newMakeBeforeBreakConfig("stale-sync", ts.URL)
 	accountOf(m).set(config)
 
-	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	require.NoError(t, m.connectToMCPClient(context.Background(), config, nil))
 
 	// Arm the gate for the checker's tools/list.
 	gateMu.Lock()

@@ -77,7 +77,7 @@ func TestConnectToMCPClient_OAuth2TokenExpired_SetsNeedsReauth(t *testing.T) {
 	// mirrors that: RequiresPerCallConnection returns false.
 	require.False(t, m.credStore.RequiresPerCallConnection(config))
 
-	err := m.connectToMCPClient(context.Background(), config)
+	err := m.connectToMCPClient(context.Background(), config, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), schemas.ErrOAuth2TokenExpired.Error(), "the error carries the dead credential as its reason")
 
@@ -131,7 +131,7 @@ func TestConnectToMCPClient_GenericFailure_StaysDisconnected(t *testing.T) {
 	config := newSharedOAuthClientConfig("client-generic-failure")
 	accountOf(m).set(config)
 
-	err := m.connectToMCPClient(context.Background(), config)
+	err := m.connectToMCPClient(context.Background(), config, nil)
 	require.Error(t, err)
 
 	m.mu.RLock()
