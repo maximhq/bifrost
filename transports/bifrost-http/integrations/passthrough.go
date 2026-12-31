@@ -149,11 +149,13 @@ func NewAnthropicPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.Han
 
 // NewOpenAIPassthroughRouter creates a passthrough router for /openai_passthrough.
 func NewOpenAIPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.HandlerStore, accessResolver AccessResolver, logger schemas.Logger) *PassthroughRouter {
+	directory := newVoiceDirectory(client, handlerStore, accessResolver, logger)
 	return NewPassthroughRouter(client, handlerStore, accessResolver, logger, &PassthroughConfig{
 		Provider: schemas.OpenAI,
 		StripPrefix: []string{
 			"/openai_passthrough",
 		},
+		ExecuteUnary: directory.execute,
 	})
 }
 

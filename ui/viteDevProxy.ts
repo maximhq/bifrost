@@ -26,8 +26,13 @@ export function devServerProxy(port: string): Record<string, ProxyOptions> {
 			changeOrigin: false,
 			bypass: (req: IncomingMessage) => (req.method === "POST" ? undefined : req.url),
 		},
-		// Only the documented voice management methods reach Go; the directory stays in the browser.
-		// 只代理官方创建/删除方法，本地音色目录不向上游查询。
+		// The Bifrost directory and official create/delete routes are distinct.
+		// 网关目录与官方创建/删除路由分别代理。
+		"^/bifrost/live/voices$": {
+			target: `http://localhost:${port}`,
+			changeOrigin: false,
+			bypass: (req: IncomingMessage) => (req.method === "GET" || req.method === "POST" ? undefined : req.url),
+		},
 		"^/openai/v1/audio/voices$": {
 			target: `http://localhost:${port}`,
 			changeOrigin: false,

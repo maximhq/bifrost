@@ -116,7 +116,7 @@ export default function LivePlayground() {
 		const source = next.record.settings;
 		setModel(source.model);
 		setCustomVideo(source.video);
-		setVoiceSettings(voiceSettingsFromHistory(source));
+		setVoiceSettings(voiceSettingsFromHistory(source, voiceLibrary.builtIn));
 		setInstructions("");
 		setDelegationMode(source.clientBackend ? "client" : "responses");
 		setBackendModel(source.backendModel);
@@ -128,7 +128,7 @@ export default function LivePlayground() {
 		if (!canStart) return;
 		const config: LiveConfig = {
 			virtualKey: virtualKey.trim(),
-			apiKeyName: selectedVoice?.keyName,
+			apiKeyID: selectedVoice?.key_id,
 			model: model.trim(),
 			video,
 			...audioConfig,

@@ -245,8 +245,8 @@ describe("Live WebRTC playground", () => {
 	});
 
 	it("pins a created custom voice to its upstream key, without changing the session body", async () => {
-		await createLiveSession({ ...config, voice: { id: "voice_test" }, apiKeyName: "project-key" }, "offer", new AbortController().signal);
-		expect(http.mock.calls[0][1].headers["x-bf-api-key"]).toBe("project-key");
+		await createLiveSession({ ...config, voice: { id: "voice_test" }, apiKeyID: "project-key" }, "offer", new AbortController().signal);
+		expect(http.mock.calls[0][1].headers["x-bf-api-key-id"]).toBe("project-key");
 		expect(JSON.parse(http.mock.calls[0][1].body).session.audio.output.voice).toEqual({ id: "voice_test" });
 	});
 	it("uses the provider's voice object, output gain and eagerness, with pace as instructions", async () => {

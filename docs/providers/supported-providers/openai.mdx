@@ -304,11 +304,39 @@ OpenAI accepts up to 128 messages and 8,192 combined tokens in this field. Text 
 
 In the Live playground, enable **Store session with OpenAI** before starting if you want native forks. After the call closes, **Save current conversation** explicitly saves a recent text transcript, the source ID and public session settings in the current browser (up to 20 conversations, most recent first). No credential, original instructions, raw events or media are saved by the browser. The list has **Use text history** and **Fork stored session** actions; select one, enter the appropriate virtual key, then start the call. Fork is offered only after confirmed closure and a storage-enabled session; the provider still decides if a recording is available. On a native fork, inherited settings are locked and only the child's explicit `store` choice is sent as a session override. Text history can use new settings. Client delegation uses the selected local text as prior context for its independent backend request. For browser-managed history, recent messages are limited to 128 and a conservative 7,000 UTF-8 bytes; longer or older text may be omitted. Removing a local record does not delete the upstream recording. Local history survives a page refresh but is not synchronized across devices.
 
-The playground exposes the [Live session audio and behavior settings](https://developers.openai.com/api/reference/resources/live/methods/create): built-in voice names, a custom voice ID (sent as `{"id":"voice_..."}`), `speech_eagerness` (`low`, `medium`, or `high`), and optional `audio.output.gain_db` (−12 to +12 dB). The gain is applied by OpenAI, not by the gateway. Speaking pace and the original description of a custom voice are optional natural-language startup instructions, not separate media settings. Leave optional inputs blank to use provider defaults. Voice, gain, and eagerness are startup-only. During a call, the additional instructions input sends the official `session.instructions.append` event with `delegation_id: null` over the existing data channel. Existing event/error display handles the provider's acknowledgments and errors. In the custom voice selector, **Manage voices** creates prompt-designed voices, imports existing voice IDs, and deletes voices. The [OpenAI custom voice API](https://developers.openai.com/api/docs/guides/custom-voices) documents creation and deletion, but no listing or retrieval endpoint. The playground therefore keeps a browser-local directory, scoped to the gateway base path, provider and a one-way fingerprint of the virtual key. It never stores the key itself. A different browser can import previously created IDs; removing a directory entry does not delete the upstream voice. Deletion removes the entry only after upstream success.
+The playground exposes the [Live session audio and behavior settings](https://developers.openai.com/api/reference/resources/live/methods/create): built-in voice names, a custom voice ID (sent as `{"id":"voice_..."}`), `speech_eagerness` (`low`, `medium`, or `high`), and optional `audio.output.gain_db` (−12 to +12 dB). The gain is applied by OpenAI, not by the gateway. Speaking pace and the original description of a custom voice are optional natural-language startup instructions, not separate media settings. Leave optional inputs blank to use provider defaults. Voice, gain, and eagerness are startup-only. During a call, the additional instructions input sends the official `session.instructions.append` event with `delegation_id: null` over the existing data channel. Existing event/error display handles the provider's acknowledgments and errors. In the custom voice selector, **Manage voices** creates prompt-designed voices, imports existing voice IDs, and deletes voices.
 
-The gateway forwards `POST /v1/audio/voices` and `DELETE /v1/audio/voices/{voice_id}` (also available with the `/openai` prefix) through the existing HTTP passthrough pipeline, including upstream status and body. The Playground uses the official prompt-design JSON request; API clients may also send the official multipart audio-sample requests. Voice creation depends on the upstream project's eligibility. A custom voice is project-scoped: when the gateway returns its selected key name, the Playground reuses the existing key-name pin for deletion and new Live sessions. For an imported voice, use a virtual key that routes to the original upstream project.
+The [OpenAI custom voice API](https://developers.openai.com/api/docs/guides/custom-voices) documents creation and deletion, but no listing or retrieval endpoint. Bifrost exposes its own directory API, which clients and the Playground both use:
 
-Virtual-key callers cannot access management routes by default. An operator who intends to grant voice management can add these two rules to the OpenAI provider's existing `passthrough.allowed_routes` configuration (preserve any other required passthrough rules). These are provider-level permissions, not ownership checks for individual voices. Do not enable them for virtual keys that should only perform inference.
+```bash
+curl "$BIFROST_BASE_URL/bifrost/live/voices" \
+  -H "x-bf-vk: $BIFROST_VIRTUAL_KEY"
+```
+
+The response contains both voice categories (built-in list abbreviated here):
+
+```json
+{
+  "built_in": ["alloy", "marin", "verse"],
+  "custom": [
+    {
+      "id": "voice_example",
+      "name": "English Tutor",
+      "prompt": "Warm and clear",
+      "key_id": "registered-upstream-key-id"
+    }
+  ],
+  "writable": true
+}
+```
+
+The built-in catalog is the union of 48 names from the official Live voice table and session schema suggestions, not a live upstream listing or an inference allowlist. The custom directory is persisted in Bifrost's existing provider-object database (SQLite or PostgreSQL) and scoped to the resolved virtual key (or authenticated user when no virtual key is used) and provider. An unauthenticated gateway has a separate shared anonymous directory. The same credential and provider can therefore see the same rows from different devices and after gateway restarts. Add `x-model-provider` to select an enabled OpenAI-compatible custom provider. If no config store is configured, the API still returns the built-in list with an empty custom list and `writable: false`.
+
+The gateway forwards `POST /v1/audio/voices` and `DELETE /v1/audio/voices/{voice_id}` (also available with the `/openai` prefix) through the existing HTTP passthrough pipeline, including upstream status and body. The Playground uses the official prompt-design JSON request; API clients may also send official multipart audio-sample requests. Successful upstream creates automatically populate the directory, and confirmed upstream deletes remove the entry. There is no local-only removal operation. If a successful upstream operation cannot be reflected in the database, the original response is preserved and the gateway reports the directory error in the `x-bifrost-voice-directory-warning` response header.
+
+A previously created voice can be registered with `POST /bifrost/live/voices` using JSON containing `id`, `name`, and an optional `prompt`. This is a gateway-specific import, not an upstream create or verification; OpenAI has no API for automatically discovering all previously created voices, and older browser-local records must be imported explicitly. The actual resource remains on OpenAI and creation depends on project eligibility. Bifrost records the selected registered upstream key's stable ID (never the secret) on successful creation, and uses it for deletion. When starting a Live session with a saved custom voice, clients can send the returned `key_id` as the `x-bf-api-key-id` request header to pin the original project; the Playground does this automatically. For an imported voice, use a virtual key that routes to the original upstream project.
+
+Virtual-key callers cannot access management routes by default. An operator who intends to grant voice management can add these two rules to the OpenAI provider's existing `passthrough.allowed_routes` configuration (preserve any other required passthrough rules). These rules grant provider-level management access; Bifrost also checks recorded voice ownership using the existing virtual-key object ownership policy. Do not enable them for virtual keys that should only perform inference.
 
 ```json
 {

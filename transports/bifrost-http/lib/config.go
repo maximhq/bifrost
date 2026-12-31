@@ -12108,3 +12108,8 @@ func (c *Config) supportsClassifierText(provider schemas.ModelProvider, model st
 		return false
 	}
 }
+
+// GetConfigStore provides the existing persistent registry to directory handlers.
+func (c *Config) GetConfigStore() configstore.ConfigStore {
+	return c.ConfigStore
+}

@@ -569,6 +569,9 @@ type RouteConfig struct {
 }
 
 type PassthroughConfig struct {
+	// ExecuteUnary optionally wraps the normal unary passthrough for provider-specific
+	// resource bookkeeping. The shared response forwarding remains unchanged.
+	ExecuteUnary     func(*schemas.BifrostContext, schemas.ModelProvider, *schemas.BifrostPassthroughRequest) (*schemas.BifrostPassthroughResponse, *schemas.BifrostError)
 	Provider         schemas.ModelProvider                                              // which provider's key pool to draw from
 	ProviderDetector func(ctx *fasthttp.RequestCtx, model string) schemas.ModelProvider // optional: dynamic provider detection
 	StripPrefix      []string                                                           // e.g. "/openai" — stripped before forwarding
@@ -4184,7 +4187,11 @@ func (g *GenericRouter) handlePassthroughNonStream(
 ) {
 	defer cancel()
 
-	resp, bifrostErr := g.client.Passthrough(bifrostCtx, provider, req)
+	execute := g.client.Passthrough
+	if g.passthroughCfg.ExecuteUnary != nil {
+		execute = g.passthroughCfg.ExecuteUnary
+	}
+	resp, bifrostErr := execute(bifrostCtx, provider, req)
 	if bifrostErr != nil {
 		g.sendError(ctx, bifrostCtx, func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
 			return err

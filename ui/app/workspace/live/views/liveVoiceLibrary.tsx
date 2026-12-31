@@ -5,7 +5,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { LiveHTTPError } from "@/lib/live/protocol";
-import { createVoice, deleteVoice, VOICE_CREATION_MODELS, type SavedVoice } from "@/lib/live/voices";
+import { createVoice, deleteVoice, importVoice, VOICE_CREATION_MODELS, type SavedVoice, type VoiceDirectory } from "@/lib/live/voices";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -15,13 +15,15 @@ export default function LiveVoiceLibrary({
 	voices,
 	disabled,
 	onUpdate,
+	onRefresh,
 	onSelect,
 }: {
 	virtualKey: string;
 	provider: string;
 	voices: SavedVoice[];
 	disabled: boolean;
-	onUpdate: (voices: SavedVoice[]) => void;
+	onUpdate: (directory: VoiceDirectory) => void;
+	onRefresh: () => Promise<VoiceDirectory>;
 	onSelect: (voice: SavedVoice) => void;
 }) {
 	const { t } = useTranslation("live");
@@ -38,7 +40,6 @@ export default function LiveVoiceLibrary({
 	const [pendingDelete, setPendingDelete] = useState<SavedVoice>();
 
 	const remember = (voice: SavedVoice) => {
-		onUpdate([voice, ...voices.filter((entry) => entry.id !== voice.id)]);
 		onSelect(voice);
 		setOpen(false);
 	};
@@ -63,7 +64,10 @@ export default function LiveVoiceLibrary({
 				...(model !== "auto" ? { model } : {}),
 				...(script.trim() ? { script_hint: script.trim() } : {}),
 			});
-			remember(voice);
+			const directory = await onRefresh();
+			const saved = directory.custom.find((entry) => entry.id === voice.id);
+			if (!saved) throw new Error(`${t("voiceStorageError")} ${voice.id}`);
+			remember(saved);
 			setName("");
 			setPrompt("");
 			setScript("");
@@ -71,7 +75,7 @@ export default function LiveVoiceLibrary({
 	const remove = (voice: SavedVoice) =>
 		run(async () => {
 			await deleteVoice(virtualKey, provider, voice);
-			onUpdate(voices.filter((entry) => entry.id !== voice.id));
+			onUpdate(await onRefresh());
 			setPendingDelete(undefined);
 		});
 
@@ -82,6 +86,10 @@ export default function LiveVoiceLibrary({
 				if (!busy) {
 					setOpen(next);
 					if (!next) setPendingDelete(undefined);
+					else
+						void run(async () => {
+							onUpdate(await onRefresh());
+						});
 				}
 			}}
 		>
@@ -128,15 +136,6 @@ export default function LiveVoiceLibrary({
 								</Button>
 								<Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setPendingDelete(voice)}>
 									{t("deleteVoice")}
-								</Button>
-								<Button
-									type="button"
-									size="sm"
-									variant="ghost"
-									disabled={busy}
-									onClick={() => onUpdate(voices.filter((entry) => entry.id !== voice.id))}
-								>
-									{t("forgetVoice")}
 								</Button>
 							</div>
 							{pendingDelete?.id === voice.id && (
@@ -238,13 +237,22 @@ export default function LiveVoiceLibrary({
 					<Button
 						type="button"
 						disabled={busy || !importId.trim() || !importName.trim()}
-						onClick={() => {
-							const existing = voices.find((voice) => voice.id === importId.trim());
-							remember({ ...existing, id: importId.trim(), name: importName.trim(), prompt: importPrompt.trim() || undefined });
-							setImportId("");
-							setImportName("");
-							setImportPrompt("");
-						}}
+						onClick={() =>
+							void run(async () => {
+								const directory = await importVoice(virtualKey, provider, {
+									id: importId.trim(),
+									name: importName.trim(),
+									prompt: importPrompt.trim() || undefined,
+								});
+								onUpdate(directory);
+								const saved = directory.custom.find((entry) => entry.id === importId.trim());
+								if (!saved) throw new Error(t("voiceStorageError"));
+								remember(saved);
+								setImportId("");
+								setImportName("");
+								setImportPrompt("");
+							})
+						}
 						data-testid="live-voice-import"
 					>
 						{t("importVoice")}

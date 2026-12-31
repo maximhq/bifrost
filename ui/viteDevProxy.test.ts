@@ -204,6 +204,8 @@ describe("Vite dev proxy", () => {
 	it("forwards only documented custom voice management methods", async () => {
 		for (const [method, path] of [
 			["POST", "/openai/v1/audio/voices"],
+			["GET", "/bifrost/live/voices"],
+			["POST", "/bifrost/live/voices"],
 			["DELETE", "/openai/v1/audio/voices/voice_test"],
 		]) {
 			expect(await send(method, path)).toBe(200);
@@ -215,6 +217,7 @@ describe("Vite dev proxy", () => {
 			["GET", "/oauth2/device/verify"],
 			["GET", "/v1/responses"],
 			["GET", "/openai/v1/audio/voices"],
+			["DELETE", "/bifrost/live/voices"],
 			["GET", "/openai/v1/audio/voices/voice_test"],
 			["POST", "/v1/responses/unknown"],
 			["GET", "/oauth2/unknown"],

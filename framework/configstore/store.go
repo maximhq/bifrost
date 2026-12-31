@@ -16,14 +16,14 @@ import (
 
 // VirtualKeyQueryParams holds pagination, filtering, and search parameters for virtual key queries.
 type VirtualKeyQueryParams struct {
-	Limit                              int
-	Offset                             int
-	Search                             string
-	CustomerID                         string
-	TeamID                             string
-	BusinessUnitID                     string // Enterprise-only owner kind; a key names at most one owner, so it ORs with the other two
-	UserID                             string // Enterprise-only: filters to VKs assigned to this user; matches nothing in OSS
-	SortBy                             string // name, created_at, status (default: created_at); the budget_* and rate_limit_* usage sorts are ordered by the HTTP handler, the store treats them as the default
+	Limit          int
+	Offset         int
+	Search         string
+	CustomerID     string
+	TeamID         string
+	BusinessUnitID string // Enterprise-only owner kind; a key names at most one owner, so it ORs with the other two
+	UserID         string // Enterprise-only: filters to VKs assigned to this user; matches nothing in OSS
+	SortBy         string // name, created_at, status (default: created_at); the budget_* and rate_limit_* usage sorts are ordered by the HTTP handler, the store treats them as the default
 
 	Order                              string // asc, desc (default: asc)
 	Export                             bool   // When true, skip default pagination limits (caller controls limit)
@@ -1193,6 +1193,7 @@ type ConfigStore interface {
 	// GetProviderObjectsByObjectID returns the provider objects of kind recorded for
 	// objectID under any provider name, in no particular order.
 	GetProviderObjectsByObjectID(ctx context.Context, kind, objectID string) ([]*tables.TableProviderObject, error)
+	ListProviderObjectsByOwner(ctx context.Context, kind, provider, owner string) ([]*tables.TableProviderObject, error)
 	DeleteProviderObject(ctx context.Context, id string) error
 	// DeleteProviderObjectsByObjectIDSuffix forgets the provider objects of kind on
 	// provider that virtualKeyID created and whose provider-side id ends in

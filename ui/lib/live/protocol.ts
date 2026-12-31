@@ -12,59 +12,8 @@ export function modelVideoCapability(model: string): boolean | undefined {
 	return LIVE_MODELS.find((entry) => entry.id === model)?.video;
 }
 
-// OpenAI's documented built-in voices and eagerness levels. The voice list is
-// a UI convenience, not a gateway allowlist: new names may be entered directly.
-// 官方内置音色及回应积极程度。音色列表只供界面选择，并非网关白名单。
-export const LIVE_VOICES = [
-	"aabha",
-	"alloy",
-	"ash",
-	"bailin",
-	"ballad",
-	"beacon",
-	"bossa",
-	"brise",
-	"calandria",
-	"cedar",
-	"cinder",
-	"compas",
-	"coral",
-	"delta",
-	"destello",
-	"echo",
-	"flitz",
-	"gleam",
-	"halo",
-	"harema",
-	"hornero",
-	"juni",
-	"lino",
-	"luciernaga",
-	"marin",
-	"meridian",
-	"nader",
-	"nira",
-	"noeul",
-	"nuri",
-	"orkun",
-	"pearl",
-	"quartz",
-	"ripple",
-	"sage",
-	"sandeul",
-	"senda",
-	"shida",
-	"shimmer",
-	"sillage",
-	"stone",
-	"tanyang",
-	"tempo",
-	"verse",
-	"vesper",
-	"willow",
-	"yaz",
-	"yomna",
-] as const;
+// Official reply eagerness levels.
+// 官方回应积极程度。
 export const SPEECH_EAGERNESS = ["low", "medium", "high"] as const;
 export type SpeechEagerness = (typeof SPEECH_EAGERNESS)[number];
 export type LiveVoice = string | { id: string };
@@ -82,7 +31,7 @@ export type LiveHistoryMessage =
 
 export interface LiveConfig {
 	virtualKey: string;
-	apiKeyName?: string;
+	apiKeyID?: string;
 	model: string;
 	video: boolean;
 	voice: LiveVoice;
@@ -182,7 +131,7 @@ export async function createLiveSession(config: LiveConfig, sdp: string, signal:
 		headers: {
 			"Content-Type": "application/json",
 			...(config.virtualKey ? { "x-bf-vk": config.virtualKey } : {}),
-			...(config.apiKeyName && !config.forkSessionId ? { "x-bf-api-key": config.apiKeyName } : {}),
+			...(config.apiKeyID && !config.forkSessionId ? { "x-bf-api-key-id": config.apiKeyID } : {}),
 		},
 		body: JSON.stringify({ session, transport: { type: "webrtc", sdp } }),
 		credentials: "omit",

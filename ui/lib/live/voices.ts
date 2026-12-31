@@ -1,21 +1,24 @@
-import { getBasePath, withBasePath } from "@/lib/utils/basePath";
+import { withBasePath } from "@/lib/utils/basePath";
 import { z } from "zod";
 import { LiveHTTPError } from "./protocol";
 
-// OpenAI publishes create/delete only. Save returned metadata in the browser's
-// directory, not a simulated upstream list/retrieve endpoint.
-// 中文：官方只公开创建/删除；本地目录保存返回的元数据，不伪造上游查询接口。
 const voiceSchema = z.object({
 	id: z.string().min(1).max(128),
 	name: z.string().min(1),
 	prompt: z.string().optional(),
 	type: z.enum(["prompt", "audio_sample"]).optional(),
 	created_at: z.number().optional(),
-	keyName: z.string().optional(),
+	key_id: z.string().optional(),
 });
-export type SavedVoice = z.infer<typeof voiceSchema>;
-export type VoicePrompt = { name: string; prompt: string; model?: string; script_hint?: string };
+const directorySchema = z.object({
+	built_in: z.array(z.string()),
+	custom: z.array(voiceSchema),
+	writable: z.boolean(),
+});
 
+export type SavedVoice = z.infer<typeof voiceSchema>;
+export type VoiceDirectory = z.infer<typeof directorySchema>;
+export type VoicePrompt = { name: string; prompt: string; model?: string; script_hint?: string };
 export const VOICE_CREATION_MODELS = ["auto", "2026-10-08"] as const;
 
 export function liveVoiceProvider(model: string): string {
@@ -23,41 +26,16 @@ export function liveVoiceProvider(model: string): string {
 	return slash > 0 ? model.slice(0, slash) : "openai";
 }
 
-// A saved directory is scoped to the gateway, provider and credential. Store only
-// a one-way fingerprint of a manually entered virtual key, never the credential.
-// 中文：按网关路径、供应商及凭据区分目录；手输密钥仅用于生成单向指纹，不保存密钥正文。
-export async function voiceScope(provider: string, virtualKey: string): Promise<string> {
-	const hash = virtualKey
-		? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(virtualKey))), (byte) =>
-				byte.toString(16).padStart(2, "0"),
-			).join("")
-		: "anonymous";
-	return `bifrost-live-voices-v1:${getBasePath()}:${provider}:${hash}`;
-}
-
-export function loadVoices(scope: string): SavedVoice[] {
-	try {
-		const stored = z.array(voiceSchema).safeParse(JSON.parse(window.localStorage.getItem(scope) ?? "[]"));
-		return stored.success ? stored.data : [];
-	} catch {
-		return [];
-	}
-}
-
-export function saveVoices(scope: string, records: SavedVoice[]): void {
-	window.localStorage.setItem(scope, JSON.stringify(records));
-}
-
-function headers(virtualKey: string, provider: string, keyName?: string): Record<string, string> {
+function headers(virtualKey: string, provider: string, keyID?: string): Record<string, string> {
 	return {
 		"Content-Type": "application/json",
 		...(virtualKey ? { "x-bf-vk": virtualKey } : {}),
 		...(provider !== "openai" ? { "x-model-provider": provider } : {}),
-		...(keyName ? { "x-bf-api-key": keyName } : {}),
+		...(keyID ? { "x-bf-api-key-id": keyID } : {}),
 	};
 }
 
-async function voiceRequest(path: string, init: RequestInit): Promise<{ raw: string; response: Response }> {
+async function voiceRequest(path: string, init: RequestInit): Promise<string> {
 	const response = await fetch(withBasePath(path), {
 		...init,
 		credentials: "omit",
@@ -66,30 +44,58 @@ async function voiceRequest(path: string, init: RequestInit): Promise<{ raw: str
 	});
 	const raw = await response.text();
 	if (!response.ok) throw new LiveHTTPError(response.status, raw);
-	return { raw, response };
+	// An upstream operation may succeed while writing to the gateway database fails.
+	// Show the success body (including the returned ID) with the gateway warning.
+	// 中文：上游成功但目录保存失败时，同时显示网关错误和原始响应中的音色 ID。
+	const warning = response.headers.get("x-bifrost-voice-directory-warning");
+	if (warning) throw new Error(warning + "\n" + raw);
+	return raw;
+}
+
+// The directory is a Bifrost endpoint, not an invented OpenAI listing API.
+// Both the client and the Playground use the same server catalog.
+// 中文：这是 Bifrost 的数据库目录，客户端和界面共用，不伪造 OpenAI 查询接口。
+export async function listVoices(virtualKey: string, provider: string, signal?: AbortSignal): Promise<VoiceDirectory> {
+	return directorySchema.parse(
+		JSON.parse(
+			await voiceRequest("/bifrost/live/voices", {
+				method: "GET",
+				headers: headers(virtualKey, provider),
+				signal,
+			}),
+		),
+	);
+}
+
+export async function importVoice(
+	virtualKey: string,
+	provider: string,
+	voice: Pick<SavedVoice, "id" | "name" | "prompt">,
+): Promise<VoiceDirectory> {
+	return directorySchema.parse(
+		JSON.parse(
+			await voiceRequest("/bifrost/live/voices", {
+				method: "POST",
+				headers: headers(virtualKey, provider),
+				body: JSON.stringify(voice),
+			}),
+		),
+	);
 }
 
 export async function createVoice(virtualKey: string, provider: string, input: VoicePrompt): Promise<SavedVoice> {
-	const { raw, response } = await voiceRequest("/openai/v1/audio/voices", {
+	const raw = await voiceRequest("/openai/v1/audio/voices", {
 		method: "POST",
 		headers: headers(virtualKey, provider),
 		body: JSON.stringify({ type: "prompt", ...input }),
 	});
-	const voice = voiceSchema.parse(JSON.parse(raw));
-	// Custom voices belong to the upstream project. Use the existing key-name pin
-	// on later deletion/Live startup if the gateway reported the actual routed key.
-	// 中文：音色属于上游项目；复用网关返回的路由 key 名称，后续指定同一 key。
-	return {
-		...voice,
-		prompt: voice.prompt ?? input.prompt,
-		keyName: response.headers.get("x-bifrost-routing-info-key") || undefined,
-	};
+	return voiceSchema.parse(JSON.parse(raw));
 }
 
 export async function deleteVoice(virtualKey: string, provider: string, voice: SavedVoice): Promise<void> {
-	const { raw } = await voiceRequest(`/openai/v1/audio/voices/${encodeURIComponent(voice.id)}`, {
+	const raw = await voiceRequest(`/openai/v1/audio/voices/${encodeURIComponent(voice.id)}`, {
 		method: "DELETE",
-		headers: headers(virtualKey, provider, voice.keyName),
+		headers: headers(virtualKey, provider, voice.key_id),
 	});
 	const result = z.object({ id: z.string(), deleted: z.boolean() }).parse(JSON.parse(raw));
 	if (result.id !== voice.id || !result.deleted) throw new Error(raw);

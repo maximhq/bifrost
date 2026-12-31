@@ -20,7 +20,7 @@ func (s *RDBConfigStore) UpsertProviderObject(ctx context.Context, object *table
 	if object == nil || object.ID == "" {
 		return fmt.Errorf("provider object and id are required")
 	}
-	if object.Kind == "" || object.Provider == "" || object.ObjectID == "" || (object.VirtualKeyID == "" && (object.Kind != tables.ProviderObjectKindLiveSession || object.LiveRoute == "")) {
+	if object.Kind == "" || object.Provider == "" || object.ObjectID == "" || (object.VirtualKeyID == "" && !(object.Kind == tables.ProviderObjectKindLiveSession && object.LiveRoute != "") && !(object.Kind == tables.ProviderObjectKindVoice && object.VoiceMetadata != "")) {
 		return fmt.Errorf("provider object kind, provider, object id and virtual key id are required")
 	}
 	if object.CreatedAt.IsZero() {
@@ -142,4 +142,14 @@ func (s *RDBConfigStore) DeleteProviderObject(ctx context.Context, id string) er
 		return fmt.Errorf("provider object id is required")
 	}
 	return s.DB().WithContext(ctx).Where("id = ?", id).Delete(&tables.TableProviderObject{}).Error
+}
+
+// ListProviderObjectsByOwner lists directory entries only for the authenticated owner
+// and provider. An empty owner refers to unauthenticated requests on an open gateway.
+// 中文：目录只读取当前归属及供应商的数据；空归属表示未开启鉴权的网关上的匿名请求。
+func (s *RDBConfigStore) ListProviderObjectsByOwner(ctx context.Context, kind, provider, owner string) ([]*tables.TableProviderObject, error) {
+	var objects []*tables.TableProviderObject
+	err := s.DB().WithContext(ctx).Where("kind = ? AND provider = ? AND virtual_key_id = ?", kind, provider, owner).
+		Order("created_at DESC, id ASC").Find(&objects).Error
+	return objects, err
 }

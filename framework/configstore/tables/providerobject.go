@@ -12,6 +12,7 @@ const (
 	ProviderObjectKindCachedContent = "cached_content"
 	ProviderObjectKindContainerFile = "container_file"
 	ProviderObjectKindLiveSession   = "live_session"
+	ProviderObjectKindVoice         = "voice"
 	// ProviderObjectKindResponse is a stored Responses API response, addressed by its id on the
 	// retrieve, delete, cancel and input_items requests and by previous_response_id.
 	ProviderObjectKindResponse = "response"
@@ -34,8 +35,12 @@ type TableProviderObject struct {
 	VirtualKeyID string `gorm:"type:varchar(255);not null;index:idx_provider_objects_virtual_key_id" json:"virtual_key_id"`
 	// LiveRoute stores only the routing metadata needed to admit a stored Live fork.
 	// It does not contain conversation content or provider credentials.
-	LiveRoute string    `gorm:"type:text" json:"-"`
-	CreatedAt time.Time `gorm:"not null" json:"created_at"`
+	LiveRoute string `gorm:"type:text" json:"-"`
+	// VoiceMetadata contains the saved voice name, design prompt and provider key ID,
+	// not audio samples, consent recordings or credentials.
+	// 中文：只保存音色描述、名称及上游 key ID，不存音频或密钥。
+	VoiceMetadata string    `gorm:"type:text" json:"-"`
+	CreatedAt     time.Time `gorm:"not null" json:"created_at"`
 }
 
 // TableName returns the backing table name.

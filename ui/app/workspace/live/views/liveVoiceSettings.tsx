@@ -3,9 +3,9 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import type { HistorySettings } from "@/lib/live/history";
-import { LIVE_VOICES, SPEECH_EAGERNESS, type LiveConfig, type SpeechEagerness } from "@/lib/live/protocol";
+import { SPEECH_EAGERNESS, type LiveConfig, type SpeechEagerness } from "@/lib/live/protocol";
 import { useTranslation } from "react-i18next";
-import type { SavedVoice } from "@/lib/live/voices";
+import type { SavedVoice, VoiceDirectory } from "@/lib/live/voices";
 import LiveVoiceLibrary from "./liveVoiceLibrary";
 
 const CUSTOM_VOICE = "__custom__";
@@ -15,7 +15,7 @@ export const DEFAULT_VOICE_SETTINGS = {
 	voice: "marin",
 	voiceInput: "",
 	voiceDescription: "",
-	savedScope: undefined as string | undefined,
+	savedScope: undefined as number | undefined,
 	speechEagerness: "medium" as SpeechEagerness,
 	pace: "",
 	gain: "",
@@ -41,9 +41,9 @@ export function voiceConfig(
 // A native fork inherits settings on OpenAI's side. Display the saved public
 // settings without restoring private prompt text from browser storage.
 // 原生 Fork 由 OpenAI 继承配置；仅显示已保存的公开设置，不从浏览器恢复私有提示词。
-export function voiceSettingsFromHistory(source: HistorySettings): VoiceSettings {
+export function voiceSettingsFromHistory(source: HistorySettings, builtIn: readonly string[]): VoiceSettings {
 	const { voice } = source;
-	const named = typeof voice === "string" && (LIVE_VOICES as readonly string[]).includes(voice);
+	const named = typeof voice === "string" && builtIn.includes(voice);
 	return {
 		...DEFAULT_VOICE_SETTINGS,
 		voice: typeof voice === "object" ? CUSTOM_VOICE : named ? voice : voice ? OTHER_VOICE : "marin",
@@ -66,7 +66,15 @@ export default function LiveVoiceSettings({
 	disabled: boolean;
 	virtualKey: string;
 	provider: string;
-	library: { scope?: string; voices: SavedVoice[]; storageError: boolean; update: (voices: SavedVoice[]) => void };
+	library: {
+		scope?: number;
+		builtIn: string[];
+		voices: SavedVoice[];
+		writable: boolean;
+		error: string;
+		update: (directory: VoiceDirectory) => void;
+		refresh: () => Promise<VoiceDirectory>;
+	};
 }) {
 	const { t } = useTranslation("live");
 	const custom = value.voice === CUSTOM_VOICE;
@@ -87,7 +95,10 @@ export default function LiveVoiceSettings({
 						<SelectValue />
 					</SelectTrigger>
 					<SelectContent>
-						{LIVE_VOICES.map((voice) => (
+						{(library.builtIn.includes(value.voice) || value.voice === CUSTOM_VOICE || value.voice === OTHER_VOICE
+							? library.builtIn
+							: [...library.builtIn, value.voice]
+						).map((voice) => (
 							<SelectItem key={voice} value={voice}>
 								{voice}
 							</SelectItem>
@@ -96,6 +107,11 @@ export default function LiveVoiceSettings({
 						<SelectItem value={OTHER_VOICE}>{t("otherVoiceName")}</SelectItem>
 					</SelectContent>
 				</Select>
+				{library.error && (
+					<p role="alert" className="text-destructive text-xs break-all">
+						{library.error}
+					</p>
+				)}
 				{(custom || value.voice === OTHER_VOICE) && (
 					<div className="space-y-2">
 						{custom && (
@@ -127,15 +143,16 @@ export default function LiveVoiceSettings({
 									virtualKey={virtualKey}
 									provider={provider}
 									voices={library.voices}
-									disabled={disabled || !library.scope}
-									onUpdate={(voices) => {
-										library.update(voices);
-										if (savedVoice && !voices.some((voice) => voice.id === savedVoice.id))
+									disabled={disabled || !library.scope || !library.writable}
+									onUpdate={(directory) => {
+										library.update(directory);
+										if (savedVoice && !directory.custom.some((voice) => voice.id === savedVoice.id))
 											change({ voiceInput: "", voiceDescription: "", savedScope: undefined });
 									}}
+									onRefresh={library.refresh}
 									onSelect={choose}
 								/>
-								{library.storageError && (
+								{library.scope && !library.writable && (
 									<p role="alert" className="text-destructive text-xs">
 										{t("voiceStorageError")}
 									</p>

@@ -5,6 +5,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
+
+	"github.com/bytedance/sonic"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/grant"
 	"testing"
 
 	"github.com/fasthttp/router"
@@ -95,4 +100,145 @@ func TestOpenAIVoiceRoutes(t *testing.T) {
 	send(http.MethodDelete, "/v1/audio/voices/not_allowed", "", http.StatusForbidden, "")
 	send(http.MethodGet, "/v1/audio/voices", "", http.StatusMethodNotAllowed, "")
 	require.Empty(t, hits)
+}
+
+// The router asks the same access resolver used by inference/model listing. Use
+// real grants and a real SQLite config store, with a deterministic key resolver.
+type voiceDirectoryTestStore struct {
+	mockHandlerStore
+	store configstore.ConfigStore
+}
+
+func (s *voiceDirectoryTestStore) GetConfigStore() configstore.ConfigStore { return s.store }
+
+type voiceDirectoryTestAccess struct{}
+
+func (voiceDirectoryTestAccess) NarrowListModelsProviders(*schemas.BifrostContext) {}
+func (voiceDirectoryTestAccess) ResolveAccess(ctx *schemas.BifrostContext) (schemas.Access, error) {
+	key, _ := ctx.Value(schemas.BifrostContextKeyVirtualKey).(string)
+	if key != "sk-bf-voice-a" && key != "sk-bf-voice-b" {
+		return nil, nil
+	}
+	g := ctx.Grant()
+	if g == nil {
+		g = grant.New()
+		ctx.SetGrant(g)
+	}
+	identity := grant.NewIdentity(grant.NewCredential(grant.CredentialVirtualKey, key), nil,
+		&schemas.EntityRef{ID: key + "-id"}, nil, nil, nil, nil)
+	g.SetIdentity(identity)
+	access := grant.NewAccess([]schemas.Permit{
+		grant.NewPermit(grant.PermitVirtualKey, key+"-id", "voice test", true, false, grant.WithAllowAllProviders(true)),
+	}, grant.Union, nil, grant.Union, nil)
+	g.SetAccess(access)
+	return access, nil
+}
+
+// TestOpenAIVoiceDirectorySync covers a restart/reopened database, separation of
+// owner scopes, original key pin, import, and delete only after upstream success.
+// 中文：覆盖数据库重启、虚拟密钥隔离、原始上游 key、导入及上游成功后才删除。
+func TestOpenAIVoiceDirectorySync(t *testing.T) {
+	var deleteFails atomic.Bool
+	deleteFails.Store(true)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == "POST" {
+			_, _ = io.WriteString(w, `{"object":"audio.voice","id":"voice_tutor","name":"Tutor","prompt":"Warm","type":"prompt","created_at":42}`)
+		} else if deleteFails.Load() {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"try again"}}`)
+		} else {
+			_, _ = io.WriteString(w, `{"id":"voice_tutor","deleted":true}`)
+		}
+	}))
+	defer server.Close()
+	logger := bifrost.NewNoOpLogger()
+	path := t.TempDir() + "/voices.db"
+	openStore := func() configstore.ConfigStore {
+		store, err := configstore.NewConfigStore(context.Background(), &configstore.Config{
+			Enabled: true, Type: configstore.ConfigStoreTypeSQLite, Config: &configstore.SQLiteConfig{Path: path},
+		}, logger)
+		require.NoError(t, err)
+		return store
+	}
+	store := openStore()
+	t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: openAIVoiceTestAccount{
+			openAISpeechTestAccount: openAISpeechTestAccount{baseURL: server.URL},
+			policy: &schemas.PassthroughPolicy{AllowedRoutes: []schemas.PassthroughRouteRule{
+				{Methods: []string{"POST"}, Path: "/v1/audio/voices"},
+				{Methods: []string{"DELETE"}, Path: "/v1/audio/voices/*"},
+			}},
+		},
+		Logger: logger,
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	newRouter := func() *router.Router {
+		r := router.New()
+		handlerStore := &voiceDirectoryTestStore{store: store}
+		NewOpenAIVoiceRouter(client, handlerStore, voiceDirectoryTestAccess{}, logger).RegisterRoutes(r)
+		NewOpenAIPassthroughRouter(client, handlerStore, voiceDirectoryTestAccess{}, logger).RegisterRoutes(r)
+		return r
+	}
+	r := newRouter()
+	send := func(method, path, key, body string, status int) []byte {
+		t.Helper()
+		var ctx fasthttp.RequestCtx
+		ctx.Request.Header.SetMethod(method)
+		ctx.Request.SetRequestURI(path)
+		ctx.Request.Header.SetContentType("application/json")
+		if key != "" {
+			ctx.Request.Header.Set("x-bf-vk", key)
+		}
+		ctx.Request.SetBodyString(body)
+		r.Handler(&ctx)
+		require.Equal(t, status, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
+		return append([]byte(nil), ctx.Response.Body()...)
+	}
+	list := func(key string) liveVoiceDirectoryResponse {
+		t.Helper()
+		var result liveVoiceDirectoryResponse
+		require.NoError(t, sonic.Unmarshal(send("GET", "/bifrost/live/voices", key, "", 200), &result))
+		require.Len(t, result.BuiltIn, 48)
+		require.Contains(t, result.BuiltIn, "marin")
+		require.True(t, result.Writable)
+		return result
+	}
+	const a = "sk-bf-voice-a"
+	const b = "sk-bf-voice-b"
+	require.Empty(t, list(a).Custom)
+	require.Empty(t, list(b).Custom)
+	send("GET", "/bifrost/live/voices", "sk-bf-invalid", "", 401)
+	raw := send("POST", "/openai/v1/audio/voices", a, `{"type":"prompt","name":"Tutor","prompt":"Warm"}`, 200)
+	require.Contains(t, string(raw), "voice_tutor")
+	entries := list(a).Custom
+	require.Len(t, entries, 1)
+	require.Equal(t, "voice_tutor", entries[0].ID)
+	require.Equal(t, "openai-speech-test-key", entries[0].KeyID)
+	require.Empty(t, list(b).Custom)
+	require.Empty(t, list("").Custom)
+	require.EqualValues(t, 1, calls.Load(), "directory listing is local to the gateway")
+	require.NoError(t, store.Close(context.Background()))
+	store = openStore()
+	r = newRouter()
+	require.Equal(t, entries, list(a).Custom, "a fresh router/database connection loads the same directory")
+	send("POST", "/bifrost/live/voices", b, `{"id":"voice_tutor","name":"Other"}`, 404)
+	send("DELETE", "/openai_passthrough/v1/audio/voices/voice_tutor", b, "", 404)
+	require.EqualValues(t, 1, calls.Load(), "another virtual key never reaches the upstream")
+	send("DELETE", "/openai/v1/audio/voices/voice_tutor", a, "", 429)
+	require.Equal(t, entries, list(a).Custom)
+	deleteFails.Store(false)
+	send("DELETE", "/openai/v1/audio/voices/voice_tutor", a, "", 200)
+	require.Empty(t, list(a).Custom)
+	send("POST", "/bifrost/live/voices", b, `{"id":"voice_imported","name":"Imported","key_id":"untrusted"}`, 200)
+	imported := list(b).Custom
+	require.Len(t, imported, 1)
+	require.Equal(t, "voice_imported", imported[0].ID)
+	require.Empty(t, imported[0].KeyID)
+	require.Empty(t, list(a).Custom)
+	send("DELETE", "/bifrost/live/voices", b, "", 405)
 }

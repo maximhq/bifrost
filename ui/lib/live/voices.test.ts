@@ -1,34 +1,41 @@
-import { webcrypto } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LiveHTTPError } from "./protocol";
-import { createVoice, deleteVoice, liveVoiceProvider, loadVoices, saveVoices, voiceScope } from "./voices";
+import { createVoice, deleteVoice, liveVoiceProvider, importVoice, listVoices } from "./voices";
 
 describe("Custom voice directory and official API", () => {
 	const http = vi.fn();
 	beforeEach(() => {
-		const data = new Map<string, string>();
 		vi.stubGlobal("window", {
 			__BIFROST_BASE_PATH__: "/gateway",
-			localStorage: { getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => data.set(key, value) },
 		});
-		vi.stubGlobal("crypto", webcrypto);
+
 		vi.stubGlobal("fetch", http);
 		http.mockReset();
 	});
 	afterEach(() => vi.unstubAllGlobals());
 
-	it("scopes saved entries without storing credentials or calling a listing API", async () => {
-		const first = await voiceScope("openai", "secret-one");
-		const second = await voiceScope("openai", "secret-two");
-		const otherProvider = await voiceScope("openai-other", "secret-one");
-		expect(first).not.toContain("secret-one");
-		expect(first).not.toBe(second);
-		expect(first).not.toBe(otherProvider);
-		saveVoices(first, [{ id: "voice_test", name: "Tutor", prompt: "Warm" }]);
-		expect(loadVoices(first)).toEqual([{ id: "voice_test", name: "Tutor", prompt: "Warm" }]);
-		expect(loadVoices(second)).toEqual([]);
-		expect(loadVoices(otherProvider)).toEqual([]);
-		expect(http).not.toHaveBeenCalled();
+	it("loads documented built-ins and saved custom voices from the same server directory", async () => {
+		const record = { id: "voice_test", name: "Tutor", prompt: "Warm", key_id: "project-key" };
+		const directory = { built_in: ["marin", "alloy"], custom: [record], writable: true };
+		http.mockResolvedValueOnce(new Response(JSON.stringify(directory)));
+		expect(await listVoices("vk-test", "openai-other")).toEqual(directory);
+		expect(http).toHaveBeenCalledWith(
+			"/gateway/bifrost/live/voices",
+			expect.objectContaining({
+				method: "GET",
+				headers: { "Content-Type": "application/json", "x-bf-vk": "vk-test", "x-model-provider": "openai-other" },
+				cache: "no-store",
+			}),
+		);
+		http.mockResolvedValueOnce(new Response(JSON.stringify(directory)));
+		expect(await importVoice("vk-test", "openai", { id: record.id, name: record.name, prompt: record.prompt })).toEqual(directory);
+		expect(http).toHaveBeenLastCalledWith(
+			"/gateway/bifrost/live/voices",
+			expect.objectContaining({
+				method: "POST",
+				body: JSON.stringify({ id: record.id, name: record.name, prompt: record.prompt }),
+			}),
+		);
 		expect(liveVoiceProvider("openai-other/gpt-live-1.2")).toBe("openai-other");
 	});
 
@@ -44,7 +51,7 @@ describe("Custom voice directory and official API", () => {
 			model: "2026-10-08",
 			script_hint: "Hello",
 		});
-		expect(voice).toEqual({ id: "voice_test", name: "Tutor", prompt: "Warm", keyName: "project-key" });
+		expect(voice).toEqual({ id: "voice_test", name: "Tutor" });
 		expect(http).toHaveBeenCalledWith(
 			"/gateway/openai/v1/audio/voices",
 			expect.objectContaining({
@@ -55,7 +62,7 @@ describe("Custom voice directory and official API", () => {
 			}),
 		);
 		http.mockResolvedValueOnce(new Response('{"id":"voice_test","object":"audio.voice.deleted","deleted":true}'));
-		await deleteVoice("vk-test", "openai-other", voice);
+		await deleteVoice("vk-test", "openai-other", { ...voice, key_id: "project-key" });
 		expect(http).toHaveBeenLastCalledWith(
 			"/gateway/openai/v1/audio/voices/voice_test",
 			expect.objectContaining({
@@ -64,7 +71,7 @@ describe("Custom voice directory and official API", () => {
 					"Content-Type": "application/json",
 					"x-bf-vk": "vk-test",
 					"x-model-provider": "openai-other",
-					"x-bf-api-key": "project-key",
+					"x-bf-api-key-id": "project-key",
 				},
 			}),
 		);
