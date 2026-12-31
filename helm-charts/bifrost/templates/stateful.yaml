@@ -46,8 +46,10 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "bifrost.serviceAccountName" . }}
+      {{- with include "bifrost.podSecurityContext" (dict "root" . "sc" .Values.podSecurityContext "defaults" (dict "seccompProfile" (dict "type" "RuntimeDefault"))) }}
       securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        {{- . | nindent 8 }}
+      {{- end }}
       {{- if .Values.terminationGracePeriodSeconds }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- end }}
@@ -57,8 +59,10 @@ spec:
       {{- end }}
       containers:
         - name: {{ .Chart.Name }}
+          {{- with include "bifrost.containerSecurityContext" (dict "root" . "sc" .Values.securityContext "defaults" (dict "allowPrivilegeEscalation" false)) }}
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- . | nindent 12 }}
+          {{- end }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           {{- with .Values.lifecycle }}
@@ -304,7 +308,12 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
         {{- with .Values.extraContainers }}
+        {{- $openshift := $.Values.openshift | default dict }}
+        {{- if ($openshift.enabled | default false) }}
+        {{- include "bifrost.openshiftContainers" (dict "root" $ "containers" .) | nindent 8 }}
+        {{- else }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
         {{- end }}
       volumes:
         - name: config

@@ -1,0 +1,54 @@
+{{- /* OpenShift Route for the gateway. OpenShift also turns a plain Ingress into a Route, so this is
+       optional; it exposes Route-only settings such as TLS termination and the router timeout. */ -}}
+{{- $openshift := .Values.openshift | default dict }}
+{{- $route := $openshift.route | default dict }}
+{{- if ($route.enabled | default false) }}
+{{- $basePath := .Values.bifrost.server.basePath | default "" | trimSuffix "/" }}
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ include "bifrost.fullname" $ }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "bifrost.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: server
+  {{- $annotations := deepCopy ($route.annotations | default dict) }}
+  {{- $timeout := "300s" }}
+  {{- if hasKey $route "timeout" }}
+  {{- $timeout = $route.timeout }}
+  {{- end }}
+  {{- /* The router closes a connection after 30s without data by default, which cuts off slow LLM
+         completions; the timeout here applies unless the annotations already set one. */}}
+  {{- if and $timeout (not (hasKey $annotations "haproxy.router.openshift.io/timeout")) }}
+  {{- $_ := set $annotations "haproxy.router.openshift.io/timeout" $timeout }}
+  {{- end }}
+  {{- with $annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $route.host }}
+  host: {{ . | quote }}
+  {{- end }}
+  {{- with $basePath }}
+  path: {{ . | quote }}
+  {{- end }}
+  to:
+    kind: Service
+    name: {{ include "bifrost.fullname" $ }}
+    weight: 100
+  port:
+    targetPort: http
+  {{- /* Edge only: the gateway serves plain HTTP, so the router terminates TLS. */}}
+  {{- $tls := $route.tls | default dict }}
+  {{- $tlsEnabled := true }}
+  {{- if hasKey $tls "enabled" }}
+  {{- $tlsEnabled = $tls.enabled }}
+  {{- end }}
+  {{- if $tlsEnabled }}
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: {{ $tls.insecureEdgeTerminationPolicy | default "Redirect" }}
+  {{- end }}
+  wildcardPolicy: None
+{{- end }}

@@ -38,6 +38,47 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: server
 {{- end }}
 
+{{- /* OpenShift restricted-v2 security contexts, shared by the gateway and every bundled backend.
+       Call with (dict "root" $ "sc" <securityContext map>), optionally adding a "defaults" map.
+       restricted-v2 assigns runAsUser (MustRunAsRange) and fsGroup (MustRunAs) from the namespace's
+       openshift.io/sa.scc.uid-range and supplemental-groups annotations, and rejects any value outside
+       them, so with openshift.enabled the pins are dropped and the SCC fills them in. The remaining
+       defaults satisfy both restricted-v2 and the pod security admission "restricted" profile that
+       OpenShift syncs onto namespaces as the warn/audit level, so no SCC grant (anyuid, nonroot-v2)
+       is needed. User-set keys win over the defaults. Without openshift.enabled the map is rendered
+       as given. */ -}}
+{{- define "bifrost.podSecurityContext" -}}
+{{- $sc := deepCopy (.sc | default dict) }}
+{{- $sc = merge $sc (deepCopy (.defaults | default dict)) }}
+{{- $openshift := .root.Values.openshift | default dict }}
+{{- if ($openshift.enabled | default false) }}
+{{- $sc = merge (omit $sc "runAsUser" "runAsGroup" "fsGroup") (dict "runAsNonRoot" true "seccompProfile" (dict "type" "RuntimeDefault")) }}
+{{- end }}
+{{- with $sc }}{{ toYaml . }}{{ end }}
+{{- end }}
+
+{{- /* User-supplied containers need the gateway's restricted-v2 normalization too. */ -}}
+{{- define "bifrost.openshiftContainers" -}}
+{{- $containers := list }}
+{{- range .containers }}
+{{- $container := deepCopy . }}
+{{- $securityContext := include "bifrost.containerSecurityContext" (dict "root" $.root "sc" ($container.securityContext | default dict)) | fromYaml }}
+{{- $_ := set $container "securityContext" $securityContext }}
+{{- $containers = append $containers $container }}
+{{- end }}
+{{- toYaml $containers }}
+{{- end }}
+
+{{- define "bifrost.containerSecurityContext" -}}
+{{- $sc := deepCopy (.sc | default dict) }}
+{{- $sc = merge $sc (deepCopy (.defaults | default dict)) }}
+{{- $openshift := .root.Values.openshift | default dict }}
+{{- if ($openshift.enabled | default false) }}
+{{- $sc = merge (omit $sc "runAsUser" "runAsGroup") (dict "allowPrivilegeEscalation" false "capabilities" (dict "drop" (list "ALL"))) }}
+{{- end }}
+{{- with $sc }}{{ toYaml . }}{{ end }}
+{{- end }}
+
 {{- /* Pod topology spread constraints. A constraint that omits labelSelector would count
        no pods at all, so it defaults to this release's server pod selector labels. Only an
        absent key is defaulted: an explicit empty selector ({}) matches every pod in the
@@ -65,7 +106,12 @@ app.kubernetes.io/component: server
 {{- end }}
 {{- end }}
 {{- with .Values.initContainers }}
+{{- $openshift := $.Values.openshift | default dict }}
+{{- if ($openshift.enabled | default false) }}
+{{- include "bifrost.openshiftContainers" (dict "root" $ "containers" .) }}
+{{- else }}
 {{- toYaml . }}
+{{- end }}
 {{- end }}
 {{- end }}
 
