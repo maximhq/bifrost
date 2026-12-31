@@ -581,6 +581,28 @@ describe("Live WebRTC playground", () => {
 		});
 	});
 
+	it("does not adopt a manual reply that has already been sent", async () => {
+		vi.useFakeTimers();
+		const view = setup();
+		await view.controller.start({ ...config, clientBackend: { provider: "gemini", model: "gemini-test" } });
+		peer.channel.receive('{"type":"session.started"}');
+		peer.channel.receive('{"type":"session.input_transcript.delta","delta":"Explain this","start_ms":1,"end_ms":2}');
+		http.mockResolvedValueOnce(backendResponse("Manual answer")).mockResolvedValueOnce(backendResponse("Automatic answer"));
+		view.controller.requestBackend();
+		peer.channel.receive('{"type":"session.delegation.created","offset_ms":0,"delegation":{"id":"earlier","target":"client"}}');
+		await vi.advanceTimersByTimeAsync(100);
+		peer.channel.receive('{"type":"session.delegation.created","offset_ms":3,"delegation":{"id":"later","target":"client"}}');
+		await vi.advanceTimersByTimeAsync(200);
+		expect(peer.channel.send.mock.calls.map(([event]) => JSON.parse(event))).toContainEqual(
+			expect.objectContaining({ delegation_id: null, content: "Manual answer" }),
+		);
+		await vi.advanceTimersByTimeAsync(100);
+		expect(peer.channel.send.mock.calls.map(([event]) => JSON.parse(event))).toContainEqual(
+			expect.objectContaining({ delegation_id: "later", content: "Automatic answer" }),
+		);
+		expect(http).toHaveBeenCalledTimes(3);
+	});
+
 	it("collects transcript deltas arriving shortly after delegation and skips a camera-only request without text", async () => {
 		vi.useFakeTimers();
 		const view = setup();

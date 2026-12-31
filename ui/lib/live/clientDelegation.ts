@@ -156,7 +156,9 @@ export class ClientDelegation {
 		// manual reply finishes earlier, hold its result until this decision.
 		// 中文：等待自动委托的字幕完整后再比较；手动结果提前返回时也等待该判断。
 		const decision = new Promise<void>((resolve) => setTimeout(resolve, TRANSCRIPT_SETTLE_MS)).then(() => {
-			if (this.abort.signal.aborted || manual?.id !== null || !manual.context) return false;
+			// A later timer cannot adopt a reply the manual task has already emitted.
+			// 已经发送的手动回复不能被晚到的自动委托再次认领。
+			if (this.abort.signal.aborted || manual !== this.manual || manual?.id !== null || !manual.context) return false;
 			const context = this.contextAt(offsetMs);
 			if (context.length !== manual.context.length || !context.every((fragment, index) => fragment === manual.context![index]))
 				return false;

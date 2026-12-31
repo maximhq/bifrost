@@ -154,10 +154,10 @@ func (d *voiceDirectory) list(ctx *schemas.BifrostContext, provider schemas.Mode
 			if confirmed, _ := d.deleted.Get(record.ID); confirmed {
 				if err := d.store.DeleteProviderObject(ctx, record.ID); err == nil {
 					d.deleted.Delete(record.ID)
-					continue
 				} else {
 					d.logger.Warn("voice directory: failed to reconcile deletion %s: %v", record.ID, err)
 				}
+				continue
 			}
 		}
 		var voice savedLiveVoice

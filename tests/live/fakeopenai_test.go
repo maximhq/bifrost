@@ -29,14 +29,15 @@ type fakeOpenAI struct {
 
 	refuseStatus atomic.Int32 // when set, every primary dial and WebRTC create is refused with it
 
-	mu             sync.Mutex
-	run            string // per-process nonce: ids stay unique across runs against the same gateway
-	nextID         int
-	responsesCalls int
-	sessions       map[string]*fakeSession
-	waiters        map[string]chan *fakeSession // marker → the session that carries it
-	ticketAnswers  map[string]string
-	voices         map[string]string
+	mu                 sync.Mutex
+	run                string // per-process nonce: ids stay unique across runs against the same gateway
+	nextID             int
+	responsesCalls     int
+	sessions           map[string]*fakeSession
+	waiters            map[string]chan *fakeSession // marker → the session that carries it
+	ticketAnswers      map[string]string
+	beforeTicketAnswer func(*fakeSession)
+	voices             map[string]string
 }
 
 // fakeSession is one live session on the fake: its connections (primary and sidebands) and
@@ -564,7 +565,11 @@ func (f *fakeOpenAI) serveWebRTCCreate(w http.ResponseWriter, r *http.Request, u
 		id := "ticket_" + s.id
 		f.mu.Lock()
 		f.ticketAnswers[id] = pc.LocalDescription().SDP
+		beforeAnswer := f.beforeTicketAnswer
 		f.mu.Unlock()
+		if beforeAnswer != nil {
+			beforeAnswer(s)
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "expires_at": time.Now().Add(time.Minute).Unix(), "transport": map[string]any{"type": "webrtc", "sdp": pc.LocalDescription().SDP}})
 		return
 	}

@@ -107,11 +107,16 @@ export async function createVoice(
 	return directoryWarning ? { ...voice, directoryWarning } : voice;
 }
 
-export async function deleteVoice(virtualKey: string, provider: string, voice: SavedVoice): Promise<void> {
-	const raw = await voiceRequest(`/openai/v1/audio/voices/${encodeURIComponent(voice.id)}`, {
-		method: "DELETE",
-		headers: headers(virtualKey, provider, voice.key_id),
-	});
+export async function deleteVoice(virtualKey: string, provider: string, voice: SavedVoice): Promise<string | undefined> {
+	let directoryWarning: string | undefined;
+	const raw = await voiceRequest(
+		`/openai/v1/audio/voices/${encodeURIComponent(voice.id)}`,
+		{ method: "DELETE", headers: headers(virtualKey, provider, voice.key_id) },
+		(warning) => {
+			directoryWarning = warning;
+		},
+	);
 	const result = z.object({ id: z.string(), deleted: z.boolean() }).parse(JSON.parse(raw));
 	if (result.id !== voice.id || !result.deleted) throw new Error(raw);
+	return directoryWarning;
 }

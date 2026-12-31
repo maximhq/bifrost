@@ -273,7 +273,7 @@ func TestOpenAIVoiceDirectorySync(t *testing.T) {
 	wrapped.fail = true
 	send("DELETE", "/openai/v1/audio/voices/voice_stream_tutor", a, "", 200)
 	require.Contains(t, warning, "directory update failed")
-	require.Equal(t, entries, list(a).Custom)
+	require.Empty(t, list(a).Custom, "a confirmed deletion must not be listed even while database cleanup fails")
 	wrapped.fail = false
 	beforeRetry := calls.Load()
 	require.Empty(t, list(a).Custom, "a directory read can reconcile deletion without another provider call")

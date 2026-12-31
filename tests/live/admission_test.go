@@ -540,3 +540,69 @@ func TestAdmission_LiveWebRTCInstantConnect(t *testing.T) {
 	assert.JSONEq(t, liveHistoryInput, replacementStarted.Get("session.input").Raw)
 	next.CloseSession()
 }
+
+// TestAdmission_LiveTicketRevocationDuringPreparation holds the provider response
+// while the caller is removed, so the race is exercised without relying on sleeps.
+func TestAdmission_LiveTicketRevocationDuringPreparation(t *testing.T) {
+	requireFake(t)
+	vk := createVirtualKey(t, virtualKeySpec{})
+	session := sessionFor(t, "openai/"+voiceModel, "", nil)
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pc.Close() })
+	_, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+	_, err = pc.CreateDataChannel("oai-events", nil)
+	require.NoError(t, err)
+	offer, err := pc.CreateOffer(nil)
+	require.NoError(t, err)
+	gathered := webrtc.GatheringCompletePromise(pc)
+	require.NoError(t, pc.SetLocalDescription(offer))
+	<-gathered
+	body := map[string]any{"session": session, "transport": map[string]any{"type": "webrtc", "sdp": pc.LocalDescription().SDP}}
+	prepared := make(chan *fakeSession, 1)
+	release := make(chan struct{})
+	fake.mu.Lock()
+	fake.beforeTicketAnswer = func(s *fakeSession) {
+		if s.marker == session["instructions"].(string) {
+			prepared <- s
+			<-release
+		}
+	}
+	fake.mu.Unlock()
+	defer func() {
+		close(release)
+		fake.mu.Lock()
+		fake.beforeTicketAnswer = nil
+		fake.mu.Unlock()
+	}()
+	type response struct {
+		status int
+		raw    []byte
+		err    error
+	}
+	result := make(chan response, 1)
+	go func() {
+		status, raw, err := apiCall(http.MethodPost, "/v1/live/connections", body, vkHeaders(vk))
+		result <- response{status, raw, err}
+	}()
+	var upstream *fakeSession
+	select {
+	case upstream = <-prepared:
+	case <-time.After(frameTimeout):
+		t.Fatal("provider did not prepare the ticket")
+	}
+	require.Zero(t, upstream.Connections())
+	mustAPI(t, http.MethodDelete, "/api/governance/virtual-keys/"+vk.ID, nil)
+	// Let the pending SDP response complete only after the key removal has returned.
+	release <- struct{}{}
+	select {
+	case res := <-result:
+		require.NoError(t, res.err)
+		require.Equal(t, http.StatusForbidden, res.status, "%s", res.raw)
+		require.Contains(t, string(res.raw), "authorization was revoked")
+	case <-time.After(frameTimeout):
+		t.Fatal("gateway did not respond to the revoked caller")
+	}
+	require.Zero(t, upstream.Connections(), "the revoked caller never activates upstream")
+}

@@ -41,7 +41,7 @@ export default function LiveVoiceLibrary({
 	const [importName, setImportName] = useState("");
 	const [importPrompt, setImportPrompt] = useState("");
 	const [pendingDelete, setPendingDelete] = useState<SavedVoice>();
-	const [created, setCreated] = useState<SavedVoice>();
+	const [created, setCreated] = useState<Awaited<ReturnType<typeof createVoice>>>();
 
 	const remember = (voice: SavedVoice) => {
 		onSelect(voice);
@@ -62,8 +62,13 @@ export default function LiveVoiceLibrary({
 	};
 	// A confirmed upstream mutation is independent of the subsequent directory read.
 	// 中文：已成功的上游写操作与后续目录读取分开；刷新失败时不重复付费创建。
-	const refreshCreated = async (voice: SavedVoice) => {
-		const directory = await onRefresh();
+	const refreshCreated = async (voice: Awaited<ReturnType<typeof createVoice>>, recover = false) => {
+		let directory = await onRefresh();
+		// Import a confirmed ID only on explicit recovery, after checking whether it was saved.
+		// 中文：用户主动恢复时先查目录，确实缺失才导入已创建的 ID，不再调用付费创建接口。
+		if (recover && voice.directoryWarning && !directory.custom.some((entry) => entry.id === voice.id)) {
+			directory = await importVoice(virtualKey, provider, { id: voice.id, name: voice.name, prompt: voice.prompt });
+		}
 		onUpdate(directory);
 		const saved = directory.custom.find((entry) => entry.id === voice.id);
 		if (!saved) throw new Error(`${t("voiceStorageError")} ${voice.id}`);
@@ -78,22 +83,29 @@ export default function LiveVoiceLibrary({
 				...(model !== "auto" ? { model } : {}),
 				...(script.trim() ? { script_hint: script.trim() } : {}),
 			});
-			setCreated(voice);
+			const confirmed = { ...voice, prompt: voice.prompt ?? prompt.trim() };
+			setCreated(confirmed);
 			setName("");
 			setPrompt("");
 			setScript("");
 			try {
-				await refreshCreated(voice);
+				await refreshCreated(confirmed);
 			} catch (error) {
 				throw new Error(`${voice.id}: ${String(error)}`);
 			}
 		});
 	const remove = (voice: SavedVoice) =>
 		run(async () => {
-			await deleteVoice(virtualKey, provider, voice);
+			const warning = await deleteVoice(virtualKey, provider, voice);
 			onRemove(voice.id);
 			setPendingDelete(undefined);
-			onUpdate(await onRefresh());
+			try {
+				onUpdate(await onRefresh());
+			} catch (error) {
+				if (warning) throw new Error(`${warning}\n${String(error)}`);
+				throw error;
+			}
+			if (warning) setIssue(warning);
 		});
 
 	return (
@@ -129,8 +141,20 @@ export default function LiveVoiceLibrary({
 				{created && (
 					<div className="space-y-2">
 						<p className="text-sm break-all">{created.id}</p>
-						<Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void run(() => refreshCreated(created))}>
-							{tCommon("retry")}
+						{created.directoryWarning && (
+							<pre className="text-destructive max-h-40 overflow-auto text-xs break-all whitespace-pre-wrap">
+								{created.directoryWarning}
+							</pre>
+						)}
+						<Button
+							type="button"
+							variant="outline"
+							size="sm"
+							disabled={busy}
+							data-testid="live-voice-recover"
+							onClick={() => void run(() => refreshCreated(created, true))}
+						>
+							{created.directoryWarning ? t("importVoice") : tCommon("retry")}
 						</Button>
 					</div>
 				)}
@@ -159,7 +183,14 @@ export default function LiveVoiceLibrary({
 								>
 									{t("useSavedVoice")}
 								</Button>
-								<Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setPendingDelete(voice)}>
+								<Button
+									type="button"
+									size="sm"
+									variant="outline"
+									disabled={busy}
+									data-testid="live-voice-delete"
+									onClick={() => setPendingDelete(voice)}
+								>
 									{t("deleteVoice")}
 								</Button>
 							</div>

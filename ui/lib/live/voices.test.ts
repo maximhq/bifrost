@@ -89,6 +89,12 @@ describe("Custom voice directory and official API", () => {
 		});
 	});
 
+	it("reports a confirmed deletion separately from its directory warning", async () => {
+		const raw = '{"id":"voice_test","deleted":true}';
+		http.mockResolvedValueOnce(new Response(raw, { headers: { "x-bifrost-voice-directory-warning": "directory unavailable" } }));
+		await expect(deleteVoice("", "openai", { id: "voice_test", name: "Tutor" })).resolves.toBe("directory unavailable\n" + raw);
+	});
+
 	it("preserves upstream and gateway error bodies", async () => {
 		const raw = '{ "error": {"message":"Voice creation not enabled","future":123} }';
 		http.mockResolvedValueOnce(new Response(raw, { status: 403 }));

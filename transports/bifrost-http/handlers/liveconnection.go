@@ -9,6 +9,7 @@ import (
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/pion/webrtc/v4"
 	"github.com/valyala/fasthttp"
 )
@@ -35,6 +36,44 @@ type liveConnectionTicket struct {
 	active, closed bool
 	retire         func(*liveConnectionTicket, *liveConnectionTicket) bool
 	retired        bool
+	authorized     func() bool
+}
+
+// ticketAuthorization captures the live owner record before admission. A caller update or
+// removal invalidates its waiting tickets; expiry also applies while SDP is being prepared.
+// 中文：记录准入前的虚拟密钥版本。密钥更新、撤销或到期后，等待中的票据不能启动。
+func (h *WebRTCLiveHandler) ticketAuthorization(owner, credential string) func() bool {
+	if owner == "" {
+		return func() bool { return true }
+	}
+	keys := h.gateway.config.LiveStore.Collections.VirtualKeys
+	admitted, _ := keys.Get(owner)
+	return func() bool {
+		current, ok := keys.Get(owner)
+		now := time.Now()
+		return ok && current == admitted && current.Active && current.Value != "" && !current.IsExpiredAt(now) &&
+			(credential == "" || credential == current.Value ||
+				credential == current.PreviousValue && current.HasActivePreviousValue(now))
+	}
+}
+
+func liveTicketRevokedError() *schemas.BifrostError {
+	return newRealtimeWireBifrostError(403, "invalid_request_error", "Live connection ticket authorization was revoked")
+}
+
+// publishTicket registers a waiting relay under its caller label before checking the
+// captured admission. The caller holds the ticket lock, so activation cannot race publication.
+// 中文：先将等待连接登记到归属索引，再核对准入版本；调用方持票据锁，发布与启动互斥。
+func (h *WebRTCLiveHandler) publishTicket(ticket *liveConnectionTicket) bool {
+	h.registerRelay("ticket:"+ticket.id, ticket.messages.relay)
+	// A waiting ticket's timer follows upstream expiry; only retired routes have a fixed TTL.
+	// 中文：等待票据由上游有效期定时器管理，只有结束后的路由使用固定缓存期限。
+	h.tickets.PutWithTTL(ticket.id, ticket, 0)
+	if !ticket.authorized() {
+		h.tickets.Delete(ticket.id)
+		return false
+	}
+	return true
 }
 
 // expire checks the current deadline, since a refresh may have extended it while the old
@@ -96,7 +135,7 @@ func (t *liveConnectionTicket) activate(relay *webrtcRelay, answer string) {
 	}
 	// An evicted ticket must not start a provider session or reinsert its route.
 	// 中文：被撤销的票据不能激活上游，也不能重新写入缓存。
-	if !t.retireRoute() {
+	if !t.retireRoute() || !t.authorized() {
 		t.closed = true
 		t.mu.Unlock()
 		go relay.close()
@@ -167,6 +206,7 @@ func (h *WebRTCLiveHandler) handleConnection(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	owner := liveSessionVirtualKeyID(req.preReqCtx)
+	authorized := h.ticketAuthorization(owner, governance.PresentedVirtualKey(req.preReqCtx))
 	connectionID, _ := ctx.UserValue("connection_id").(string)
 	var previous *liveConnectionTicket
 	reusable := false
@@ -208,7 +248,7 @@ func (h *WebRTCLiveHandler) handleConnection(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	ticket := &liveConnectionTicket{
-		owner: owner, admission: admission, providerKey: target.providerKey, keyID: admission.key.ID,
+		owner: owner, admission: admission, providerKey: target.providerKey, keyID: admission.key.ID, authorized: authorized,
 		keyFingerprint: sha256.Sum256([]byte(admission.key.Value.GetValue())),
 		retire: func(current, route *liveConnectionTicket) bool {
 			ok := livestore.CompareAndSwap(h.tickets, route.id, current, route)
@@ -276,11 +316,19 @@ func (h *WebRTCLiveHandler) handleConnection(ctx *fasthttp.RequestCtx) {
 		},
 	})
 	if reusable && created != nil && created.StatusCode == fasthttp.StatusOK && ticket.admission == nil {
+		// Refresh never recreates a route evicted while the provider was answering.
+		// 中文：刷新期间被撤销的票据不能重新生效。
+		if current, ok := h.tickets.Get(connectionID); !ok || current != previous || !authorized() {
+			go previous.messages.relay.close()
+			fail(liveTicketRevokedError())
+			return
+		}
 		// The old media peer and SDP are unchanged. The refresh replaces only session setup,
 		// policy and expiry; its new admission is still unstarted and has no duration charge.
 		previous.admission.meter.abort(newRealtimeWireBifrostError(400, "invalid_request_error", "Live connection ticket refreshed"))
 		previous.admission.cancel()
 		previous.admission = admission
+		previous.authorized = authorized
 		previous.messages.liveSessionController = admission.controller(h.gateway, previous.messages)
 		previous.messages.clientEvents = messages.clientEvents
 		previous.messages.serverEvents = messages.serverEvents
@@ -289,6 +337,13 @@ func (h *WebRTCLiveHandler) handleConnection(ctx *fasthttp.RequestCtx) {
 		previous.setExpiry(created.ExpiresAt)
 		h.writeConnectionAnswer(ctx, created, previous.messages.serverEvents, previous.answer)
 		return
+	}
+	// A 201 replaces the old waiting peer even if preparing the new peer subsequently fails.
+	// 中文：上游返回 201 后旧等待连接已被替换，新连接失败也必须释放旧连接。
+	if created != nil && created.StatusCode == fasthttp.StatusCreated && previous != nil && !previous.active && previous.messages != nil {
+		previous.closed = true
+		previous.retireRoute()
+		go previous.messages.relay.close()
 	}
 	if bifrostErr != nil {
 		fail(bifrostErr)
@@ -302,15 +357,13 @@ func (h *WebRTCLiveHandler) handleConnection(ctx *fasthttp.RequestCtx) {
 	}
 	ticket.id, ticket.answer = created.ID, answer
 	ticket.setExpiry(created.ExpiresAt)
-	h.registerRelay("ticket:"+ticket.id, messages.relay)
-	h.tickets.Put(ticket.id, ticket)
-	ticket.mu.Unlock()
-	if previous != nil && !previous.active && previous.messages != nil {
-		previous.closed = true
-		previous.retireRoute()
-		// Release the refresh lock before closing the replaced relay.
-		go previous.messages.relay.close()
+	if !h.publishTicket(ticket) {
+		ticket.closed = true
+		ticket.mu.Unlock()
+		fail(liveTicketRevokedError())
+		return
 	}
+	ticket.mu.Unlock()
 	h.writeConnectionAnswer(ctx, created, messages.serverEvents, answer)
 }
 

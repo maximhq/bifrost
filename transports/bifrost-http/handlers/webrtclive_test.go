@@ -12,6 +12,10 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
@@ -927,6 +931,8 @@ func TestLiveVideoAnswerReceives(t *testing.T) {
 		{"inactive", header + video + "a=inactive\r\n", false},
 		{"sendonly", header + video + "a=sendonly\r\n", false},
 		{"rejected", header + strings.Replace(video, "m=video 9", "m=video 0", 1) + "a=recvonly\r\n", false},
+		{"bundle-only", header + "a=group:BUNDLE a v\r\n" + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:a\r\na=rtpmap:111 opus/48000/2\r\n" + strings.Replace(video, "m=video 9", "m=video 0", 1) + "a=mid:v\r\na=bundle-only\r\na=recvonly\r\n", true},
+		{"bundle-only outside group", header + "a=group:BUNDLE a\r\n" + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:a\r\na=rtpmap:111 opus/48000/2\r\n" + strings.Replace(video, "m=video 9", "m=video 0", 1) + "a=mid:v\r\na=bundle-only\r\na=recvonly\r\n", false},
 		{"session direction", header + "a=inactive\r\n" + video, false},
 		{"incompatible codec", header + strings.Replace(video, "profile-level-id=42e01f", "profile-level-id=64001f", 1) + "a=recvonly\r\n", false},
 		{"no video", header + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n", false},
@@ -1399,4 +1405,80 @@ func TestLiveRejectedVideoSectionDoesNotBlockAudio(t *testing.T) {
 		require.Nil(t, relay.configureVideoInput(webrtcRelaySetup{videoInputError: liveVideoInputError(model)}))
 		require.Nil(t, relay.videoInput)
 	}
+}
+
+// A pending ticket follows its upstream expiry, not the retired route's cache lifetime.
+func TestLiveTicketWaitingExpiry(t *testing.T) {
+	live := livestoretest.New(t)
+	table, err := newLiveTicketTable(live)
+	require.NoError(t, err)
+	h := &WebRTCLiveHandler{tickets: table}
+	h.watchTicketEviction()
+	ticket := &liveConnectionTicket{
+		id: "waiting", authorized: func() bool { return true },
+		messages: &liveWebRTCMessages{relay: &webrtcRelay{}},
+		retire: func(current, route *liveConnectionTicket) bool {
+			return livestore.CompareAndSwap(table, route.id, current, route)
+		},
+	}
+	ticket.setExpiry(time.Now().Add(time.Minute).Unix())
+	t.Cleanup(func() { ticket.timer.Stop() })
+	require.True(t, h.publishTicket(ticket))
+	_, expires := table.Expiry(ticket.id)
+	require.False(t, expires, "waiting ticket must not expire on the route-cache schedule")
+	ticket.setExpiry(time.Now().Add(2 * liveTicketRefreshGrace).Unix())
+	current, ok := table.Get(ticket.id)
+	require.True(t, ok)
+	require.Same(t, ticket, current)
+	require.True(t, ticket.retireRoute())
+	deadline, expires := table.Expiry(ticket.id)
+	require.True(t, expires)
+	require.WithinDuration(t, time.Now().Add(liveTicketRefreshGrace), deadline, time.Second)
+}
+
+// Removal between admission and publication must not leave an activatable waiting relay.
+func TestLiveTicketRevokedDuringPreparation(t *testing.T) {
+	live := livestoretest.New(t)
+	key := &registry.VirtualKey{ID: "vk-1", Value: "sk-bf-test", Active: true}
+	require.NoError(t, live.LoadRecords(t.Context(), []livestore.Record{livestore.Rec(live.Collections.VirtualKeys, key)}))
+	table, err := newLiveTicketTable(live)
+	require.NoError(t, err)
+	h := &WebRTCLiveHandler{gateway: &liveGateway{config: &lib.Config{LiveStore: live}}, tickets: table}
+	h.watchTicketEviction()
+	authorized := h.ticketAuthorization(key.ID, key.Value)
+	require.True(t, authorized())
+	require.NoError(t, live.Refresh(t.Context(), []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: key.ID, Remove: true}}))
+	live.DeleteByLabel(registry.CallerLabel(schemas.MCPAuthModeVK, key.ID))
+	closed := make(chan struct{})
+	ticket := &liveConnectionTicket{
+		id: "late", owner: key.ID, authorized: authorized,
+		messages: &liveWebRTCMessages{relay: &webrtcRelay{onClose: func() { close(closed) }}},
+	}
+	require.False(t, h.publishTicket(ticket))
+	_, ok := table.Get(ticket.id)
+	require.False(t, ok)
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("revoked waiting relay was not closed")
+	}
+}
+
+func TestLiveBundleOnlyVideoSectionIsNotRejected(t *testing.T) {
+	browser := newWebRTCTestPeer(t)
+	_, err := browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+	_, err = browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	require.NoError(t, err)
+	offer, err := browser.pc.CreateOffer(nil)
+	require.NoError(t, err)
+	offer.SDP = strings.Replace(offer.SDP, "m=video 9 ", "m=video 0 ", 1)
+	require.Contains(t, offer.SDP, "m=video 0 ")
+	// Keep the existing MID and BUNDLE group, marking only the video section bundle-only.
+	offer.SDP = strings.TrimRight(offer.SDP, "\r\n") + "\r\na=bundle-only\r\n"
+	downstream := newWebRTCTestPeer(t)
+	require.NoError(t, downstream.pc.SetRemoteDescription(offer))
+	relay := &webrtcRelay{downstreamPC: downstream.pc}
+	require.NotNil(t, relay.configureVideoInput(webrtcRelaySetup{videoInputError: liveVideoInputError("gpt-live-1")}),
+		"bundled video still requires a model that accepts video")
 }

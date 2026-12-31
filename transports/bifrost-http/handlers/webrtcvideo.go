@@ -1,12 +1,14 @@
 package handlers
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/pion/rtcp"
+	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
 	"github.com/valyala/fasthttp"
 )
@@ -23,18 +25,40 @@ type webrtcVideoInput struct {
 	source      atomic.Pointer[webrtc.TrackRemote]
 }
 
+// mediaSectionRejected distinguishes a rejected port-zero m-line from a BUNDLE-only
+// section sharing another media section's transport (RFC 9143).
+// 中文：端口为零通常表示拒绝；属于 BUNDLE 分组且标记 bundle-only 的媒体段共享传输。
+func mediaSectionRejected(description *sdp.SessionDescription, media *sdp.MediaDescription) bool {
+	if media.MediaName.Port.Value != 0 {
+		return false
+	}
+	mid, hasMID := media.Attribute("mid")
+	if _, bundleOnly := media.Attribute("bundle-only"); bundleOnly && hasMID {
+		for _, attr := range description.Attributes {
+			if attr.Key != "group" {
+				continue
+			}
+			fields := strings.Fields(attr.Value)
+			if len(fields) > 1 && fields[0] == "BUNDLE" && slices.Contains(fields[1:], mid) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // configureVideoInput runs after the browser offer is applied and before the upstream offer.
 // With no sending video transceiver it leaves the audio-only session unchanged.
 // 中文：必须在浏览器 Offer 生效后、上游 Offer 创建前调用；没有视频输入时保持原来
 // 的音频行为。收到多路视频或无法直接转发的编码时明确报错，而不是在 VPS 上转码。
 func (r *webrtcRelay) configureVideoInput(setup webrtcRelaySetup) *schemas.BifrostError {
 	// Pion can retain a recvonly transceiver for a rejected (port-zero) video m-line.
-	// 中文：端口为零表示视频已被拒绝，不应触发仅音频模型的视频能力检查。
+	// 中文：只排除真正被拒绝的视频段；BUNDLE-only 视频仍参与能力协商。
 	rejected := make(map[string]bool)
 	if remote := r.downstreamPC.RemoteDescription(); remote != nil {
 		if description, err := remote.Unmarshal(); err == nil {
 			for _, media := range description.MediaDescriptions {
-				if mid, ok := media.Attribute("mid"); ok && media.MediaName.Port.Value == 0 {
+				if mid, ok := media.Attribute("mid"); ok && mediaSectionRejected(description, media) {
 					rejected[mid] = true
 				}
 			}
@@ -149,7 +173,7 @@ func videoAnswerReceives(answer string, selectCodec func([]webrtc.RTPCodecParame
 		return false
 	}
 	for _, media := range parsed.MediaDescriptions {
-		if media.MediaName.Media != "video" || media.MediaName.Port.Value == 0 {
+		if media.MediaName.Media != "video" || mediaSectionRejected(parsed, media) {
 			continue
 		}
 		_, recvonly := media.Attribute("recvonly")
