@@ -1,4 +1,5 @@
 import BetaBadge from "@/components/betaBadge";
+import { awsSigV4Payload } from "@/components/awsSigV4Fields";
 import { FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { HeadersTable } from "@/components/ui/headersTable";
 import { Input } from "@/components/ui/input";
@@ -66,7 +67,7 @@ import { SectionHeader } from "./sectionHeader";
 import { ServerTypeOnSlugSelect } from "./serverTypeOnSlugSelect";
 import { LastUserCredentialSelect } from "./lastUserCredentialSelect";
 import { TLSConfigFields } from "./tlsConfigFields";
-import { AWSSigV4Fields, awsSigV4Payload } from "./awsSigV4Fields";
+import { MCPAWSSigV4Fields } from "./mcpAwsSigV4Fields";
 import { ClientCredentialsFields, clientCredentialsPayload } from "./clientCredentialsFields";
 import { exchangesAsSSOApplication, TokenExchangeFields, tokenExchangeProfilePayload } from "./tokenExchangeFields";
 
@@ -1279,7 +1280,7 @@ export function MCPClientFormFields({ form, satellites, headersValidationError, 
 									testId="aws-sigv4-heading"
 								/>
 								<div className="space-y-4 rounded-md border p-4">
-									<AWSSigV4Fields control={control} />
+									<MCPAWSSigV4Fields control={control} />
 								</div>
 							</div>
 						</>

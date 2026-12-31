@@ -1178,6 +1178,83 @@ func TestResponsesStreamTruncatedBeforeCompleted(t *testing.T) {
 	assertTruncationError(t, chunks[len(chunks)-1].BifrostError)
 }
 
+// A background response goes on when the stream that created it breaks. The error that ends the
+// stream reports the response, so job accounting charges the whole response once instead of the
+// partial usage the stream saw. A stream that is not a background response, or whose response
+// nothing settles, reports none and keeps the error it had.
+func TestResponsesStreamBackgroundRunSurvivesTruncation(t *testing.T) {
+	servers := map[bool]string{}
+	for _, background := range []bool{true, false} {
+		server := truncatingSSEServer(t, "event: response.created\n"+
+			fmt.Sprintf(`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_bg","object":"response","created_at":1,"status":"queued","background":%t,"model":"repro-model","output":[]}}`, background)+"\n\n"+
+			"event: response.output_text.delta\n"+
+			`data: {"type":"response.output_text.delta","sequence_number":1,"delta":"partial"}`+"\n\n")
+		defer server.Close()
+		servers[background] = server.URL
+	}
+
+	request := func(background bool) *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "repro-model",
+			Input: []schemas.ResponsesMessage{{
+				Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+			}},
+			Params: &schemas.ResponsesParameters{Background: schemas.Ptr(background)},
+		}
+	}
+	lastErrorFor := func(background, settles bool, req *schemas.BifrostResponsesRequest, raw bool) *schemas.BifrostError {
+		ctx := newStreamTestContext()
+		if settles {
+			ctx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
+		}
+		if raw {
+			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+		}
+		stream, bifrostErr := newStreamTestProvider(servers[background]).ResponsesStream(ctx, passthroughPostHook, nil, testKey(), req)
+		if bifrostErr != nil {
+			t.Fatalf("stream setup failed: %v", bifrostErr)
+		}
+		chunks := collectChunks(t, stream)
+		if len(chunks) == 0 {
+			t.Fatal("expected at least the error chunk")
+		}
+		return chunks[len(chunks)-1].BifrostError
+	}
+	lastError := func(background, settles bool) *schemas.BifrostError {
+		return lastErrorFor(background, settles, request(background), false)
+	}
+
+	err := lastError(true, true)
+	assertTruncationError(t, err)
+	run := err.ExtraFields.ProviderJob
+	if run == nil {
+		t.Fatal("the error that ends a background stream must report the run it started")
+	}
+	if run.ID != "resp_bg" || run.Status != "queued" || !run.Created || run.Terminal || run.PollPath != "/v1/responses/resp_bg" {
+		t.Errorf("unexpected run: %+v", run)
+	}
+	if err.ExtraFields.BilledUsage != nil {
+		t.Errorf("the partial usage is not billed; the run is: %+v", err.ExtraFields.BilledUsage)
+	}
+
+	if run := lastError(false, true).ExtraFields.ProviderJob; run != nil {
+		t.Errorf("a stream that is not a background run reports none: %+v", run)
+	}
+	if run := lastError(true, false).ExtraFields.ProviderJob; run != nil {
+		t.Errorf("without job accounting nothing would settle the run, so none is reported: %+v", run)
+	}
+
+	// A raw body sets background with no Params; the run is still reported.
+	raw := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "repro-model",
+		RawRequestBody: []byte(`{"model":"repro-model","input":"hi","stream":true,"background":true}`)}
+	if run := lastErrorFor(true, true, raw, true).ExtraFields.ProviderJob; run == nil || run.ID != "resp_bg" {
+		t.Errorf("a raw-body background stream must report its run: %+v", run)
+	}
+}
+
 // A Responses body that ends on [DONE] without a terminal event is a clean
 // close, not a truncation. While a converted chat stream on the context holds
 // text it has not written, the handler sends one last chunk through the

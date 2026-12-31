@@ -4,16 +4,21 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/logstore"
+	"github.com/maximhq/bifrost/framework/sidekiq"
 	"github.com/maximhq/bifrost/plugins/routing"
+	"github.com/maximhq/bifrost/plugins/routing/complexity/suggestrun"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -75,7 +80,7 @@ func TestComplexitySuggestionTextsReadsEveryExampleOnce(t *testing.T) {
 	t.Cleanup(func() { _ = ls.Close(ctx) })
 	at := time.Now().UTC()
 	var ids []string
-	for i := range maxComplexitySuggestionTexts + 10 {
+	for i := range routing.ComplexitySuggestionTextsPerRead + 10 {
 		id := fmt.Sprintf("log-%d", i)
 		content := fmt.Sprintf("question %d", i)
 		require.NoError(t, ls.Create(ctx, &logstore.Log{ID: id, Timestamp: at, CreatedAt: at, Object: "chat.completion", Status: "success",
@@ -88,8 +93,8 @@ func TestComplexitySuggestionTextsReadsEveryExampleOnce(t *testing.T) {
 	s := &BifrostHTTPServer{Config: &lib.Config{LogsStore: ls}}
 	texts, err := s.ComplexitySuggestionTexts(ctx, "default", ids)
 	require.NoError(t, err)
-	assert.Len(t, texts, maxComplexitySuggestionTexts+10)
-	assert.Equal(t, fmt.Sprintf("question %d", maxComplexitySuggestionTexts+9), texts[fmt.Sprintf("log-%d", maxComplexitySuggestionTexts+9)])
+	assert.Len(t, texts, routing.ComplexitySuggestionTextsPerRead+10)
+	assert.Equal(t, fmt.Sprintf("question %d", routing.ComplexitySuggestionTextsPerRead+9), texts[fmt.Sprintf("log-%d", routing.ComplexitySuggestionTextsPerRead+9)])
 }
 
 // impactRouterStore answers one router read for complexityImpactModels.
@@ -123,4 +128,139 @@ func TestComplexityImpactModels(t *testing.T) {
 
 	_, err = complexityImpactModels(ctx, impactRouterStore{err: fmt.Errorf("db down")}, "support")
 	require.ErrorContains(t, err, "db down")
+}
+
+// The impact check job kind is registered beside the suggestion runs', its
+// ended jobs kept for the check's retention. A check the runner starts with
+// no routing plugin loaded fails, keeping what it was asked to check.
+func TestComplexityImpactCheckJobIsRegistered(t *testing.T) {
+	s := &BifrostHTTPServer{Config: libtest.FileOnly(t, &lib.Config{}, nil, nil)}
+	store := &impactJobStore{jobs: map[string]tables.TableSidekiqJob{}}
+	runner := sidekiq.New(store, bifrost.NewDefaultLogger(schemas.LogLevelError), 1, "")
+	s.registerComplexitySuggestionsJob(runner)
+	keep, ok := runner.Retention(routing.ComplexityImpactCheckJobKind)
+	require.True(t, ok)
+	assert.Equal(t, routing.ComplexityImpactCheckRetention, keep)
+
+	metadata := `{"router_id":"decision","max_requests":80}`
+	require.NoError(t, runner.Enqueue(context.Background(), "check-1", routing.ComplexityImpactCheckJobKind, metadata, ""))
+	defer runner.Shutdown()
+	var job tables.TableSidekiqJob
+	require.Eventually(t, func() bool {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		job = store.jobs["check-1"]
+		return job.Status == tables.SidekiqStatusFailed || job.Status == tables.SidekiqStatusCompleted
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, tables.SidekiqStatusFailed, job.Status)
+	assert.Contains(t, job.LastError, "routing plugin was not loaded")
+	assert.Equal(t, metadata, job.Metadata)
+}
+
+// impactJobStore is a job store in memory, enough for a runner to claim one
+// job, run it and record how it ended.
+type impactJobStore struct {
+	sidekiq.Store
+	mu   sync.Mutex
+	jobs map[string]tables.TableSidekiqJob
+}
+
+func (s *impactJobStore) CreateSidekiqJob(_ context.Context, job *tables.TableSidekiqJob) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.jobs[job.ID] = *job
+	return nil
+}
+
+func (s *impactJobStore) GetSidekiqJob(_ context.Context, id string) (*tables.TableSidekiqJob, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	job, ok := s.jobs[id]
+	if !ok {
+		return nil, nil
+	}
+	return &job, nil
+}
+
+func (s *impactJobStore) ClaimSidekiqJob(_ context.Context, id, _ string, _ time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	job := s.jobs[id]
+	job.Status = tables.SidekiqStatusRunning
+	s.jobs[id] = job
+	return true, nil
+}
+
+func (s *impactJobStore) HeartbeatSidekiqJob(context.Context, string, string) (bool, error) {
+	return true, nil
+}
+
+func (s *impactJobStore) UpdateSidekiqJobProgress(_ context.Context, id, _, metadata string) error {
+	return s.end(id, tables.SidekiqStatusRunning, metadata, "")
+}
+
+func (s *impactJobStore) CompleteSidekiqJob(_ context.Context, id, _, metadata string) error {
+	return s.end(id, tables.SidekiqStatusCompleted, metadata, "")
+}
+
+func (s *impactJobStore) FailSidekiqJob(_ context.Context, id, _, metadata, lastErr string) error {
+	return s.end(id, tables.SidekiqStatusFailed, metadata, lastErr)
+}
+
+func (s *impactJobStore) end(id, status, metadata, lastErr string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	job := s.jobs[id]
+	job.Status, job.Metadata, job.LastError = status, metadata, lastErr
+	s.jobs[id] = job
+	return nil
+}
+
+type impactUsageStore struct {
+	usage []logstore.ComplexityReplayUsage
+	err   error
+}
+
+func (s impactUsageStore) ListComplexityReplayUsage(context.Context, []string) ([]logstore.ComplexityReplayUsage, error) {
+	return s.usage, s.err
+}
+
+// A check is priced at the targets it recorded when it ran, not at what the
+// router holds when it ends; a usage read that fails keeps the comparison
+// the check paid for, with the reason and every change unpriced.
+func TestComplexityImpactCheckIsPricedAtTheTargetsItRanWith(t *testing.T) {
+	ctx := context.Background()
+	meta := routing.ComplexityImpactCheckMeta{RouterID: "support", PriceModels: map[string]routing.ComplexityImpactPriceModel{
+		"SIMPLE": {Provider: "openai", Model: "small"}, "COMPLEX": {Provider: "openai", Model: "large"},
+	}}
+	impact := suggestrun.ExamplesImpact{
+		Impact: suggestrun.Impact{Requests: 2, Total: 2, Live: map[string]int{"COMPLEX": 2}, Draft: map[string]int{"SIMPLE": 1, "COMPLEX": 1},
+			Changed: []suggestrun.ImpactChange{{LogID: "log-a", From: "COMPLEX", To: "SIMPLE"}}},
+		Focus: []suggestrun.TestedRequest{{LogID: "log-f", Text: "a request"}},
+		Cost:  0.01,
+	}
+	perCall := map[string]float64{"small": 1, "large": 10, "edited": 100}
+	price := func(_, model string, _, _ int64) (float64, bool) {
+		cost, ok := perCall[model]
+		return cost, ok
+	}
+	usage := impactUsageStore{usage: []logstore.ComplexityReplayUsage{{ID: "log-a", Provider: "openai", Model: "large", PromptTokens: 100, CompletionTokens: 10}}}
+
+	report := priceComplexityImpactCheck(ctx, usage, impact, time.Hour, meta, price)
+	require.NotNil(t, report.Tiers[0].Model)
+	assert.Equal(t, "small", report.Tiers[0].Model.Model, "the target checked, not the one saved since")
+	assert.Equal(t, 1, report.Priced)
+	assert.InDelta(t, 9.0, report.Savings, 1e-9)
+	assert.Empty(t, report.PricingError)
+	assert.Empty(t, report.Focus[0].Text, "no request text is stored")
+
+	// A failed usage read keeps the comparison.
+	report = priceComplexityImpactCheck(ctx, impactUsageStore{err: fmt.Errorf("logs down")}, impact, time.Hour, meta, price)
+	assert.Contains(t, report.PricingError, "logs down")
+	assert.Equal(t, 1, report.Unpriced)
+	assert.Zero(t, report.Priced)
+	assert.Equal(t, 1, report.ChangedCount)
+	require.Len(t, report.Focus, 1)
+	assert.InDelta(t, 0.01, report.TestCost, 1e-9)
+
 }

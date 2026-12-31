@@ -1,8 +1,8 @@
 name: Labeler
 
 # Labels a pull request by the paths it changes: see .github/labeler.yml.
-# pull_request_target so fork PRs get a token that can write labels; the job
-# never checks out the PR's code, so nothing from the fork runs here.
+# Fork pull requests are skipped: this runs for branches of this repository only.
+# The job never checks out the PR's code.
 on:
   - pull_request_target
 
@@ -20,7 +20,7 @@ jobs:
       pull-requests: write # for actions/labeler to add labels to PRs
     runs-on: builder-8-32
     timeout-minutes: 5
-    if: github.repository_owner == 'maximhq'
+    if: ${{ github.repository_owner == 'maximhq' && !github.event.pull_request.head.repo.fork }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
