@@ -1,3 +1,4 @@
+- feat: model catalog and live store - operator-assigned model tags are a live store collection (`model_tag`) the catalog reads its listings from; `ReloadFromDB` refreshes it on peers, and a provider's removal removes its model tags (thanks [@jimseiwert](https://github.com/jimseiwert)!)
 - fix: configstore, jobaccounting - a batch job created through a key alias keeps the alias target in the new `batch_jobs.target_model` column and settles under it
 - fix: model catalog - keep configured vLLM names routable during partial model discovery
 - fix: model catalog - match vLLM names and aliases to the key that contributed each model
@@ -35,3 +36,4 @@
 - fix: openapimcp - every tool argument gets a name clients accept
 - chore: upgraded Go to 1.27.4 and core to v1.16.0
 - fix: Responses traces keep reasoning_text thinking from Anthropic, Gemini and Bedrock, with several blocks joined by newlines
+- feat: configstore - providers carry metadata and tags, models carry tags (shared label validation, migrated, included in the provider config hash only when set) (thanks [@jimseiwert](https://github.com/jimseiwert)!)
