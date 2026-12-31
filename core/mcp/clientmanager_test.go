@@ -4157,7 +4157,9 @@ func TestRemoveClientCancelsInFlightDiscovery(t *testing.T) {
 				t.Fatal("the dial never reached discovery")
 			}
 			if tc.reconnect {
-				require.EqualValues(t, 2, activeStreams.Load(), "the serving and the candidate connection both listen")
+				// The listening GET opens in the background and may arrive after the held tools/list.
+				require.Eventually(t, func() bool { return activeStreams.Load() == 2 }, 5*time.Second, time.Millisecond,
+					"the serving and the candidate connection both listen")
 			}
 			accountOf(m).remove(config.ID)
 			require.NoError(t, m.RemoveClient(config.ID))
