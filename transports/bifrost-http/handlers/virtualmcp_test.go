@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
-	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -23,12 +22,6 @@ import (
 // client_id. A client's name passed validation, but grants are resolved by id, so a Virtual MCP that
 // named alpha by name was saved, granted nothing, and its endpoint listed nothing.
 func TestValidateToolSpecs_NamesAClientByID(t *testing.T) {
-	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-		Account: lib.NewBaseAccount(&lib.Config{LiveStore: liveStoreForTest(t)}),
-		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
-	})
-	require.NoError(t, err)
-	t.Cleanup(client.Shutdown)
 	// A disabled client registers without connecting to anything.
 	alpha := &schemas.MCPClientConfig{
 		ID:               "client-alpha",
@@ -37,9 +30,7 @@ func TestValidateToolSpecs_NamesAClientByID(t *testing.T) {
 		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:0/mcp"),
 		Disabled:         true,
 	}
-	manager := mcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, mcpClientsAccount{clients: []*schemas.MCPClientConfig{alpha}}, nil, &mockLogger{}, nil)
-	require.NoError(t, manager.AddClient(context.Background(), alpha.ID))
-	client.SetMCPManager(manager)
+	client := newVerificationRuntime(t, alpha)
 	h, err := NewVirtualMCPHandler(&lib.Config{}, client, pricingOverrideTestGovernanceManager{}, &mockLogger{})
 	require.NoError(t, err)
 
@@ -115,9 +106,15 @@ type failingAssignmentGovernanceManager struct {
 	reloads []bool
 }
 
-// ReloadVirtualMCPAssignment records the reload and fails it.
-func (m *failingAssignmentGovernanceManager) ReloadVirtualMCPAssignment(_ context.Context, _ string, _ uint, attached bool, opts ...livestore.RefreshOption) error {
-	m.reloads = append(m.reloads, attached)
+// ReloadVirtualMCPAssignment records the attach reload and fails it.
+func (m *failingAssignmentGovernanceManager) ReloadVirtualMCPAssignment(context.Context, string, uint, ...livestore.RefreshOption) error {
+	m.reloads = append(m.reloads, true)
+	return errors.New("reload failed")
+}
+
+// RemoveVirtualMCPAssignment records the detach reload and fails it.
+func (m *failingAssignmentGovernanceManager) RemoveVirtualMCPAssignment(context.Context, string, uint, ...livestore.RefreshOption) error {
+	m.reloads = append(m.reloads, false)
 	return errors.New("reload failed")
 }
 

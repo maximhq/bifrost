@@ -539,13 +539,6 @@ func TestElevenlabsDialogueRelaysFramesAsTheyAreAndCountsTheText(t *testing.T) {
 			t.Fatalf("the client got %q (%v), want the frame as sent: %q", got, err, frame)
 		}
 	}
-	if got := run.chars.Load(); got != 12 {
-		t.Errorf("characters = %d, want 12", got)
-	}
-	if got := run.text.String(); got != "Hello world." {
-		t.Errorf("text kept = %q, want %q", got, "Hello world.")
-	}
-
 	_ = app.WriteControl(ws.CloseMessage, ws.FormatCloseMessage(ws.CloseNormalClosure, ""), time.Now().Add(time.Second))
 	// Closing a hijacked test connection does not interrupt its pending read, so the provider's end of the pair goes too.
 	time.AfterFunc(200*time.Millisecond, func() { _ = provider.Close() })
@@ -553,6 +546,14 @@ func TestElevenlabsDialogueRelaysFramesAsTheyAreAndCountsTheText(t *testing.T) {
 	case <-ended:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the relays did not end when the client left")
+	}
+	// The relay counts a frame after the provider has it, so the count is read where the session's settlement reads
+	// it: once the relays have ended.
+	if got := run.chars.Load(); got != 12 {
+		t.Errorf("characters = %d, want 12", got)
+	}
+	if got := run.text.String(); got != "Hello world." {
+		t.Errorf("text kept = %q, want %q", got, "Hello world.")
 	}
 	if failure := run.failure.Load(); failure != nil {
 		t.Errorf("a client that leaves is not a failure: %v", failure)

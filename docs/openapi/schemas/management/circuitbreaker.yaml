@@ -75,9 +75,9 @@ CircuitBreakerPolicy:
       items:
         type: string
       description: |
-        API key UUIDs to track individually. Each key gets its own sub-circuit.
-        The main circuit opens only when all listed keys have tripped.
-        Leave empty to use a single shared circuit for all keys serving this provider+model.
+        Keys the policy covers. `["*"]` covers every key serving this provider and model, with a single shared circuit.
+        A list of key UUIDs tracks each key individually: each gets its own sub-circuit, and the main circuit opens only when all listed keys have tripped.
+        An empty or missing list covers no key, so the policy never opens. Deleting a provider key removes it from the list.
     fallback_provider:
       type: string
       description: Provider to route to when the circuit is open.

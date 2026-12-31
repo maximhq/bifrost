@@ -12,6 +12,7 @@ func ToReplicateResponsesRequest(bifrostReq *schemas.BifrostResponsesRequest) (*
 	if bifrostReq == nil {
 		return nil, fmt.Errorf("bifrost request is nil")
 	}
+	bifrostReq = bifrostReq.HoistPerMessageEffort()
 
 	input := &ReplicatePredictionRequestInput{}
 

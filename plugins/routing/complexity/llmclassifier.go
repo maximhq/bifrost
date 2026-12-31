@@ -31,7 +31,7 @@ const llmClassifierGuidance = `You are the request-complexity classifier inside 
 
 // llmClassifierReinforcement is the fixed half of the prompt, appended after
 // the guidance on every classification. It restates the tier names and pins
-// the response format: routing rules and the logstore key on the exact tier
+// the response format: model router targets and the logstore key on the exact tier
 // strings, and the parser keys on the JSON shape, so neither may drift with
 // an edited prompt. Never rendered to configuration clients — the UI shows a
 // one-line note that it exists instead.

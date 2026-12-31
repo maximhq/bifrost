@@ -336,7 +336,7 @@ func TestCustomLabelsReachMetricDatapoints(t *testing.T) {
 	tracer := tracing.NewTracer(tracing.NewTraceStore(time.Minute, log), nil, log)
 	t.Cleanup(tracer.Stop)
 
-	labels := filterCustomLabels(0, []string{"app_id", " environment ", "app_id", "", "model", "status-code", "service_name", "service-instance-id", "unset"})
+	labels := filterCustomLabels(0, []string{"app_id", " environment ", "app_id", "", "model", "status-code", "service_name", "service-instance-id", "unset"}, false)
 	if want := []string{"app_id", "environment", "unset"}; len(labels) != len(want) || labels[0] != want[0] || labels[1] != want[1] || labels[2] != want[2] {
 		t.Fatalf("filterCustomLabels = %v, want %v", labels, want)
 	}

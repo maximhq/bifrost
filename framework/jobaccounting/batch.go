@@ -54,6 +54,10 @@ type BatchPayload struct {
 	Results       []schemas.BatchResultItem
 	ParseErrors   []schemas.BatchError
 	RequestCounts *schemas.BatchRequestCounts
+	// InferenceGeo is the processing region the provider's configuration sent the
+	// batch to (routing info of the results fetch), applied to every result's usage
+	// so the model's regional processing uplift is billed. Empty for none.
+	InferenceGeo string
 }
 
 // ModelBreakdown is the per-model slice of a settled batch's usage and cost.
@@ -253,6 +257,7 @@ func settleablePoll(job *cstables.TableProviderJob, retrieved *schemas.BifrostBa
 			Results:       results.Results,
 			ParseErrors:   results.ExtraFields.ParseErrors,
 			RequestCounts: &retrieved.RequestCounts,
+			InferenceGeo:  results.ExtraFields.RoutingInfo.ProcessingRegion.InferenceGeo(),
 		},
 	}
 }
@@ -391,6 +396,12 @@ func batchDebugFor(in batchInput, breakdowns map[string]ModelBreakdown, provider
 			debug.RequestCounts = &requestCounts
 		}
 		entry.BatchDebugParsed = debug
+		// The row's usage cannot carry the region (BifrostLLMUsage never serializes
+		// it), so record it on the row for repricing to apply the same uplift.
+		if in.InferenceGeo != "" {
+			geo := in.InferenceGeo
+			entry.InferenceGeo = &geo
+		}
 	}
 }
 
@@ -499,6 +510,13 @@ func summarizeResults(pricing PricingManager, in batchInput) (*Settlement, error
 	pricedCount := 0
 	unpricedCount := 0
 	failedCount := 0
+	// Results never report where they were processed, so every row carries the
+	// region the batch was sent to unless its usage names one.
+	var inferenceGeo *string
+	if in.InferenceGeo != "" {
+		inferenceGeo = new(string)
+		*inferenceGeo = in.InferenceGeo
+	}
 
 	for _, item := range in.Results {
 		if item.Failed() {
@@ -512,6 +530,9 @@ func summarizeResults(pricing PricingManager, in batchInput) (*Settlement, error
 		if !extracted.hasUsage {
 			unpricedCount++
 			continue
+		}
+		if extracted.usage.InferenceGeo == nil {
+			extracted.usage.InferenceGeo = inferenceGeo
 		}
 		usageSeen = true
 		if merged := schemas.MergeBifrostLLMUsage(&totalUsage, extracted.usage); merged != nil {
@@ -940,6 +961,9 @@ func (s *BatchSettler) RepriceFromLog(entry *logstore.Log, pricing PricingManage
 	priced := 0
 	for model, breakdown := range accounting.ModelBreakdowns {
 		usage := breakdown.Usage
+		if usage.InferenceGeo == nil {
+			usage.InferenceGeo = entry.InferenceGeo
+		}
 		details := pricing.CalculateBatchCostDetailsForUsage(&usage, schemas.ModelProvider(entry.Provider), model, requestType, &scopes)
 		if details.Priced {
 			cost := details.Cost

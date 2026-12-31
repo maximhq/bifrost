@@ -25,8 +25,7 @@ func insertLogWithMetadata(t *testing.T, store *RDBLogStore, id string, metadata
 // are matched as JSON strings. Both SQLite and Postgres store all metadata values as JSON
 // strings (from HTTP headers), so both dialects must match them correctly.
 //
-// Boolean values ("true"/"false") are excluded: SQLite intentionally uses json_type to match
-// JSON booleans for those values, while Postgres always matches as a JSON string.
+// Boolean values ("true"/"false") are covered by runMetadataBooleanMatchingSuite.
 func runMetadataStringMatchingSuite(t *testing.T, store *RDBLogStore) {
 	t.Helper()
 	ctx := context.Background()
@@ -205,6 +204,41 @@ func runPostgresMetadataBooleanStringMatchingSuite(t *testing.T, store *RDBLogSt
 	})
 }
 
+// runMetadataBooleanMatchingSuite verifies that "true" and "false" filters match both forms a
+// row can carry: the JSON string a caller header produces and the JSON boolean Bifrost writes
+// itself (usage_not_charged). Every dialect must return the same rows for both.
+func runMetadataBooleanMatchingSuite(t *testing.T, store *RDBLogStore) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	insertLogWithMetadata(t, store, "bool-json-true", `{"usage_not_charged": true}`, now.Add(-1*time.Second))
+	insertLogWithMetadata(t, store, "bool-json-false", `{"usage_not_charged": false}`, now.Add(-2*time.Second))
+	insertLogWithMetadata(t, store, "bool-string-true", `{"usage_not_charged": "true"}`, now.Add(-3*time.Second))
+	insertLogWithMetadata(t, store, "bool-string-false", `{"usage_not_charged": "false"}`, now.Add(-4*time.Second))
+	insertLogWithMetadata(t, store, "bool-absent", `{"tenant": "acme"}`, now.Add(-5*time.Second))
+
+	tests := []struct {
+		value   string
+		wantIDs []string
+	}{
+		{value: "true", wantIDs: []string{"bool-json-true", "bool-string-true"}},
+		{value: "false", wantIDs: []string{"bool-json-false", "bool-string-false"}},
+	}
+	for _, tc := range tests {
+		t.Run("usage_not_charged="+tc.value, func(t *testing.T) {
+			result, err := store.SearchLogs(ctx, SearchFilters{MetadataFilters: map[string][]string{"usage_not_charged": {tc.value}}}, PaginationOptions{Limit: 100})
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			gotIDs := make([]string, 0, len(result.Logs))
+			for _, l := range result.Logs {
+				gotIDs = append(gotIDs, l.ID)
+			}
+			assert.ElementsMatch(t, tc.wantIDs, gotIDs)
+		})
+	}
+}
+
 // runPaginationTotalCountSuite verifies that SearchLogs sets pagination.TotalCount correctly.
 // Previously, totalCount was computed but only stored in Stats.TotalRequests — never
 // assigned to Pagination.TotalCount — so every response returned total_count: 0.
@@ -257,6 +291,7 @@ func TestSearchLogs_MetadataFilter_StringMatching_SQLite(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	defer store.Close(context.Background())
 	runMetadataStringMatchingSuite(t, store)
+	runMetadataBooleanMatchingSuite(t, store)
 	runMetadataMultiValueSuite(t, store)
 	runMetadataFilterBoundsSuite(t, store)
 }
@@ -267,6 +302,7 @@ func TestSearchLogs_MetadataFilter_StringMatching_Postgres(t *testing.T) {
 	store, _ := setupPerfTestDB(t)
 	runMetadataStringMatchingSuite(t, store)
 	runPostgresMetadataBooleanStringMatchingSuite(t, store)
+	runMetadataBooleanMatchingSuite(t, store)
 	runMetadataMultiValueSuite(t, store)
 	runMetadataFilterBoundsSuite(t, store)
 }

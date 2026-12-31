@@ -138,7 +138,6 @@ func TestFileOnlyModeRefusesConfigurationRoutes(t *testing.T) {
 	// handler that guards its own routes.
 	for _, route := range []string{
 		"GET /api/governance/virtual-keys",
-		"GET /api/routing/rules",
 		"GET /api/routing/model-routers",
 		"GET /api/mcp/virtual-mcps",
 		"GET /api/prompt-repo/prompts",

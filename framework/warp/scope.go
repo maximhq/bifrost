@@ -161,7 +161,7 @@ func applyScope(filters *logstore.SearchFilters, scope Scope, all bool) {
 // and an admin was told only one user had traffic while the dashboard beside
 // the answer listed nineteen. Those rankings take no default, so they cover
 // everything the store's queryscope lets the caller see. A ranking of what the
-// traffic was - error type, app, routing rule - keeps the caller's default.
+// traffic was - error type, app, model router - keeps the caller's default.
 func rankingScope(scope Scope, dimension string) Scope {
 	switch logstore.RankingDimension(dimension) {
 	case logstore.RankingDimensionUser, logstore.RankingDimensionTeam, logstore.RankingDimensionCustomer,

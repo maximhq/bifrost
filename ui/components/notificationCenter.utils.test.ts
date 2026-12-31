@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+	activeNotificationTab,
 	countActiveSidekiqJobs,
+	type NotificationTab,
 	countFreshUnreadRSSItems,
 	countUnreadRSSItems,
 	finishedSidekiqJobIds,
@@ -184,4 +186,23 @@ describe("rssItemIconUrl", () => {
 		expect(rssItemIconUrl(feedIcons, 8)).toBeUndefined();
 		expect(rssItemIconUrl(undefined, 7)).toBeUndefined();
 	});
+});
+describe("activeNotificationTab", () => {
+	// One row per tab, so a new tab fails here until it says when it falls back.
+	const panels: Record<NotificationTab, "jobsAvailable" | "newsAvailable" | null> = {
+		notifications: null,
+		jobs: "jobsAvailable",
+		news: "newsAvailable",
+	};
+
+	for (const [tab, flag] of Object.entries(panels) as [NotificationTab, "jobsAvailable" | "newsAvailable" | null][]) {
+		it(`keeps the ${tab} tab while its panel is available`, () => {
+			expect(activeNotificationTab({ tab, jobsAvailable: true, newsAvailable: true })).toBe(tab);
+		});
+		if (flag) {
+			it(`falls back to notifications when the ${tab} panel stops being available`, () => {
+				expect(activeNotificationTab({ tab, jobsAvailable: true, newsAvailable: true, [flag]: false })).toBe("notifications");
+			});
+		}
+	}
 });

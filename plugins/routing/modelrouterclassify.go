@@ -145,12 +145,14 @@ func (p *RoutingPlugin) classifyModelRouterStatement(parent context.Context, rt 
 
 	input, disposition := complexity.BuildInputWithDisposition(ctx, modelRouterClassifyRequest(statement))
 	if disposition != complexity.InputClassifiable {
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelInfo, noClassifiableComplexityInputLog)
+		ctx.AppendRoutingEngineLog(rt.logEngine(), schemas.LogLevelInfo, noClassifiableComplexityInputLog)
 		return ModelRouterClassification{Mechanism: complexity.MechanismSkipped, Trace: ctx.GetRoutingEngineLogs()}
 	}
-	proposal := p.classifyRouterInput(ctx, input, rt)
+	// Straight to the classifier: a test statement is not a request, so there
+	// is no earlier answer to reuse and none to keep.
+	proposal := p.runRouterClassifier(ctx, input, rt)
 	if proposal.LogMessage != "" {
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, proposal.LogLevel, proposal.LogMessage)
+		ctx.AppendRoutingEngineLog(rt.logEngine(), proposal.LogLevel, proposal.LogMessage)
 	}
 	out := ModelRouterClassification{
 		Mechanism:       proposal.Mechanism,

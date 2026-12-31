@@ -60,6 +60,7 @@ import type { TFunction } from "i18next";
 import { toast } from "sonner";
 import { dateFnsLocale } from "@/lib/i18n/dateLocale";
 import { getLocale } from "@/lib/i18n";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 interface MCPLogDetailSheetProps {
 	log: MCPToolLogEntry | null;
@@ -287,7 +288,11 @@ export function MCPLogDetailView({
 	const roundsPolling = open && displayLog?.status === "input_required" ? 10000 : 0;
 	const { data: roundsStats } = useGetMCPLogsStatsQuery(
 		{ filters: roundsCorrelation ?? {} },
-		{ skip: !open || !roundsCorrelation, pollingInterval: roundsPolling, refetchOnMountOrArgChange: true },
+		{
+			skip: !open || !roundsCorrelation,
+			...pollWhileVisible(roundsPolling),
+			refetchOnMountOrArgChange: true,
+		},
 	);
 	const roundsCount = roundsStats?.total_executions ?? 0;
 	const [activeTab, setActiveTab] = useState("execution");
@@ -852,6 +857,14 @@ export function MCPLogDetailView({
 					</TabsList>
 
 					<TabsContent value="execution" className="space-y-4">
+						{displayLog.content_withheld && (
+							<div
+								data-testid="mcplogdetails-content-withheld"
+								className="text-muted-foreground rounded-sm border border-dashed p-5 text-center text-sm"
+							>
+								{t("logs.detail.mcpContentWithheldForYourRole")}
+							</div>
+						)}
 						{/* Arguments */}
 						{displayedArguments && (
 							<div className="w-full rounded-sm border">

@@ -283,12 +283,6 @@ per-user-oauth-flow-start:
           application/json:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
-      '503':
-        description: OAuth provider not configured
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 

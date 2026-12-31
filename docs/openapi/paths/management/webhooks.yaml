@@ -184,7 +184,7 @@ webhooks-by-id:
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
     security:
@@ -216,7 +216,7 @@ webhooks-by-id:
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
     security:
@@ -239,8 +239,10 @@ webhooks-rotate-secret:
     summary: Rotate a webhook signing secret
     description: |
       Generates a new signing secret for the endpoint and returns it once. The
-      previous secret stops verifying immediately — there is no grace window, so
-      update your receiver in the same change.
+      previous secret stops verifying immediately, with no grace window, so
+      update your receiver in the same change. When the response carries
+      `loaded: false`, the new secret is saved but deliveries keep being signed
+      with the previous one until the endpoint is saved again or Bifrost restarts.
     tags:
       - Webhooks
     parameters:

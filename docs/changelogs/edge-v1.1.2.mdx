@@ -1,0 +1,34 @@
+---
+title: "v1.1.2"
+description: "Edge v1.1.2 changelog - 2026-12-21"
+---
+
+<Update label="Bifrost Edge" description="v1.1.2">
+
+## Changelog
+
+v1.1.2 logs more Claude chat activity (replies, attached files and Claude Desktop timelines), accepts Gemini tool calls in every response format, and makes the diagnostics window work reliably for certificate approval, recheck and sign-in. It also improves dark mode on Windows.
+
+## ✨ Features
+
+- **Windows Dark Mode** - The Edge window on Windows follows the system dark theme across its screens, controls and Logs page, including the details pane and the level filter.
+- **Claude Desktop Chat Files** - Files attached to a Claude Desktop chat message are recorded with the message in the logs.
+- **Relayed WebSocket Log Targets** - The log line for a relayed ChatGPT WebSocket names its host and path.
+
+## 🐞 Fixed
+
+- **Certificate Approval from the Diagnostics Window** - Approve certificate compared the wrong fingerprint and always refused before showing a prompt. It now checks the certificate fingerprint, shows the same fingerprint as the Certificate page, and reports a failed or cancelled approval in the window's status line.
+- **Slow Certificate Approval** - Approval runs in the background, so a prompt that stays open for minutes is no longer reported as a failed request. The window shows a waiting message across refreshes, reports each outcome once, and hides Approve while one waits.
+- **Certificate Recheck from the Window** - Recheck certificate runs through administrator approval when the service requires it, instead of failing with a refusal that was only logged while the window showed the cached verdict.
+- **Sign-In from the Window** - The window reports whether the sign-in started and shows the reason when it did not, instead of always saying the sign-in window opened. Sign in is offered only while the service answers.
+- **Refused Window Actions** - A refused Recheck or Approve (for example "not awaiting approval") names the action and the reason in the status line and no longer marks the snapshot as stale. Connection failures and server errors still do.
+- **Window With an Unresponsive Service** - When the background service does not answer, the window keeps its sidebar, logs, Save logs and Copy report with the service check, instead of looking signed out.
+- **Window Click State** - A click keeps its busy state and result through background refreshes, and a click refused while another action runs says why on every front end.
+- **Gemini Tool Calls With Long IDs** - Tool calls whose ID carries a model thought signature are accepted by the tool gate in OpenAI Responses, Chat Completions and Anthropic Messages replies, and the client still receives the original ID.
+- **Gemini Tool Call Logs** - Native tool calls with a thought signature in the ID, and their results, now reach the tool logs.
+- **Claude Chat Reply Logs** - Claude chat replies are logged when the reply ends, not after a 10 minute wait. The end is taken from the timeline marking the message complete or giving it a stop reason, the timeline stream ending, or the next send in the same conversation.
+- **Claude Desktop Timeline Replies** - Claude Desktop chat replies whose timeline arrives as server-sent events are logged.
+- **Gateway Bridge in Device Inventory** - Edge's own gateway bridge is no longer reported as a user MCP server in the device inventory. A user's own MCP servers, and look-alike entries that only resemble the bridge, are still reported.
+- **Dependency Updates** - Edge updates to Bifrost core v1.21.0 and framework v1.18.0, with the matching plugin and transport versions, and a newer MCP library build. The release gate scans named packages with a given scanner and requires the scanned roots to match.
+
+</Update>
