@@ -65,18 +65,41 @@ func parseBedrockRegionAndModel(model string) (region, bareModel string) {
 // stays highest since it's the most explicit signal — when an admin types a
 // region into their model ID they expect that to win.
 func (provider *BedrockMantleProvider) resolveRegion(ctx *schemas.BifrostContext, key schemas.Key, model string) string {
-	if region, _ := parseBedrockRegionAndModel(model); region != "" {
-		return region
-	}
-	if ra := schemas.GetResolvedAlias(ctx); ra != nil && ra.Config != nil && ra.Config.Region != nil {
+	region := ""
+	explicit := false
+	if r, _ := parseBedrockRegionAndModel(model); r != "" {
+		region = r
+		explicit = true
+	} else if ra := schemas.GetResolvedAlias(ctx); ra != nil && ra.Config != nil && ra.Config.Region != nil {
 		if v := ra.Config.Region.GetValue(); v != "" {
-			return v
+			region = v
+			explicit = true
 		}
 	}
-	if key.BedrockMantleKeyConfig != nil && key.BedrockMantleKeyConfig.Region != nil && key.BedrockMantleKeyConfig.Region.GetValue() != "" {
-		return key.BedrockMantleKeyConfig.Region.GetValue()
+	if region == "" {
+		if key.BedrockMantleKeyConfig != nil && key.BedrockMantleKeyConfig.Region != nil && key.BedrockMantleKeyConfig.Region.GetValue() != "" {
+			region = key.BedrockMantleKeyConfig.Region.GetValue()
+			explicit = true
+		} else {
+			region = defaultMantleRegion
+		}
 	}
-	return defaultMantleRegion
+	// Stamp the resolved region on ctx so the pricing path resolves the same
+	// region the request went to. An explicitly configured default region
+	// (us-east-1) is still stamped: the request was made with an explicit
+	// region, so the pricing lookup must use the same regional row. Default-
+	// region requests left unstamped (no explicit source) keep the bare
+	// lookup exactly as before. A stale stamp from an earlier resolve on the
+	// same context is cleared for the default region so a non-default run
+	// cannot leak into a later default-region one.
+	if ctx != nil {
+		if explicit || region != defaultMantleRegion {
+			ctx.SetValue(schemas.BifrostContextKeyBedrockRegion, region)
+		} else {
+			ctx.ClearValue(schemas.BifrostContextKeyBedrockRegion)
+		}
+	}
+	return region
 }
 
 // dsmlChunkDecoder decodes a chat stream chunk and runs it through f; nil when f is nil.

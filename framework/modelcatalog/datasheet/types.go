@@ -329,6 +329,10 @@ type LookupScopes struct {
 	VirtualKeyID  string
 	SelectedKeyID string
 	Provider      string
+	// Region is the AWS region the request actually ran in, for Bedrock. Set by
+	// LookupScopesFromContext from BifrostContextKeyBedrockRegion. Empty for
+	// non-Bedrock requests; the pricing path only uses it for Bedrock lookups.
+	Region        string
 	// BilledAt is the instant used to decide peak vs off-peak for models that
 	// carry a PeakHours schedule. It is the request's START time, not the
 	// completion time: that keeps pricing deterministic and reproducible, makes
@@ -360,11 +364,13 @@ func LookupScopesFromContext(ctx *schemas.BifrostContext, provider string) *Look
 	virtualKeyID, _ := ctx.Value(schemas.BifrostContextKeyGovernanceVirtualKeyID).(string)
 	selectedKeyID, _ := ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string)
 	billedAt, _ := ctx.Value(schemas.BifrostContextKeyRequestStartTime).(time.Time)
+	region, _ := ctx.Value(schemas.BifrostContextKeyBedrockRegion).(string)
 	return &LookupScopes{
 		UserID:        userID,
 		VirtualKeyID:  virtualKeyID,
 		SelectedKeyID: selectedKeyID,
 		Provider:      provider,
+		Region:        region,
 		BilledAt:      billedAt,
 	}
 }
