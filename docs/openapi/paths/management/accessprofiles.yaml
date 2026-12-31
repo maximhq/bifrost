@@ -413,7 +413,22 @@ access-profiles-propagate:
     summary: Propagate template changes to user copies
     description: |
       Pushes selected fields from the template to every user that holds a copy.
-      Use `dry_run: true` to preview the impact. By default, accumulated usage is preserved.
+      Use `dry_run: true` to preview the impact (always synchronously, never with `async`).
+      By default, accumulated usage is preserved.
+
+      By default the request runs to completion before it answers. For a profile held by many
+      users, send `async: true`: the propagation runs as a background job and the response
+      returns its `job_id` straight away. Track the job with
+      [List background jobs](/api-reference/background-jobs/list-background-jobs) (match its `id`
+      to the `job_id`) until its `status` is `completed`, `failed` or `cancelled`, and stop it with
+      [Cancel a background job](/api-reference/background-jobs/cancel-a-background-job). Dashboard
+      clients also receive `propagate_progress` events over the `/ws` WebSocket, and the finished
+      job records an `access_profile.propagated` audit event with its final counts.
+
+      Propagation jobs run one at a time across the cluster. When another profile's propagation is
+      ahead of this one, the response names it in `queued_behind`. Only one propagation per profile
+      may be queued or running: a second request for the same profile, synchronous or not, answers
+      `409` until the first finishes. Dry runs are never refused.
     tags:
       - Access Profiles
     parameters:
@@ -433,7 +448,7 @@ access-profiles-propagate:
       - BasicAuth: []
     responses:
       '200':
-        description: Propagation result.
+        description: "Propagation result. With `async: true`, the queued job's `job_id`."
         content:
           application/json:
             schema:
@@ -442,6 +457,8 @@ access-profiles-propagate:
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '404':
         description: Profile not found
+      '409':
+        $ref: '../../openapi.yaml#/components/responses/Conflict'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 

@@ -69734,7 +69734,7 @@
           "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `AccessProfiles:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Propagate template changes to user copies",
-        "description": "Pushes selected fields from the template to every user that holds a copy.\nUse `dry_run: true` to preview the impact. By default, accumulated usage is preserved.\n",
+        "description": "Pushes selected fields from the template to every user that holds a copy.\nUse `dry_run: true` to preview the impact (always synchronously, never with `async`).\nBy default, accumulated usage is preserved.\n\nBy default the request runs to completion before it answers. For a profile held by many\nusers, send `async: true`: the propagation runs as a background job and the response\nreturns its `job_id` straight away. Track the job with\n[List background jobs](/api-reference/background-jobs/list-background-jobs) (match its `id`\nto the `job_id`) until its `status` is `completed`, `failed` or `cancelled`, and stop it with\n[Cancel a background job](/api-reference/background-jobs/cancel-a-background-job). Dashboard\nclients also receive `propagate_progress` events over the `/ws` WebSocket, and the finished\njob records an `access_profile.propagated` audit event with its final counts.\n\nPropagation jobs run one at a time across the cluster. When another profile's propagation is\nahead of this one, the response names it in `queued_behind`. Only one propagation per profile\nmay be queued or running: a second request for the same profile, synchronous or not, answers\n`409` until the first finishes. Dry runs are never refused.\n",
         "tags": [
           "Access Profiles"
         ],
@@ -69759,7 +69759,12 @@
                 ],
                 "properties": {
                   "dry_run": {
-                    "type": "boolean"
+                    "type": "boolean",
+                    "description": "If true, report who would be affected without changing anything."
+                  },
+                  "async": {
+                    "type": "boolean",
+                    "description": "If true, queue the propagation as a background job and answer at once with its `job_id`. Recommended for profiles held by many users. Default false (the request waits for the propagation to finish). Do not combine with `dry_run: true`: send dry runs synchronously, since an async request always applies the change."
                   },
                   "fields": {
                     "type": "array",
@@ -69814,12 +69819,20 @@
         ],
         "responses": {
           "200": {
-            "description": "Propagation result.",
+            "description": "Propagation result. With `async: true`, the queued job's `job_id`.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "job_id": {
+                      "type": "string",
+                      "description": "Set only when the request sent `async: true`. The ID of the background job; look it up with List background jobs (`GET /api/sidekiq/jobs`)."
+                    },
+                    "queued_behind": {
+                      "type": "string",
+                      "description": "Set only on an async request whose job waits for another profile's propagation to finish first; names that profile."
+                    },
                     "affected_users": {
                       "type": "integer"
                     },
@@ -69843,13 +69856,21 @@
                     },
                     "applied": {
                       "type": "boolean",
-                      "description": "False on dry run, true when changes were persisted."
+                      "description": "False on a dry run and on an async request, true when changes were persisted."
                     },
                     "vk_sync_errors": {
                       "type": "array",
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "affected_entities": {
+                      "type": "integer",
+                      "description": "Teams, business units and customers holding the profile that were updated."
+                    },
+                    "failed_entities": {
+                      "type": "integer",
+                      "description": "Teams, business units and customers holding the profile that could not be updated."
                     }
                   }
                 }
@@ -69868,6 +69889,16 @@
           },
           "404": {
             "description": "Profile not found"
+          },
+          "409": {
+            "description": "Conflict with the current state of the resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           },
           "500": {
             "description": "Internal server error",
@@ -88965,7 +88996,7 @@
           "content": "<Warning>\n  This path is deprecated and will be removed in the following major release.\n  Use `/api/governance/access-profiles/{profile_id}/propagate` instead.\n</Warning>\n<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `AccessProfiles:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Propagate template changes to user copies (deprecated path)",
-        "description": "Pushes selected fields from the template to every user that holds a copy.\nUse `dry_run: true` to preview the impact. By default, accumulated usage is preserved.\n",
+        "description": "Pushes selected fields from the template to every user that holds a copy.\nUse `dry_run: true` to preview the impact (always synchronously, never with `async`).\nBy default, accumulated usage is preserved.\n\nBy default the request runs to completion before it answers. For a profile held by many\nusers, send `async: true`: the propagation runs as a background job and the response\nreturns its `job_id` straight away. Track the job with\n[List background jobs](/api-reference/background-jobs/list-background-jobs) (match its `id`\nto the `job_id`) until its `status` is `completed`, `failed` or `cancelled`, and stop it with\n[Cancel a background job](/api-reference/background-jobs/cancel-a-background-job). Dashboard\nclients also receive `propagate_progress` events over the `/ws` WebSocket, and the finished\njob records an `access_profile.propagated` audit event with its final counts.\n\nPropagation jobs run one at a time across the cluster. When another profile's propagation is\nahead of this one, the response names it in `queued_behind`. Only one propagation per profile\nmay be queued or running: a second request for the same profile, synchronous or not, answers\n`409` until the first finishes. Dry runs are never refused.\n",
         "tags": [
           "Access Profiles"
         ],
@@ -88990,7 +89021,12 @@
                 ],
                 "properties": {
                   "dry_run": {
-                    "type": "boolean"
+                    "type": "boolean",
+                    "description": "If true, report who would be affected without changing anything."
+                  },
+                  "async": {
+                    "type": "boolean",
+                    "description": "If true, queue the propagation as a background job and answer at once with its `job_id`. Recommended for profiles held by many users. Default false (the request waits for the propagation to finish). Do not combine with `dry_run: true`: send dry runs synchronously, since an async request always applies the change."
                   },
                   "fields": {
                     "type": "array",
@@ -89045,12 +89081,20 @@
         ],
         "responses": {
           "200": {
-            "description": "Propagation result.",
+            "description": "Propagation result. With `async: true`, the queued job's `job_id`.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "job_id": {
+                      "type": "string",
+                      "description": "Set only when the request sent `async: true`. The ID of the background job; look it up with List background jobs (`GET /api/sidekiq/jobs`)."
+                    },
+                    "queued_behind": {
+                      "type": "string",
+                      "description": "Set only on an async request whose job waits for another profile's propagation to finish first; names that profile."
+                    },
                     "affected_users": {
                       "type": "integer"
                     },
@@ -89074,13 +89118,21 @@
                     },
                     "applied": {
                       "type": "boolean",
-                      "description": "False on dry run, true when changes were persisted."
+                      "description": "False on a dry run and on an async request, true when changes were persisted."
                     },
                     "vk_sync_errors": {
                       "type": "array",
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "affected_entities": {
+                      "type": "integer",
+                      "description": "Teams, business units and customers holding the profile that were updated."
+                    },
+                    "failed_entities": {
+                      "type": "integer",
+                      "description": "Teams, business units and customers holding the profile that could not be updated."
                     }
                   }
                 }
@@ -89099,6 +89151,16 @@
           },
           "404": {
             "description": "Profile not found"
+          },
+          "409": {
+            "description": "Conflict with the current state of the resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           },
           "500": {
             "description": "Internal server error",
