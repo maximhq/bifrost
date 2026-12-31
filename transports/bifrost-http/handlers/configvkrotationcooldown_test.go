@@ -11,6 +11,7 @@ import (
 
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 )
 
@@ -50,7 +51,9 @@ func (m stubConfigManager) ReloadFrameworkConfig(ctx context.Context, opts ...li
 }
 
 // ForceReloadPricing does nothing.
-func (stubConfigManager) ForceReloadPricing(context.Context) error { return nil }
+func (stubConfigManager) ForceReloadPricing(context.Context, ...modelcatalog.PricingCommitFunc) error {
+	return nil
+}
 
 // ReloadProxyConfig re-reads the global proxy settings record when the stub has a config.
 func (m stubConfigManager) ReloadProxyConfig(ctx context.Context, opts ...livestore.RefreshOption) error {

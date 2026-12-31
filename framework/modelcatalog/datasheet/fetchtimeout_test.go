@@ -79,6 +79,42 @@ func TestSyncErrorKeepsURLCause(t *testing.T) {
 	}
 }
 
+func TestFeedErrorsOmitSecrets(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/%zz?token=redirect-secret")
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+	for _, tc := range []struct {
+		name, path string
+		cancel     bool
+	}{
+		{"canceled request", "/private-path?token=feed-secret", true},
+		{"malformed URL", "/%zz?token=feed-secret", false},
+		{"malformed redirect", "/private-path?token=feed-secret", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			raw := srv.URL + tc.path
+			store := newForTest(t, nil, bifrost.NewNoOpLogger(), Config{URL: raw, ModelParametersURL: raw})
+			_, pricingErr := store.loadPricingFromURL(ctx)
+			_, paramsErr := store.loadModelParametersFromURL(ctx)
+			for feed, err := range map[string]error{"pricing": pricingErr, "parameters": paramsErr} {
+				if err == nil || strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "private-path") {
+					t.Errorf("%s: expected an error without URL secrets, got %v", feed, err)
+				}
+				if tc.cancel && (!errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), srv.Listener.Addr().String())) {
+					t.Errorf("%s: expected the host and cancellation cause, got %v", feed, err)
+				}
+			}
+		})
+	}
+}
+
 // TestLoadFromURLRefusesRedirectToLinkLocal: the entry URL passes
 // ValidateExternalURL (it is a reachable loopback server), but its 302 points
 // at the cloud metadata address. The redirect hop must be refused and the

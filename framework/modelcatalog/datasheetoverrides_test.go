@@ -57,6 +57,8 @@ func TestSaveDatasheetOverride_AppliesSurvivesSyncAndReachesPeers(t *testing.T) 
 	peer := initDatasheetOverrideCatalog(t, cs, dir)
 	hookCalls := 0
 	leader.SetAfterSyncHook(func(context.Context) { hookCalls++ })
+	require.Equal(t, 1, hookCalls, "startup refreshed the shared database")
+	hookCalls = 0
 
 	row := &configstoreTables.TableDatasheetOverride{
 		Provider:     "openai",

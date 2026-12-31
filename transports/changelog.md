@@ -26,6 +26,7 @@
 
 ## ✨ Features
 
+- **Manual datasheet sync** - Set `pricing_sync_interval` to `0` for manual sync only or to a value from `3600` to `9223372036` seconds for automatic sync. See Breaking Changes. (thanks [@Constantine3](https://github.com/Constantine3)!)
 - **CoreWeave Forge provider** - Added `coreweave_forge` provider config, key schema (`coreweave_forge_key_config.project`), and per-key API/config.json persistence
 - **Alchemy Provider** - New `alchemy` provider for chat, Responses, text completions, audio transcriptions, Decisions and list models
 
@@ -81,6 +82,33 @@
 - **Databricks Scoped OAuth Secrets** - Databricks service principals whose OAuth secret is limited to specific scopes work without configuration: Bifrost retries the token request with the scopes its routes need, and a scope 403 is reported as the provider's own message
 - **Virtual MCPs on Virtual Keys** - The virtual key details sheet lists the Virtual MCPs assigned to the key
 - **FIPS-Approved Key Derivation** - In FIPS 140-3 mode, the encryption data key is derived with PBKDF2-HMAC-SHA-256 and passwords are hashed with PBKDF2-HMAC-SHA-256. Standard builds keep writing the earlier formats, and both formats stay readable, so a rolling deploy is safe
+
+## ⚠️ Breaking Changes
+
+- **Automatic datasheet sync** - A zero `pricing_sync_interval` disables automatic pricing and model parameter downloads.
+  <Warning>
+  If you relied on `0` falling back to daily sync, set `pricing_sync_interval` to `86400` before upgrading. In a rolling upgrade, wait until all nodes support manual sync before setting the interval to zero.
+  </Warning>
+
+- **Pricing interval validation in the API** - `PUT /api/config` returns HTTP 400 for an unsupported `pricing_sync_interval`.
+  <Warning>
+  You can omit `pricing_sync_interval` to keep the stored value. If no value is stored, the default is `86400` seconds (daily). To change the interval, send `0` for manual sync only or `3600` through `9223372036` seconds for automatic sync.
+  </Warning>
+
+- **Go datasheet interval validation** - `modelcatalog.Init` and `ModelCatalog.UpdateSyncConfig` reject negative intervals, positive intervals below one hour and values above the maximum Go duration.
+  <Warning>
+  Leave `PricingSyncInterval` nil for daily sync, or point it to `0` for manual sync only or a value from `3600` through `9223372036` seconds for automatic sync. Check the returned error. A rejected update leaves the current schedule in place.
+  </Warning>
+
+- **Manual sync HTTP response** - `POST /api/pricing/force-sync` returns HTTP 500 if either feed fails or is skipped.
+  <Warning>
+  Update API clients to handle HTTP 500 even when stored prices are available. Earlier versions could report success after a failed download. One feed can still be saved before the other fails.
+  </Warning>
+
+- **Go pricing manager interface** - `handlers.ConfigManager.ForceReloadPricing` now accepts an optional commit callback.
+  <Warning>
+  Custom managers must implement `ForceReloadPricing(context.Context, ...modelcatalog.PricingCommitFunc) error` and forward the callback so the request records each committed feed. Direct callers can still pass only the context.
+  </Warning>
 
 ## 🐞 Fixed
 

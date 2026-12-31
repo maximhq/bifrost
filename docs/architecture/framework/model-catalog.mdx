@@ -23,19 +23,32 @@ The Model Catalog is a foundational component of Bifrost that provides a unified
 
 ### **1. Automatic Pricing Synchronization**
 
-The Model Catalog manages pricing data through a two-phase approach:
+By default, the catalog syncs pricing and model parameters at startup and every 24 hours. With a config store, it loads saved rows first and refreshes each populated datasheet in the background. For an empty datasheet, startup waits for the initial download. Without a config store, the catalog loads the datasheets directly into memory.
 
-**Startup Behavior:**
+Set `PricingSyncInterval` to a pointer to `0` to load only stored data at startup and skip automatic updates. Call `ForceReloadPricing` to refresh both datasheets on demand. It returns an error if either sync fails or is skipped, even when the catalog can still serve stored rows.
 
-- **With ConfigStore**: Downloads a pricing sheet from Maxim's datasheet, persists it to the config store, and then loads it into memory for fast lookups.
-- **Without ConfigStore**: Downloads the pricing sheet directly into memory on every startup.
+If a deployment installs a gate with `SetShouldSyncGate`, the catalog checks it before fetching each datasheet. A closed gate skips that fetch. With no gate installed, the node can sync both feeds.
 
-**Ongoing Synchronization:**
+With a config store, the two datasheets commit independently. If a sync fails after either write, `*modelcatalog.PartialSyncError` identifies the retained updates. A partial update leaves the last successful sync time unchanged.
 
-- When ConfigStore is available, an automatic sync occurs every 24 hours to keep pricing data current.
-- All pricing data is cached in memory for O(1) lookup performance during cost calculations.
+After the pricing feed commits during a manual sync, the catalog reloads the saved base prices and then refreshes pricing overrides. If either step fails, the catalog sets `PartialSyncError.ReloadFailed` and the endpoint returns HTTP 500 with `saved_not_applied`. If only the override refresh fails, the new base prices are already in memory.
 
-This ensures that cost calculations always use the latest pricing information from AI providers while maintaining optimal performance.
+When the gate skips pricing, the catalog still attempts to refresh overrides from the config store. The endpoint returns HTTP 500 with `failed to force pricing sync` even if that refresh fails.
+
+- If the gate stays closed for both feeds, neither commits and the catalog returns a plain error.
+- If only model parameters commit, the catalog returns `*modelcatalog.PartialSyncError` with `ReloadFailed` set to `false`.
+
+The Bifrost OSS gateway does not register an after-sync hook. A sync on one node does not trigger a reload on other nodes, even if they share a database. In a Bifrost Enterprise cluster, the gateway uses `SetAfterSyncHook` to notify peers to reload both tables with `ReloadFromDB`.
+
+The catalog calls the registered hook once if either feed commits rows, including at startup. If startup finishes before the hook is registered, the catalog delivers the notification when the first hook is installed. Reusing stored data for both feeds sends no notification.
+
+The scheduler tracks automatic attempts separately. If one feed is empty or falls back to stored rows, the next scheduled download waits for the configured interval. If the node loses leadership and skips a feed, the next check can retry as soon as the node regains leadership.
+
+After saving prices, the catalog retries a failed read of the base prices using the same policy as other configuration writes. If those retries fail, the node schedules another database read in five minutes, even when automatic sync is disabled. A scheduler check or a manual sync can retry the read sooner. The node keeps retrying until the read succeeds. These reads do not download either feed, rewrite rows or notify peers.
+
+A manual sync still attempts both downloads after retrying a pending read. If a feed is unavailable, the node can serve the previously saved prices while the manual sync reports the download failure.
+
+When the model parameters omit text completions, the catalog checks the latest pricing data for a completion row matching the model and its provider. A recovered price takes effect immediately, even if the parameters loaded first.
 
 ### **2. Multi-Modal Cost Calculation**
 
@@ -81,21 +94,24 @@ The `ModelCatalog` can be configured during initialization by passing a `Config`
 
 ```go
 type Config struct {
-	PricingURL          *string        `json:"pricing_url,omitempty"`
-	PricingSyncInterval *time.Duration `json:"pricing_sync_interval,omitempty"`
+	PricingURL          *string `json:"pricing_url,omitempty"`
+	PricingSyncInterval *int64  `json:"pricing_sync_interval,omitempty"`
 }
 ```
 
 - **`PricingURL`**: Overrides the default URL (`https://getbifrost.ai/datasheet`) for downloading the pricing sheet.
-- **`PricingSyncInterval`**: Customizes the interval for periodic pricing data synchronization. The default is 24 hours.
+- `PricingSyncInterval` controls automatic syncs in seconds. A nil pointer uses the 24-hour default. Set it to zero for manual syncs or to 3600 through 9223372036 seconds for automatic syncs. The Go APIs `Init` and `UpdateSyncConfig` reject all other values, including negative intervals. An invalid update leaves the current schedule unchanged.
 
-This configuration is passed during the initialization of the `ModelCatalog`:
+Pass the configuration and a context that lasts for the lifetime of the catalog to `Init`.
 
 ```go
 config := &modelcatalog.Config{
-    PricingURL: "https://my-custom-url.com/pricing.json",
+    PricingURL: new("https://my-custom-url.com/pricing.json"),
 }
-modelCatalog, err := modelcatalog.Init(context.Background(), config, configStore, live, logger)
+modelCatalog, err := modelcatalog.Init(ctx, config, configStore, live, logger)
+if err != nil {
+    return err
+}
 ```
 
 `live` is the live store (`framework/livestore`) the catalog keeps its pricing and model data in: create it with `livestore.New()` and load it from the config store's database with `live.LoadAll(ctx, configStore.DB())` before initializing the catalog.
@@ -421,14 +437,21 @@ This is automatically done in Bifrost gateway initialization for all providers t
 
 ### Reloading Configuration
 
-You can reload the pricing configuration at runtime if you need to change the pricing URL or sync interval.
+`UpdateSyncConfig` replaces the catalog's sync configuration. Omitted URLs revert to their defaults. To change just the interval, copy the current configuration so the custom pricing URL and other feed settings stay in effect.
+
+The catalog validates the interval before applying changes. An invalid interval leaves the old configuration in place. The 12-hour interval below is valid, so the catalog installs the new schedule before attempting the immediate refresh. Keep the updated configuration even if that refresh fails.
 
 ```go
-newConfig := &modelcatalog.Config{
-    PricingSyncInterval: 12 * time.Hour,
+next := *config
+next.PricingSyncInterval = new(int64(12 * 3600))
+refreshErr := modelCatalog.UpdateSyncConfig(ctx, &next)
+config = &next
+if refreshErr != nil {
+    return refreshErr
 }
-err := modelCatalog.UpdateSyncConfig(ctx, newConfig)
 ```
+
+During an automatic refresh, a failed download can fall back to existing database rows for that feed. If the fallback succeeds, the download failure alone does not cause an error. A download failure without a fallback, a failed database write or a failed reload returns an error and leaves the new schedule active. Setting the interval to zero skips the immediate refresh.
 
 ## Error Handling and Fallbacks
 

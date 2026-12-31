@@ -2245,19 +2245,27 @@ func (s *BifrostHTTPServer) FetchAndStoreLiveForKey(ctx context.Context, provide
 	wg.Wait()
 }
 
-// ForceReloadPricing triggers an immediate pricing sync and resets the sync
-// timer. No longer triggers a list-models refresh — pricing reload is now
-// pricing-only.
-func (s *BifrostHTTPServer) ForceReloadPricing(ctx context.Context) error {
+// ForceReloadPricing refreshes both datasheets. An optional callback reports
+// each committed feed before the local reload, even if that reload fails.
+func (s *BifrostHTTPServer) ForceReloadPricing(ctx context.Context, callbacks ...modelcatalog.PricingCommitFunc) error {
 	if s.Config == nil {
 		return fmt.Errorf("server config not initialized")
 	}
-	if s.Config.ModelCatalog != nil {
-		if err := s.Config.ModelCatalog.ForceReloadPricing(ctx); err != nil {
-			return fmt.Errorf("failed to force reload pricing: %w", err)
-		}
+	if s.Config.ModelCatalog == nil {
+		return fmt.Errorf("pricing manager not found")
 	}
-	return nil
+	if len(callbacks) > 1 {
+		return fmt.Errorf("pricing sync accepts at most one commit callback")
+	}
+	var onCommit modelcatalog.PricingCommitFunc
+	if len(callbacks) == 1 {
+		onCommit = callbacks[0]
+	}
+	err := s.Config.ModelCatalog.ForceReloadPricingWithCommit(ctx, onCommit)
+	if partial, ok := errors.AsType[*modelcatalog.PartialSyncError](err); ok && partial.ReloadFailed {
+		return &lib.SavedNotAppliedError{Err: err}
+	}
+	return err
 }
 
 // ReloadPricingFromDBAndPopulateModelPool reloads the pricing from DB. The

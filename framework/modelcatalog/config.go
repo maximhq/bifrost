@@ -1,6 +1,7 @@
 package modelcatalog
 
 import (
+	"math"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -11,6 +12,10 @@ import (
 const (
 	DefaultSyncInterval           = datasheet.DefaultSyncInterval
 	MinimumPricingSyncIntervalSec = int64(3600)
+	// MaximumPricingSyncIntervalSec is the largest whole number of seconds a time.Duration can hold.
+	MaximumPricingSyncIntervalSec = math.MaxInt64 / int64(time.Second)
+	// PricingSyncDisabled leaves pricing and model parameter syncs to explicit requests.
+	PricingSyncDisabled = int64(0)
 
 	// DefaultLiveModelsSyncInterval is how often the gateway re-fetches each
 	// provider's list-models response in the background.

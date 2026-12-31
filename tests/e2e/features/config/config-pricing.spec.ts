@@ -5,22 +5,30 @@ test.describe('Pricing Config', () => {
   // Run all config tests serially to avoid parallel writes to the same config/store
   test.describe.configure({ mode: 'serial' })
 
-  let originalPricingUrl: string | null = null
+  let original: { url: string; interval: string } | undefined
 
   test.beforeEach(async ({ configSettingsPage }) => {
+    original = undefined
     await configSettingsPage.goto('pricing-config')
-    originalPricingUrl = await configSettingsPage.pricingDatasheetUrlInput.inputValue()
+    original = {
+      url: await configSettingsPage.pricingDatasheetUrlInput.inputValue(),
+      interval: await configSettingsPage.pricingSyncIntervalInput.inputValue(),
+    }
   })
 
   test.afterEach(async ({ configSettingsPage }) => {
-    await configSettingsPage.goto('pricing-config')
-    const canEdit = await configSettingsPage.pricingDatasheetUrlInput.isEditable().catch(() => false)
-    if (!canEdit || originalPricingUrl === null) return
-    await configSettingsPage.setPricingDatasheetUrl(originalPricingUrl)
-    const isSaveEnabled = await configSettingsPage.pricingSaveBtn.isDisabled().then((d) => !d)
-    if (isSaveEnabled) {
-      await configSettingsPage.savePricingConfig()
-      await configSettingsPage.dismissToasts()
+    if (!original) return
+    try {
+      await configSettingsPage.goto('pricing-config')
+      if (!(await configSettingsPage.pricingDatasheetUrlInput.isEditable())) return
+      await configSettingsPage.setPricingDatasheetUrl(original.url)
+      await configSettingsPage.pricingSyncIntervalInput.fill(original.interval)
+      if (await configSettingsPage.pricingSaveBtn.isEnabled()) {
+        await configSettingsPage.savePricingConfig()
+        await configSettingsPage.dismissToasts()
+      }
+    } catch (error) {
+      console.error('Failed to restore pricing settings', error)
     }
   })
 
@@ -55,6 +63,21 @@ test.describe('Pricing Config', () => {
 
     await configSettingsPage.triggerForceSync()
     await configSettingsPage.dismissToasts()
+  })
+
+  test('should keep automatic pricing sync disabled after reload and allow a manual sync', async ({ configSettingsPage }) => {
+    const interval = configSettingsPage.pricingSyncIntervalInput
+    if (original?.interval !== '0') {
+      await interval.fill('0')
+      await configSettingsPage.savePricingConfig()
+      await configSettingsPage.dismissToasts()
+    }
+    await configSettingsPage.page.reload()
+    await expect(interval).toHaveValue('0')
+    await expect(configSettingsPage.pricingSaveBtn).toBeDisabled()
+    await expect(configSettingsPage.pricingForceSyncBtn).toBeEnabled()
+    await configSettingsPage.triggerForceSync()
+    await expect(interval).toHaveValue('0')
   })
 
   test('should validate URL format', async ({ configSettingsPage }) => {

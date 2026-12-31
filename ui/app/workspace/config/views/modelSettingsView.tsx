@@ -8,6 +8,7 @@ import {
 	DefaultCoreConfig,
 	LIVE_MODELS_SYNC_DISABLED,
 	MIN_LIVE_MODELS_SYNC_INTERVAL,
+	pricingSyncHours,
 } from "@/lib/types/config";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { useEffect, useMemo } from "react";
@@ -68,7 +69,7 @@ export default function ModelSettingsView() {
 		if (!bifrostConfig || isDirty) return;
 		reset({
 			pricing_datasheet_url: frameworkConfig?.pricing_url || "",
-			pricing_sync_interval_hours: Math.round((frameworkConfig?.pricing_sync_interval ?? 0) / 3600) || 24,
+			pricing_sync_interval_hours: pricingSyncHours(frameworkConfig?.pricing_sync_interval),
 			model_parameters_url: frameworkConfig?.model_parameters_url || "",
 			routing_chain_max_depth: clientConfig?.routing_chain_max_depth ?? DefaultCoreConfig.routing_chain_max_depth,
 			live_models_sync_interval_minutes: toSyncMinutes(frameworkConfig?.live_models_sync_interval),
@@ -86,7 +87,7 @@ export default function ModelSettingsView() {
 	const hasChanges = useMemo(() => {
 		if (!bifrostConfig || !isDirty) return false;
 		const serverUrl = frameworkConfig?.pricing_url || "";
-		const serverInterval = Math.round((frameworkConfig?.pricing_sync_interval ?? 0) / 3600);
+		const serverInterval = pricingSyncHours(frameworkConfig?.pricing_sync_interval);
 		const serverModelParamsUrl = frameworkConfig?.model_parameters_url || "";
 		const serverDepth = clientConfig?.routing_chain_max_depth ?? DefaultCoreConfig.routing_chain_max_depth;
 		const serverLiveModelsMinutes = toSyncMinutes(frameworkConfig?.live_models_sync_interval);
@@ -197,7 +198,7 @@ export default function ModelSettingsView() {
 							className={errors.pricing_sync_interval_hours ? "border-destructive" : ""}
 							{...register("pricing_sync_interval_hours", {
 								required: t("modelSettings.pricingSyncRequired"),
-								min: { value: 1, message: t("modelSettings.pricingSyncMin") },
+								validate: (value) => value === 0 || value >= 1 || t("modelSettings.pricingSyncMin"),
 								max: { value: 8760, message: t("modelSettings.pricingSyncMax") },
 								valueAsNumber: true,
 							})}
