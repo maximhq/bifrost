@@ -223,25 +223,3 @@ func readVirtualKeys(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gor
 	}
 	return out, nil
 }
-
-// budgetIDsBy returns the IDs of the budgets whose column names one of ids, grouped by that ID,
-// in the order the budgets were created. The IDs bind as one argument, so a read of any number of
-// owners stays within the statement parameter limit.
-func budgetIDsBy(ctx context.Context, db *gorm.DB, column string, ids []string) (map[string][]string, error) {
-	out := make(map[string][]string)
-	if len(ids) == 0 {
-		return out, nil
-	}
-	var rows []struct {
-		ID    string
-		Owner string
-	}
-	if err := db.WithContext(ctx).Table("governance_budgets").Select("id, " + column + " AS owner").
-		Where(queryscope.InStrings(db, column, ids)).Order("created_at, id").Scan(&rows).Error; err != nil {
-		return nil, err
-	}
-	for _, r := range rows {
-		out[r.Owner] = append(out[r.Owner], r.ID)
-	}
-	return out, nil
-}

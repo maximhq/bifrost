@@ -176,10 +176,8 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 	require.NoError(t, db.Where("client_id = ?", "mcp-full").First(&client).Error)
 
 	insert(t, db,
-		rateLimitRow("rl-vk", 1), rateLimitRow("rl-pc", 2), rateLimitRow("rl-team", 3), rateLimitRow("rl-cust", 4), rateLimitRow("rl-mc", 5),
-		budgetRow("b-mc-legacy", 5),
-		&tables.TableCustomer{ID: "cust-1", Name: "Acme", RateLimitID: ptr("rl-cust"), CalendarAligned: true},
-		&tables.TableTeam{ID: "team-1", Name: "Platform", CustomerID: ptr("cust-1"), RateLimitID: ptr("rl-team"), CalendarAligned: true, DisableContentLogging: ptr(true)},
+		&tables.TableCustomer{ID: "cust-1", Name: "Acme", CalendarAligned: true},
+		&tables.TableTeam{ID: "team-1", Name: "Platform", CustomerID: ptr("cust-1"), CalendarAligned: true, DisableContentLogging: ptr(true)},
 		&tables.TableAgentRegistration{Name: "planner", AgentCardURL: "https://planner.example/card", Enabled: true},
 		&tables.TableRelay{Name: "stripe", ConfigJSON: "{}"},
 	)
@@ -207,14 +205,7 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 		&tables.TableVirtualKeyAgentGrant{VirtualKeyID: "vk-team", AgentName: "planner"},
 		&tables.TableVirtualKeyRelayGrant{VirtualKeyID: "vk-team", RelayName: "stripe"},
 		&tables.TableVirtualKeyVirtualMCP{VirtualKeyID: "vk-team", VirtualMCPID: virtualMCP.ID},
-		&tables.TableModelConfig{
-			ID: "mc-1", ModelName: "gpt-4o", Provider: ptr("openai"), Scope: tables.ModelConfigScopeProject, ScopeID: ptr("p-1"),
-			RateLimitID: ptr("rl-mc"), BudgetID: ptr("b-mc-legacy"), CalendarAligned: true,
-		},
 	)
-	teamBudget, custBudget, mcBudget := budgetRow("b-team", 3), budgetRow("b-cust", 4), budgetRow("b-mc", 5)
-	teamBudget.TeamID, custBudget.CustomerID, mcBudget.ModelConfigID = ptr("team-1"), ptr("cust-1"), ptr("mc-1")
-	insert(t, db, teamBudget, custBudget, mcBudget)
 
 	keys, err := VirtualKeysByID(ctx, db, []string{"vk-team", "vk-customer", "vk-business-unit"})
 	require.NoError(t, err)
@@ -227,10 +218,6 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 	customers, err := CustomersByID(ctx, db, []string{"cust-1"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "customer", customers, nil)
-
-	configs, err := ModelConfigsByID(ctx, db, []string{"mc-1"})
-	require.NoError(t, err)
-	requireLoaderFillsEveryField(t, "model config", configs, nil)
 
 	clients, err := MCPClientsByID(ctx, db, []string{"mcp-full"})
 	require.NoError(t, err)
@@ -383,51 +370,11 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	}
 	requireLoaderFillsEveryField(t, "provider key config", schemaKeys, nil)
 
-	// A budget and a rate limit name one holder, a model config.
-	fullRateLimit := func(id string) *tables.TableRateLimit {
-		r := rateLimitRow(id, 5)
-		r.TokenMaxLimit, r.TokenResetDuration, r.TokenCurrentUsage, r.TokenLastReset, r.TokenUsageResetEpoch = ptr(int64(1000)), ptr("1h"), 10, now, 1
-		r.RequestCurrentUsage, r.RequestLastReset, r.RequestUsageResetEpoch, r.ConfigHash = 2, now, 1, "rate-limit-hash"
-		r.ExcludeCachedReadTokens = true
-		return r
-	}
 	insert(t, db,
-		fullRateLimit("rl-mc"),
 		&tables.TableCustomer{ID: "cust-1", Name: "Acme", CalendarAligned: true},
 		&tables.TableTeam{ID: "team-1", Name: "Platform", CustomerID: ptr("cust-1"), CalendarAligned: true},
 		&tables.TableVirtualKey{ID: "vk-1", Name: "vk-1", Value: *secret("sk-vk-1"), TeamID: ptr("team-1"), CalendarAligned: true},
 	)
-	insert(t, db,
-		&tables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeProject, ScopeID: ptr("p-1"), RateLimitID: ptr("rl-mc"), CalendarAligned: true},
-	)
-	full := func(id string) *tables.TableBudget {
-		b := budgetRow(id, 10)
-		b.ResetDuration, b.ResetConfig, b.LastReset, b.CurrentUsage, b.UsageResetEpoch = "1Q", &tables.BudgetResetConfig{QuarterStartMonth: 4}, now, 2.5, 3
-		b.OverrideAmount, b.OverrideMode, b.OverrideCyclesRemaining, b.OverrideCyclesTotal, b.OverrideAnchorReset = 20, tables.BudgetOverrideModeCycles, 1, 2, &now
-		b.ConfigHash = "budget-hash"
-		return b
-	}
-	mcBudget, unitBudget := full("b-mc"), full("b-unit")
-	mcBudget.ModelConfigID, unitBudget.BusinessUnitID = ptr("mc-1"), ptr("unit-1")
-	insert(t, db, mcBudget, unitBudget)
-
-	limitInput := map[string]string{
-		"CalendarAlignedInput": "a request's calendar setting, which the write moves onto its holder; no column holds it",
-		"VirtualKeyID":         "names the key a limit with windows was made from; such a budget is no record",
-		"ProviderConfigID":     "names the key's provider config a limit with windows was made from; such a budget is no record",
-		"TeamID":               "names the team a limit with windows was made from; such a budget is no record",
-		"CustomerID":           "names the customer a limit with windows was made from; such a budget is no record",
-	}
-	rateLimitInput := map[string]string{
-		"CalendarAlignedInput":              limitInput["CalendarAlignedInput"],
-		"KeepStoredExcludeCachedReadTokens": "an update's ask to keep the stored flag under its row lock; no column holds it",
-	}
-	budgets, err := LimitReads{}.BudgetsByID(ctx, db, []string{"b-mc", "b-unit"})
-	require.NoError(t, err)
-	requireLoaderFillsEveryField(t, "budget", budgets, limitInput)
-	rateLimits, err := LimitReads{}.RateLimitsByID(ctx, db, []string{"rl-mc"})
-	require.NoError(t, err)
-	requireLoaderFillsEveryField(t, "rate limit", rateLimits, rateLimitInput)
 
 	// A limit with every column set, and a window with every column set; the window is a record
 	// struct of the limit's, so its fields are checked under Windows.

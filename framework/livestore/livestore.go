@@ -40,7 +40,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// Kind names one record type, such as "virtual_key" or "budget". Registration, ordering and
+// Kind names one record type, such as "virtual_key" or "limit". Registration, ordering and
 // refreshes refer to collections by kind; reads go through the typed handle instead.
 type Kind string
 

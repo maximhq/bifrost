@@ -17887,10 +17887,7 @@ func TestSQLite_GovernanceSyncRetriesTransactionConflicts(t *testing.T) {
 				for _, id := range []string{"file-budget", "team-budget", "customer-budget", "vk-budget", "pc-budget"} {
 					exists, _ := countBudget(t, config, id)
 					assert.True(t, exists, "budget %s was not written by the retry", id)
-					_, loaded := config.LiveStore.Collections.Budgets.Get(id)
-					if !loaded {
-						_, loaded = config.LiveStore.Collections.Limits.GetBy(registry.LimitByWindow, id)
-					}
+					_, loaded := config.LiveStore.Collections.Limits.GetBy(registry.LimitByWindow, id)
 					assert.True(t, loaded, "the live store does not hold budget %s", id)
 				}
 				stored, err := config.ConfigStore.GetGovernanceConfig(ctx)

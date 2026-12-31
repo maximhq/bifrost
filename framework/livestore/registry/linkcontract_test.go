@@ -45,9 +45,6 @@ var heldTables = map[string]livestore.Kind{
 	"governance_virtual_key_relay_grants":         livestore.KindVirtualKey,
 	"enterprise_mcp_tool_group_virtual_keys":      livestore.KindVirtualKey,
 	"enterprise_mcp_tool_groups":                  livestore.KindVirtualMCP,
-	"governance_model_configs":                    livestore.KindModelConfig,
-	"governance_budgets":                          livestore.KindBudget,
-	"governance_rate_limits":                      livestore.KindRateLimit,
 	"governance_limits":                           livestore.KindLimit,
 	"governance_limit_windows":                    livestore.KindLimit,
 	"governance_limit_overrides":                  livestore.KindLimitOverride,
@@ -62,7 +59,6 @@ var keyValueKinds = []livestore.Kind{livestore.KindProxySettings, livestore.Kind
 
 // unkeyedReferences are the reference columns the schema gives no foreign key: names and scope IDs.
 var unkeyedReferences = []reference{
-	{"governance_model_configs", "provider", "config_providers"},
 	{"governance_limits", "scope_id", "governance_virtual_keys"},
 	{"governance_limits", "provider", "config_providers"},
 	{"governance_virtual_key_provider_configs", "provider", "config_providers"},
@@ -155,11 +151,7 @@ func TestEveryReferenceIsALink(t *testing.T) {
 			continue
 		}
 		to, ok := heldTables[ref.target]
-		parent, child := to, from
-		if to == livestore.KindBudget || to == livestore.KindRateLimit {
-			parent, child = from, to // the row naming a budget or rate limit owns it
-		}
-		if ok && (to == from || linked[[2]livestore.Kind{parent, child}]) {
+		if ok && (to == from || linked[[2]livestore.Kind{to, from}]) {
 			continue
 		}
 		col := ref.table + "." + ref.column

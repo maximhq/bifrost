@@ -127,9 +127,9 @@ func (g deleteContractGovernance) RemoveCustomer(ctx context.Context, id string)
 	return g.e.refresh(ctx, removeRef(livestore.KindCustomer, id))
 }
 
-// RemoveModelConfig drops the model config, or the limit it is stored as.
+// RemoveModelConfig drops the limit the model config is stored as.
 func (g deleteContractGovernance) RemoveModelConfig(ctx context.Context, id string) error {
-	return g.e.refresh(ctx, removeRef(livestore.KindModelConfig, id), removeRef(livestore.KindLimit, id))
+	return g.e.refresh(ctx, removeRef(livestore.KindLimit, id))
 }
 
 // RemovePricingOverride drops the pricing override.

@@ -28,10 +28,7 @@ type FileRecords struct {
 	VirtualKeys  []*VirtualKey
 	Teams        []*Team
 	Customers    []*Customer
-	Budgets      []*Budget
-	RateLimits   []*RateLimit
-	ModelConfigs []*ModelConfig
-	Limits       []*Limit // what global model configs, providers, virtual keys, teams and customers are held to
+	Limits       []*Limit // what the model configs, providers, virtual keys, teams and customers are held to
 	// PricingOverrides are the pricing overrides governance lists.
 	PricingOverrides []*PricingOverride
 	Plugins          []*Plugin
@@ -42,11 +39,11 @@ type FileRecords struct {
 // config.json, the governance records, and a record for each plugin. Governance is joined the way such a gateway has always joined
 // it: a key's, its provider config's and a customer's budgets are the ones nested under it; a team's are
 // those nested under it and the listed budgets naming it; a model config's are those nested under
-// it, or else the listed budgets naming it. Global model configs, and the budget and rate limit governance gives a
+// it, or else the listed budgets naming it. Model configs, and the budget and rate limit governance gives a
 // provider, are one limit with windows per provider and model, and so are a key's model configs with what the key and
 // its provider configs hold; a team's budgets and rate limit are one (fileLimits). A holder's rate limit is the one its rate_limit_id
 // names, listed or nested under it. A listed budget or rate limit replaces a nested one with the
-// same ID, and a listed one nothing holds is still loaded, with no holder. Providers come in name
+// same ID, and a listed one nothing holds limits nobody and is not loaded. Providers come in name
 // order.
 func FromConfig(in FileInput) *FileRecords {
 	g := &FileRecords{}
@@ -171,8 +168,6 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) {
 	for _, r := range cfg.RateLimits {
 		listedRateLimits[r.ID] = r
 	}
-	// The budgets and rate limits of limits with windows are no records, whoever else names them.
-	inLimits := struct{ budgets, rateLimits map[string]bool }{map[string]bool{}, map[string]bool{}}
 	placed := fileLimits{ids: map[tables.LimitPlace]string{}, sources: map[tables.LimitPlace][]tables.V2LimitSource{}}
 	source := func(aligned bool, budgets []tables.TableBudget, rateLimitID *string, nested *tables.TableRateLimit) tables.V2LimitSource {
 		out := tables.V2LimitSource{CalendarAligned: aligned}
@@ -180,7 +175,6 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) {
 			if listed, ok := listedBudgets[b.ID]; ok {
 				b = listed
 			}
-			inLimits.budgets[b.ID] = true
 			out.Budgets = append(out.Budgets, b)
 		}
 		if id := deref(rateLimitID); id != "" {
@@ -188,7 +182,7 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) {
 				nested = &listed
 			}
 			if nested != nil && nested.ID == id {
-				inLimits.rateLimits[id], out.RateLimit = true, nested
+				out.RateLimit = nested
 			}
 		}
 		return out
@@ -256,86 +250,11 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) {
 	}
 	g.Limits = placed.records(time.Now().UTC())
 
-	budgets := make(map[string]*Budget)
-	rateLimits := make(map[string]*RateLimit)
-	// holdBudgets records the budgets one holder holds, with the holder's calendar flag, and
-	// returns their IDs.
-	holdBudgets := func(nested []tables.TableBudget, calendar bool, set func(*Budget)) []string {
-		ids := make([]string, 0, len(nested))
-		for _, b := range nested {
-			if listed, ok := listedBudgets[b.ID]; ok {
-				b = listed
-			}
-			if inLimits.budgets[b.ID] {
-				continue
-			}
-			b.IsCalendarAligned = calendar
-			rec := &Budget{TableBudget: b}
-			set(rec)
-			budgets[b.ID] = rec
-			ids = append(ids, b.ID)
-		}
-		return ids
-	}
-	// holdRateLimit records the rate limit one holder names, nested or listed, and returns its ID.
-	holdRateLimit := func(id *string, nested *tables.TableRateLimit, calendar bool, set func(*RateLimit)) string {
-		var row tables.TableRateLimit
-		switch {
-		case id != nil && *id != "" && !inLimits.rateLimits[*id]:
-			listed, ok := listedRateLimits[*id]
-			if !ok && (nested == nil || nested.ID != *id) {
-				return *id
-			}
-			if ok {
-				row = listed
-			} else {
-				row = *nested
-			}
-		default:
-			return ""
-		}
-		row.IsCalendarAligned = calendar
-		rec := &RateLimit{TableRateLimit: row}
-		set(rec)
-		rateLimits[row.ID] = rec
-		return row.ID
-	}
-
 	for i := range cfg.Customers {
 		g.Customers = append(g.Customers, &Customer{ID: cfg.Customers[i].ID, Name: cfg.Customers[i].Name})
 	}
 	for i := range cfg.Teams {
 		t := &cfg.Teams[i]
 		g.Teams = append(g.Teams, &Team{ID: t.ID, Name: t.Name, CustomerID: deref(t.CustomerID), DisableContentLogging: t.DisableContentLogging})
-	}
-	for i := range cfg.ModelConfigs {
-		mc := &cfg.ModelConfigs[i]
-		if configstore.ModelConfigsAreLimits(mc.Scope) {
-			continue
-		}
-		ids := holdBudgets(budgetsOf(mc), mc.CalendarAligned, func(b *Budget) { b.ModelConfigID = &mc.ID })
-		rec := ModelConfigFromTable(mc, ids)
-		rec.RateLimitID = holdRateLimit(mc.RateLimitID, mc.RateLimit, mc.CalendarAligned, func(r *RateLimit) { r.ModelConfigID = mc.ID })
-		g.ModelConfigs = append(g.ModelConfigs, rec)
-	}
-	// Every listed limit is loaded, as every listed limit always has been: the ones no holder above
-	// takes come with no holder and the calendar flag off.
-	for _, b := range cfg.Budgets {
-		if _, held := budgets[b.ID]; !held && !inLimits.budgets[b.ID] {
-			b.IsCalendarAligned = false
-			budgets[b.ID] = &Budget{TableBudget: b}
-		}
-	}
-	for _, r := range cfg.RateLimits {
-		if _, held := rateLimits[r.ID]; !held && !inLimits.rateLimits[r.ID] {
-			r.IsCalendarAligned = false
-			rateLimits[r.ID] = &RateLimit{TableRateLimit: r}
-		}
-	}
-	for _, b := range budgets {
-		g.Budgets = append(g.Budgets, b)
-	}
-	for _, r := range rateLimits {
-		g.RateLimits = append(g.RateLimits, r)
 	}
 }
