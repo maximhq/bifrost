@@ -669,6 +669,12 @@ type AnthropicMessageRequest struct {
 
 	// Internal field to track whether to strip scope from cache control blocks (for Vertex + prompt caching scope)
 	stripCacheControlScope bool `json:"-"`
+
+	// maxTokensSent records that the decoded request carried a non-null top-level
+	// max_tokens member. MaxTokens is a plain int, so without it an explicit 0 (a valid
+	// prompt-cache pre-warm) cannot be told apart from an omitted field, and the
+	// converter would replace it with the model's output budget.
+	maxTokensSent bool `json:"-"`
 }
 
 // AnthropicNativeFallback is one entry of Anthropic's native server-side fallback
@@ -1135,6 +1141,12 @@ func (req *AnthropicMessageRequest) UnmarshalJSON(data []byte) error {
 func extractAnthropicMessageRequestUnknownFields(data []byte, req *AnthropicMessageRequest) {
 	gjson.ParseBytes(data).ForEach(func(key, value gjson.Result) bool {
 		keyString := key.String()
+		// The decoder folds member names by lowercasing, so this does too (EqualFold
+		// would also fold U+017F to "s", which the decoder does not bind). Any non-null
+		// occurrence counts, which also covers duplicate keys.
+		if value.Type != gjson.Null && strings.ToLower(keyString) == "max_tokens" {
+			req.maxTokensSent = true
+		}
 		if anthropicMessageRequestKnownFields[keyString] {
 			return true
 		}

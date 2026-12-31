@@ -118,6 +118,66 @@ func anthropicRefuseThreadContinue(ctx *fasthttp.RequestCtx, bifrostCtx *schemas
 	return true, nil
 }
 
+// validateAnthropicMessageRequest enforces the parts of the Messages API contract
+// that never reach Anthropic as sent: a negative max_tokens is dropped on
+// conversion and replaced by the model's full output budget, and an empty
+// messages array surfaces as an untyped server error that SDKs retry. A
+// max_tokens of 0 is valid (Anthropic accepts it as a prompt-cache pre-warm) and
+// is carried through by the converter, so only negative values are refused here.
+// Omitting max_tokens is accepted and defaulted on egress. Message roles are left
+// to the provider: it sees them as sent and rejects the unknown ones itself.
+func validateAnthropicMessageRequest(req *anthropic.AnthropicMessageRequest) *schemas.BifrostError {
+	if req.MaxTokens < 0 {
+		return newAnthropicInvalidRequestError("max_tokens: Input should be greater than or equal to 0")
+	}
+	if len(req.Messages) == 0 {
+		return newAnthropicInvalidRequestError("messages: at least one message is required")
+	}
+	return nil
+}
+
+// newAnthropicInvalidRequestError builds the 400 invalid_request_error that
+// validateAnthropicMessageRequest returns, so it renders in Anthropic's error shape.
+func newAnthropicInvalidRequestError(message string) *schemas.BifrostError {
+	return &schemas.BifrostError{
+		IsBifrostError: false,
+		StatusCode:     schemas.Ptr(fasthttp.StatusBadRequest),
+		Error: &schemas.ErrorField{
+			Type:    schemas.Ptr("invalid_request_error"),
+			Message: message,
+		},
+	}
+}
+
+// anthropicMessagesShortCircuit applies the stateless thread handling first, so a
+// thread-continue request keeps its thread_unsupported_request error code even when
+// its messages are empty, then rejects malformed /v1/messages requests with a 400
+// invalid_request_error before they reach the Bifrost flow. Large-payload requests
+// are never parsed, so their (empty) parsed struct is not validated; count_tokens
+// has no max_tokens and is guarded the same way as in anthropicRefuseThreadContinue.
+func anthropicMessagesShortCircuit(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req interface{}) (bool, error) {
+	if handled, err := anthropicRefuseThreadContinue(ctx, bifrostCtx, req); handled || err != nil {
+		return handled, err
+	}
+	anthropicReq, ok := req.(*anthropic.AnthropicMessageRequest)
+	isLargePayload, _ := bifrostCtx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool)
+	if !ok || isLargePayload || strings.HasSuffix(string(ctx.Path()), "/count_tokens") {
+		return false, nil
+	}
+	bifrostErr := validateAnthropicMessageRequest(anthropicReq)
+	if bifrostErr == nil {
+		return false, nil
+	}
+	payload, err := sonic.Marshal(anthropic.ToAnthropicChatCompletionError(bifrostErr))
+	if err != nil {
+		return true, err
+	}
+	ctx.SetStatusCode(*bifrostErr.StatusCode)
+	ctx.SetContentType("application/json")
+	ctx.SetBody(payload)
+	return true, nil
+}
+
 // createAnthropicMessagesRouteConfig creates a route configuration for the `/v1/messages` endpoint.
 func createAnthropicMessagesRouteConfig(pathPrefix string, logger schemas.Logger) []RouteConfig {
 	var routes []RouteConfig
@@ -256,7 +316,7 @@ func createAnthropicMessagesRouteConfig(pathPrefix string, logger schemas.Logger
 				Cleanup: anthropic.ReleaseStreamPromptUsage,
 			},
 			PreCallback:  checkAnthropicPassthrough,
-			ShortCircuit: anthropicRefuseThreadContinue,
+			ShortCircuit: anthropicMessagesShortCircuit,
 		})
 	}
 	return routes

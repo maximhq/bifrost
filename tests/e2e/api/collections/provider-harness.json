@@ -405488,6 +405488,161 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "605. Anthropic /v1/messages request validation and max_tokens 0 pre-warm (#7917 / PR #7918) (anthropic-request-validation)",
+      "description": "Pins how /anthropic/v1/messages handles the request shapes Anthropic's Messages API treats specially.\n\nBug (#7917): a sent max_tokens of 0 was dropped on conversion and replaced on egress with the model's full output budget (a cache pre-warm became the most expensive generation, returned 200 with content), a negative max_tokens was replaced the same way, and an empty messages array surfaced as an untyped api_error (which SDKs retry). Anthropic accepts max_tokens 0 as a prompt-cache pre-warm, so 0 now reaches Anthropic as sent, while a negative max_tokens and an empty messages array are refused at the integration edge with 400 invalid_request_error.\n\nCases: max_tokens 0 with cache_control on the system block (200, empty content, usage.output_tokens 0), max_tokens -5 with stream true (must be a JSON 400, not an SSE stream), and an empty messages array (400). The first case is red before the fix (content is generated) and the other two are red before the fix too (200 or a non-invalid_request_error type); all are green after. The pre-warm case sends no generation tokens.",
+      "item": [
+        {
+          "name": "[NO-CONTENT] anthropic/claude-haiku-4-5 /anthropic/v1/messages max_tokens 0 cache pre-warm passes through and returns no output - #7917",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('anthropic request validation: max_tokens 0 reaches Anthropic as a cache pre-warm - #7917', function () {",
+                  "  var raw = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'max_tokens 0 is a valid cache pre-warm and must not be rejected or rewritten: ' + raw.slice(0, 400)).to.equal(200);",
+                  "  var j; try { j = pm.response.json(); } catch (e) {",
+                  "    pm.expect.fail('response was not JSON: ' + raw.slice(0, 300)); return; }",
+                  "  pm.expect(j.content, 'a pre-warm generates no content (a non-empty content means max_tokens 0 was replaced by the model budget): ' + raw.slice(0, 300)).to.be.an('array').that.is.empty;",
+                  "  pm.expect(j.usage && j.usage.output_tokens, 'usage.output_tokens must be 0: ' + raw.slice(0, 300)).to.equal(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-haiku-4-5\",\"max_tokens\":0,\"system\":[{\"type\":\"text\",\"text\":\"You are a helpful assistant.\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"Say hi.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] anthropic/claude-haiku-4-5 /anthropic/v1/messages streaming max_tokens -5 rejected with invalid_request_error before the stream opens - #7917",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('anthropic request validation: streaming max_tokens -5 is refused with a JSON 400 invalid_request_error - #7917', function () {",
+                  "  var raw = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'invalid request must be refused with 400 before reaching the provider: ' + raw.slice(0, 400)).to.equal(400);",
+                  "  var j; try { j = pm.response.json(); } catch (e) {",
+                  "    pm.expect.fail('response was not JSON (a 400 must not open an SSE stream): ' + raw.slice(0, 300)); return; }",
+                  "  pm.expect(j.type, 'Anthropic error envelope: ' + raw.slice(0, 300)).to.equal('error');",
+                  "  pm.expect(j.error && j.error.type, 'error.type must be invalid_request_error (api_error is retried by clients): ' + raw.slice(0, 300)).to.equal('invalid_request_error');",
+                  "  pm.expect(j.error && j.error.message, 'error.message must name the offending field: ' + raw.slice(0, 300)).to.include('max_tokens');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-haiku-4-5\",\"max_tokens\":-5,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Say hi.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] anthropic/claude-haiku-4-5 /anthropic/v1/messages empty messages array rejected with invalid_request_error - #7917",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('anthropic request validation: empty messages is refused with 400 invalid_request_error, not api_error - #7917', function () {",
+                  "  var raw = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'invalid request must be refused with 400 before reaching the provider: ' + raw.slice(0, 400)).to.equal(400);",
+                  "  var j; try { j = pm.response.json(); } catch (e) {",
+                  "    pm.expect.fail('response was not JSON (a 400 must not open an SSE stream): ' + raw.slice(0, 300)); return; }",
+                  "  pm.expect(j.type, 'Anthropic error envelope: ' + raw.slice(0, 300)).to.equal('error');",
+                  "  pm.expect(j.error && j.error.type, 'error.type must be invalid_request_error (api_error is retried by clients): ' + raw.slice(0, 300)).to.equal('invalid_request_error');",
+                  "  pm.expect(j.error && j.error.message, 'error.message must name the offending field: ' + raw.slice(0, 300)).to.include('messages');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-haiku-4-5\",\"max_tokens\":16,\"messages\":[]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
