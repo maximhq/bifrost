@@ -3207,7 +3207,7 @@ const (
 )
 
 // ValidRankingDimensions is what the HTTP rankings endpoint accepts. The routing,
-// JSON-field and comma-list dimensions are deliberately not in it: they are
+// other JSON-field and comma-list dimensions are deliberately not in it: they are
 // reachable through GetDimensionRankings for in-process callers, and adding one
 // here is a change to the public API.
 var ValidRankingDimensions = map[RankingDimension]bool{
@@ -3216,6 +3216,7 @@ var ValidRankingDimensions = map[RankingDimension]bool{
 	RankingDimensionBusinessUnit: true,
 	RankingDimensionProject:      true,
 	RankingDimensionUser:         true,
+	RankingDimensionMetadataUser: true,
 	RankingDimensionVirtualKey:   true,
 	RankingDimensionApp:          true,
 	RankingDimensionUserAgent:    true,

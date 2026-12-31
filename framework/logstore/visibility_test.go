@@ -97,6 +97,57 @@ func TestHiddenRequestTypesReads(t *testing.T) {
 	require.False(t, hasLogs)
 }
 
+func TestHiddenRequestTypesJSONFieldRankings(t *testing.T) {
+	s := newTestSQLiteStore(t)
+	base := context.Background()
+	t.Cleanup(func() { require.NoError(t, s.Close(base)) })
+	ctx := context.WithValue(base, HiddenRequestTypesContextKey, []string{"embedding"})
+	end := time.Now().UTC().Truncate(time.Minute)
+	start := end.Add(-time.Hour)
+	filters := SearchFilters{StartTime: &start, EndTime: &end}
+	for id, row := range map[string]struct {
+		object string
+		user   string
+		at     time.Time
+	}{
+		"current-chat":          {"chat_completion", "alice", start.Add(time.Minute)},
+		"current-hidden":        {"embedding", "alice", start.Add(2 * time.Minute)},
+		"current-hidden-only":   {"embedding", "bob", start.Add(3 * time.Minute)},
+		"previous-chat":         {"chat_completion", "alice", start.Add(-time.Minute)},
+		"previous-hidden":       {"embedding", "alice", start.Add(-2 * time.Minute)},
+		"current-chat-no-label": {"chat_completion", "", start.Add(4 * time.Minute)},
+	} {
+		cost := 1.0
+		entry := &Log{
+			ID: id, Object: row.object, Timestamp: row.at, Provider: "openai", Model: "m",
+			Status: "success", Cost: &cost, TotalTokens: 10,
+		}
+		if row.user != "" {
+			entry.MetadataParsed = map[string]interface{}{"user": row.user}
+		}
+		require.NoError(t, s.Create(ctx, entry))
+	}
+
+	got, err := s.GetDimensionRankings(ctx, filters, RankingDimensionMetadataUser)
+	require.NoError(t, err)
+	require.Len(t, got.Rankings, 1, "a label only hidden requests carry is not ranked")
+	alice := got.Rankings[0]
+	require.Equal(t, "alice", alice.ID)
+	require.Equal(t, int64(1), alice.TotalRequests)
+	require.Equal(t, int64(10), alice.TotalTokens)
+	require.Equal(t, 1.0, alice.TotalCost)
+	require.True(t, alice.Trend.HasPreviousPeriod)
+	require.Zero(t, alice.Trend.RequestsTrend, "the previous window leaves hidden requests out too")
+	require.Equal(t, int64(2), got.TotalActualRequests)
+	require.Equal(t, int64(1), got.TotalAttributedRequests)
+
+	all, err := s.GetDimensionRankings(base, filters, RankingDimensionMetadataUser)
+	require.NoError(t, err)
+	require.Len(t, all.Rankings, 2)
+	require.Equal(t, int64(4), all.TotalActualRequests)
+	require.Equal(t, int64(3), all.TotalAttributedRequests)
+}
+
 func TestHiddenRequestTypesHourlyViewScope(t *testing.T) {
 	s := newScopedDBTestLogStore(t)
 	ctx := context.WithValue(context.Background(), HiddenRequestTypesContextKey, []string{"embedding"})
