@@ -8,6 +8,8 @@
 	"confirm": "Confirmar",
 	"delete": "Eliminar",
 	"edit": "Editar",
+	"duplicate": "Duplicar",
+	"copyOfName": "{{name}} (cópia)",
 	"create": "Criar",
 	"close": "Fechar",
 	"retry": "Tentar novamente",

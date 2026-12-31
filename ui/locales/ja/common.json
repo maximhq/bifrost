@@ -8,6 +8,8 @@
 	"confirm": "確認",
 	"delete": "削除",
 	"edit": "編集",
+	"duplicate": "複製",
+	"copyOfName": "{{name}}（コピー）",
 	"create": "作成",
 	"close": "閉じる",
 	"retry": "再試行",

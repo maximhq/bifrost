@@ -25,7 +25,7 @@ import { useGetAllKeysQuery } from "@/lib/store/apis/providersApi";
 import { PricingOverride, PricingOverrideScopeKind } from "@/lib/types/governance";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib/contexts/rbacContext";
 import { useLocation } from "@tanstack/react-router";
-import { ChevronLeft, ChevronRight, Edit, MoreHorizontal, Plus, Search, Trash2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, Copy, Edit, MoreHorizontal, Plus, Search, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import PricingOverrideSheet from "./pricingOverrideSheet";
@@ -37,19 +37,21 @@ import { getLocale } from "@/lib/i18n";
 function PricingOverrideActionsMenu({
 	row,
 	onEdit,
+	onDuplicate,
 	onDelete,
 }: {
 	row: PricingOverride;
-	// Left out when the viewer may not edit or delete overrides; the menu then has
-	// nothing to offer and is not rendered at all.
+	// Each is left out when the viewer lacks the permission for it; with none of them
+	// the menu has nothing to offer and is not rendered at all.
 	onEdit?: (row: PricingOverride) => void;
+	onDuplicate?: (row: PricingOverride) => void;
 	onDelete?: (row: PricingOverride) => void;
 }) {
 	const { t } = useTranslation("models");
 	const { t: tc } = useTranslation("common");
 	const [isOpen, setIsOpen] = useState(false);
 
-	if (!onEdit && !onDelete) {
+	if (!onEdit && !onDuplicate && !onDelete) {
 		return null;
 	}
 
@@ -79,6 +81,20 @@ function PricingOverrideActionsMenu({
 					>
 						<Edit className="h-4 w-4" />
 						{tc("edit")}
+					</DropdownMenuItem>
+				)}
+				{onDuplicate && (
+					<DropdownMenuItem
+						data-testid={`pricing-override-duplicate-btn-${row.id}`}
+						className="cursor-pointer"
+						onSelect={(e) => {
+							e.preventDefault();
+							onDuplicate(row);
+							setIsOpen(false);
+						}}
+					>
+						<Copy className="h-4 w-4" />
+						{tc("duplicate")}
 					</DropdownMenuItem>
 				)}
 				{onDelete && (
@@ -261,6 +277,7 @@ export default function ScopedPricingOverridesView() {
 
 	const [isDrawerOpen, setIsDrawerOpen] = useState(false);
 	const [editingOverride, setEditingOverride] = useState<PricingOverride | null>(null);
+	const [duplicateSource, setDuplicateSource] = useState<PricingOverride | null>(null);
 	const [deleteTarget, setDeleteTarget] = useState<PricingOverride | null>(null);
 
 	const rows = data?.pricing_overrides ?? [];
@@ -299,11 +316,19 @@ export default function ScopedPricingOverridesView() {
 
 	const openCreateDrawer = () => {
 		setEditingOverride(null);
+		setDuplicateSource(null);
 		setIsDrawerOpen(true);
 	};
 
 	const openEditDrawer = (override: PricingOverride) => {
 		setEditingOverride(override);
+		setDuplicateSource(null);
+		setIsDrawerOpen(true);
+	};
+
+	const openDuplicateDrawer = (override: PricingOverride) => {
+		setEditingOverride(null);
+		setDuplicateSource(override);
 		setIsDrawerOpen(true);
 	};
 
@@ -346,6 +371,7 @@ export default function ScopedPricingOverridesView() {
 					open={isDrawerOpen}
 					onOpenChange={setIsDrawerOpen}
 					editingOverride={editingOverride}
+					duplicateSource={duplicateSource}
 					scopeLock={createScopeLock}
 				/>
 			</>
@@ -462,6 +488,7 @@ export default function ScopedPricingOverridesView() {
 												<PricingOverrideActionsMenu
 													row={row}
 													onEdit={hasUpdateAccess ? openEditDrawer : undefined}
+													onDuplicate={hasCreateAccess ? openDuplicateDrawer : undefined}
 													onDelete={hasDeleteAccess ? setDeleteTarget : undefined}
 												/>
 											</div>
@@ -521,6 +548,7 @@ export default function ScopedPricingOverridesView() {
 				open={isDrawerOpen}
 				onOpenChange={setIsDrawerOpen}
 				editingOverride={editingOverride}
+				duplicateSource={duplicateSource}
 				scopeLock={createScopeLock}
 			/>
 

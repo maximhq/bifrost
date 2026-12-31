@@ -8,6 +8,8 @@
 	"confirm": "確認",
 	"delete": "刪除",
 	"edit": "編輯",
+	"duplicate": "複製",
+	"copyOfName": "{{name}}（副本）",
 	"create": "建立",
 	"close": "關閉",
 	"retry": "重試",
