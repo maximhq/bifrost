@@ -23,6 +23,7 @@ Bifrost generates the internal server slug from `name`. Do not add a `slug` fiel
 
 ```bash
 jq empty community/mcp-library/servers.json
+node --test community/mcp-library/servers.test.mjs
 ```
 
 If you have `ajv-cli` installed, you can also validate against the schema:
