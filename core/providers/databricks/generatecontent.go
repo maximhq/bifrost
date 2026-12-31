@@ -248,6 +248,7 @@ func (provider *DatabricksProvider) geminiChatCompletionStream(ctx *schemas.Bifr
 		nil,
 		provider.logger,
 		postHookSpanFinalizer,
+		provider.networkConfig.StreamReadBufferSize(),
 	)
 	surfacePlainTextError(bErr)
 	return stream, bErr
@@ -305,6 +306,7 @@ func (provider *DatabricksProvider) geminiResponsesStream(ctx *schemas.BifrostCo
 		nil,
 		provider.logger,
 		postHookSpanFinalizer,
+		provider.networkConfig.StreamReadBufferSize(),
 	)
 	surfacePlainTextError(bErr)
 	return stream, bErr
