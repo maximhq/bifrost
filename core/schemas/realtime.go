@@ -286,6 +286,9 @@ type RealtimeError struct {
 	Code        string                     `json:"code,omitempty"`
 	Message     string                     `json:"message,omitempty"`
 	Param       string                     `json:"param,omitempty"`
+	Provider    ModelProvider              `json:"provider,omitempty"`
+	Model       string                     `json:"model,omitempty"`
+	RequestType RequestType                `json:"request_type,omitempty"`
 	ExtraParams map[string]json.RawMessage `json:"extra_params,omitempty"`
 }
 
@@ -415,6 +418,15 @@ type RealtimeTranslator interface {
 	Close(code int, reason string) RealtimeTranslation
 }
 
+// RealtimePacedInputTranslator is a translator whose upstream writes can wait for audio
+// playback. Its ToClient step never emits provider frames, and its translated payloads
+// remain valid after the next step. This lets the relay deliver transcripts while its
+// sole client-event processor is waiting to write, without reordering provider frames.
+type RealtimePacedInputTranslator interface {
+	RealtimeTranslator
+	PacesRealtimeInput() bool
+}
+
 // RealtimeTranslatorProvider is an optional interface for providers whose realtime protocol needs a
 // RealtimeTranslator. Checked via type assertion: provider.(RealtimeTranslatorProvider).
 //
@@ -432,6 +444,15 @@ type RealtimeTranslatorProvider interface {
 // protocol. Without it, every session of a translator provider is translated.
 type RealtimeTranslationSelector interface {
 	TranslatesRealtime(model, intent string) bool
+}
+
+// RealtimeDialer opens a WebSocket through the gateway's provider connection pool and proxy.
+type RealtimeDialer func(ctx *BifrostContext, url string, headers map[string]string) (RealtimeUpstream, *BifrostError)
+
+// RealtimeBootstrapConnector opens an upstream that needs the client's initial transcription
+// settings at handshake time and controls how audio is written to the connection.
+type RealtimeBootstrapConnector interface {
+	ConnectRealtimeWithBootstrap(ctx *BifrostContext, key Key, model, intent string, frames [][]byte, dial RealtimeDialer) (RealtimeUpstream, *BifrostError)
 }
 
 // RealtimeBootstrapDialer is optional for providers whose upstream URL depends on the settings the client

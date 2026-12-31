@@ -15,7 +15,7 @@
 
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { readReport } from "./lib/read-report.mjs";
-import { buildHaystack, declaredProviderOf, taggedProviderOf } from "./lib/haystack.mjs";
+import { buildHaystack, declaredProviderOf, requestModel, requestPath, taggedProviderOf } from "./lib/haystack.mjs";
 import { isExpectedStatus } from "./lib/expected-status.mjs";
 import { walkRequests, buildProducerIndex, chainedDependencies, scriptDependencies } from "./lib/chained-vars.mjs";
 import { retryableNames } from "./lib/rate-limit-retry.mjs";
@@ -331,14 +331,29 @@ const sdkRouteProviderOf = (item, ancestorNames) => {
 // rather than the global is what keeps the planner's cells identical to the shards' own selection.
 const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   if (!provider) return true;
-  // A [PROVIDER:x] tag on the row or a folder decides outright, before any keyword can claim it.
   const tagged = taggedProviderOf(item, ancestorNames);
   if (tagged) return tagged === provider;
-  // A request that names a known provider in a "provider" form field belongs to that provider
-  // only. Its URL can match another provider's route keyword (an Azure upload posts to
-  // /openai/v1/files), and that keyword must not pull it into the other partition.
+  // A provider explicitly selected by a form or query takes precedence over route and folder names.
   const declared = declaredProviderOf(item);
-  if (declared && Object.hasOwn(PROVIDER_KEYWORDS, declared)) return declared === provider;
+  if (declared === "gnani" || (declared && Object.hasOwn(PROVIDER_KEYWORDS, declared))) return declared === provider;
+  // Chat ignores the provider query. Prefer the actual model to provider names in the prompt.
+  const url = item.request?.url;
+  const raw = typeof url === "string" ? url : url?.raw || "";
+  const chatQuery = /\/chat\/completions\/?$/.test(requestPath(url)) && (Array.isArray(url?.query)
+    ? url.query.some((field) => !field.disabled && field.key === "provider")
+    : /[?&]provider=/.test(raw));
+  // Ignored provider parameters must not become keywords in a second shard.
+  const query = Array.isArray(url?.query) ? url.query : undefined;
+  if (!declared && (/[?&]provider=/.test(raw) || query?.some((field) => field.key === "provider"))) {
+    const clean = raw.replace(/([?&])provider=[^&#]*/g, "$1");
+    const route = typeof url === "string" ? clean : { ...url, raw: clean, query: query?.filter((field) => field.key !== "provider") };
+    item = { ...item, request: { ...item.request, url: route } };
+  }
+  const model = requestModel(item.request, chatQuery);
+  const prefix = model?.includes("/") ? model.split("/", 1)[0] : undefined;
+  if (chatQuery && prefix && (prefix === "gnani" || Object.hasOwn(PROVIDER_KEYWORDS, prefix))) return prefix === provider;
+  const isGnani = (ancestorNames || []).some((name) => /^\d+\. Gnani AI\b/.test(name)) || prefix === "gnani";
+  if (isGnani || provider === "gnani") return isGnani && provider === "gnani";
   // A request on a provider SDK route (/genai, /openai) whose body names its model or agent with
   // another provider's prefix runs on that provider: the route only picks the wire shape. The
   // route keyword must not pull it into the route's own partition, and the prefix decides.
@@ -680,7 +695,8 @@ const sliceKeepingSerialFolders = (matched, serialKeyOf) => {
 // request or a narrow FEATURE would otherwise replay it without its setup, or change the gateway
 // and never run the cleanup that puts it back.
 const withWholeSerialFolders = (selected, entries, serialKeyOf) => {
-  const wanted = new Set(selected.map((item) => serialKeyOf.get(item)).filter(Boolean));
+  // Independent requests share the serial pass for rate limiting, without a setup or cleanup dependency.
+  const wanted = new Set(selected.map((item) => serialKeyOf.get(item)).filter((key) => key && !key.toLowerCase().includes("[independent]")));
   if (!wanted.size) return selected;
   const have = new Set(selected);
   const pulled = entries.map(({ item }) => item).filter((item) => wanted.has(serialKeyOf.get(item)) && !have.has(item));

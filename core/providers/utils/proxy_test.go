@@ -110,6 +110,16 @@ func TestConfigureProxy_HTTPProxy_WithUnsetLiteralURL_KeepsDefaultBehavior(t *te
 	}
 }
 
+func TestConfigureWebSocketDialerWithoutLogger(t *testing.T) {
+	dialer, err := ConfigureWebSocketDialer(&ws.Dialer{}, nil, &schemas.NetworkConfig{InsecureSkipVerify: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dialer.TLSClientConfig == nil || !dialer.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("provider TLS settings were not applied")
+	}
+}
+
 func TestConfigureWebSocketProxy_HTTPProxy_WithLiteralURL_ConfiguresDialer(t *testing.T) {
 	dialer := &ws.Dialer{}
 	cfg := &schemas.ProxyConfig{

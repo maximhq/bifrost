@@ -8,7 +8,7 @@ The Gemini, ElevenLabs and Soniox tests (`TestLive*`, `TestElevenlabs*`, `TestSo
 
 ## Running
 
-The gateway reads provider credentials from the environment: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `AZURE_API_KEY` / `AZURE_ENDPOINT`, and `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_REGION`, `ELEVENLABS_API_KEY` and `SONIOX_API_KEY`. The Azure resource needs a realtime deployment and a transcription deployment, named `gpt-realtime` and `gpt-4o-transcribe` by default. The region must offer Nova 2 Sonic, for example `us-east-1`, and the account needs access to `amazon.nova-2-sonic-v1:0`. Bedrock API keys cannot sign Nova's bidirectional stream, so the AWS credentials must be IAM ones.
+The gateway reads provider credentials from the environment: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `AZURE_API_KEY` / `AZURE_ENDPOINT`, and `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_REGION`, `ELEVENLABS_API_KEY`, `SONIOX_API_KEY` and `GNANI_API_KEY`. The Azure resource needs a realtime deployment and a transcription deployment, named `gpt-realtime` and `gpt-4o-transcribe` by default. The region must offer Nova 2 Sonic, for example `us-east-1`, and the account needs access to `amazon.nova-2-sonic-v1:0`. Bedrock API keys cannot sign Nova's bidirectional stream, so the AWS credentials must be IAM ones.
 
 ```bash
 # from the repo root: start a gateway on this folder's profile (the databases land in tests/realtime/data/)
@@ -21,7 +21,9 @@ make test-realtime BIFROST_BASE_URL=http://localhost:8187 PATTERN=Nova
 
 Gemini and Vertex Live also need `GEMINI_API_KEY`, and `VERTEX_PROJECT_ID` with `VERTEX_CREDENTIALS`, a service account's JSON. The Vertex key serves `gemini-3.8-live` in the `us` multi-region; the `global` location cannot serve Live.
 
-`config.json` enforces auth, configures `openai`, `bedrock`, `azure`, `elevenlabs`, `soniox`, `gemini`, `vertex` and a realtime-less `anthropic` from those variables, and sets a setup token so the suite can mint virtual keys through `/api`. Every test skips when the gateway does not answer `/health`, except under `make test-realtime`, which fails the run.
+`config.json` enforces auth, configures `openai`, `bedrock`, `azure`, `elevenlabs`, `soniox`, `gemini`, `vertex`, `gnani` and a realtime-less `anthropic` from those variables, and sets a setup token so the suite can mint virtual keys through `/api`. Every test skips when the gateway does not answer `/health`, except under `make test-realtime`, which fails the run.
+
+To test Gnani Prisma, export `GNANI_API_KEY` before starting the real gateway profile. Run `BIFROST_BASE_URL=http://localhost:8187 make test-realtime PATTERN=TestGnaniPrismaRealtime` in the same environment. The suite mints a temporary virtual key for each model and transcribes the included weather recording. For an existing Gnani-enabled gateway, set `BIFROST_BASE_URL` and supply a `BIFROST_VIRTUAL_KEY` that allows both Prisma models.
 
 ## Fake mode
 
@@ -143,3 +145,7 @@ New scenarios go in the file for their area; a helper goes next to the code it d
 | `REALTIME_UPSTREAM` | `real` | `fake` runs the Gemini, ElevenLabs and Soniox tests against fake upstreams; see Fake mode |
 | `REALTIME_FAKE_ADDR` | `127.0.0.1:9421` | where the fake listens; `fake/config.json` names this address, so change both |
 | `REALTIME_LONG` | | set by `make test-realtime-long`: run the 11-minute sessions |
+
+Export `GNANI_API_KEY` in the gateway shell before starting the real profile above. In the dashboard, open **Governance → Virtual Keys** and create a key that allows the Gnani provider and both `timbre-v2.5` and `timbre-v3.0`. Set `BIFROST_VIRTUAL_KEY` in the test shell to that virtual key. Run both models with
+`BIFROST_BASE_URL=http://localhost:8187 make test-realtime PATTERN=TestGnaniTimbreSpeechSession`.
+Each model speaks two segments and returns a single terminal event.
