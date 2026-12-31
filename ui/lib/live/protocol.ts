@@ -82,6 +82,7 @@ export type LiveHistoryMessage =
 
 export interface LiveConfig {
 	virtualKey: string;
+	apiKeyName?: string;
 	model: string;
 	video: boolean;
 	voice: LiveVoice;
@@ -178,7 +179,11 @@ export async function createLiveSession(config: LiveConfig, sdp: string, signal:
 		method: "POST",
 		// Let the gateway enforce its configured authentication policy.
 		// 是否需要虚拟密钥及其有效性，交由网关按自身配置判断。
-		headers: { "Content-Type": "application/json", ...(config.virtualKey ? { "x-bf-vk": config.virtualKey } : {}) },
+		headers: {
+			"Content-Type": "application/json",
+			...(config.virtualKey ? { "x-bf-vk": config.virtualKey } : {}),
+			...(config.apiKeyName && !config.forkSessionId ? { "x-bf-api-key": config.apiKeyName } : {}),
+		},
 		body: JSON.stringify({ session, transport: { type: "webrtc", sdp } }),
 		credentials: "omit",
 		redirect: "error",

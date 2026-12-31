@@ -5,6 +5,8 @@ import { Textarea } from "@/components/ui/textarea";
 import type { HistorySettings } from "@/lib/live/history";
 import { LIVE_VOICES, SPEECH_EAGERNESS, type LiveConfig, type SpeechEagerness } from "@/lib/live/protocol";
 import { useTranslation } from "react-i18next";
+import type { SavedVoice } from "@/lib/live/voices";
+import LiveVoiceLibrary from "./liveVoiceLibrary";
 
 const CUSTOM_VOICE = "__custom__";
 const OTHER_VOICE = "__other__";
@@ -13,6 +15,7 @@ export const DEFAULT_VOICE_SETTINGS = {
 	voice: "marin",
 	voiceInput: "",
 	voiceDescription: "",
+	savedScope: undefined as string | undefined,
 	speechEagerness: "medium" as SpeechEagerness,
 	pace: "",
 	gain: "",
@@ -54,19 +57,32 @@ export default function LiveVoiceSettings({
 	value,
 	onChange,
 	disabled,
+	virtualKey,
+	provider,
+	library,
 }: {
 	value: VoiceSettings;
 	onChange: (settings: VoiceSettings) => void;
 	disabled: boolean;
+	virtualKey: string;
+	provider: string;
+	library: { scope?: string; voices: SavedVoice[]; storageError: boolean; update: (voices: SavedVoice[]) => void };
 }) {
 	const { t } = useTranslation("live");
 	const custom = value.voice === CUSTOM_VOICE;
 	const change = (next: Partial<VoiceSettings>) => onChange({ ...value, ...next });
+	const savedVoice = custom ? library.voices.find((voice) => voice.id === value.voiceInput) : undefined;
+	const choose = (voice: SavedVoice) =>
+		change({ voice: CUSTOM_VOICE, voiceInput: voice.id, voiceDescription: voice.prompt ?? "", savedScope: library.scope });
 	return (
 		<>
 			<div className="space-y-2">
 				<Label htmlFor="live-voice">{t("voice")}</Label>
-				<Select value={value.voice} onValueChange={(voice) => change({ voice, voiceInput: "", voiceDescription: "" })} disabled={disabled}>
+				<Select
+					value={value.voice}
+					onValueChange={(voice) => change({ voice, voiceInput: "", voiceDescription: "", savedScope: undefined })}
+					disabled={disabled}
+				>
 					<SelectTrigger id="live-voice" data-testid="live-voice">
 						<SelectValue />
 					</SelectTrigger>
@@ -82,13 +98,57 @@ export default function LiveVoiceSettings({
 				</Select>
 				{(custom || value.voice === OTHER_VOICE) && (
 					<div className="space-y-2">
+						{custom && (
+							<>
+								<Label htmlFor="live-saved-voice">{t("savedVoice")}</Label>
+								<Select
+									value={savedVoice?.id ?? "__manual__"}
+									disabled={disabled}
+									onValueChange={(id) => {
+										const voice = library.voices.find((entry) => entry.id === id);
+										if (voice) choose(voice);
+										else change({ voiceInput: "", voiceDescription: "", savedScope: undefined });
+									}}
+								>
+									<SelectTrigger id="live-saved-voice" data-testid="live-saved-voice">
+										<SelectValue />
+									</SelectTrigger>
+									<SelectContent>
+										<SelectItem value="__manual__">{t("customVoiceId")}</SelectItem>
+										{library.voices.map((voice) => (
+											<SelectItem key={voice.id} value={voice.id}>
+												{voice.name}
+											</SelectItem>
+										))}
+									</SelectContent>
+								</Select>
+								<LiveVoiceLibrary
+									key={library.scope ?? provider}
+									virtualKey={virtualKey}
+									provider={provider}
+									voices={library.voices}
+									disabled={disabled || !library.scope}
+									onUpdate={(voices) => {
+										library.update(voices);
+										if (savedVoice && !voices.some((voice) => voice.id === savedVoice.id))
+											change({ voiceInput: "", voiceDescription: "", savedScope: undefined });
+									}}
+									onSelect={choose}
+								/>
+								{library.storageError && (
+									<p role="alert" className="text-destructive text-xs">
+										{t("voiceStorageError")}
+									</p>
+								)}
+							</>
+						)}
 						<Label htmlFor="live-voice-input">{t(custom ? "customVoiceId" : "otherVoiceName")}</Label>
 						<Input
 							id="live-voice-input"
 							value={value.voiceInput}
 							placeholder={t("blankVoiceDefault")}
-							onChange={(event) => change({ voiceInput: event.target.value })}
-							disabled={disabled}
+							onChange={(event) => change({ voiceInput: event.target.value, savedScope: undefined })}
+							disabled={disabled || !!savedVoice}
 							maxLength={custom ? 128 : undefined}
 						/>
 					</div>

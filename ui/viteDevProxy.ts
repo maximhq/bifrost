@@ -26,6 +26,18 @@ export function devServerProxy(port: string): Record<string, ProxyOptions> {
 			changeOrigin: false,
 			bypass: (req: IncomingMessage) => (req.method === "POST" ? undefined : req.url),
 		},
+		// Only the documented voice management methods reach Go; the directory stays in the browser.
+		// 只代理官方创建/删除方法，本地音色目录不向上游查询。
+		"^/openai/v1/audio/voices$": {
+			target: `http://localhost:${port}`,
+			changeOrigin: false,
+			bypass: (req: IncomingMessage) => (req.method === "POST" ? undefined : req.url),
+		},
+		"^/openai/v1/audio/voices/[^/]+$": {
+			target: `http://localhost:${port}`,
+			changeOrigin: false,
+			bypass: (req: IncomingMessage) => (req.method === "DELETE" ? undefined : req.url),
+		},
 		// Client Delegation invokes the same-origin gateway's normal inference route.
 		// 客户端委托调用同源网关已有推理接口。
 		"^/v1/responses$": {

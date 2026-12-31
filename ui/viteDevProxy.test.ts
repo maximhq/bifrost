@@ -201,10 +201,21 @@ describe("Vite dev proxy", () => {
 		expect(originMatchesHost(r)).toBe(true);
 	});
 
+	it("forwards only documented custom voice management methods", async () => {
+		for (const [method, path] of [
+			["POST", "/openai/v1/audio/voices"],
+			["DELETE", "/openai/v1/audio/voices/voice_test"],
+		]) {
+			expect(await send(method, path)).toBe(200);
+			expect(seen(path).some((request) => request.method === method)).toBe(true);
+		}
+	});
 	it("leaves paths the UI does not call on Vite, answering promptly", async () => {
 		for (const [method, url] of [
 			["GET", "/oauth2/device/verify"],
 			["GET", "/v1/responses"],
+			["GET", "/openai/v1/audio/voices"],
+			["GET", "/openai/v1/audio/voices/voice_test"],
 			["POST", "/v1/responses/unknown"],
 			["GET", "/oauth2/unknown"],
 			["POST", "/oauth2/token"],

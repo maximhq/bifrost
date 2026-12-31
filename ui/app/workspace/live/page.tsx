@@ -9,6 +9,8 @@ import { ProviderSelector } from "@/components/ui/providerSelector";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useLiveSession } from "@/hooks/useLiveSession";
+import { useLiveVoices } from "@/hooks/useLiveVoices";
+import { liveVoiceProvider } from "@/lib/live/voices";
 import {
 	historyInput,
 	historySettings,
@@ -20,7 +22,7 @@ import {
 import { groupTranscript, LIVE_MODELS, modelVideoCapability, type LiveConfig, type LiveHistoryMessage } from "@/lib/live/protocol";
 import { useGetVirtualKeyQuery } from "@/lib/store";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import LiveHistory, { type HistorySelection } from "./views/liveHistory";
 import LiveMedia from "./views/liveMedia";
@@ -72,9 +74,19 @@ export default function LivePlayground() {
 	const clientMode = delegationMode === "client";
 	const backendReady = clientMode ? !!clientProvider && !!clientModel.trim() : !!backendModel.trim();
 	const audioConfig = voiceConfig(voiceSettings);
+	const voiceProvider = liveVoiceProvider(model.trim());
+	const voiceLibrary = useLiveVoices(voiceProvider, virtualKey.trim(), keyReady);
+	const selectedVoiceId = typeof audioConfig.voice === "object" ? audioConfig.voice.id : undefined;
+	const selectedVoice = voiceLibrary.voices.find((voice) => voice.id === selectedVoiceId);
 	const gainReady =
 		audioConfig.gainDb === undefined || (Number.isFinite(audioConfig.gainDb) && audioConfig.gainDb >= -12 && audioConfig.gainDb <= 12);
-	const canStart = !busy && keyReady && !!model.trim() && gainReady && (!clientMode || backendReady);
+	// A selected saved voice belongs to the credential/provider that created its directory.
+	// 中文：更换密钥或供应商后，不自动使用旧目录中的音色。
+	const voiceReady = !voiceSettings.savedScope || voiceSettings.savedScope === voiceLibrary.scope || fork;
+	useEffect(() => {
+		if (!voiceReady) setVoiceSettings((current) => ({ ...current, voiceInput: "", voiceDescription: "", savedScope: undefined }));
+	}, [voiceReady]);
+	const canStart = !busy && keyReady && !!model.trim() && gainReady && voiceReady && (!clientMode || backendReady);
 	const turns = useMemo(() => groupTranscript(transcript), [transcript]);
 	const canSave =
 		!!state.id && !!activeHistory && (transcript.length > 0 || activeHistory.previous.length > 0 || (state.finalized && state.stored));
@@ -116,6 +128,7 @@ export default function LivePlayground() {
 		if (!canStart) return;
 		const config: LiveConfig = {
 			virtualKey: virtualKey.trim(),
+			apiKeyName: selectedVoice?.keyName,
 			model: model.trim(),
 			video,
 			...audioConfig,
@@ -250,7 +263,14 @@ export default function LivePlayground() {
 								)}
 								<p className="text-muted-foreground text-xs">{t(video ? "videoModel" : "voiceModel")}</p>
 							</div>
-							<LiveVoiceSettings value={voiceSettings} onChange={setVoiceSettings} disabled={settingsLocked} />
+							<LiveVoiceSettings
+								value={voiceSettings}
+								onChange={setVoiceSettings}
+								disabled={settingsLocked}
+								virtualKey={virtualKey.trim()}
+								provider={voiceProvider}
+								library={voiceLibrary}
+							/>
 							<div className="space-y-2">
 								<Label htmlFor="live-instructions">{t("instructions")}</Label>
 								<Textarea

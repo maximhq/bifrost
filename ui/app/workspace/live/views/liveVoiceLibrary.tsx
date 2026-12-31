@@ -1,0 +1,256 @@
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
+import { LiveHTTPError } from "@/lib/live/protocol";
+import { createVoice, deleteVoice, VOICE_CREATION_MODELS, type SavedVoice } from "@/lib/live/voices";
+import { useState } from "react";
+import { useTranslation } from "react-i18next";
+
+export default function LiveVoiceLibrary({
+	virtualKey,
+	provider,
+	voices,
+	disabled,
+	onUpdate,
+	onSelect,
+}: {
+	virtualKey: string;
+	provider: string;
+	voices: SavedVoice[];
+	disabled: boolean;
+	onUpdate: (voices: SavedVoice[]) => void;
+	onSelect: (voice: SavedVoice) => void;
+}) {
+	const { t } = useTranslation("live");
+	const [open, setOpen] = useState(false);
+	const [busy, setBusy] = useState(false);
+	const [issue, setIssue] = useState("");
+	const [name, setName] = useState("");
+	const [prompt, setPrompt] = useState("");
+	const [model, setModel] = useState("auto");
+	const [script, setScript] = useState("");
+	const [importId, setImportId] = useState("");
+	const [importName, setImportName] = useState("");
+	const [importPrompt, setImportPrompt] = useState("");
+	const [pendingDelete, setPendingDelete] = useState<SavedVoice>();
+
+	const remember = (voice: SavedVoice) => {
+		onUpdate([voice, ...voices.filter((entry) => entry.id !== voice.id)]);
+		onSelect(voice);
+		setOpen(false);
+	};
+	const run = async (action: () => Promise<void>) => {
+		setBusy(true);
+		setIssue("");
+		try {
+			await action();
+		} catch (error) {
+			// Keep the original provider/gateway body visible rather than inventing a generic error.
+			// 显示上游或网关的原始错误正文，不替换成笼统的失败消息。
+			setIssue(error instanceof LiveHTTPError ? `HTTP ${error.status}\n${error.body}` : String(error));
+		} finally {
+			setBusy(false);
+		}
+	};
+	const create = () =>
+		run(async () => {
+			const voice = await createVoice(virtualKey, provider, {
+				name: name.trim(),
+				prompt: prompt.trim(),
+				...(model !== "auto" ? { model } : {}),
+				...(script.trim() ? { script_hint: script.trim() } : {}),
+			});
+			remember(voice);
+			setName("");
+			setPrompt("");
+			setScript("");
+		});
+	const remove = (voice: SavedVoice) =>
+		run(async () => {
+			await deleteVoice(virtualKey, provider, voice);
+			onUpdate(voices.filter((entry) => entry.id !== voice.id));
+			setPendingDelete(undefined);
+		});
+
+	return (
+		<Dialog
+			open={open}
+			onOpenChange={(next) => {
+				if (!busy) {
+					setOpen(next);
+					if (!next) setPendingDelete(undefined);
+				}
+			}}
+		>
+			<DialogTrigger asChild>
+				<Button type="button" variant="outline" size="sm" disabled={disabled} data-testid="live-voice-library">
+					{t("manageVoices")}
+				</Button>
+			</DialogTrigger>
+			<DialogContent
+				showCloseButton={!busy}
+				className="max-h-[85dvh] overflow-y-auto"
+				onEscapeKeyDown={(event) => {
+					if (busy) event.preventDefault();
+				}}
+			>
+				<DialogHeader>
+					<DialogTitle>{t("manageVoices")}</DialogTitle>
+					<DialogDescription>{t("voiceLibraryHint")}</DialogDescription>
+				</DialogHeader>
+				{issue && (
+					<pre role="alert" className="text-destructive max-h-40 overflow-auto text-xs break-all whitespace-pre-wrap">
+						{issue}
+					</pre>
+				)}
+				<div className="space-y-2">
+					{voices.length === 0 && <p className="text-muted-foreground text-sm">{t("noSavedVoices")}</p>}
+					{voices.map((voice) => (
+						<div key={voice.id} className="space-y-1 rounded-sm border p-2">
+							<p className="text-sm font-medium break-all">{voice.name}</p>
+							<p className="text-muted-foreground text-xs break-all">{voice.id}</p>
+							{voice.prompt && <p className="text-muted-foreground line-clamp-3 text-xs whitespace-pre-wrap">{voice.prompt}</p>}
+							<div className="flex flex-wrap gap-2">
+								<Button
+									type="button"
+									size="sm"
+									variant="outline"
+									disabled={busy}
+									onClick={() => {
+										onSelect(voice);
+										setOpen(false);
+									}}
+								>
+									{t("useSavedVoice")}
+								</Button>
+								<Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setPendingDelete(voice)}>
+									{t("deleteVoice")}
+								</Button>
+								<Button
+									type="button"
+									size="sm"
+									variant="ghost"
+									disabled={busy}
+									onClick={() => onUpdate(voices.filter((entry) => entry.id !== voice.id))}
+								>
+									{t("forgetVoice")}
+								</Button>
+							</div>
+							{pendingDelete?.id === voice.id && (
+								<div className="space-y-2">
+									<p className="text-destructive text-sm">{t("deleteVoiceConfirm", { name: voice.name })}</p>
+									<div className="flex gap-2">
+										<Button
+											type="button"
+											size="sm"
+											variant="destructive"
+											disabled={busy}
+											onClick={() => void remove(voice)}
+											data-testid="live-voice-delete-confirm"
+										>
+											{t("deleteVoice")}
+										</Button>
+										<Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setPendingDelete(undefined)}>
+											{t("cancel")}
+										</Button>
+									</div>
+								</div>
+							)}
+						</div>
+					))}
+				</div>
+				<details className="space-y-2 rounded-sm border p-3">
+					<summary className="cursor-pointer text-sm font-medium">{t("createVoice")}</summary>
+					<Label htmlFor="voice-create-name">{t("voiceName")}</Label>
+					<Input id="voice-create-name" value={name} maxLength={256} onChange={(event) => setName(event.target.value)} disabled={busy} />
+					<Label htmlFor="voice-create-prompt">{t("voiceDesignPrompt")}</Label>
+					<Textarea
+						id="voice-create-prompt"
+						value={prompt}
+						rows={4}
+						maxLength={2000}
+						onChange={(event) => setPrompt(event.target.value)}
+						placeholder={t("voiceDesignHint")}
+						disabled={busy}
+					/>
+					<Label htmlFor="voice-create-model">{t("voiceCreationModel")}</Label>
+					<Select value={model} onValueChange={setModel} disabled={busy}>
+						<SelectTrigger id="voice-create-model">
+							<SelectValue />
+						</SelectTrigger>
+						<SelectContent>
+							{VOICE_CREATION_MODELS.map((version) => (
+								<SelectItem key={version} value={version}>
+									{version}
+								</SelectItem>
+							))}
+						</SelectContent>
+					</Select>
+					<Label htmlFor="voice-create-script">{t("voiceScriptHint")}</Label>
+					<Textarea
+						id="voice-create-script"
+						value={script}
+						maxLength={2000}
+						rows={2}
+						onChange={(event) => setScript(event.target.value)}
+						placeholder={t("voiceScriptPlaceholder")}
+						disabled={busy}
+					/>
+					<Button
+						type="button"
+						disabled={busy || !name.trim() || !prompt.trim()}
+						onClick={() => void create()}
+						data-testid="live-voice-create"
+					>
+						{t(busy ? "voiceWorking" : "createVoice")}
+					</Button>
+				</details>
+				<details className="space-y-2 rounded-sm border p-3">
+					<summary className="cursor-pointer text-sm font-medium">{t("importVoice")}</summary>
+					<Label htmlFor="voice-import-id">{t("customVoiceId")}</Label>
+					<Input
+						id="voice-import-id"
+						value={importId}
+						maxLength={128}
+						onChange={(event) => setImportId(event.target.value)}
+						disabled={busy}
+					/>
+					<Label htmlFor="voice-import-name">{t("voiceName")}</Label>
+					<Input
+						id="voice-import-name"
+						value={importName}
+						maxLength={256}
+						onChange={(event) => setImportName(event.target.value)}
+						disabled={busy}
+					/>
+					<Label htmlFor="voice-import-prompt">{t("customVoiceDescription")}</Label>
+					<Textarea
+						id="voice-import-prompt"
+						value={importPrompt}
+						rows={2}
+						onChange={(event) => setImportPrompt(event.target.value)}
+						disabled={busy}
+						placeholder={t("customVoiceDescriptionHint")}
+					/>
+					<Button
+						type="button"
+						disabled={busy || !importId.trim() || !importName.trim()}
+						onClick={() => {
+							const existing = voices.find((voice) => voice.id === importId.trim());
+							remember({ ...existing, id: importId.trim(), name: importName.trim(), prompt: importPrompt.trim() || undefined });
+							setImportId("");
+							setImportName("");
+							setImportPrompt("");
+						}}
+						data-testid="live-voice-import"
+					>
+						{t("importVoice")}
+					</Button>
+				</details>
+			</DialogContent>
+		</Dialog>
+	);
+}

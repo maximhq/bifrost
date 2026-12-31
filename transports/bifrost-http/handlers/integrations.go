@@ -39,6 +39,7 @@ func NewIntegrationHandler(client *bifrost.Bifrost, handlerStore lib.HandlerStor
 	// Initialize all available integration routers
 	extensions := []integrations.ExtensionRouter{
 		integrations.NewOpenAIRouter(client, handlerStore, accessResolver, logger),
+		integrations.NewOpenAIVoiceRouter(client, handlerStore, accessResolver, logger),
 		integrations.NewAnthropicRouter(client, handlerStore, accessResolver, logger),
 		integrations.NewGenAIRouter(client, handlerStore, accessResolver, logger),
 		integrations.NewLiteLLMRouter(client, handlerStore, accessResolver, logger),

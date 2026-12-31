@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { webcrypto } from "node:crypto";
+import { voiceScope, saveVoices } from "@/lib/live/voices";
 import { act, Children, isValidElement, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -124,8 +126,9 @@ describe("Live playground client backend selection", () => {
 	let container: HTMLDivElement;
 	let root: ReturnType<typeof createRoot>;
 
-	beforeEach(() => {
+	beforeEach(async () => {
 		vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+		vi.stubGlobal("crypto", webcrypto);
 		// Use the same explicit storage fixture as other workspace page tests;
 		// Node 26's jsdom environment does not expose localStorage by default.
 		// 与仓库现有页面测试一致，显式模拟浏览器存储，避免 Node 版本差异。
@@ -154,7 +157,7 @@ describe("Live playground client backend selection", () => {
 		container = document.createElement("div");
 		document.body.appendChild(container);
 		root = createRoot(container);
-		act(() => root.render(<LivePlayground />));
+		await act(async () => root.render(<LivePlayground />));
 	});
 
 	afterEach(() => {
@@ -183,6 +186,25 @@ describe("Live playground client backend selection", () => {
 		});
 	}
 
+	it("selects saved voices by ID and clears the selection when the credential changes", async () => {
+		const scope = await voiceScope("openai", "");
+		saveVoices(scope, [{ id: "voice_tutor", name: "Tutor", prompt: "Warm", keyName: "project-key" }]);
+		await act(async () => {
+			root.unmount();
+			root = createRoot(container);
+			root.render(<LivePlayground />);
+		});
+		change("live-voice", "__custom__");
+		change("live-saved-voice", "voice_tutor");
+		expect((container.querySelector("#live-voice-input") as HTMLInputElement).value).toBe("voice_tutor");
+		act(() => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+		expect(live.start).toHaveBeenLastCalledWith(
+			expect.objectContaining({ voice: { id: "voice_tutor" }, voiceDescription: "Warm", apiKeyName: "project-key" }),
+		);
+		await act(async () => change("live-key-selector", "vk-active"));
+		expect((container.querySelector("#live-voice-input") as HTMLInputElement).value).toBe("");
+		expect(select("live-saved-voice").value).toBe("__manual__");
+	});
 	it("uses official dropdown values and leaves optional input fields empty", () => {
 		expect(select("live-voice").value).toBe("marin");
 		expect(select("live-voice").options).toHaveLength(50);
