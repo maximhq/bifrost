@@ -658,109 +658,6 @@ func isBudgetRemovalRequest(req *UpdateBudgetRequest) bool {
 	return req != nil && req.MaxLimit == nil && req.ResetDuration == nil && req.ResetConfig == nil
 }
 
-// budgetLastReset returns the appropriate LastReset for a new budget.
-// When calendarAligned is true it snaps to the start of the current calendar period
-// (e.g. midnight on the 1st of the month for "1M"), otherwise it returns time.Now().
-//
-// Takes the budget rather than a bare duration string so a quarterly window snaps
-// to the budget's own fiscal quarter. Passing only the duration would silently
-// produce January quarters for a budget configured to start in any other month.
-func budgetLastReset(calendarAligned bool, budget *configstoreTables.TableBudget) time.Time {
-	if calendarAligned && budget != nil {
-		return configstoreTables.GetCalendarPeriodStart(budget.ResetDuration, time.Now(), budget.QuarterStartMonth())
-	}
-	return time.Now()
-}
-
-// newBudgetFromRequest builds a fresh budget row from a create request, snapping
-// LastReset to the owner's current calendar period when the owner is
-// calendar-aligned. The caller sets the owner FK on the returned value.
-//
-// Every reconciler shares this one constructor rather than repeating the struct
-// literal. Five near-identical literals is how a newly added field gets carried
-// at four sites and quietly dropped at the fifth, and for a budget that failure
-// is invisible: the row saves, the API returns it, and only the reset boundary
-// is wrong.
-func newBudgetFromRequest(req CreateBudgetRequest, calendarAligned bool) configstoreTables.TableBudget {
-	budget := configstoreTables.TableBudget{
-		ID:            uuid.NewString(),
-		MaxLimit:      req.MaxLimit,
-		ResetDuration: req.ResetDuration,
-		ResetConfig:   req.ResetConfig,
-		CurrentUsage:  0,
-	}
-	budget.LastReset = budgetLastReset(calendarAligned, &budget)
-	return budget
-}
-
-// applyResetConfigToExistingBudget copies a request's quarter definition onto an
-// existing budget. The quarter start is configuration, so the request wins,
-// exactly as it does for max_limit and reset_duration.
-//
-// It deliberately does NOT move LastReset onto the new fiscal boundary, for two
-// reasons. UpdateBudget cannot persist such a move: it carries CurrentUsage and
-// LastReset forward from the stored row on every config write, so that a
-// config.json force-sync cannot replay stale zeroes over live accounting. Any
-// boundary written here would be silently discarded, which is worse than not
-// writing it.
-//
-// And it is unnecessary, because the reset path converges on its own. A budget
-// is due when WindowStart(now) is after LastReset, and WindowStart already reads
-// the new quarter start the moment this config lands. Moving a January-start
-// budget to a February start on 9 August leaves LastReset on 1 July while
-// WindowStart becomes 1 August, so the next reset tick - at most ten seconds
-// later - resets it and stamps the new boundary through the runtime-owned path
-// that is allowed to move it. Usage is zeroed by that reset, which is the honest
-// outcome: under the new calendar the quarter genuinely began on 1 August.
-func applyResetConfigToExistingBudget(budget *configstoreTables.TableBudget, req CreateBudgetRequest) {
-	budget.ResetConfig = req.ResetConfig
-}
-
-func resetBudgetUsageIfRequested(budget *configstoreTables.TableBudget, reset bool, calendarAligned bool) {
-	if !reset {
-		return
-	}
-	budget.CurrentUsage = 0
-	budget.LastReset = budgetLastReset(calendarAligned, budget)
-}
-
-func compareBudgetRequestDurations(left, right CreateBudgetRequest) bool {
-	leftDuration, leftErr := configstoreTables.ParseDuration(left.ResetDuration)
-	rightDuration, rightErr := configstoreTables.ParseDuration(right.ResetDuration)
-	if leftErr == nil && rightErr == nil && leftDuration != rightDuration {
-		return leftDuration < rightDuration
-	}
-	return left.ResetDuration < right.ResetDuration
-}
-
-func inheritUsageFromClosestShorterBudget(budget *configstoreTables.TableBudget, existing []configstoreTables.TableBudget, reset bool) {
-	if reset {
-		return
-	}
-	targetDuration, err := configstoreTables.ParseDuration(budget.ResetDuration)
-	if err != nil {
-		return
-	}
-
-	var closest *configstoreTables.TableBudget
-	var closestDuration time.Duration
-	for i := range existing {
-		candidate := &existing[i]
-		candidateDuration, err := configstoreTables.ParseDuration(candidate.ResetDuration)
-		if err != nil || candidateDuration >= targetDuration {
-			continue
-		}
-		if closest == nil || candidateDuration > closestDuration {
-			closest = candidate
-			closestDuration = candidateDuration
-		}
-	}
-	if closest == nil {
-		return
-	}
-	budget.CurrentUsage = closest.CurrentUsage
-}
-
 // buildBudgetLookup builds ID- and duration-keyed maps of existing budgets for
 // the reconciliation pass. Rows whose ID is explicitly claimed by an
 // ID-specified entry in requests are omitted from byDuration so a
@@ -788,25 +685,28 @@ func buildBudgetLookup(existing []configstoreTables.TableBudget, requests []Crea
 	return byID, byDuration
 }
 
-func findExistingBudget(request CreateBudgetRequest, byID map[string]configstoreTables.TableBudget, byDuration map[string]configstoreTables.TableBudget) (configstoreTables.TableBudget, bool, error) {
+// findExistingBudget returns the budget of byID and byDuration (buildBudgetLookup) that request names, by ID or else by
+// reset window, and takes it out of both, so no other request gets it. It is empty when request names a window the owner
+// has no budget for.
+func findExistingBudget(request CreateBudgetRequest, byID map[string]configstoreTables.TableBudget, byDuration map[string]configstoreTables.TableBudget) (configstoreTables.TableBudget, error) {
 	if request.ID != "" {
 		existing, found := byID[request.ID]
 		if !found {
-			return configstoreTables.TableBudget{}, false, &badRequestError{err: fmt.Errorf("budget %s does not belong to this entity", request.ID)}
+			return configstoreTables.TableBudget{}, &badRequestError{err: fmt.Errorf("budget %s does not belong to this entity", request.ID)}
 		}
 		// Consume the matched row from both maps so a later iteration cannot
 		// reuse it (e.g. renaming an existing budget by ID while the same
 		// payload adds a new budget with the old duration).
 		delete(byID, existing.ID)
 		delete(byDuration, existing.ResetDuration)
-		return existing, true, nil
+		return existing, nil
 	}
 	existing, found := byDuration[request.ResetDuration]
 	if found {
 		delete(byID, existing.ID)
 		delete(byDuration, existing.ResetDuration)
 	}
-	return existing, found, nil
+	return existing, nil
 }
 
 // BudgetsFromSingleBudgetUpdate turns the deprecated single "budget" field of an update into the
@@ -888,34 +788,6 @@ func applyExcludeCachedReadTokens(rateLimit *configstoreTables.TableRateLimit, e
 	}
 }
 
-// excludeCachedReadTokensOrDefault returns the cached read flag a new rate limit takes: the
-// request's value, or false (cached reads count) when the request names none.
-func excludeCachedReadTokensOrDefault(exclude *bool) bool {
-	return exclude != nil && *exclude
-}
-
-// budgetUsageReset carries an operator's explicit "reset usage" choice through budget reconciliation.
-//
-// UpdateBudget cannot clear usage - it copies CurrentUsage and LastReset back from the stored row on
-// every config write, deliberately, so a config.json sync cannot replay stale values over live
-// accounting - so the reset has to go through UpdateBudgetUsage, the store method that owns that column.
-//
-// A nil pointer means the caller is not resetting anything.
-type budgetUsageReset struct {
-	requested bool
-}
-
-// apply zeroes one budget's persisted usage. No-op when the operator did not ask for a reset.
-func (r *budgetUsageReset) apply(ctx context.Context, store configstore.ConfigStore, budgetID string, tx *gorm.DB) error {
-	if r == nil || !r.requested {
-		return nil
-	}
-	if err := store.UpdateBudgetUsage(ctx, budgetID, 0, tx); err != nil {
-		return fmt.Errorf("failed to reset usage for budget %s: %w", budgetID, err)
-	}
-	return nil
-}
-
 // overlayVirtualKeyUsage is the manager's OverlayLiveUsage over every tier a key's response shows: the key's own
 // limits, each provider config's and those of each per-model budget under it.
 func (h *GovernanceHandler) overlayVirtualKeyUsage(ctx context.Context, vk *configstoreTables.TableVirtualKey) {
@@ -934,69 +806,6 @@ func (h *GovernanceHandler) overlayVirtualKeyUsage(ctx context.Context, vk *conf
 		}
 	}
 	h.manager.OverlayLiveUsage(ctx, budgets, rateLimits)
-}
-
-// reconcileOwnedBudgets upserts the desired set of budgets one owner holds, preserving usage on
-// matched rows (by id, else by reset window) and deleting rows the request no longer names. A new row
-// starts with the usage of the owner's closest shorter window, since that spend happened inside the new
-// window too. It returns the reconciled set; the caller stores it on the owner. setOwner stamps the
-// owner column on every newly created row.
-//
-// The request-shape checks (a negative limit, an unparsable or repeated window, an id the owner does
-// not hold) come back as bad-request errors (see IsBadRequestError). A row the store's own validation
-// refuses comes back as returned.
-//
-// Must run inside the caller's transaction, the one that saves the owner: the budget writes and the
-// owner's row commit or roll back together. A nil tx is refused rather than handed to the store, which
-// reads an explicit nil as a transaction it was given and would dereference it.
-func reconcileOwnedBudgets(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, existing []configstoreTables.TableBudget, requests []CreateBudgetRequest, calendarAligned bool, setOwner func(*configstoreTables.TableBudget), usageReset *budgetUsageReset) ([]configstoreTables.TableBudget, error) {
-	if tx == nil {
-		return nil, errors.New("reconciling an owner's budgets requires the transaction that saves the owner")
-	}
-	planned, err := planOwnedBudgets(existing, requests)
-	if err != nil {
-		return nil, err
-	}
-	var reconciled []configstoreTables.TableBudget
-	matchedIDs := make(map[string]bool)
-	for i, match := range planned {
-		if match.ID != "" {
-			if err := store.UpdateBudget(ctx, &match, tx); err != nil {
-				return nil, err
-			}
-			// Usage is runtime-owned, so UpdateBudget above cannot clear it. Route
-			// the operator's explicit choice through the method that owns the column.
-			if err := usageReset.apply(ctx, store, match.ID, tx); err != nil {
-				return nil, err
-			}
-			if usageReset != nil && usageReset.requested {
-				match.CurrentUsage = 0
-			}
-			reconciled = append(reconciled, match)
-			matchedIDs[match.ID] = true
-		} else {
-			budget := newBudgetFromRequest(requests[i], calendarAligned)
-			if setOwner != nil {
-				setOwner(&budget)
-			}
-			// Unless the operator chose to reset usage on this edit, which starts every budget it touches,
-			// new ones included, at zero.
-			inheritUsageFromClosestShorterBudget(&budget, existing, usageReset != nil && usageReset.requested)
-			if err := store.CreateBudget(ctx, &budget, tx); err != nil {
-				return nil, err
-			}
-			reconciled = append(reconciled, budget)
-		}
-	}
-	// Delete budgets no longer present.
-	for _, old := range existing {
-		if !matchedIDs[old.ID] {
-			if err := store.DeleteBudget(ctx, old.ID, tx); err != nil {
-				return nil, fmt.Errorf("failed to delete removed budget: %w", err)
-			}
-		}
-	}
-	return reconciled, nil
 }
 
 // planOwnedBudgets checks the budgets a request wants an owner to hold and returns them, one per request entry: the
@@ -1022,12 +831,11 @@ func planOwnedBudgets(existing []configstoreTables.TableBudget, requests []Creat
 	existingByID, existingByDuration := buildBudgetLookup(existing, requests)
 	planned := make([]configstoreTables.TableBudget, 0, len(requests))
 	for _, b := range requests {
-		budget, _, err := findExistingBudget(b, existingByID, existingByDuration)
+		budget, err := findExistingBudget(b, existingByID, existingByDuration)
 		if err != nil {
 			return nil, err
 		}
-		budget.MaxLimit, budget.ResetDuration = b.MaxLimit, b.ResetDuration
-		applyResetConfigToExistingBudget(&budget, b)
+		budget.MaxLimit, budget.ResetDuration, budget.ResetConfig = b.MaxLimit, b.ResetDuration, b.ResetConfig
 		if err := validateBudget(&budget); err != nil {
 			return nil, err
 		}
@@ -1050,21 +858,6 @@ func rateLimitEdit(req *UpdateRateLimitRequest) (*configstoreTables.TableRateLim
 	rateLimit.RequestMaxLimit, rateLimit.RequestResetDuration = req.RequestMaxLimit, req.RequestResetDuration
 	applyExcludeCachedReadTokens(rateLimit, req.ExcludeCachedReadTokens)
 	return rateLimit, validateRateLimit(rateLimit)
-}
-
-// reconcileModelConfigBudgets upserts the desired set of budgets owned by a model config
-// (via TableBudget.ModelConfigID), preserving usage on matched rows and deleting removed
-// ones. It mutates mc.Budgets to the reconciled set. The model config row must already
-// exist (callers create it first). Mirrors the VK/team multi-budget reconciliation.
-func (h *GovernanceHandler) reconcileModelConfigBudgets(ctx context.Context, tx *gorm.DB, mc *configstoreTables.TableModelConfig, requests []CreateBudgetRequest, usageReset *budgetUsageReset) error {
-	reconciled, err := reconcileOwnedBudgets(ctx, h.configStore, tx, mc.Budgets, requests, mc.CalendarAligned, func(b *configstoreTables.TableBudget) {
-		b.ModelConfigID = &mc.ID
-	}, usageReset)
-	if err != nil {
-		return err
-	}
-	mc.Budgets = reconciled
-	return nil
 }
 
 // vkModelConfigDesired is the desired governance state for one VK-scoped model config tier
@@ -4298,7 +4091,7 @@ func (h *GovernanceHandler) rejectModelConfigSpellingCollision(ctx *fasthttp.Req
 // with the owner, and the owner's page would show it as its own. It is the only place that decides this for the API. On a
 // refusal the 400 has been sent and true is returned; the caller must return immediately.
 func refuseOwnersOwnLimit(ctx *fasthttp.RequestCtx, scope, modelName string) bool {
-	if !configstore.ModelConfigsAreLimits(scope) || configstore.LimitIsModelConfig(scope, modelName) {
+	if configstore.LimitIsModelConfig(scope, modelName) {
 		return false
 	}
 	SendError(ctx, 400, fmt.Sprintf("A limit on all models of a %s is set on the %s itself, not as a model config", scope, scope))
@@ -4409,67 +4202,25 @@ func (h *GovernanceHandler) createModelConfig(ctx *fasthttp.RequestCtx) {
 			CreatedAt:       time.Now(),
 			UpdatedAt:       time.Now(),
 		}
-		if configstore.ModelConfigsAreLimits(mc.Scope) {
-			var edit configstore.ModelConfigLimitEdit
-			var err error
-			if edit.RateLimit, err = rateLimitEdit((*UpdateRateLimitRequest)(req.RateLimit)); err != nil {
-				return err
-			}
-			budgets := make([]configstoreTables.TableBudget, len(req.Budgets))
-			for i, b := range req.Budgets {
-				budgets[i] = newBudgetFromRequest(b, mc.CalendarAligned)
-				budgets[i].ID = "" // the save names the windows
-				if err := validateBudget(&budgets[i]); err != nil {
-					return err
-				}
-			}
-			edit.Budgets = &budgets
-			saved, err := configstore.SaveModelConfigLimit(ctx, h.configStore, tx, &mc, edit, true)
-			if saved != nil {
-				mc = *saved
-			}
-			stored = saved != nil
+		var edit configstore.ModelConfigLimitEdit
+		var err error
+		if edit.RateLimit, err = rateLimitEdit((*UpdateRateLimitRequest)(req.RateLimit)); err != nil {
 			return err
 		}
-		stored = true
-		// Create rate limit if provided (mc references it via RateLimitID, so create first).
-		if req.RateLimit != nil {
-			rateLimit := configstoreTables.TableRateLimit{
-				ID:                      uuid.NewString(),
-				TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
-				TokenResetDuration:      req.RateLimit.TokenResetDuration,
-				RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
-				RequestResetDuration:    req.RateLimit.RequestResetDuration,
-				ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
-				TokenLastReset:          time.Now(),
-				RequestLastReset:        time.Now(),
-			}
-			if err := validateRateLimit(&rateLimit); err != nil {
+		budgets := make([]configstoreTables.TableBudget, len(req.Budgets))
+		for i, b := range req.Budgets {
+			budgets[i] = configstoreTables.TableBudget{MaxLimit: b.MaxLimit, ResetDuration: b.ResetDuration, ResetConfig: b.ResetConfig}
+			if err := validateBudget(&budgets[i]); err != nil {
 				return err
 			}
-			if err := h.configStore.CreateRateLimit(ctx, &rateLimit, tx); err != nil {
-				return err
-			}
-			mc.RateLimitID = &rateLimit.ID
-			mc.RateLimit = &rateLimit
 		}
-		// Create the model config row first so its budgets can reference it via ModelConfigID.
-		if err := h.configStore.CreateModelConfig(ctx, &mc, tx); err != nil {
-			return err
+		edit.Budgets = &budgets
+		saved, err := configstore.SaveModelConfigLimit(ctx, h.configStore, tx, &mc, edit, true)
+		if saved != nil {
+			mc = *saved
 		}
-		// Create owned budgets (a model config may carry multiple).
-		for _, b := range req.Budgets {
-			budget := newBudgetFromRequest(b, mc.CalendarAligned)
-			budget.ModelConfigID = &mc.ID
-			if err := validateBudget(&budget); err != nil {
-				return err
-			}
-			if err := h.configStore.CreateBudget(ctx, &budget, tx); err != nil {
-				return err
-			}
-			mc.Budgets = append(mc.Budgets, budget)
-		}
-		return nil
+		stored = saved != nil
+		return err
 	}); err != nil {
 		if errors.Is(err, configstore.ErrLimitPlaceTaken) { // another request made it since the check above
 			exists()
@@ -4521,10 +4272,6 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 400, "Invalid JSON")
 		return
 	}
-	// The operator's explicit "reset usage" choice. Carried into budget
-	// reconciliation and collected there, so the in-memory store can be cleared
-	// once the transaction commits.
-	usageReset := &budgetUsageReset{requested: req.ResetBudgetUsage != nil && *req.ResetBudgetUsage}
 	mc, err := h.configStore.GetModelConfigByID(ctx, mcID)
 	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
@@ -4547,11 +4294,8 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 			return
 		}
 	}
-	emptied := false // the request took the last cap of a config that is stored as a limit
+	emptied := false // the request took the last cap of the config
 	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		// Track rate-limit ID to delete after updating the model config (to avoid FK constraint).
-		var rateLimitIDToDelete string
-
 		// Update fields if provided
 		if req.ModelName != nil {
 			mc.ModelName = *req.ModelName
@@ -4560,103 +4304,28 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 		if req.Provider != nil {
 			mc.Provider = req.Provider
 		}
-		if configstore.ModelConfigsAreLimits(mc.Scope) {
-			edit := configstore.ModelConfigLimitEdit{ResetUsage: req.Budgets != nil && usageReset.requested}
-			if req.Budgets != nil {
-				planned, err := planOwnedBudgets(mc.Budgets, req.Budgets)
-				if err != nil {
-					return err
-				}
-				edit.Budgets = &planned
-			}
-			var err error
-			if edit.RateLimit, err = rateLimitEdit(req.RateLimit); err != nil {
-				return err
-			}
-			mc.UpdatedAt = time.Now()
-			saved, err := configstore.SaveModelConfigLimit(ctx, h.configStore, tx, mc, edit, false)
+		edit := configstore.ModelConfigLimitEdit{ResetUsage: req.Budgets != nil && req.ResetBudgetUsage != nil && *req.ResetBudgetUsage}
+		if req.Budgets != nil {
+			planned, err := planOwnedBudgets(mc.Budgets, req.Budgets)
 			if err != nil {
 				return err
 			}
-			if emptied = saved == nil; emptied {
-				mc.Budgets, mc.RateLimit, mc.RateLimitID = nil, nil, nil
-				return nil
-			}
-			mc = saved
-			return nil
+			edit.Budgets = &planned
 		}
-		// Handle budget updates: req.Budgets is the full desired set. A non-nil empty
-		// slice removes all budgets; omitting the field leaves them unchanged. Budgets
-		// are owned via ModelConfigID, so no model-config FK juggling is needed.
-		if req.Budgets != nil {
-			if err := h.reconcileModelConfigBudgets(ctx, tx, mc, req.Budgets, usageReset); err != nil {
-				return err
-			}
-		}
-		// Handle rate limit updates
-		if req.RateLimit != nil {
-			// Check if rate limit values are empty - means remove rate limit (reset durations don't matter)
-			rateLimitIsEmpty := req.RateLimit.TokenMaxLimit == nil && req.RateLimit.RequestMaxLimit == nil
-			if rateLimitIsEmpty {
-				// Mark rate limit for deletion after FK is removed
-				if mc.RateLimitID != nil {
-					rateLimitIDToDelete = *mc.RateLimitID
-					mc.RateLimitID = nil
-					mc.RateLimit = nil
-				}
-			} else if mc.RateLimitID != nil {
-				// Update existing rate limit - set ALL fields from request (nil means clear)
-				rateLimit := configstoreTables.TableRateLimit{}
-				if err := tx.First(&rateLimit, "id = ?", *mc.RateLimitID).Error; err != nil {
-					return err
-				}
-				// Set all fields from request - nil values will clear the field
-				rateLimit.TokenMaxLimit = req.RateLimit.TokenMaxLimit
-				rateLimit.TokenResetDuration = req.RateLimit.TokenResetDuration
-				rateLimit.RequestMaxLimit = req.RateLimit.RequestMaxLimit
-				rateLimit.RequestResetDuration = req.RateLimit.RequestResetDuration
-				applyExcludeCachedReadTokens(&rateLimit, req.RateLimit.ExcludeCachedReadTokens)
-				if err := validateRateLimit(&rateLimit); err != nil {
-					return err
-				}
-				if err := h.configStore.UpdateRateLimit(ctx, &rateLimit, tx); err != nil {
-					return err
-				}
-				mc.RateLimit = &rateLimit
-			} else {
-				// Create new rate limit
-				rateLimit := configstoreTables.TableRateLimit{
-					ID:                      uuid.NewString(),
-					TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
-					TokenResetDuration:      req.RateLimit.TokenResetDuration,
-					RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
-					RequestResetDuration:    req.RateLimit.RequestResetDuration,
-					ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
-					TokenLastReset:          time.Now(),
-					RequestLastReset:        time.Now(),
-				}
-				if err := validateRateLimit(&rateLimit); err != nil {
-					return err
-				}
-				if err := h.configStore.CreateRateLimit(ctx, &rateLimit, tx); err != nil {
-					return err
-				}
-				mc.RateLimitID = &rateLimit.ID
-				mc.RateLimit = &rateLimit
-			}
-		}
-		mc.UpdatedAt = time.Now()
-		if err := h.configStore.UpdateModelConfig(ctx, mc, tx); err != nil {
+		var err error
+		if edit.RateLimit, err = rateLimitEdit(req.RateLimit); err != nil {
 			return err
 		}
-
-		// Now that the FK reference is removed, delete the orphaned rate limit.
-		if rateLimitIDToDelete != "" {
-			if err := tx.Delete(&configstoreTables.TableRateLimit{}, "id = ?", rateLimitIDToDelete).Error; err != nil {
-				return err
-			}
+		mc.UpdatedAt = time.Now()
+		saved, err := configstore.SaveModelConfigLimit(ctx, h.configStore, tx, mc, edit, false)
+		if err != nil {
+			return err
 		}
-
+		if emptied = saved == nil; emptied {
+			mc.Budgets, mc.RateLimit, mc.RateLimitID = nil, nil, nil
+			return nil
+		}
+		mc = saved
 		return nil
 	}); err != nil {
 		logger.Error("failed to update model config: %v", err)

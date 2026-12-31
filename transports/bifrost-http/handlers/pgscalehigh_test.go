@@ -116,11 +116,9 @@ func seedScaleVKs(t *testing.T, store configstore.ConfigStore, n, noise int) []s
 		}
 	}
 	for i := 0; i < noise; i++ {
-		require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{
-			ID:        fmt.Sprintf("mc-noise-%04d", i),
-			ModelName: fmt.Sprintf("noise-model-%04d", i),
-			Scope:     configstoreTables.ModelConfigScopeGlobal,
-		}))
+		require.NoError(t, store.DB().Create(&configstoreTables.TableLimit{
+			ID: fmt.Sprintf("mc-noise-%04d", i), Model: fmt.Sprintf("noise-model-%04d", i), Scope: configstoreTables.ModelConfigScopeGlobal,
+		}).Error)
 	}
 	return ids
 }

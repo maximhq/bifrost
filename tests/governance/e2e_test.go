@@ -1004,8 +1004,8 @@ func TestBudgetStateAfterReset(t *testing.T) {
 	}
 
 	// Budget resets are LAZY - they happen when:
-	// 1. Background tracker runs ResetExpiredBudgets, OR
-	// 2. A new request triggers UpdateBudgetUsage (which resets expired budgets inline)
+	// 1. The background tracker resets the counters whose period is over, OR
+	// 2. A new request is charged to one
 	// Make another request to trigger the lazy reset mechanism
 	t.Logf("Making request to trigger lazy budget reset...")
 	resp2 := MakeRequest(t, APIRequest{

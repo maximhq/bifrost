@@ -16,6 +16,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -38,6 +39,20 @@ type limitFile struct {
 // limits stored at each place after the boot.
 func (f *limitFile) start(governance string, then func(*Config)) map[string][]string {
 	f.t.Helper()
+	f.write(governance)
+	config, err := LoadConfig(context.Background(), f.dir)
+	require.NoError(f.t, err)
+	defer config.Close(context.Background())
+	limits := storedLimits(f.t, config)
+	if then != nil {
+		then(config)
+	}
+	return limits
+}
+
+// write makes the config.json with this governance section.
+func (f *limitFile) write(governance string) {
+	f.t.Helper()
 	require.True(f.t, json.Valid([]byte(governance)), governance)
 	providers := map[string]providerFileEntry{}
 	for i, name := range append([]string{"openai"}, f.moreProviders...) {
@@ -57,14 +72,6 @@ func (f *limitFile) start(governance string, then func(*Config)) map[string][]st
 	file, err = json.Marshal(sections)
 	require.NoError(f.t, err)
 	require.NoError(f.t, os.WriteFile(path, file, 0644))
-	config, err := LoadConfig(context.Background(), f.dir)
-	require.NoError(f.t, err)
-	defer config.Close(context.Background())
-	limits := storedLimits(f.t, config)
-	if then != nil {
-		then(config)
-	}
-	return limits
 }
 
 // storedLimits lists the caps stored at each place as "ID cap/period used usage". Those of a limit are each under the ID its
@@ -83,21 +90,6 @@ func storedLimits(t *testing.T, config *Config) map[string][]string {
 		}
 		return place
 	}
-	var configs []tables.TableModelConfig
-	require.NoError(t, db.Preload("Budgets").Where("scope NOT IN ?", configstore.LimitModelConfigScopes()).Find(&configs).Error)
-	for _, mc := range configs {
-		place := placeOf(mc.ScopeID, mc.Provider, mc.ModelName)
-		for _, b := range mc.Budgets {
-			out[place] = append(out[place], fmt.Sprintf("%s %v/%s used %v", b.ID, b.MaxLimit, b.ResetDuration, b.CurrentUsage))
-		}
-		if mc.RateLimitID == nil {
-			continue
-		}
-		var rl tables.TableRateLimit
-		require.NoError(t, db.First(&rl, "id = ?", *mc.RateLimitID).Error)
-		out[place] = append(out[place], fmt.Sprintf("%s %d tokens/%s used %d", rl.ID, *rl.TokenMaxLimit, *rl.TokenResetDuration, rl.TokenCurrentUsage))
-	}
-
 	var limits []tables.TableLimit
 	require.NoError(t, db.Find(&limits).Error)
 	for _, limit := range limits {
@@ -189,8 +181,6 @@ func fileLimits(cap int, keyBudgets *int) map[string][]string {
 func useLimits(t *testing.T, config *Config) {
 	t.Helper()
 	db := config.ConfigStore.DB()
-	require.NoError(t, db.Model(&tables.TableBudget{}).Where("1 = 1").UpdateColumn("current_usage", 3).Error)
-	require.NoError(t, db.Model(&tables.TableRateLimit{}).Where("1 = 1").UpdateColumn("token_current_usage", 4).Error)
 	var windows []tables.TableLimitWindow
 	require.NoError(t, db.Find(&windows).Error)
 	for _, w := range windows {
@@ -206,7 +196,8 @@ func useLimits(t *testing.T, config *Config) {
 }
 
 // backToVersion2 stores the limits of config as version 2 has them: a model config for each, with its budgets and rate
-// limit, and the links of a provider's entry, each with the hash of its entry. The next start upgrades them.
+// limit, and the links of a provider's entry, each with the hash of its entry and the usage useLimits gives. The next
+// start upgrades them.
 func backToVersion2(t *testing.T, config *Config) {
 	t.Helper()
 	ctx, db, now := context.Background(), config.ConfigStore.DB(), time.Now()
@@ -235,14 +226,14 @@ func backToVersion2(t *testing.T, config *Config) {
 	})
 	for i := range rows.RateLimits {
 		rl := &rows.RateLimits[i]
-		rl.TokenLastReset, rl.RequestLastReset = now, now
+		rl.TokenLastReset, rl.RequestLastReset, rl.TokenCurrentUsage = now, now, 4
 		require.NoError(t, db.Create(rl).Error)
 	}
 	for i := range rows.ModelConfigs {
 		require.NoError(t, db.Omit("Budgets", "RateLimit").Create(&rows.ModelConfigs[i]).Error)
 	}
 	for i := range rows.Budgets {
-		rows.Budgets[i].LastReset = now
+		rows.Budgets[i].LastReset, rows.Budgets[i].CurrentUsage = now, 3
 		require.NoError(t, db.Create(&rows.Budgets[i]).Error)
 	}
 	for _, p := range rows.Providers {
@@ -261,8 +252,6 @@ func backToVersion2(t *testing.T, config *Config) {
 func editLimits(t *testing.T, config *Config) {
 	t.Helper()
 	ctx, db := context.Background(), config.ConfigStore.DB()
-	require.NoError(t, db.Model(&tables.TableBudget{}).Where("1 = 1").UpdateColumn("max_limit", 50).Error)
-	require.NoError(t, db.Model(&tables.TableRateLimit{}).Where("1 = 1").UpdateColumn("token_max_limit", 50).Error)
 	require.NoError(t, db.Model(&tables.TableLimitWindow{}).Where("max_cost IS NOT NULL").UpdateColumn("max_cost", 50).Error)
 	require.NoError(t, db.Model(&tables.TableLimitWindow{}).Where("max_tokens IS NOT NULL").UpdateColumn("max_tokens", 50).Error)
 	require.NoError(t, config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
@@ -392,7 +381,7 @@ func TestAStartGoesOnWithoutWhatAnEntryNamesInVain(t *testing.T) {
 			for range 2 {
 				log := initTestLogger() // a start that fails says so as a fatal line, which ends the process
 				require.Equal(t, tc.want, f.start("{"+strings.Join(tc.second, ",")+"}", nil))
-				require.Empty(t, log.fatals)
+				require.Empty(t, log.Fatals())
 				for _, line := range tc.errors {
 					require.Contains(t, strings.Join(log.Errors(), " "), line)
 				}
@@ -431,7 +420,7 @@ func TestAFileNamingALimitTwiceIsRefused(t *testing.T) {
 				log := initTestLogger() // a start that fails says so as a fatal line, which ends the process
 				f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
 				f.start(tc.file, nil)
-				require.Contains(t, strings.Join(log.fatals, " "), tc.want)
+				require.Contains(t, strings.Join(log.Fatals(), " "), tc.want)
 			})
 		}
 	}
@@ -500,10 +489,10 @@ func TestACapWithoutAPeriodIsRefused(t *testing.T) {
 					log := initTestLogger()
 					got := f.start(tc.second, nil)
 					if tc.refused != "" {
-						require.Contains(t, strings.Join(log.fatals, " "), tc.refused)
+						require.Contains(t, strings.Join(log.Fatals(), " "), tc.refused)
 						continue
 					}
-					require.Empty(t, log.fatals)
+					require.Empty(t, log.Fatals())
 					require.Equal(t, tc.want, got)
 					if start == 0 || mode == SourceOfTruthConfigJSON { // else the entry is as the start before left it
 						require.Contains(t, strings.Join(log.Errors(), " "), tc.line)
@@ -526,7 +515,7 @@ func TestACapWithoutAPeriodIsRefused(t *testing.T) {
 		for range 2 {
 			log := initTestLogger()
 			require.Equal(t, map[string][]string{"gpt-4o": {"x 100 tokens/never used 4"}}, f.start(stored, nil))
-			require.Empty(t, log.fatals)
+			require.Empty(t, log.Fatals())
 		}
 	})
 	for _, mode := range both { // the upgrade makes no limit of a model config without a cap and leaves its row
@@ -540,7 +529,7 @@ func TestACapWithoutAPeriodIsRefused(t *testing.T) {
 				log := initTestLogger()
 				own := `, "budgets": [{"id": "b", ` + noPeriod + `}], "rate_limit": {"id": "x", ` + tokens + `}`
 				require.Empty(t, f.start(`{`+config(own)+`}`, nil))
-				require.Empty(t, log.fatals)
+				require.Empty(t, log.Fatals())
 				require.Contains(t, strings.Join(log.Errors(), " "), `budget "b" of model config "m" is left out: invalid reset duration format`)
 				require.Contains(t, strings.Join(log.Errors(), " "), `the rate limit of model config "m" is left out: token_reset_duration is required`)
 			}
@@ -579,15 +568,11 @@ func TestAProviderWithABudgetAndARateLimitHoldsItsRequests(t *testing.T) {
 		ctx, dir := context.Background(), createTempDir(t)
 		config, log := bootGovernance(t, dir, "", configstore.GovernanceConfig{}, nil)
 		require.Empty(t, log.Fatals())
-		store, db := config.ConfigStore, config.ConfigStore.DB()
-		for i := range gov.Budgets {
-			require.NoError(t, store.CreateBudget(ctx, &gov.Budgets[i]))
-		}
-		for i := range gov.RateLimits {
-			require.NoError(t, store.CreateRateLimit(ctx, &gov.RateLimits[i]))
-		}
+		db := config.ConfigStore.DB()
+		require.NoError(t, db.Create(gov.Budgets).Error)
+		require.NoError(t, db.Create(gov.RateLimits).Error)
 		for i := range gov.ModelConfigs {
-			require.NoError(t, store.CreateModelConfig(ctx, &gov.ModelConfigs[i]))
+			require.NoError(t, db.Omit(clause.Associations).Create(&gov.ModelConfigs[i]).Error)
 			require.NoError(t, db.Model(&tables.TableBudget{}).Where("id IN ?", gov.ModelConfigs[i].BudgetIDs).UpdateColumn("model_config_id", gov.ModelConfigs[i].ID).Error)
 		}
 		require.NoError(t, db.Model(&tables.TableProvider{}).Where("name = ?", "openai").
@@ -666,8 +651,8 @@ func TestAProviderWithABudgetAndARateLimitHoldsItsRequests(t *testing.T) {
 
 // A budget or rate limit config.json gives to another owner starts at zero there, whether it goes from a model's or a
 // key's limit to a team or back, and also when a row with its ID is still stored from before the upgrade. It belongs to
-// one owner only. Without a source_of_truth a budget that only names another owner stays where it is, and has no owner when
-// its limit gives it up, so a key's and a team's move with the file in charge.
+// one owner only. Without a source_of_truth a budget that only names another owner stays where it is while its limit has
+// it, so a key's and a team's move with the file in charge. What is stored of an older version stays as it is.
 func TestABudgetAFileGivesToAnotherOwnerStartsAtZero(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
@@ -729,18 +714,15 @@ func TestABudgetAFileGivesToAnotherOwnerStartsAtZero(t *testing.T) {
 					require.NoError(t, err)
 					require.NotNil(t, team.RateLimit)
 					require.Zero(t, team.RateLimit.TokenCurrentUsage)
-					var rows []string
-					require.NoError(t, configstore.WithoutKeptBudgets(config.ConfigStore.DB().Model(&tables.TableBudget{})).Pluck("id", &rows).Error)
-					onTeam := []string{"rl 10 tokens/1M used 0"}
-					if tc.mode == "" {
-						require.Empty(t, team.Budgets)
-						require.Equal(t, []string{"b"}, rows)
+					require.Len(t, team.Budgets, 1)
+					var rows []float64
+					require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Pluck("current_usage", &rows).Error)
+					if kept {
+						require.Equal(t, []float64{9}, rows)
 					} else {
-						require.Len(t, team.Budgets, 1)
 						require.Empty(t, rows)
-						onTeam = []string{"b 10/1M used 0", "rl 10 tokens/1M used 0"}
 					}
-					require.Equal(t, map[string][]string{tc.from: {"b-stays 10/1d used 3"}, "team: *": onTeam}, storedLimits(t, config))
+					require.Equal(t, map[string][]string{tc.from: {"b-stays 10/1d used 3"}, "team: *": {"b 10/1M used 0", "rl 10 tokens/1M used 0"}}, storedLimits(t, config))
 					config.Close(ctx)
 				}
 				config = start(true)
@@ -926,26 +908,22 @@ func TestAnEditedFileKeepsTheCapsAndUsageItDoesNotTouch(t *testing.T) {
 			[]string{budgets(budget("b2", 20, "1M")), section("model_configs", at("s", "openai", "gpt-4o", "b2"))},
 			map[string][]string{onProvider: {"b1 10/1M used 3", "r 100 tokens/1h used 4"}, "gpt-4o on openai": {"b2 20/1M used 3"}}},
 		// A budget whose entry changed only in the owner it names stays where it is, unless the file decides.
-		{"a budget nobody has names a key", split,
+		{"a budget nobody has names a key", both,
 			[]string{budgets(budget("b1", 10, "1d")), keys(key("ci", ""))},
 			[]string{budgets(owned("b1", "virtual_key_id", "ci")), keys(key("ci", ""))},
-			map[string][]string{}},
-		{"a budget nobody has names a key that changed", split,
+			map[string][]string{"ci: *": {"b1 10/1d used 0"}}},
+		{"a budget nobody has names a key that changed", both,
 			[]string{budgets(budget("b1", 10, "1d")), keys(key("ci", ""))},
 			[]string{budgets(owned("b1", "virtual_key_id", "ci")), keys(key("ci", `,"description":"changed"`))},
-			map[string][]string{}},
-		{"a budget nobody has names a key, and the file decides", file,
-			[]string{budgets(budget("b1", 10, "1d")), keys(key("ci", ""))},
-			[]string{budgets(owned("b1", "virtual_key_id", "ci")), keys(key("ci", ""))},
 			map[string][]string{"ci: *": {"b1 10/1d used 0"}}},
 		{"a budget names another key", split,
 			[]string{budgets(owned("b1", "virtual_key_id", "ci")), keys(key("ci", ""), key("cc", ""))},
 			[]string{budgets(owned("b1", "virtual_key_id", "cc")), keys(key("ci", ""), key("cc", ""))},
 			map[string][]string{"ci: *": {"b1 10/1d used 3"}}},
-		{"a budget nobody has names a model config", split,
+		{"a budget nobody has names a model config", both,
 			[]string{budgets(budget("b1", 10, "1d")), rates(tokens("r", 100, "1h")), model(`,"rate_limit_id":"r"`)},
 			[]string{budgets(owned("b1", "model_config_id", "m")), rates(tokens("r", 100, "1h")), model(`,"rate_limit_id":"r"`)},
-			map[string][]string{onModel: {"r 100 tokens/1h used 4"}}},
+			map[string][]string{onModel: {"b1 10/1d used 0", "r 100 tokens/1h used 4"}}},
 		{"a model config takes a budget that names it to another model", both,
 			[]string{budgets(owned("b1", "model_config_id", "m")), model("")},
 			[]string{budgets(owned("b1", "model_config_id", "m")), section("model_configs", `{"id":"m","model_name":"gpt-4o-mini"}`)},
@@ -1045,7 +1023,7 @@ func TestAnEditedFileKeepsTheCapsAndUsageItDoesNotTouch(t *testing.T) {
 					}
 					for range 2 {
 						require.Equal(t, tc.want, f.start(second, nil))
-						require.Empty(t, log.fatals)
+						require.Empty(t, log.Fatals())
 					}
 				})
 			}
@@ -1173,7 +1151,7 @@ func TestAModelConfigAFilePutsBackCountsAgain(t *testing.T) {
 			for _, file := range files {
 				log := initTestLogger()
 				f.start(file, nil)
-				require.Empty(t, log.fatals)
+				require.Empty(t, log.Fatals())
 			}
 			return f
 		}
@@ -1233,6 +1211,7 @@ func convertPeople(t *testing.T, config *Config, governance string) {
 	for i := range file.RateLimits {
 		file.RateLimits[i].ConfigHash, err = configstore.GenerateRateLimitHash(file.RateLimits[i])
 		require.NoError(t, err)
+		file.RateLimits[i].TokenCurrentUsage = 4
 		require.NoError(t, db.Create(&file.RateLimits[i]).Error)
 	}
 	for i := range file.ModelConfigs {
@@ -1248,9 +1227,9 @@ func convertPeople(t *testing.T, config *Config, governance string) {
 		if owner := ownerOf[file.Budgets[i].ID]; owner != nil {
 			file.Budgets[i].ModelConfigID = owner
 		}
+		file.Budgets[i].CurrentUsage = 3
 		require.NoError(t, db.Create(&file.Budgets[i]).Error)
 	}
-	useLimits(t, config)
 	require.NoError(t, configstore.ConvertV2Limits(ctx, db, logger, "test_convert_people", peopleScope, "governance_customers"))
 }
 
@@ -1303,7 +1282,7 @@ func TestAFileLimitsAModelForARegisteredOwner(t *testing.T) {
 				}))
 				for range 2 {
 					require.Equal(t, want, f.start("{"+strings.Join(tc.second, ",")+"}", nil))
-					require.Empty(t, log.fatals)
+					require.Empty(t, log.Fatals())
 				}
 			})
 		}
@@ -1340,7 +1319,8 @@ func TestAFileLeavesAnOwnersOwnLimitToTheOwner(t *testing.T) {
 			}
 			require.Empty(t, log.Fatals())
 			line := `config.json: model config "all" on model "*" of account "ann" is not applied: a limit on every model is the account's own and is set with the account`
-			require.Equal(t, []string{line, line, line}, log.Errors())
+			ofFile := slices.DeleteFunc(log.Errors(), func(logged string) bool { return !strings.HasPrefix(logged, "config.json: ") })
+			require.Equal(t, []string{line, line, line}, ofFile)
 		})
 	}
 }
@@ -1407,9 +1387,9 @@ func TestAFileKeepsTheLimitsOfARegisteredScope(t *testing.T) {
 					log := initTestLogger()
 					require.Equal(t, tc.want, f.start("{"+strings.Join(tc.second, ",")+"}", nil))
 					if tc.refused == "" {
-						require.Empty(t, log.fatals)
+						require.Empty(t, log.Fatals())
 					} else {
-						require.Contains(t, strings.Join(log.fatals, " "), tc.refused)
+						require.Contains(t, strings.Join(log.Fatals(), " "), tc.refused)
 					}
 				}
 			})
@@ -1432,15 +1412,15 @@ func TestAnEntryOfARegisteredScopeWithoutALimitStarts(t *testing.T) {
 				convertPeople(t, config, "{"+limits+"}")
 				require.NoError(t, config.ConfigStore.DeleteModelConfig(context.Background(), "n"))
 			})
-			require.Empty(t, log.fatals)
+			require.Empty(t, log.Fatals())
 			f.sourceOfTruth = mode
 			for range 2 {
 				log = initTestLogger()
 				require.Empty(t, f.start(file, nil))
 				if mode == "" {
-					require.Empty(t, log.fatals)
+					require.Empty(t, log.Fatals())
 				} else {
-					require.Contains(t, strings.Join(log.fatals, " "), `failed to create model config m: invalid scope "person" for model config`)
+					require.Contains(t, strings.Join(log.Fatals(), " "), `failed to create model config m: invalid scope "person" for model config`)
 				}
 			}
 		})
@@ -1481,7 +1461,7 @@ func TestABudgetWhoseEntryNamesATeamHasOneOwner(t *testing.T) {
 		}
 		for range 2 {
 			require.Equal(t, first, f.start(file(`,"team_id":"t"`), nil))
-			require.Empty(t, log.fatals)
+			require.Empty(t, log.Fatals())
 		}
 	})
 }
@@ -1518,7 +1498,7 @@ func TestAModelConfigTheFileGivesAnotherScopeLeavesTheOldOne(t *testing.T) {
 				})
 				for range 2 {
 					limits := f.start(tc.second, nil)
-					require.Empty(t, log.fatals)
+					require.Empty(t, log.Fatals())
 					require.Equal(t, map[string][]string{tc.place: {"b 10/1d used 3", "r 100 tokens/1h used 4"}}, limits)
 				}
 			})
@@ -1868,7 +1848,9 @@ func TestARateLimitGoesToTheOwnerTheFileNames(t *testing.T) {
 						log := initTestLogger()
 						f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
 						// refused checks a start that a model config stops, since a key, a team or another model config has its rate limit.
-						refused := func() { require.Contains(t, strings.Join(log.fatals, "; "), `rate_limit_id "r" is already linked to`) }
+						refused := func() {
+							require.Contains(t, strings.Join(log.Fatals(), "; "), `rate_limit_id "r" is already linked to`)
+						}
 						had := f.start(file(from, to, true, both), func(config *Config) { useLimits(t, config) })
 						if both && (from.name == "model" && (to.name == "team" || to.name == "model") || from.name == "team" && to.name == "model") {
 							refused()
@@ -1889,7 +1871,7 @@ func TestARateLimitGoesToTheOwnerTheFileNames(t *testing.T) {
 								refused()
 								continue
 							}
-							require.Equal(t, want, limits, "start %d: %q", start+1, log.fatals)
+							require.Equal(t, want, limits, "start %d: %q", start+1, log.Fatals())
 						}
 					})
 				}
@@ -2015,7 +1997,7 @@ func TestABudgetAKeyAndATeamState(t *testing.T) {
 				for i, text := range []string{tc.file, tc.file, renamed} {
 					log := initTestLogger() // a start that fails says so as a fatal line, which ends the process
 					limits := f.start(text, nil)
-					require.Empty(t, log.fatals, "start %d", i+1)
+					require.Empty(t, log.Fatals(), "start %d", i+1)
 					require.Equal(t, want, limits, "start %d", i+1)
 					require.True(t, slices.ContainsFunc(log.Errors(), func(e string) bool { return strings.Contains(e, `budget "x" for more than one owner`) }), "start %d", i+1)
 				}
@@ -2139,7 +2121,7 @@ func TestAFileNeverGivesAKeyUnderAProfileALimit(t *testing.T) {
 			for start := range 3 {
 				log := initTestLogger()
 				require.Equal(t, tc.want, f.start(tc.after, nil), "start %d", start+1)
-				require.Empty(t, log.fatals)
+				require.Empty(t, log.Fatals())
 				require.Contains(t, strings.Join(log.Warnings(), " "), `virtual key "ci" in config.json carries budgets`, "start %d", start+1)
 			}
 		})
@@ -2173,13 +2155,122 @@ func TestACapOfAKeyUnderAProfileStopsNoStart(t *testing.T) {
 					log := initTestLogger()
 					f.start(text, nil)
 					if tc.refused != "" {
-						require.NotEmpty(t, log.fatals)
+						require.NotEmpty(t, log.Fatals())
 						continue
 					}
-					require.Empty(t, log.fatals)
+					require.Empty(t, log.Fatals())
 					require.Contains(t, strings.Join(log.Warnings(), " "), `virtual key "ci" in config.json carries budgets`)
 				}
 			})
 		}
+	}
+}
+
+// A budget or a rate limit of the file that no owner has limits nothing. Every start names it, with a database or
+// without, and none stores or lists it; the ones an owner has, whichever of the two names the other, are not named. One that
+// is no valid cap stops the start, as one an owner has does.
+func TestACapOfTheFileNobodyHasIsNamedAndNotStored(t *testing.T) {
+	const held = `"budgets":[{"id":"alone","max_limit":10,"reset_duration":"1d"},{"id":"of-team","max_limit":10,"reset_duration":"1d","team_id":"t"},{"id":"named","max_limit":10,"reset_duration":"1d"}],
+		"rate_limits":[{"id":"alone-rate","token_max_limit":10,"token_reset_duration":"1d"},{"id":"named-rate","token_max_limit":10,"token_reset_duration":"1d"}],
+		"teams":[{"id":"t","name":"t"}],"model_configs":[{"id":"m","model_name":"gpt-4o","budget_ids":["named"],"rate_limit_id":"named-rate"}]`
+	requireNamed := func(t *testing.T, log *testLogger) {
+		t.Helper()
+		named := slices.DeleteFunc(slices.Clone(log.Warnings()), func(w string) bool { return !strings.Contains(w, "no owner has") })
+		require.Equal(t, []string{
+			`config.json: no owner has "alone" of governance.budgets, so it limits nothing and is not stored`,
+			`config.json: no owner has "alone-rate" of governance.rate_limits, so it limits nothing and is not stored`,
+		}, named)
+	}
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			initTestLogger()
+			f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+			for range 2 {
+				log := initTestLogger()
+				limits := f.start("{"+held+"}", func(config *Config) {
+					budgets, err := config.ConfigStore.GetBudgets(t.Context())
+					require.NoError(t, err)
+					require.Len(t, budgets, 2)
+					var rows int64
+					require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Count(&rows).Error)
+					require.Zero(t, rows)
+				})
+				require.Equal(t, map[string][]string{"t: *": {"of-team 10/1d used 0"}, "gpt-4o": {"named 10/1d used 0", "named-rate 10 tokens/1d used 0"}}, limits)
+				requireNamed(t, log)
+			}
+			for _, bad := range []string{`"budgets":[{"id":"alone","max_limit":-1,"reset_duration":"1d"}]`, `"rate_limits":[{"id":"alone","token_max_limit":10,"token_reset_duration":"soon"}]`} {
+				f.write("{" + bad + "}")
+				log := initTestLogger()
+				config, err := LoadConfig(t.Context(), f.dir)
+				require.NoError(t, err)
+				config.Close(t.Context())
+				require.Contains(t, strings.Join(log.Fatals(), " "), `"alone"`)
+			}
+		})
+	}
+	t.Run("without a database", func(t *testing.T) {
+		log, dir := initTestLogger(), createTempDir(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"config_store": {"enabled": false}, "governance": {`+held+`}}`), 0o600))
+		config, err := LoadConfig(t.Context(), dir)
+		require.NoError(t, err)
+		t.Cleanup(func() { config.Close(context.Background()) })
+		held := 0
+		config.LiveStore.Collections.Limits.Range(func(*registry.Limit) bool { held++; return true })
+		require.Equal(t, 2, held)
+		requireNamed(t, log)
+	})
+}
+
+// A listed budget or rate limit that a stored limit has is not called one nobody has, though no owner in the file names it:
+// the file no longer has the model config, or leaves its limits out, and the limit keeps them.
+func TestACapAStoredLimitKeepsIsNotCalledUnheld(t *testing.T) {
+	const caps = `"budgets":[{"id":"b","max_limit":10,"reset_duration":"1d"}],"rate_limits":[{"id":"r","token_max_limit":10,"token_reset_duration":"1d"}]`
+	const held = `{` + caps + `,"model_configs":[{"id":"m","model_name":"gpt-4o","budget_ids":["b"],"rate_limit_id":"r"}]}`
+	for name, tc := range map[string]struct {
+		mode, edited string
+		unheld       []string
+	}{
+		"the model config left the file": {"", `{` + caps + `,"model_configs":[]}`, nil},
+		"it left a file that decides": {SourceOfTruthConfigJSON, `{` + caps + `,"model_configs":[]}`, []string{
+			`config.json: no owner has "b" of governance.budgets, so it limits nothing and is not stored`,
+			`config.json: no owner has "r" of governance.rate_limits, so it limits nothing and is not stored`,
+		}},
+		"it no longer names the budget": {"", `{` + caps + `,"model_configs":[{"id":"m","model_name":"gpt-4o","rate_limit_id":"r"}]}`, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			initTestLogger()
+			f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: tc.mode}
+			stored := f.start(held, nil)
+			for range 2 {
+				log := initTestLogger()
+				limits := f.start(tc.edited, nil)
+				require.Empty(t, log.Fatals())
+				if tc.unheld == nil {
+					require.Equal(t, stored, limits)
+				} else {
+					require.Empty(t, limits)
+				}
+				require.ElementsMatch(t, tc.unheld, slices.DeleteFunc(log.Warnings(), func(w string) bool { return !strings.Contains(w, "no owner has") }))
+			}
+		})
+	}
+}
+
+// A model config of a project in the file of a build without projects is left out with a warning at each start, and the rest
+// of the file is applied.
+func TestAModelConfigOfAProjectStopsNoStart(t *testing.T) {
+	const file = `{"budgets":[{"id":"b","max_limit":10,"reset_duration":"1d"},{"id":"of-project","max_limit":10,"reset_duration":"1d"}],
+		"model_configs":[{"id":"m","model_name":"gpt-4o","budget_ids":["b"]},{"id":"p","model_name":"gpt-4o","scope":"project","scope_id":"one","budget_ids":["of-project"]}]}`
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+mode, func(t *testing.T) {
+			initTestLogger()
+			f := &limitFile{t: t, dir: createTempDir(t), sourceOfTruth: mode}
+			for range 2 {
+				log := initTestLogger()
+				require.Equal(t, map[string][]string{"gpt-4o": {"b 10/1d used 0"}}, f.start(file, nil))
+				require.Empty(t, log.Fatals())
+				require.Contains(t, log.Warnings(), `config.json: model config "p" is of a project, which this build does not have, so it limits nothing and is not stored`)
+			}
+		})
 	}
 }

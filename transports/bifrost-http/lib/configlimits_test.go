@@ -75,7 +75,7 @@ func fileAgainst(t *testing.T, mode, governance string, stored *configstore.Gove
 	compared.VirtualKeys, compared.Providers = slices.Clone(stored.VirtualKeys), slices.Clone(stored.Providers)
 	compared.Teams, compared.Customers = slices.Clone(stored.Teams), slices.Clone(stored.Customers)
 	config := &Config{boot: &bootConfig{governance: &compared}}
-	_, err = syncGovernanceConfig(context.Background(), config, data, &compared, nil, nil, nil)
+	_, err = syncGovernanceConfig(context.Background(), config, data, &compared, nil, nil)
 	require.NoError(t, err)
 	return data
 }
@@ -508,7 +508,7 @@ func TestCapsAFileLeavesOut(t *testing.T) {
 				set, err := declaredLimits(data, stored, nil, nil, nil, t.Logf, t.Logf)
 				require.NoError(t, err)
 				f.start(c.file, func(config *Config) { after = governanceOf(t, config) })
-				require.Empty(t, log.fatals)
+				require.Empty(t, log.Fatals())
 
 				declares := func(held storedCap) bool {
 					return slices.ContainsFunc(set.Limits, func(l fileLimit) bool {

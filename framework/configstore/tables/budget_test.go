@@ -534,3 +534,16 @@ func TestTableBudgetBeforeSaveCountsTheBusinessUnitOwner(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "more than one owner")
 }
+
+// TestInvalidCapsAreRefused checks what a budget and a rate limit have to be: a period they can reset after, and for a budget
+// a limit that is not negative.
+func TestInvalidCapsAreRefused(t *testing.T) {
+	for _, period := range []string{"30s", "5m", "1h", "1d", "1w", "1M", "1Y"} {
+		require.NoError(t, (&TableBudget{MaxLimit: 1, ResetDuration: period}).BeforeSave(nil), period)
+		require.NoError(t, (&TableRateLimit{TokenMaxLimit: new(int64(1)), TokenResetDuration: &period}).BeforeSave(nil), period)
+	}
+	require.Error(t, (&TableBudget{MaxLimit: 1, ResetDuration: "soon"}).BeforeSave(nil))
+	require.Error(t, (&TableBudget{MaxLimit: -1, ResetDuration: "1h"}).BeforeSave(nil))
+	require.Error(t, (&TableRateLimit{TokenMaxLimit: new(int64(1)), TokenResetDuration: new("soon")}).BeforeSave(nil))
+	require.Error(t, (&TableRateLimit{TokenMaxLimit: new(int64(1))}).BeforeSave(nil), "a cap without a period")
+}

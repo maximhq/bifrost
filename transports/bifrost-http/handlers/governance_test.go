@@ -553,7 +553,7 @@ func TestVirtualKeyBudgetOverrideLifecycle(t *testing.T) {
 	}
 }
 
-// TestVirtualKeyBudgetOverrideRejectsDirectMirrorBudget verifies AP-style direct VK budgets cannot be overridden through the OSS endpoint.
+// TestVirtualKeyBudgetOverrideRejectsDirectMirrorBudget verifies a budget row an older version kept for a key is no budget to raise.
 func TestVirtualKeyBudgetOverrideRejectsDirectMirrorBudget(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
@@ -577,7 +577,7 @@ func TestVirtualKeyBudgetOverrideRejectsDirectMirrorBudget(t *testing.T) {
 		ResetDuration: "1d",
 		VirtualKeyID:  &vk.ID,
 	}
-	if err := store.CreateBudget(ctx, directBudget); err != nil {
+	if err := store.DB().Create(directBudget).Error; err != nil {
 		t.Fatalf("create direct budget: %v", err)
 	}
 
@@ -588,8 +588,8 @@ func TestVirtualKeyBudgetOverrideRejectsDirectMirrorBudget(t *testing.T) {
 	if putCtx.Response.StatusCode() != fasthttp.StatusNotFound {
 		t.Fatalf("status=%d, want 404; body=%s", putCtx.Response.StatusCode(), putCtx.Response.Body())
 	}
-	stored, err := store.GetBudget(ctx, directBudget.ID)
-	if err != nil {
+	var stored configstoreTables.TableBudget
+	if err := store.DB().First(&stored, "id = ?", directBudget.ID).Error; err != nil {
 		t.Fatalf("get direct budget: %v", err)
 	}
 	if stored.OverrideMode != "" {
@@ -782,6 +782,17 @@ func TestModelConfig_RejectsCanonicalNameCollision(t *testing.T) {
 		require.Equal(t, fasthttp.StatusConflict, twice.Response.StatusCode(), "resp=%s", twice.Response.Body())
 	}
 	require.Zero(t, store.getModelConfigsCalls, "a model limit is compared with those of its owner, not with every one")
+}
+
+// TestModelConfig_RefusesAScopeNobodyRegistered checks a model config of a scope this build has no owners for is not made.
+func TestModelConfig_RefusesAScopeNobodyRegistered(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: &modelConfigTestGovernanceManager{}}
+	ctx := newTestRequestCtx(`{"model_name":"gpt-4o","scope":"project","scope_id":"p","budgets":[{"max_limit":1,"reset_duration":"1h"}]}`)
+	handler.createModelConfig(ctx)
+	require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "resp=%s", ctx.Response.Body())
+	require.Contains(t, string(ctx.Response.Body()), `Invalid scope \"project\"`)
 }
 
 // TestModelConfig_RefusesAnOwnersOwnLimit checks a scope whose owners have limits of their own on every model: a model
@@ -1046,666 +1057,6 @@ func assertStringPtrEqual(t *testing.T, label string, got *string, want *string)
 	}
 	if *got != *want {
 		t.Fatalf("%s value = %q, want %q", label, *got, *want)
-	}
-}
-
-func TestFindExistingBudgetPrefersIDOverResetDuration(t *testing.T) {
-	monthlyBudget := configstoreTables.TableBudget{
-		ID:            "budget-monthly",
-		MaxLimit:      100,
-		ResetDuration: "1M",
-		CurrentUsage:  75,
-	}
-	dailyBudget := configstoreTables.TableBudget{
-		ID:            "budget-daily",
-		MaxLimit:      20,
-		ResetDuration: "1d",
-		CurrentUsage:  3,
-	}
-
-	request := CreateBudgetRequest{
-		ID:            "budget-monthly",
-		MaxLimit:      120,
-		ResetDuration: "1d",
-	}
-	byID, byDuration := buildBudgetLookup([]configstoreTables.TableBudget{monthlyBudget, dailyBudget}, []CreateBudgetRequest{request})
-	matched, found, err := findExistingBudget(request, byID, byDuration)
-	if err != nil {
-		t.Fatalf("expected budget match, got error: %v", err)
-	}
-	if !found {
-		t.Fatal("expected budget to be found")
-	}
-	if matched.ID != monthlyBudget.ID || matched.CurrentUsage != monthlyBudget.CurrentUsage {
-		t.Fatalf("expected ID match to preserve the monthly budget, got %#v", matched)
-	}
-}
-
-func TestFindExistingBudgetRejectsUnknownID(t *testing.T) {
-	request := CreateBudgetRequest{
-		ID:            "missing-budget",
-		MaxLimit:      100,
-		ResetDuration: "1d",
-	}
-	byID, byDuration := buildBudgetLookup([]configstoreTables.TableBudget{
-		{ID: "budget-1", ResetDuration: "1d"},
-	}, []CreateBudgetRequest{request})
-
-	_, _, err := findExistingBudget(request, byID, byDuration)
-	if err == nil {
-		t.Fatal("expected unknown budget ID to fail")
-	}
-}
-
-// TestBudgetFrequencyReplaceInheritsUsageFromOriginalBudgets exercises the
-// scenario where the only existing shorter-duration budget is replaced (not
-// renamed by ID) by a longer-duration budget in the same request. The usage
-// from the original shorter budget must be inherited; if the inheritance
-// source were the partially-built reconciled slice, it would be empty here
-// (the shorter budget is being deleted, not reconciled) and usage would be
-// lost.
-func TestBudgetFrequencyReplaceInheritsUsageFromOriginalBudgets(t *testing.T) {
-	originalLastReset := time.Now().Add(-3 * time.Hour)
-	reconciled, err := reconcileBudgetRequestsForTest(
-		[]configstoreTables.TableBudget{
-			{
-				ID:            "vk-budget-daily",
-				MaxLimit:      100,
-				ResetDuration: "1d",
-				CurrentUsage:  42,
-				LastReset:     originalLastReset,
-			},
-		},
-		[]CreateBudgetRequest{
-			{MaxLimit: 500, ResetDuration: "1w"},
-		},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("expected reconcile to succeed: %v", err)
-	}
-	if len(reconciled) != 1 {
-		t.Fatalf("expected one reconciled budget, got %d: %#v", len(reconciled), reconciled)
-	}
-	if reconciled[0].ResetDuration != "1w" || reconciled[0].MaxLimit != 500 {
-		t.Fatalf("expected new weekly@500 budget, got %#v", reconciled[0])
-	}
-	if reconciled[0].CurrentUsage != 42 {
-		t.Fatalf("expected usage to be inherited from the daily budget (42), got %v", reconciled[0].CurrentUsage)
-	}
-}
-
-// TestBudgetLookupConsumesMatchedRowsForDurationSwap exercises the scenario
-// where the request renames an existing budget by ID to a longer duration
-// while also adding a new budget reusing the old duration. The lookup must
-// reserve the renamed row for the ID-specified entry so the duration-only
-// entry creates a fresh budget instead of stealing the row.
-func TestBudgetLookupConsumesMatchedRowsForDurationSwap(t *testing.T) {
-	originalLastReset := time.Now().Add(-2 * time.Hour)
-	reconciled, err := reconcileBudgetRequestsForTest(
-		[]configstoreTables.TableBudget{
-			{
-				ID:            "vk-budget-1",
-				MaxLimit:      100,
-				ResetDuration: "1d",
-				CurrentUsage:  42,
-				LastReset:     originalLastReset,
-			},
-		},
-		[]CreateBudgetRequest{
-			{ID: "vk-budget-1", MaxLimit: 200, ResetDuration: "1w"},
-			{MaxLimit: 50, ResetDuration: "1d"},
-		},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("expected reconcile to succeed: %v", err)
-	}
-	if len(reconciled) != 2 {
-		t.Fatalf("expected two reconciled budgets, got %d: %#v", len(reconciled), reconciled)
-	}
-
-	var rename, fresh *configstoreTables.TableBudget
-	for i := range reconciled {
-		b := &reconciled[i]
-		if b.ID == "vk-budget-1" {
-			rename = b
-		} else {
-			fresh = b
-		}
-	}
-	if rename == nil {
-		t.Fatal("expected renamed budget to retain vk-budget-1 ID")
-	}
-	if rename.ResetDuration != "1w" || rename.MaxLimit != 200 {
-		t.Fatalf("expected vk-budget-1 to become weekly@200, got %#v", rename)
-	}
-	if rename.CurrentUsage != 42 {
-		t.Fatalf("expected rename to preserve usage 42, got %#v", rename)
-	}
-	if fresh == nil {
-		t.Fatal("expected a new daily budget to be created alongside the rename")
-	}
-	if fresh.ResetDuration != "1d" || fresh.MaxLimit != 50 {
-		t.Fatalf("expected fresh daily@50, got %#v", fresh)
-	}
-}
-
-func TestResetBudgetUsageIfRequested(t *testing.T) {
-	originalLastReset := time.Now().Add(-24 * time.Hour)
-	budget := configstoreTables.TableBudget{
-		ID:            "budget-1",
-		MaxLimit:      100,
-		ResetDuration: "1d",
-		CurrentUsage:  42,
-		LastReset:     originalLastReset,
-	}
-
-	resetBudgetUsageIfRequested(&budget, false, false)
-	if budget.CurrentUsage != 42 || !budget.LastReset.Equal(originalLastReset) {
-		t.Fatalf("expected usage to be preserved when reset is false, got %#v", budget)
-	}
-
-	resetBudgetUsageIfRequested(&budget, true, false)
-	if budget.CurrentUsage != 0 {
-		t.Fatalf("expected usage to reset, got %#v", budget)
-	}
-	if !budget.LastReset.After(originalLastReset) {
-		t.Fatalf("expected last reset to advance, got %s", budget.LastReset)
-	}
-}
-
-func reconcileBudgetRequestsForTest(existing []configstoreTables.TableBudget, requests []CreateBudgetRequest, resetUsage bool) ([]configstoreTables.TableBudget, error) {
-	requestBudgets := append([]CreateBudgetRequest(nil), requests...)
-	sort.Slice(requestBudgets, func(i, j int) bool {
-		return compareBudgetRequestDurations(requestBudgets[i], requestBudgets[j])
-	})
-
-	byID, byDuration := buildBudgetLookup(existing, requestBudgets)
-	reconciled := make([]configstoreTables.TableBudget, 0, len(requestBudgets))
-	for _, request := range requestBudgets {
-		budget, found, err := findExistingBudget(request, byID, byDuration)
-		if err != nil {
-			return nil, err
-		}
-		if !found {
-			budget = configstoreTables.TableBudget{
-				ID:            "new-budget",
-				MaxLimit:      request.MaxLimit,
-				CurrentUsage:  0,
-				ResetDuration: request.ResetDuration,
-				ResetConfig:   request.ResetConfig,
-			}
-			budget.LastReset = budgetLastReset(false, &budget)
-			inheritUsageFromClosestShorterBudget(&budget, existing, resetUsage)
-		}
-		budget.MaxLimit = request.MaxLimit
-		budget.ResetDuration = request.ResetDuration
-		budget.ResetConfig = request.ResetConfig
-		resetBudgetUsageIfRequested(&budget, resetUsage, false)
-		reconciled = append(reconciled, budget)
-	}
-	return reconciled, nil
-}
-
-func TestTeamBudgetFrequencyChangePreservesUsageWhenRequested(t *testing.T) {
-	originalLastReset := time.Now().Add(-2 * time.Hour)
-	reconciled, err := reconcileBudgetRequestsForTest(
-		[]configstoreTables.TableBudget{
-			{
-				ID:            "team-budget-1",
-				MaxLimit:      100,
-				ResetDuration: "1M",
-				CurrentUsage:  100,
-				LastReset:     originalLastReset,
-			},
-		},
-		[]CreateBudgetRequest{
-			{
-				ID:            "team-budget-1",
-				MaxLimit:      150,
-				ResetDuration: "1d",
-			},
-		},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("expected reconcile to succeed: %v", err)
-	}
-	if len(reconciled) != 1 {
-		t.Fatalf("expected one budget, got %d", len(reconciled))
-	}
-	if reconciled[0].ID != "team-budget-1" || reconciled[0].ResetDuration != "1d" || reconciled[0].MaxLimit != 150 {
-		t.Fatalf("expected same team budget to be updated, got %#v", reconciled[0])
-	}
-	if reconciled[0].CurrentUsage != 100 || !reconciled[0].LastReset.Equal(originalLastReset) {
-		t.Fatalf("expected team usage and last reset to be preserved, got %#v", reconciled[0])
-	}
-}
-
-func TestVirtualKeyBudgetFrequencyChangePreservesUsageWhenRequested(t *testing.T) {
-	originalLastReset := time.Now().Add(-2 * time.Hour)
-	reconciled, err := reconcileBudgetRequestsForTest(
-		[]configstoreTables.TableBudget{
-			{
-				ID:            "vk-budget-1",
-				MaxLimit:      100,
-				ResetDuration: "1M",
-				CurrentUsage:  100,
-				LastReset:     originalLastReset,
-			},
-		},
-		[]CreateBudgetRequest{
-			{
-				ID:            "vk-budget-1",
-				MaxLimit:      150,
-				ResetDuration: "1d",
-			},
-		},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("expected reconcile to succeed: %v", err)
-	}
-	if len(reconciled) != 1 {
-		t.Fatalf("expected one budget, got %d", len(reconciled))
-	}
-	if reconciled[0].ID != "vk-budget-1" || reconciled[0].ResetDuration != "1d" || reconciled[0].MaxLimit != 150 {
-		t.Fatalf("expected same budget to be updated, got %#v", reconciled[0])
-	}
-	if reconciled[0].CurrentUsage != 100 || !reconciled[0].LastReset.Equal(originalLastReset) {
-		t.Fatalf("expected usage and last reset to be preserved, got %#v", reconciled[0])
-	}
-}
-
-func TestProviderBudgetFrequencyChangePreservesUsageWhenRequested(t *testing.T) {
-	originalLastReset := time.Now().Add(-2 * time.Hour)
-	providerConfigID := uint(7)
-	reconciled, err := reconcileBudgetRequestsForTest(
-		[]configstoreTables.TableBudget{
-			{
-				ID:               "provider-budget-1",
-				MaxLimit:         100,
-				ResetDuration:    "1M",
-				CurrentUsage:     100,
-				LastReset:        originalLastReset,
-				ProviderConfigID: &providerConfigID,
-			},
-		},
-		[]CreateBudgetRequest{
-			{
-				ID:            "provider-budget-1",
-				MaxLimit:      150,
-				ResetDuration: "1d",
-			},
-		},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("expected reconcile to succeed: %v", err)
-	}
-	if len(reconciled) != 1 {
-		t.Fatalf("expected one budget, got %d", len(reconciled))
-	}
-	if reconciled[0].ID != "provider-budget-1" || reconciled[0].ResetDuration != "1d" || reconciled[0].MaxLimit != 150 {
-		t.Fatalf("expected same provider budget to be updated, got %#v", reconciled[0])
-	}
-	if reconciled[0].CurrentUsage != 100 || !reconciled[0].LastReset.Equal(originalLastReset) {
-		t.Fatalf("expected provider usage and last reset to be preserved, got %#v", reconciled[0])
-	}
-}
-
-func TestBudgetFrequencyChangeResetsUsageWhenRequested(t *testing.T) {
-	originalLastReset := time.Now().Add(-2 * time.Hour)
-	reconciled, err := reconcileBudgetRequestsForTest(
-		[]configstoreTables.TableBudget{
-			{
-				ID:            "budget-1",
-				MaxLimit:      100,
-				ResetDuration: "1M",
-				CurrentUsage:  100,
-				LastReset:     originalLastReset,
-			},
-		},
-		[]CreateBudgetRequest{
-			{
-				ID:            "budget-1",
-				MaxLimit:      150,
-				ResetDuration: "1d",
-			},
-		},
-		true,
-	)
-	if err != nil {
-		t.Fatalf("expected reconcile to succeed: %v", err)
-	}
-	if reconciled[0].CurrentUsage != 0 {
-		t.Fatalf("expected usage to reset, got %#v", reconciled[0])
-	}
-	if !reconciled[0].LastReset.After(originalLastReset) {
-		t.Fatalf("expected last reset to advance, got %s", reconciled[0].LastReset)
-	}
-}
-
-func TestExistingVirtualKeyBudgetLoweredBelowPreservedUsageIsAllowed(t *testing.T) {
-	reconciled, err := reconcileBudgetRequestsForTest(
-		[]configstoreTables.TableBudget{
-			{
-				ID:            "monthly-budget",
-				MaxLimit:      300,
-				ResetDuration: "1M",
-				CurrentUsage:  0.11,
-			},
-		},
-		[]CreateBudgetRequest{
-			{
-				ID:            "monthly-budget",
-				MaxLimit:      0.01,
-				ResetDuration: "1M",
-			},
-		},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("expected preserving usage above lowered budget to be allowed: %v", err)
-	}
-	if reconciled[0].CurrentUsage != 0.11 || reconciled[0].MaxLimit != 0.01 {
-		t.Fatalf("expected usage to be preserved above lowered budget, got %#v", reconciled[0])
-	}
-}
-
-func TestExistingProviderBudgetLoweredBelowPreservedUsageIsAllowed(t *testing.T) {
-	reconciled, err := reconcileBudgetRequestsForTest(
-		[]configstoreTables.TableBudget{
-			{
-				ID:            "provider-monthly-budget",
-				MaxLimit:      300,
-				ResetDuration: "1M",
-				CurrentUsage:  0.11,
-			},
-		},
-		[]CreateBudgetRequest{
-			{
-				ID:            "provider-monthly-budget",
-				MaxLimit:      0.01,
-				ResetDuration: "1M",
-			},
-		},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("expected preserving provider usage above lowered budget to be allowed: %v", err)
-	}
-	if reconciled[0].CurrentUsage != 0.11 || reconciled[0].MaxLimit != 0.01 {
-		t.Fatalf("expected provider usage to be preserved above lowered budget, got %#v", reconciled[0])
-	}
-}
-
-func TestExistingBudgetLoweredBelowUsageSucceedsWhenResetRequested(t *testing.T) {
-	reconciled, err := reconcileBudgetRequestsForTest(
-		[]configstoreTables.TableBudget{
-			{
-				ID:            "monthly-budget",
-				MaxLimit:      300,
-				ResetDuration: "1M",
-				CurrentUsage:  0.11,
-			},
-		},
-		[]CreateBudgetRequest{
-			{
-				ID:            "monthly-budget",
-				MaxLimit:      0.01,
-				ResetDuration: "1M",
-			},
-		},
-		true,
-	)
-	if err != nil {
-		t.Fatalf("expected reset usage to allow lower budget: %v", err)
-	}
-	if reconciled[0].CurrentUsage != 0 {
-		t.Fatalf("expected usage to reset, got %#v", reconciled[0])
-	}
-}
-
-func TestNewVirtualKeyBudgetInheritsClosestShorterUsage(t *testing.T) {
-	reconciled, err := reconcileBudgetRequestsForTest(
-		[]configstoreTables.TableBudget{
-			{
-				ID:            "weekly-budget",
-				MaxLimit:      100,
-				ResetDuration: "1w",
-				CurrentUsage:  100,
-			},
-		},
-		[]CreateBudgetRequest{
-			{
-				ID:            "weekly-budget",
-				MaxLimit:      100,
-				ResetDuration: "1w",
-			},
-			{
-				MaxLimit:      300,
-				ResetDuration: "1M",
-			},
-		},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("expected reconcile to succeed: %v", err)
-	}
-	if len(reconciled) != 2 {
-		t.Fatalf("expected two budgets, got %d", len(reconciled))
-	}
-	monthly := reconciled[1]
-	if monthly.ResetDuration != "1M" || monthly.CurrentUsage != 100 {
-		t.Fatalf("expected monthly budget to inherit weekly usage, got %#v", monthly)
-	}
-}
-
-func TestNewProviderBudgetInheritsClosestShorterUsage(t *testing.T) {
-	reconciled, err := reconcileBudgetRequestsForTest(
-		[]configstoreTables.TableBudget{
-			{
-				ID:            "weekly-budget",
-				MaxLimit:      100,
-				ResetDuration: "1w",
-				CurrentUsage:  100,
-			},
-		},
-		[]CreateBudgetRequest{
-			{
-				ID:            "weekly-budget",
-				MaxLimit:      100,
-				ResetDuration: "1w",
-			},
-			{
-				MaxLimit:      300,
-				ResetDuration: "1M",
-			},
-		},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("expected reconcile to succeed: %v", err)
-	}
-	monthly := reconciled[1]
-	if monthly.ResetDuration != "1M" || monthly.CurrentUsage != 100 {
-		t.Fatalf("expected provider monthly budget to inherit weekly usage, got %#v", monthly)
-	}
-}
-
-func TestNewVirtualKeyBudgetInheritanceAboveLimitIsAllowed(t *testing.T) {
-	reconciled, err := reconcileBudgetRequestsForTest(
-		[]configstoreTables.TableBudget{
-			{
-				ID:            "weekly-budget",
-				MaxLimit:      300,
-				ResetDuration: "1w",
-				CurrentUsage:  100,
-			},
-		},
-		[]CreateBudgetRequest{
-			{
-				ID:            "weekly-budget",
-				MaxLimit:      300,
-				ResetDuration: "1w",
-			},
-			{
-				MaxLimit:      50,
-				ResetDuration: "1M",
-			},
-		},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("expected inherited usage above new budget limit to be allowed: %v", err)
-	}
-	monthly := reconciled[1]
-	if monthly.CurrentUsage != 100 || monthly.MaxLimit != 50 {
-		t.Fatalf("expected inherited usage above new budget limit, got %#v", monthly)
-	}
-}
-
-func TestNewProviderBudgetInheritanceAtLimitIsAllowed(t *testing.T) {
-	reconciled, err := reconcileBudgetRequestsForTest(
-		[]configstoreTables.TableBudget{
-			{
-				ID:            "weekly-budget",
-				MaxLimit:      300,
-				ResetDuration: "1w",
-				CurrentUsage:  100,
-			},
-		},
-		[]CreateBudgetRequest{
-			{
-				ID:            "weekly-budget",
-				MaxLimit:      300,
-				ResetDuration: "1w",
-			},
-			{
-				MaxLimit:      100,
-				ResetDuration: "1M",
-			},
-		},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("expected inherited provider usage equal to new budget limit to be allowed: %v", err)
-	}
-	monthly := reconciled[1]
-	if monthly.CurrentUsage != 100 || monthly.MaxLimit != 100 {
-		t.Fatalf("expected inherited provider usage at new budget limit, got %#v", monthly)
-	}
-}
-
-func TestNewShorterBudgetDoesNotInheritFromLongerUsage(t *testing.T) {
-	reconciled, err := reconcileBudgetRequestsForTest(
-		[]configstoreTables.TableBudget{
-			{
-				ID:            "monthly-budget",
-				MaxLimit:      300,
-				ResetDuration: "1M",
-				CurrentUsage:  100,
-			},
-		},
-		[]CreateBudgetRequest{
-			{
-				MaxLimit:      100,
-				ResetDuration: "1w",
-			},
-			{
-				ID:            "monthly-budget",
-				MaxLimit:      300,
-				ResetDuration: "1M",
-			},
-		},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("expected reconcile to succeed: %v", err)
-	}
-	if len(reconciled) != 2 {
-		t.Fatalf("expected two budgets, got %d", len(reconciled))
-	}
-	weekly := reconciled[0]
-	if weekly.ResetDuration != "1w" || weekly.CurrentUsage != 0 {
-		t.Fatalf("expected weekly budget to start at zero, got %#v", weekly)
-	}
-}
-
-func TestNewBudgetInheritsClosestShorterUsage(t *testing.T) {
-	reconciled, err := reconcileBudgetRequestsForTest(
-		[]configstoreTables.TableBudget{
-			{
-				ID:            "minute-budget",
-				MaxLimit:      10,
-				ResetDuration: "1m",
-				CurrentUsage:  5,
-			},
-			{
-				ID:            "weekly-budget",
-				MaxLimit:      100,
-				ResetDuration: "1w",
-				CurrentUsage:  75,
-			},
-		},
-		[]CreateBudgetRequest{
-			{
-				ID:            "minute-budget",
-				MaxLimit:      10,
-				ResetDuration: "1m",
-			},
-			{
-				ID:            "weekly-budget",
-				MaxLimit:      100,
-				ResetDuration: "1w",
-			},
-			{
-				MaxLimit:      300,
-				ResetDuration: "1M",
-			},
-		},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("expected reconcile to succeed: %v", err)
-	}
-	monthly := reconciled[2]
-	if monthly.ResetDuration != "1M" || monthly.CurrentUsage != 75 {
-		t.Fatalf("expected monthly budget to inherit closest shorter weekly usage, got %#v", monthly)
-	}
-}
-
-func TestNewLongerBudgetDoesNotInheritUsageWhenResetRequested(t *testing.T) {
-	reconciled, err := reconcileBudgetRequestsForTest(
-		[]configstoreTables.TableBudget{
-			{
-				ID:            "weekly-budget",
-				MaxLimit:      100,
-				ResetDuration: "1w",
-				CurrentUsage:  100,
-			},
-		},
-		[]CreateBudgetRequest{
-			{
-				ID:            "weekly-budget",
-				MaxLimit:      100,
-				ResetDuration: "1w",
-			},
-			{
-				MaxLimit:      300,
-				ResetDuration: "1M",
-			},
-		},
-		true,
-	)
-	if err != nil {
-		t.Fatalf("expected reconcile to succeed: %v", err)
-	}
-	monthly := reconciled[1]
-	if monthly.ResetDuration != "1M" || monthly.CurrentUsage != 0 {
-		t.Fatalf("expected monthly budget to start at zero when reset is requested, got %#v", monthly)
 	}
 }
 
@@ -4162,7 +3513,7 @@ func TestUpdateVirtualKeyShowsNoBudgetRowOfItsOwn(t *testing.T) {
 	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{}}
 	const vkID = "vk-1"
 	require.NoError(t, store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: vkID, Name: "ci", Value: *schemas.NewSecretVar("sk-bf-ci"), IsActive: schemas.Ptr(true)}))
-	require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "kept", MaxLimit: 100, ResetDuration: "1M", VirtualKeyID: schemas.Ptr(vkID)}))
+	require.NoError(t, store.DB().Create(&configstoreTables.TableBudget{ID: "kept", MaxLimit: 100, ResetDuration: "1M", VirtualKeyID: schemas.Ptr(vkID)}).Error)
 
 	updateCtx := newTestRequestCtx(`{"budgets":[{"max_limit":250,"reset_duration":"1M"}]}`)
 	updateCtx.SetUserValue("vk_id", vkID)
@@ -4509,148 +3860,6 @@ func TestValidateBudgetResetConfig(t *testing.T) {
 			assert.Contains(t, err.Error(), testCase.wantErr)
 		})
 	}
-}
-
-// TestNewBudgetFromRequestCarriesResetConfig guards the single constructor every
-// reconciler shares. The field list is explicit, so a dropped field here is
-// invisible: the row saves and the API returns it, and only the reset boundary
-// is wrong.
-func TestNewBudgetFromRequestCarriesResetConfig(t *testing.T) {
-	req := CreateBudgetRequest{
-		MaxLimit:      2500,
-		ResetDuration: "1Q",
-		ResetConfig:   &configstoreTables.BudgetResetConfig{QuarterStartMonth: int(time.February)},
-	}
-
-	budget := newBudgetFromRequest(req, false)
-	require.NotNil(t, budget.ResetConfig)
-	assert.Equal(t, int(time.February), budget.ResetConfig.QuarterStartMonth)
-	assert.Equal(t, "1Q", budget.ResetDuration)
-	assert.Equal(t, 2500.0, budget.MaxLimit)
-	assert.Zero(t, budget.CurrentUsage)
-	assert.NotEmpty(t, budget.ID)
-}
-
-// TestNewBudgetFromRequestSnapsToFiscalQuarter verifies a calendar-aligned
-// quarterly budget starts its life on its own fiscal boundary rather than on
-// plain calendar quarters.
-func TestNewBudgetFromRequestSnapsToFiscalQuarter(t *testing.T) {
-	req := CreateBudgetRequest{
-		MaxLimit:      1000,
-		ResetDuration: "1Q",
-		ResetConfig:   &configstoreTables.BudgetResetConfig{QuarterStartMonth: int(time.February)},
-	}
-
-	budget := newBudgetFromRequest(req, true)
-
-	want := configstoreTables.GetCalendarPeriodStart("1Q", time.Now(), time.February)
-	assert.True(t, budget.LastReset.Equal(want),
-		"got %s, want the February-start quarter boundary %s", budget.LastReset, want)
-	assert.Equal(t, 1, budget.LastReset.Day(), "a quarter boundary is always the 1st")
-
-	// Without calendar alignment the budget anchors on now, not on a boundary.
-	rolling := newBudgetFromRequest(req, false)
-	assert.False(t, rolling.LastReset.Equal(want))
-}
-
-// TestApplyResetConfigToExistingBudgetIsConfigOnly pins what this helper is and
-// is not allowed to do.
-//
-// It copies the request's quarter definition onto the budget and touches nothing
-// else. It must specifically NOT move LastReset onto the new fiscal boundary,
-// even though that boundary has just changed: UpdateBudget carries LastReset and
-// CurrentUsage forward from the stored row on every config write, so a boundary
-// written here is silently discarded. An earlier version of this helper did move
-// it, passed this file's unit tests, and still failed end to end.
-//
-// Convergence is the reset path's job instead. WindowStart reads the new quarter
-// start as soon as this config lands, so a budget whose boundary has moved
-// forward reads as due and the next reset tick stamps the new boundary through
-// the runtime-owned path that is allowed to move it.
-func TestApplyResetConfigToExistingBudgetIsConfigOnly(t *testing.T) {
-	original := time.Date(2026, time.July, 1, 0, 0, 0, 0, time.UTC)
-	budget := &configstoreTables.TableBudget{
-		ID:                "budget-1",
-		MaxLimit:          1000,
-		ResetDuration:     "1Q",
-		IsCalendarAligned: true,
-		CurrentUsage:      400,
-		LastReset:         original,
-		ResetConfig:       &configstoreTables.BudgetResetConfig{QuarterStartMonth: int(time.January)},
-	}
-
-	applyResetConfigToExistingBudget(budget, CreateBudgetRequest{
-		MaxLimit:      1000,
-		ResetDuration: "1Q",
-		ResetConfig:   &configstoreTables.BudgetResetConfig{QuarterStartMonth: int(time.February)},
-	})
-
-	require.NotNil(t, budget.ResetConfig)
-	assert.Equal(t, int(time.February), budget.ResetConfig.QuarterStartMonth, "the quarter definition is config: the request wins")
-	assert.True(t, budget.LastReset.Equal(original), "the config write must not move the reset boundary")
-	assert.Equal(t, 400.0, budget.CurrentUsage, "the config write must not touch usage")
-}
-
-// TestApplyResetConfigToExistingBudgetClearsDefinition verifies dropping the
-// quarter definition is propagated, so switching a budget off a quarterly window
-// cannot leave a stale fiscal calendar behind.
-func TestApplyResetConfigToExistingBudgetClearsDefinition(t *testing.T) {
-	budget := &configstoreTables.TableBudget{
-		ResetDuration: "1M",
-		ResetConfig:   &configstoreTables.BudgetResetConfig{QuarterStartMonth: int(time.April)},
-	}
-	applyResetConfigToExistingBudget(budget, CreateBudgetRequest{ResetDuration: "1M"})
-	assert.Nil(t, budget.ResetConfig)
-}
-
-// TestQuarterStartChangeMakesBudgetDue is the other half of the contract above:
-// having declined to move the boundary, the change still has to take effect.
-//
-// Moving a January-start budget to a February start on 9 August leaves LastReset
-// on 1 July while WindowStart becomes 1 August, so the budget reads as due and
-// the next reset tick converges it. Without this the config write would be inert
-// for up to three months.
-func TestQuarterStartChangeMakesBudgetDue(t *testing.T) {
-	now := time.Date(2026, time.August, 9, 12, 0, 0, 0, time.UTC)
-	budget := &configstoreTables.TableBudget{
-		ResetDuration:     "1Q",
-		IsCalendarAligned: true,
-		LastReset:         time.Date(2026, time.July, 1, 0, 0, 0, 0, time.UTC),
-		ResetConfig:       &configstoreTables.BudgetResetConfig{QuarterStartMonth: int(time.January)},
-	}
-	require.False(t, budget.WindowStart(now).After(budget.LastReset), "not due before the change")
-
-	applyResetConfigToExistingBudget(budget, CreateBudgetRequest{
-		ResetDuration: "1Q",
-		ResetConfig:   &configstoreTables.BudgetResetConfig{QuarterStartMonth: int(time.February)},
-	})
-
-	assert.Equal(t, time.Date(2026, time.August, 1, 0, 0, 0, 0, time.UTC), budget.WindowStart(now))
-	assert.True(t, budget.WindowStart(now).After(budget.LastReset),
-		"the budget must read as due so the reset path converges it onto the new fiscal boundary")
-}
-
-// TestBudgetLastResetUsesBudgetQuarterStart verifies the helper reads the
-// budget's own definition. Passing a bare duration string, as it did before,
-// would produce January quarters for every fiscal calendar.
-func TestBudgetLastResetUsesBudgetQuarterStart(t *testing.T) {
-	february := &configstoreTables.TableBudget{
-		ResetDuration: "1Q",
-		ResetConfig:   &configstoreTables.BudgetResetConfig{QuarterStartMonth: int(time.February)},
-	}
-	january := &configstoreTables.TableBudget{ResetDuration: "1Q"}
-
-	got := budgetLastReset(true, february)
-	assert.True(t, got.Equal(configstoreTables.GetCalendarPeriodStart("1Q", time.Now(), time.February)))
-
-	// The two definitions disagree for eight months of the year; assert only that
-	// each follows its own, since they coincide during the shared quarters.
-	assert.True(t, budgetLastReset(true, january).Equal(
-		configstoreTables.GetCalendarPeriodStart("1Q", time.Now(), time.January)))
-
-	// A nil budget must not panic; callers reach this on the non-aligned path.
-	assert.False(t, budgetLastReset(false, nil).IsZero())
-	assert.False(t, budgetLastReset(true, nil).IsZero())
 }
 
 // TestApplyBusinessUnits covers the hook that names each virtual key's owning business unit on
@@ -5594,83 +4803,8 @@ func TestVirtualKeyMCPConfigCallerErrorsAre400(t *testing.T) {
 	assert.Equal(t, []string{"echo"}, []string(unchanged.MCPConfigs[0].ToolsToExecute))
 }
 
-// newOwnedBudgetsStore opens a sqlite store holding one team for the budgets to belong to.
-
-func newOwnedBudgetsStore(t *testing.T) configstore.ConfigStore {
-	t.Helper()
-	ctx := context.Background()
-	store, err := configstore.NewConfigStore(ctx, &configstore.Config{
-		Enabled: true,
-		Type:    configstore.ConfigStoreTypeSQLite,
-		Config:  &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "owned-budgets.db")},
-	}, &mockLogger{})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close(ctx) })
-	require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Team"}))
-	return store
-}
-func ownedByTeam(b *configstoreTables.TableBudget) {
-	teamID := "team-1"
-	b.TeamID = &teamID
-}
-func reconcileOwned(t *testing.T, store configstore.ConfigStore, existing []configstoreTables.TableBudget, requests []CreateBudgetRequest, usageReset *budgetUsageReset) ([]configstoreTables.TableBudget, error) {
-	t.Helper()
-	var out []configstoreTables.TableBudget
-	err := store.ExecuteTransaction(context.Background(), func(tx *gorm.DB) error {
-		var err error
-		out, err = reconcileOwnedBudgets(context.Background(), store, tx, existing, requests, false, ownedByTeam, usageReset)
-		return err
-	})
-	return out, err
-}
-func TestReconcileOwnedBudgets(t *testing.T) {
-	store := newOwnedBudgetsStore(t)
-	ctx := context.Background()
-
-	first, err := reconcileOwned(t, store, nil, []CreateBudgetRequest{{MaxLimit: 100, ResetDuration: "1M"}, {MaxLimit: 1000, ResetDuration: "1Y"}}, nil)
-	require.NoError(t, err)
-	require.Len(t, first, 2)
-	for _, b := range first {
-		require.NotNil(t, b.TeamID, "a new row carries the owner setOwner stamped")
-		assert.Equal(t, "team-1", *b.TeamID)
-	}
-	var monthly, yearly configstoreTables.TableBudget
-	for _, b := range first {
-		if b.ResetDuration == "1M" {
-			monthly = b
-		} else {
-			yearly = b
-		}
-	}
-	require.NoError(t, store.UpdateBudgetUsage(ctx, monthly.ID, 42))
-	stored, err := store.GetBudget(ctx, monthly.ID)
-	require.NoError(t, err)
-	first = []configstoreTables.TableBudget{*stored, yearly}
-
-	// Matched by window: the same row, a new limit, the spend it had.
-	second, err := reconcileOwned(t, store, first, []CreateBudgetRequest{{MaxLimit: 200, ResetDuration: "1M"}, {ID: yearly.ID, MaxLimit: 1000, ResetDuration: "2Y"}}, nil)
-	require.NoError(t, err)
-	require.Len(t, second, 2)
-	assert.Equal(t, monthly.ID, second[0].ID, "matched by window")
-	assert.Equal(t, 200.0, second[0].MaxLimit)
-	assert.Equal(t, 42.0, second[0].CurrentUsage, "usage survives an edit")
-	assert.Equal(t, yearly.ID, second[1].ID, "matched by id")
-	assert.Equal(t, "2Y", second[1].ResetDuration, "and moved onto the window the request names")
-
-	// Left out: deleted. Reset: zeroed.
-	reset := &budgetUsageReset{requested: true}
-	third, err := reconcileOwned(t, store, second, []CreateBudgetRequest{{ID: monthly.ID, MaxLimit: 300, ResetDuration: "1M"}}, reset)
-	require.NoError(t, err)
-	require.Len(t, third, 1)
-	assert.Zero(t, third[0].CurrentUsage)
-	persisted, err := store.GetBudget(ctx, monthly.ID)
-	require.NoError(t, err)
-	assert.Zero(t, persisted.CurrentUsage, "the reset reached the column the store owns")
-	_, err = store.GetBudget(ctx, yearly.ID)
-	assert.ErrorIs(t, err, configstore.ErrNotFound, "a row the request leaves out is deleted")
-}
-func TestReconcileOwnedBudgetsRefusesBadDeclarations(t *testing.T) {
-	store := newOwnedBudgetsStore(t)
+// TestPlanOwnedBudgetsRefusesBadDeclarations checks each list of budgets no owner can hold is the caller's mistake.
+func TestPlanOwnedBudgetsRefusesBadDeclarations(t *testing.T) {
 	for name, requests := range map[string][]CreateBudgetRequest{
 		"shared window":  {{MaxLimit: 1, ResetDuration: "1M"}, {MaxLimit: 2, ResetDuration: "1M"}},
 		"negative limit": {{MaxLimit: -1, ResetDuration: "1M"}},
@@ -5679,17 +4813,11 @@ func TestReconcileOwnedBudgetsRefusesBadDeclarations(t *testing.T) {
 		"foreign id":     {{ID: "someone-elses", MaxLimit: 1, ResetDuration: "1M"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := reconcileOwned(t, store, nil, requests, nil)
+			_, err := planOwnedBudgets(nil, requests)
 			require.Error(t, err)
 			assert.True(t, IsBadRequestError(err), "%v should answer 400", err)
 		})
 	}
-}
-func TestReconcileOwnedBudgetsRefusesANilTransaction(t *testing.T) {
-	store := newOwnedBudgetsStore(t)
-	_, err := reconcileOwnedBudgets(context.Background(), store, nil, nil, []CreateBudgetRequest{{MaxLimit: 1, ResetDuration: "1M"}}, false, nil, nil)
-	require.Error(t, err)
-	assert.False(t, IsBadRequestError(err), "a missing transaction is the caller's bug, not a bad request")
 }
 func TestApplyRateLimitUpdate(t *testing.T) {
 	hour, day := "1h", "1d"
@@ -5711,37 +4839,6 @@ func TestApplyRateLimitUpdate(t *testing.T) {
 	assert.Equal(t, "1d", *newWindow.TokenResetDuration)
 	assert.Nil(t, newWindow.RequestMaxLimit, "a maximum left out is cleared")
 	assert.Nil(t, newWindow.RequestResetDuration, "with its window")
-}
-func TestReconcileOwnedBudgetsNewWindowFollowsTheResetChoice(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		reset bool
-		want  float64
-	}{
-		{name: "keep carries the spend over", reset: false, want: 5},
-		{name: "reset starts it at zero", reset: true, want: 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			store := newOwnedBudgetsStore(t)
-			ctx := context.Background()
-			first, err := reconcileOwned(t, store, nil, []CreateBudgetRequest{{MaxLimit: 10, ResetDuration: "1d"}}, nil)
-			require.NoError(t, err)
-			require.NoError(t, store.UpdateBudgetUsage(ctx, first[0].ID, 5))
-			daily, err := store.GetBudget(ctx, first[0].ID)
-			require.NoError(t, err)
-
-			out, err := reconcileOwned(t, store, []configstoreTables.TableBudget{*daily},
-				[]CreateBudgetRequest{{ID: daily.ID, MaxLimit: 10, ResetDuration: "1d"}, {MaxLimit: 100, ResetDuration: "1M"}},
-				&budgetUsageReset{requested: tc.reset})
-			require.NoError(t, err)
-			require.Len(t, out, 2)
-			for _, b := range out {
-				if b.ResetDuration == "1M" {
-					assert.Equal(t, tc.want, b.CurrentUsage)
-				}
-			}
-		})
-	}
 }
 
 // storeOwnerLimit writes the limit a team or a customer has of its own: one window, and what was counted in its running
@@ -6584,21 +5681,11 @@ func TestRateLimitExcludeCachedReadTokensRoundTrip(t *testing.T) {
 	}
 }
 
-// racingRateLimitStore runs race once, inside the next rate limit update's transaction and before
-// the update reads the row, or right after a route read a model's, provider's or key's limit, which is
-// saved without a rate limit update: a save that lands after a route read the limit and before it saves.
+// racingRateLimitStore runs race once, right after a route read an owner's limit: a save that lands after a route read the
+// limit and before it saves.
 type racingRateLimitStore struct {
 	configstore.ConfigStore
 	race func(tx *gorm.DB, rateLimitID string)
-}
-
-// UpdateRateLimit runs the pending race, if any, then the store's update.
-func (s *racingRateLimitStore) UpdateRateLimit(ctx context.Context, rateLimit *configstoreTables.TableRateLimit, tx ...*gorm.DB) error {
-	if race := s.race; race != nil && len(tx) > 0 {
-		s.race = nil
-		race(tx[0], rateLimit.ID)
-	}
-	return s.ConfigStore.UpdateRateLimit(ctx, rateLimit, tx...)
 }
 
 // GetOwnerLimits runs the store's read, then the pending race against the limit it returned, if any.
@@ -6636,7 +5723,7 @@ func (s *racingRateLimitStore) GetModelConfigsByScopeAndScopeIDs(ctx context.Con
 
 // raceLimit runs the pending race against the limit that mc shows, if it shows one, in tx when one is given.
 func (s *racingRateLimitStore) raceLimit(ctx context.Context, mc *configstoreTables.TableModelConfig, tx ...*gorm.DB) {
-	if race := s.race; race != nil && mc != nil && configstore.ModelConfigsAreLimits(mc.Scope) {
+	if race := s.race; race != nil && mc != nil {
 		s.race = nil
 		race(append(tx, s.DB().WithContext(ctx))[0], mc.ID)
 	}
@@ -6658,15 +5745,11 @@ func TestRateLimitUpdateThatOmitsTheFlagKeepsAFlagSavedAfterItsRead(t *testing.T
 			raced := false
 			racing.race = func(tx *gorm.DB, rateLimitID string) {
 				raced = true
-				if limit := tx.Model(&configstoreTables.TableLimit{}).Where("id = ?", rateLimitID).Update("exclude_cached_read_tokens", true); limit.RowsAffected == 1 {
-					var window configstoreTables.TableLimitWindow
-					require.NoError(t, tx.First(&window, "limit_id = ?", rateLimitID).Error)
-					now := time.Now().UTC()
-					require.NoError(t, tx.Save(&configstoreTables.TableLimitCounter{WindowID: window.ID, Tokens: 77, WindowStart: &now}).Error)
-					return
-				}
-				require.NoError(t, tx.Model(&configstoreTables.TableRateLimit{}).Where("id = ?", rateLimitID).
-					Updates(map[string]any{"exclude_cached_read_tokens": true, "token_current_usage": 77}).Error)
+				require.NoError(t, tx.Model(&configstoreTables.TableLimit{}).Where("id = ?", rateLimitID).Update("exclude_cached_read_tokens", true).Error)
+				var window configstoreTables.TableLimitWindow
+				require.NoError(t, tx.First(&window, "limit_id = ?", rateLimitID).Error)
+				now := time.Now().UTC()
+				require.NoError(t, tx.Save(&configstoreTables.TableLimitCounter{WindowID: window.ID, Tokens: 77, WindowStart: &now}).Error)
 			}
 			owner.update(t, id, `{"token_max_limit":9000,"token_reset_duration":"1h"}`)
 			require.True(t, raced, "another save landed between the update's read and its own save")
@@ -6780,6 +5863,43 @@ func TestRequestOnlyRateLimitRoundTripsWithoutTheCachedReadFlag(t *testing.T) {
 			require.NotNil(t, rl.RequestMaxLimit)
 			assert.Equal(t, int64(20), *rl.RequestMaxLimit)
 			assert.False(t, storedExcludeCachedReads(t, rl))
+		})
+	}
+}
+
+// TestPlanOwnedBudgetsMatchesByIDThenByWindow checks which of the budgets an owner holds each entry of a request edits: the
+// one it names by ID, whatever its window becomes, and else the one with its window, unless another entry names that one. An
+// entry sets the limit, the window and the quarter's start, and leaves the usage.
+func TestPlanOwnedBudgetsMatchesByIDThenByWindow(t *testing.T) {
+	began := time.Date(2026, time.July, 1, 0, 0, 0, 0, time.UTC)
+	quarter := func(month time.Month) *configstoreTables.BudgetResetConfig {
+		return &configstoreTables.BudgetResetConfig{QuarterStartMonth: int(month)}
+	}
+	existing := []configstoreTables.TableBudget{
+		{ID: "daily", MaxLimit: 100, ResetDuration: "1d", CurrentUsage: 42, LastReset: began},
+		{ID: "monthly", MaxLimit: 100, ResetDuration: "1M", CurrentUsage: 75, LastReset: began},
+		{ID: "quarterly", MaxLimit: 100, ResetDuration: "1Q", CurrentUsage: 7, LastReset: began, ResetConfig: quarter(time.January)},
+	}
+	for _, tc := range []struct {
+		name     string
+		requests []CreateBudgetRequest
+		want     []configstoreTables.TableBudget
+	}{
+		{"by window, below its usage", []CreateBudgetRequest{{MaxLimit: 5, ResetDuration: "1M"}},
+			[]configstoreTables.TableBudget{{ID: "monthly", MaxLimit: 5, ResetDuration: "1M", CurrentUsage: 75, LastReset: began}}},
+		{"by ID to a window of another", []CreateBudgetRequest{{ID: "monthly", MaxLimit: 120, ResetDuration: "1d"}},
+			[]configstoreTables.TableBudget{{ID: "monthly", MaxLimit: 120, ResetDuration: "1d", CurrentUsage: 75, LastReset: began}}},
+		{"a new one on the window another entry leaves", []CreateBudgetRequest{{MaxLimit: 50, ResetDuration: "1d"}, {ID: "daily", MaxLimit: 200, ResetDuration: "1w"}},
+			[]configstoreTables.TableBudget{{MaxLimit: 50, ResetDuration: "1d"}, {ID: "daily", MaxLimit: 200, ResetDuration: "1w", CurrentUsage: 42, LastReset: began}}},
+		{"another start of the quarter", []CreateBudgetRequest{{MaxLimit: 100, ResetDuration: "1Q", ResetConfig: quarter(time.February)}},
+			[]configstoreTables.TableBudget{{ID: "quarterly", MaxLimit: 100, ResetDuration: "1Q", CurrentUsage: 7, LastReset: began, ResetConfig: quarter(time.February)}}},
+		{"no quarter any more", []CreateBudgetRequest{{ID: "quarterly", MaxLimit: 100, ResetDuration: "1w"}},
+			[]configstoreTables.TableBudget{{ID: "quarterly", MaxLimit: 100, ResetDuration: "1w", CurrentUsage: 7, LastReset: began}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			planned, err := planOwnedBudgets(existing, tc.requests)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, planned)
 		})
 	}
 }

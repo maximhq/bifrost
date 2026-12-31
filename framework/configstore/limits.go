@@ -757,13 +757,13 @@ func validateLimitOverride(w *tables.TableLimitWindow, o *tables.TableLimitOverr
 	return nil
 }
 
-// ModelConfigsAreLimits reports whether the model configs of scope are stored as limits with windows. The rows such a
-// scope's configs, budgets and rate limits had before stay in their tables, where nothing reads, lists or charges them.
-func ModelConfigsAreLimits(scope string) bool {
+// ScopeHasModelConfigs reports whether the limits of scope are model configs to callers (LimitIsModelConfig). The rows
+// model configs, budgets and rate limits had before v3 stay in their tables, where only the upgrade reads them.
+func ScopeHasModelConfigs(scope string) bool {
 	return slices.Contains(LimitModelConfigScopes(), scope)
 }
 
-// limitModelConfigScopes are the scopes ModelConfigsAreLimits names, an unset one being the global scope, and
+// limitModelConfigScopes are the scopes ScopeHasModelConfigs names, an unset one being the global scope, and
 // modelConfigOwnerTables the owners of those RegisterModelConfigOwner added.
 var (
 	limitModelConfigScopesMu sync.RWMutex
@@ -775,16 +775,15 @@ var (
 // has a row per owner.
 type modelConfigOwner struct{ scope, table string }
 
-// LimitModelConfigScopes lists the scopes ModelConfigsAreLimits names. The caller does not change it.
+// LimitModelConfigScopes lists the scopes ScopeHasModelConfigs names. The caller does not change it.
 func LimitModelConfigScopes() []string {
 	limitModelConfigScopesMu.RLock()
 	defer limitModelConfigScopesMu.RUnlock()
 	return limitModelConfigScopes
 }
 
-// RegisterLimitModelConfigScope adds scope to those ModelConfigsAreLimits names, for a build whose upgrade converts the
-// model configs of a scope of its own (ConvertV2Limits). The scope's rows in the model config table are kept rows then, so
-// the build converts them before anything reads them.
+// RegisterLimitModelConfigScope adds scope to those ScopeHasModelConfigs names, for a build with model configs of a scope of
+// its own, whose upgrade converts the ones it had (ConvertV2Limits).
 func RegisterLimitModelConfigScope(scope string) {
 	limitModelConfigScopesMu.Lock()
 	defer limitModelConfigScopesMu.Unlock()
@@ -827,7 +826,7 @@ func modelConfigOwnerTable(scope string) string {
 // holds one limit, so a model config there would replace it without a word. The API refuses such a model config, and
 // config.json leaves it out and says so.
 func LimitIsModelConfig(scope, model string) bool {
-	return ModelConfigsAreLimits(scope) && !(model == tables.ModelConfigAllModels && modelConfigOwnerTable(scope) != "")
+	return ScopeHasModelConfigs(scope) && !(model == tables.ModelConfigAllModels && modelConfigOwnerTable(scope) != "")
 }
 
 // limitsOfModelConfigs narrows a query of limits to those LimitIsModelConfig names.
@@ -837,83 +836,6 @@ func limitsOfModelConfigs(q *gorm.DB) *gorm.DB {
 		q = q.Where("(scope <> ? OR model <> ?)", owner.scope, tables.ModelConfigAllModels)
 	}
 	return q
-}
-
-// KeptLimits names the rows a build's own limits with windows were made from, where they are not a model config's or a
-// provider's: the budgets and rate limits that the budget_id and the rate_limit_id of a row in these tables name, and the
-// model configs of these scopes, with theirs. The rows of BudgetLinks and RateLimitLinks do nothing but tie one to an owner,
-// so releasing it (ReleaseKeptLimits) deletes them, where a row of the other two only stops naming it. Migration is the step
-// that made the limits. Once it has run in a database the rows stay there and hold nobody; until then they still do.
-type KeptLimits struct {
-	Migration                                     string
-	Budgets, BudgetLinks                          []string
-	RateLimits, RateLimitLinks, ModelConfigScopes []string
-}
-
-// registeredKeptLimits are what RegisterKeptLimits was given.
-var (
-	registeredKeptLimitsMu sync.RWMutex
-	registeredKeptLimits   []KeptLimits
-)
-
-// RegisterKeptLimits adds kept to the rows WithoutKeptBudgets, WithoutKeptRateLimits and WithoutKeptModelConfigs leave out
-// and ReleaseKeptLimits releases. A build calls it before it opens a config store.
-func RegisterKeptLimits(kept KeptLimits) {
-	registeredKeptLimitsMu.Lock()
-	defer registeredKeptLimitsMu.Unlock()
-	registeredKeptLimits = append(slices.Clone(registeredKeptLimits), kept)
-}
-
-// poolKeptLimits is the gorm plugin that holds which registered rows a database keeps.
-type poolKeptLimits struct{ KeptLimits }
-
-// keptLimitsPlugin is the name poolKeptLimits has among the plugins of a pool.
-const keptLimitsPlugin = "bifrost:kept_limits"
-
-// Name implements gorm.Plugin.
-func (*poolKeptLimits) Name() string { return keptLimitsPlugin }
-
-// Initialize implements gorm.Plugin.
-func (*poolKeptLimits) Initialize(*gorm.DB) error { return nil }
-
-// FollowKeptLimits reads which of the registered rows db's database keeps, and has every read through db leave those out.
-// The config store calls it on each pool it opens. A build's steps run on a pool of their own and the config store opens
-// its next one after them (RefreshConnectionPool), so what a pool found stays true and no read has to ask again.
-func FollowKeptLimits(ctx context.Context, db *gorm.DB) error {
-	registeredKeptLimitsMu.RLock()
-	registered := registeredKeptLimits
-	registeredKeptLimitsMu.RUnlock()
-	if len(registered) == 0 {
-		return nil
-	}
-	steps := make([]string, 0, len(registered))
-	for i := range registered {
-		steps = append(steps, registered[i].Migration)
-	}
-	var ran []string
-	if err := db.WithContext(ctx).Table("migrations").Where("id IN ?", steps).Pluck("id", &ran).Error; err != nil {
-		return fmt.Errorf("read which limits were made from rows that are kept: %w", err)
-	}
-	var kept poolKeptLimits
-	for _, r := range registered {
-		if slices.Contains(ran, r.Migration) {
-			kept.Budgets = append(kept.Budgets, r.Budgets...)
-			kept.BudgetLinks = append(kept.BudgetLinks, r.BudgetLinks...)
-			kept.RateLimits = append(kept.RateLimits, r.RateLimits...)
-			kept.RateLimitLinks = append(kept.RateLimitLinks, r.RateLimitLinks...)
-			kept.ModelConfigScopes = append(kept.ModelConfigScopes, r.ModelConfigScopes...)
-		}
-	}
-	delete(db.Plugins, keptLimitsPlugin)
-	return db.Use(&kept)
-}
-
-// keptLimitsOf returns the registered rows that the database of q keeps, none for a pool FollowKeptLimits was not called on.
-func keptLimitsOf(q *gorm.DB) KeptLimits {
-	if kept, ok := q.Plugins[keptLimitsPlugin].(*poolKeptLimits); ok {
-		return kept.KeptLimits
-	}
-	return KeptLimits{}
 }
 
 // VisibleLimits returns what narrows a read of limits to the ones ctx's caller may see as model configs, nil for no
@@ -1047,10 +969,10 @@ type StoredLimit struct {
 
 // LockScopeLimits returns the limits of every owner of scopes in ID order, locked for the rest of tx. It is for a caller
 // that works out what all of them become from another source, as the config.json sync does. The provider rows are locked
-// first, as a save of a provider's limit and a provider delete lock theirs before the limit: the caller may write one
-// (ReleaseKeptLimits) with the limits locked, which would deadlock with them otherwise. Owners with a row of their own
-// are locked by the caller before, as in SaveOwnerLimits. Of scopes with many owners, scopeIDs names the ones wanted;
-// nil is all.
+// first, as a save of a provider's limit and a provider delete lock theirs before the limit: the caller may lock one
+// (HoldProviders) with the limits locked, which would deadlock with them otherwise. Owners with a row of their own are
+// locked by the caller before, as in SaveOwnerLimits. Of scopes with many owners, scopeIDs names the ones wanted; nil is
+// all.
 func LockScopeLimits(ctx context.Context, tx *gorm.DB, scopeIDs []string, scopes ...string) ([]StoredLimit, error) {
 	db := tx.WithContext(ctx)
 	var providers []uint
@@ -1111,74 +1033,6 @@ func LimitScopeIDsOf(ctx context.Context, tx *gorm.DB, scope string, ids []strin
 		db.Model(&tables.TableLimitV2Row{}).Select("limit_id").Where("kind IN ?", []string{tables.V2KindBudget, tables.V2KindRateLimit, tables.V2KindModelConfig}).
 			Where(queryscope.InStrings(db, "v2_id", ids))).Distinct().Pluck("scope_id", &owners).Error
 	return owners, err
-}
-
-// ReleaseKeptLimits lets other owners have the budgets and rate limits with these IDs again: a kept row that names one
-// would leave it out of every read (WithoutKeptBudgets, WithoutKeptRateLimits), so it no longer does. What the row had
-// counted belongs to the limit it became, so it starts at zero. An ID no kept row names is left as it is.
-func ReleaseKeptLimits(ctx context.Context, tx *gorm.DB, budgetIDs, rateLimitIDs []string) error {
-	db, now := tx.WithContext(ctx), time.Now().UTC()
-	kept := keptLimitsOf(db)
-	if len(budgetIDs) > 0 {
-		released := map[string]any{"model_config_id": nil, "virtual_key_id": nil, "provider_config_id": nil, "current_usage": 0, "last_reset": now, "usage_reset_epoch": 0,
-			"override_amount": 0, "override_mode": "", "override_cycles_remaining": 0, "override_cycles_total": 0, "override_anchor_reset": nil}
-		config, provider := keptBudgetHolders(db)
-		held := db.Session(&gorm.Session{NewDB: true}).Where("EXISTS (?)", config).
-			Or("virtual_key_id IS NOT NULL OR provider_config_id IS NOT NULL").Or("EXISTS (?)", provider)
-		if row := keptRowOfBudget(db); row != nil {
-			held = held.Or("EXISTS (?)", row)
-		}
-		for _, owner := range limitOwners {
-			released[owner.budgetColumn], held = nil, held.Or(owner.budgetColumn+" IS NOT NULL")
-		}
-		if err := db.Model(&tables.TableBudget{}).Where(queryscope.InStrings(db, "id", budgetIDs)).Where(held).UpdateColumns(released).Error; err != nil {
-			return err
-		}
-		if err := db.Model(&tables.TableProvider{}).Where(queryscope.InStrings(db, "budget_id", budgetIDs)).UpdateColumn("budget_id", nil).Error; err != nil {
-			return err
-		}
-		for _, table := range kept.Budgets {
-			if err := db.Table(table).Where(queryscope.InStrings(db, "budget_id", budgetIDs)).UpdateColumn("budget_id", nil).Error; err != nil {
-				return err
-			}
-		}
-		for _, table := range kept.BudgetLinks {
-			if err := db.Table(table).Where(queryscope.InStrings(db, "budget_id", budgetIDs)).Delete(map[string]any{}).Error; err != nil {
-				return err
-			}
-		}
-	}
-	if len(rateLimitIDs) == 0 {
-		return nil
-	}
-	held := db.Session(&gorm.Session{NewDB: true})
-	for _, holder := range keptRateLimitHolders(db) {
-		held = held.Or("EXISTS (?)", holder().Select("1").Where("rate_limit_id = governance_rate_limits.id"))
-	}
-	if row := keptRowNaming(db, slices.Concat(kept.RateLimits, kept.RateLimitLinks), "rate_limit_id", "governance_rate_limits.id"); row != nil {
-		held = held.Or("EXISTS (?)", row)
-	}
-	if err := db.Model(&tables.TableRateLimit{}).Where(queryscope.InStrings(db, "id", rateLimitIDs)).Where(held).
-		UpdateColumns(map[string]any{"token_current_usage": 0, "token_last_reset": now, "token_usage_reset_epoch": 0,
-			"request_current_usage": 0, "request_last_reset": now, "request_usage_reset_epoch": 0}).Error; err != nil {
-		return err
-	}
-	for _, holder := range keptRateLimitHolders(db) {
-		if err := holder().Where(queryscope.InStrings(db, "rate_limit_id", rateLimitIDs)).UpdateColumn("rate_limit_id", nil).Error; err != nil {
-			return err
-		}
-	}
-	for _, table := range kept.RateLimits {
-		if err := db.Table(table).Where(queryscope.InStrings(db, "rate_limit_id", rateLimitIDs)).UpdateColumn("rate_limit_id", nil).Error; err != nil {
-			return err
-		}
-	}
-	for _, table := range kept.RateLimitLinks {
-		if err := db.Table(table).Where(queryscope.InStrings(db, "rate_limit_id", rateLimitIDs)).Delete(map[string]any{}).Error; err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // BudgetsOfLimits reads the budgets of the model configs ModelConfigsFromLimits reads, in the order they were made and
@@ -1384,7 +1238,7 @@ type ModelConfigLimitEdit struct {
 	ResetUsage bool
 }
 
-// SaveModelConfigLimit saves mc, whose scope ModelConfigsAreLimits names, as a limit in tx, and returns it as it is then
+// SaveModelConfigLimit saves mc, whose scope ScopeHasModelConfigs names, as a limit in tx, and returns it as it is then
 // stored, or nil when edit leaves it no cap: a limit without one is deleted, or never made. mc gives the owner and the
 // place, and edit the caps. With create it is a new limit under mc's ID; without, the stored one mc.ID names, ErrNotFound when it is
 // gone. What edit leaves out is taken from the limit as tx reads it, locked, so of two edits at once none undoes the other.
@@ -1499,109 +1353,8 @@ func windowConfig(w *tables.TableLimitWindow) tables.LimitWindowConfig {
 	return tables.LimitWindowConfig{ID: w.ID, Reset: w.ResetPeriod, ResetConfig: w.ResetConfig, Cost: w.MaxCost, Tokens: w.MaxTokens, Requests: w.MaxRequests}
 }
 
-// WithoutKeptBudgets narrows a query of budgets to those that hold somebody: a budget a limit with windows was made from
-// stays in its table, under the ID its window has too, and is left out, as every budget is that names a key, a key's
-// provider config or an owner whose limit is stored as one (OwnerLimitIsStored). One that names a model config is that
-// config's, whatever else it names. One without an owner is not left out.
-func WithoutKeptBudgets(q *gorm.DB) *gorm.DB {
-	config, provider := keptBudgetHolders(q)
-	noOwner := "governance_budgets.virtual_key_id IS NULL AND governance_budgets.provider_config_id IS NULL"
-	for _, owner := range limitOwners {
-		noOwner += " AND governance_budgets." + owner.budgetColumn + " IS NULL"
-	}
-	q = q.Where("(governance_budgets.model_config_id IS NOT NULL OR ("+noOwner+"))").
-		Where("NOT EXISTS (?)", config).Where("NOT EXISTS (?)", provider.Where("governance_budgets.model_config_id IS NULL"))
-	if row := keptRowOfBudget(q); row != nil {
-		q = q.Where("NOT EXISTS (?)", row)
-	}
-	return q
-}
-
-// keptBudgetHolders selects, for a budget of the query around them, the model config it names and the provider that names
-// it when a limit with windows was made from them. They go into an EXISTS: Postgres goes through the list of an IN or a
-// NOT IN again for every row it tests once the list is long, and kept rows can be as many as there are limits.
-func keptBudgetHolders(q *gorm.DB) (config, provider *gorm.DB) {
-	return keptModelConfigs(q).Select("1").Where("governance_model_configs.id = governance_budgets.model_config_id"),
-		q.Session(&gorm.Session{NewDB: true}).Model(&tables.TableProvider{}).Select("1").Where("config_providers.budget_id = governance_budgets.id")
-}
-
-// noOwnerColumnSet holds for a budget that no column of its own ties to an owner, so only a row that names it can hold it.
-const noOwnerColumnSet = "governance_budgets.model_config_id IS NULL AND governance_budgets.virtual_key_id IS NULL AND governance_budgets.provider_config_id IS NULL" +
-	" AND governance_budgets.team_id IS NULL AND governance_budgets.customer_id IS NULL AND governance_budgets.business_unit_id IS NULL"
-
-// keptRowOfBudget selects the rows of the tables a build registered that name the budget of the query around it, nil when
-// the database keeps none. A budget that names an owner itself is that owner's, whatever kept row names it too.
-func keptRowOfBudget(q *gorm.DB) *gorm.DB {
-	kept := keptLimitsOf(q)
-	row := keptRowNaming(q, slices.Concat(kept.Budgets, kept.BudgetLinks), "budget_id", "governance_budgets.id")
-	if row != nil {
-		row = row.Where(noOwnerColumnSet)
-	}
-	return row
-}
-
-// keptRowNaming selects the rows of these tables that name id, a column of the query around it, in column, nil when there
-// is no table. The tables go in as one relation: Postgres plans a query with a join for each of them for longer than it
-// runs one that looks up a single row. Rows that name nothing are left out of each, so that a list of all limits takes the
-// few that do from the column's index and does not read a table as large as that of the users.
-func keptRowNaming(q *gorm.DB, names []string, column, id string) *gorm.DB {
-	if len(names) == 0 {
-		return nil
-	}
-	db, each := q.Session(&gorm.Session{NewDB: true}), make([]any, 0, len(names))
-	for _, table := range names {
-		each = append(each, db.Table(table).Select(column).Where(column+" IS NOT NULL"))
-	}
-	return db.Table("(?"+strings.Repeat(" UNION ALL ?", len(names)-1)+") AS kept", each...).Select("1").Where("kept." + column + " = " + id)
-}
-
-// WithoutKeptRateLimits narrows a query of rate limits to those that hold somebody, as WithoutKeptBudgets does for budgets.
-// The first owner to be converted took a rate limit that several name, so the others lost it.
-func WithoutKeptRateLimits(q *gorm.DB) *gorm.DB {
-	for _, holder := range keptRateLimitHolders(q) {
-		q = q.Where("NOT EXISTS (?)", holder().Select("1").Where("rate_limit_id = governance_rate_limits.id"))
-	}
-	kept := keptLimitsOf(q)
-	if row := keptRowNaming(q, slices.Concat(kept.RateLimits, kept.RateLimitLinks), "rate_limit_id", "governance_rate_limits.id"); row != nil {
-		q = q.Where("NOT EXISTS (?)", row)
-	}
-	return q
-}
-
-// keptRateLimitHolders are the rows whose rate_limit_id names a rate limit that limits with windows were made from, one
-// query per table, those of the tables a build registered aside (keptRowNaming). A row that names it says so for good: its
-// limit can be deleted, and the kept rate limit still holds nobody. A row of a provider or a virtual key that is gone names
-// it for nothing: no limit was made from it, and another owner that names the rate limit too still has it.
-func keptRateLimitHolders(q *gorm.DB) []func() *gorm.DB {
-	db := q.Session(&gorm.Session{NewDB: true})
-	return []func() *gorm.DB{
-		func() *gorm.DB { return keptModelConfigs(db) },
-		func() *gorm.DB { return db.Model(&tables.TableProvider{}) },
-		func() *gorm.DB { return db.Model(&tables.TableVirtualKey{}) },
-		func() *gorm.DB {
-			return db.Model(&tables.TableVirtualKeyProviderConfig{}).Where("provider IN (?)", db.Model(&tables.TableProvider{}).Select("name")).
-				Where("EXISTS (?)", db.Model(&tables.TableVirtualKey{}).Select("1").Where("governance_virtual_keys.id = governance_virtual_key_provider_configs.virtual_key_id"))
-		},
-		func() *gorm.DB { return db.Model(&tables.TableTeam{}) },
-		func() *gorm.DB { return db.Model(&tables.TableCustomer{}) },
-	}
-}
-
-// keptModelConfigs selects the model config rows that limits with windows were made from. A config of a provider that is
-// not configured, or of a virtual key that is gone, held nobody, and none was made from it.
-func keptModelConfigs(q *gorm.DB) *gorm.DB {
-	db := q.Session(&gorm.Session{NewDB: true})
-	converted := db.Where("scope IN ?", LimitModelConfigScopes()).
-		Where("(provider IS NULL OR provider = '' OR provider IN (?))", db.Model(&tables.TableProvider{}).Select("name")).
-		Where("(scope <> ? OR EXISTS (?))", tables.ModelConfigScopeVirtualKey, db.Model(&tables.TableVirtualKey{}).Select("1").Where("governance_virtual_keys.id = governance_model_configs.scope_id"))
-	if scopes := keptLimitsOf(q).ModelConfigScopes; len(scopes) > 0 {
-		converted = converted.Or("scope IN ?", scopes)
-	}
-	return db.Model(&tables.TableModelConfig{}).Where(converted)
-}
-
-// limitOwner is a kind of owner whose budgets and rate limit are stored as one limit with windows, of its scope. The
-// budgets that limit was made from still name the owner in budgetColumn.
+// limitOwner is a kind of owner whose budgets and rate limit are stored as one limit with windows, of its scope.
+// budgetColumn is the column in which a budget shown for that limit names the owner (nameBudgetOwner).
 type limitOwner struct{ scope, budgetColumn string }
 
 // limitOwners are the owners OwnerLimitIsStored names.
@@ -1609,9 +1362,7 @@ var limitOwners = []limitOwner{{tables.LimitScopeTeam, "team_id"}, {tables.Limit
 
 // RegisterLimitOwner adds an owner to those whose limit is stored as one (OwnerLimitIsStored), for a build with an owner
 // of its own whose limits its upgrade converts (ConvertV2LimitsOf). budgetColumn is the column of governance_budgets that
-// names one. It is called while the process starts, before anything reads the store: from then on the budgets that name
-// such an owner are kept rows. The rate limits its rows name are once the build has named their table with
-// RegisterKeptLimits, too.
+// names one. It is called while the process starts, before anything reads the store.
 func RegisterLimitOwner(scope, budgetColumn string) {
 	if !OwnerLimitIsStored(scope) {
 		limitOwners = append(limitOwners, limitOwner{scope, budgetColumn})
@@ -1636,7 +1387,7 @@ func limitOwnerOf(scope string) limitOwner {
 // ShownAsBudgets reports whether the limits of scope are shown to callers as budgets and a rate limit
 // (tables.V2FromLimit), as those of model configs and of owners stored as limits are.
 func ShownAsBudgets(scope string) bool {
-	return ModelConfigsAreLimits(scope) || OwnerLimitIsStored(scope)
+	return ScopeHasModelConfigs(scope) || OwnerLimitIsStored(scope)
 }
 
 // ShowTeamLimits gives teams the budgets and the rate limit that show their limits, with the usage last saved. What

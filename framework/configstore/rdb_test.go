@@ -1231,362 +1231,14 @@ func TestProviderKeyCRUD_ProviderMustExist(t *testing.T) {
 // Budget Tests
 // =============================================================================
 
-func TestCreateBudget(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	budget := &tables.TableBudget{
-		ID:            "budget-test",
-		MaxLimit:      100.0,
-		ResetDuration: "1M",
-	}
-
-	err := store.CreateBudget(ctx, budget)
-	require.NoError(t, err)
-
-	// Verify budget was created
-	result, err := store.GetBudget(ctx, "budget-test")
-	require.NoError(t, err)
-	assert.Equal(t, "budget-test", result.ID)
-	assert.Equal(t, 100.0, result.MaxLimit)
-	assert.Equal(t, "1M", result.ResetDuration)
-}
-
-func TestCreateBudget_InvalidDuration(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	budget := &tables.TableBudget{
-		ID:            "budget-invalid",
-		MaxLimit:      100.0,
-		ResetDuration: "invalid",
-	}
-
-	err := store.CreateBudget(ctx, budget)
-	assert.Error(t, err, "Should fail with invalid duration")
-}
-
-func TestCreateBudget_NegativeLimit(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	budget := &tables.TableBudget{
-		ID:            "budget-negative",
-		MaxLimit:      -50.0,
-		ResetDuration: "1h",
-	}
-
-	err := store.CreateBudget(ctx, budget)
-	assert.Error(t, err, "Should fail with negative max limit")
-}
-
-func TestUpdateBudget(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	// Create budget
-	budget := &tables.TableBudget{
-		ID:            "budget-update",
-		MaxLimit:      100.0,
-		ResetDuration: "1h",
-	}
-	err := store.CreateBudget(ctx, budget)
-	require.NoError(t, err)
-
-	// Update budget
-	budget.MaxLimit = 200.0
-	err = store.UpdateBudget(ctx, budget)
-	require.NoError(t, err)
-
-	// Verify update
-	result, err := store.GetBudget(ctx, "budget-update")
-	require.NoError(t, err)
-	assert.Equal(t, 200.0, result.MaxLimit)
-}
-
-// TestUpdateBudgetPreservesRuntimeCounters verifies a configuration-shaped update
-// cannot clobber the runtime-owned counters.
-//
-// CurrentUsage and LastReset are advanced by the governance dump path, never by
-// config.json, which is why GenerateBudgetHash deliberately excludes them. A
-// source_of_truth=config.json startup force-sync replays the file row through
-// UpdateBudget with those fields at their Go zero values, so UpdateBudget must
-// carry the persisted values forward the same way it already does for the
-// override grant and the owner FKs.
-func TestUpdateBudgetPreservesRuntimeCounters(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	lastReset := time.Date(2026, time.August, 1, 0, 0, 0, 0, time.UTC)
-	require.NoError(t, store.CreateBudget(ctx, &tables.TableBudget{
-		ID:            "budget-runtime-counters",
-		MaxLimit:      100.0,
-		ResetDuration: "1h",
-		CurrentUsage:  42.5,
-		LastReset:     lastReset,
-	}))
-
-	// The shape config.json produces: configuration-owned fields only, with the
-	// runtime counters absent and therefore zero.
-	require.NoError(t, store.UpdateBudget(ctx, &tables.TableBudget{
-		ID:            "budget-runtime-counters",
-		MaxLimit:      200.0,
-		ResetDuration: "1h",
-	}))
-
-	result, err := store.GetBudget(ctx, "budget-runtime-counters")
-	require.NoError(t, err)
-	assert.Equal(t, 200.0, result.MaxLimit, "configuration-owned max_limit must follow the file")
-	assert.Equal(t, "1h", result.ResetDuration, "configuration-owned reset_duration must follow the file")
-	assert.Equal(t, 42.5, result.CurrentUsage, "runtime-owned current_usage must survive a config-shaped update")
-	assert.True(t, result.LastReset.Equal(lastReset),
-		"runtime-owned last_reset must survive a config-shaped update: got %s, want %s",
-		result.LastReset.UTC(), lastReset)
-}
-
-// TestCreateBudgetWithOverride verifies finite and permanent override state round-trips through the config store.
-func TestCreateBudgetWithOverride(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-	// A finite grant must carry its anchor and total, which is what the remaining
-	// count is derived from. A cycles override without them is rejected by
-	// validation rather than persisted as a lifecycle-less override.
-	grantAnchor := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
-	tests := []*tables.TableBudget{
-		{
-			ID:                      "budget-override-cycles",
-			MaxLimit:                100,
-			ResetDuration:           "1h",
-			LastReset:               grantAnchor,
-			OverrideAmount:          25,
-			OverrideMode:            tables.BudgetOverrideModeCycles,
-			OverrideCyclesRemaining: 4,
-			OverrideCyclesTotal:     4,
-			OverrideAnchorReset:     &grantAnchor,
-		},
-		{
-			ID:             "budget-override-forever",
-			MaxLimit:       200,
-			ResetDuration:  "1d",
-			OverrideAmount: 50,
-			OverrideMode:   tables.BudgetOverrideModeForever,
-		},
-	}
-
-	for _, budget := range tests {
-		require.NoError(t, store.CreateBudget(ctx, budget))
-		got, err := store.GetBudget(ctx, budget.ID)
-		require.NoError(t, err)
-		assert.Equal(t, budget.OverrideAmount, got.OverrideAmount)
-		assert.Equal(t, budget.OverrideMode, got.OverrideMode)
-		assert.Equal(t, budget.OverrideCyclesRemaining, got.OverrideCyclesRemaining)
-		assert.Equal(t, budget.OverrideCyclesTotal, got.OverrideCyclesTotal)
-		if budget.OverrideAnchorReset == nil {
-			assert.Nil(t, got.OverrideAnchorReset)
-			continue
-		}
-		require.NotNil(t, got.OverrideAnchorReset)
-		assert.True(t, got.OverrideAnchorReset.Equal(*budget.OverrideAnchorReset),
-			"grant anchor did not round-trip: got %s, want %s", got.OverrideAnchorReset.UTC(), budget.OverrideAnchorReset.UTC())
-	}
-}
-
-func TestGetBudgets(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	// Create multiple budgets
-	budgets := []*tables.TableBudget{
-		{ID: "budget-1", MaxLimit: 100.0, ResetDuration: "1h"},
-		{ID: "budget-2", MaxLimit: 200.0, ResetDuration: "1d"},
-		{ID: "budget-3", MaxLimit: 300.0, ResetDuration: "1M"},
-	}
-
-	for _, b := range budgets {
-		err := store.CreateBudget(ctx, b)
-		require.NoError(t, err)
-	}
-
-	result, err := store.GetBudgets(ctx)
-	require.NoError(t, err)
-	assert.Len(t, result, 3)
-}
-
 // =============================================================================
 // Rate Limit Tests
 // =============================================================================
 
-func TestCreateRateLimit(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	tokenMax := int64(100000)
-	requestMax := int64(1000)
-	tokenDuration := "1h"
-	requestDuration := "1h"
-
-	rateLimit := &tables.TableRateLimit{
-		ID:                   "rate-limit-test",
-		TokenMaxLimit:        &tokenMax,
-		TokenResetDuration:   &tokenDuration,
-		RequestMaxLimit:      &requestMax,
-		RequestResetDuration: &requestDuration,
-	}
-
-	err := store.CreateRateLimit(ctx, rateLimit)
-	require.NoError(t, err)
-
-	result, err := store.GetRateLimit(ctx, "rate-limit-test")
-	require.NoError(t, err)
-	assert.Equal(t, "rate-limit-test", result.ID)
-	assert.Equal(t, int64(100000), *result.TokenMaxLimit)
-	assert.Equal(t, int64(1000), *result.RequestMaxLimit)
-}
-
-func TestCreateRateLimit_InvalidDuration(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	tokenMax := int64(100000)
-	invalidDuration := "invalid"
-
-	rateLimit := &tables.TableRateLimit{
-		ID:                 "rate-limit-invalid",
-		TokenMaxLimit:      &tokenMax,
-		TokenResetDuration: &invalidDuration,
-	}
-
-	err := store.CreateRateLimit(ctx, rateLimit)
-	assert.Error(t, err, "Should fail with invalid duration")
-}
-
-func TestCreateRateLimit_MissingDuration(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	tokenMax := int64(100000)
-
-	rateLimit := &tables.TableRateLimit{
-		ID:            "rate-limit-missing",
-		TokenMaxLimit: &tokenMax,
-		// Missing TokenResetDuration
-	}
-
-	err := store.CreateRateLimit(ctx, rateLimit)
-	assert.Error(t, err, "Should fail when max limit set without duration")
-}
-
-func TestUpdateRateLimit(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	tokenMax := int64(100000)
-	tokenDuration := "1h"
-
-	rateLimit := &tables.TableRateLimit{
-		ID:                 "rate-limit-update",
-		TokenMaxLimit:      &tokenMax,
-		TokenResetDuration: &tokenDuration,
-	}
-	err := store.CreateRateLimit(ctx, rateLimit)
-	require.NoError(t, err)
-
-	// Update
-	newMax := int64(200000)
-	rateLimit.TokenMaxLimit = &newMax
-	err = store.UpdateRateLimit(ctx, rateLimit)
-	require.NoError(t, err)
-
-	result, err := store.GetRateLimit(ctx, "rate-limit-update")
-	require.NoError(t, err)
-	assert.Equal(t, int64(200000), *result.TokenMaxLimit)
-}
-
-// TestUpdateRateLimitPreservesRuntimeCounters is the rate-limit counterpart of
-// TestUpdateBudgetPreservesRuntimeCounters: the same startup force-sync replays
-// the file-shaped rate limit, and the token/request counters are runtime-owned
-// for the same reason (GenerateRateLimitHash excludes them).
-func TestUpdateRateLimitPreservesRuntimeCounters(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	tokenMax := int64(100000)
-	tokenDuration := "1h"
-	requestMax := int64(500)
-	requestDuration := "1h"
-	tokenLastReset := time.Date(2026, time.August, 1, 0, 0, 0, 0, time.UTC)
-	requestLastReset := time.Date(2026, time.August, 1, 0, 30, 0, 0, time.UTC)
-
-	require.NoError(t, store.CreateRateLimit(ctx, &tables.TableRateLimit{
-		ID:                   "rate-limit-runtime-counters",
-		TokenMaxLimit:        &tokenMax,
-		TokenResetDuration:   &tokenDuration,
-		TokenCurrentUsage:    1234,
-		TokenLastReset:       tokenLastReset,
-		RequestMaxLimit:      &requestMax,
-		RequestResetDuration: &requestDuration,
-		RequestCurrentUsage:  56,
-		RequestLastReset:     requestLastReset,
-	}))
-
-	newTokenMax := int64(200000)
-	require.NoError(t, store.UpdateRateLimit(ctx, &tables.TableRateLimit{
-		ID:                   "rate-limit-runtime-counters",
-		TokenMaxLimit:        &newTokenMax,
-		TokenResetDuration:   &tokenDuration,
-		RequestMaxLimit:      &requestMax,
-		RequestResetDuration: &requestDuration,
-	}))
-
-	result, err := store.GetRateLimit(ctx, "rate-limit-runtime-counters")
-	require.NoError(t, err)
-	require.NotNil(t, result.TokenMaxLimit)
-	assert.Equal(t, int64(200000), *result.TokenMaxLimit, "configuration-owned token_max_limit must follow the file")
-	assert.Equal(t, int64(1234), result.TokenCurrentUsage, "runtime-owned token_current_usage must survive a config-shaped update")
-	assert.Equal(t, int64(56), result.RequestCurrentUsage, "runtime-owned request_current_usage must survive a config-shaped update")
-	assert.True(t, result.TokenLastReset.Equal(tokenLastReset),
-		"runtime-owned token_last_reset must survive a config-shaped update: got %s, want %s",
-		result.TokenLastReset.UTC(), tokenLastReset)
-	assert.True(t, result.RequestLastReset.Equal(requestLastReset),
-		"runtime-owned request_last_reset must survive a config-shaped update: got %s, want %s",
-		result.RequestLastReset.UTC(), requestLastReset)
-}
-
-// TestUpdateRateLimitKeepsTheStoredCachedReadFlagOnlyWhenAsked: an update marked to keep the
-// stored exclude_cached_read_tokens takes the flag from the row it reads, whatever the struct
-// carries, while an unmarked update (a full row, as a config.json reload passes) writes the value
-// it carries, true or false.
-func TestUpdateRateLimitKeepsTheStoredCachedReadFlagOnlyWhenAsked(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-	tokenMax, window := int64(1000), "1h"
-	require.NoError(t, store.CreateRateLimit(ctx, &tables.TableRateLimit{
-		ID: "rate-limit-keep-flag", TokenMaxLimit: &tokenMax, TokenResetDuration: &window, ExcludeCachedReadTokens: true,
-	}))
-	stored := func() bool {
-		t.Helper()
-		result, err := store.GetRateLimit(ctx, "rate-limit-keep-flag")
-		require.NoError(t, err)
-		return result.ExcludeCachedReadTokens
-	}
-
-	newMax := int64(2000)
-	update := &tables.TableRateLimit{ID: "rate-limit-keep-flag", TokenMaxLimit: &newMax, TokenResetDuration: &window, KeepStoredExcludeCachedReadTokens: true}
-	require.NoError(t, store.UpdateRateLimit(ctx, update))
-	assert.True(t, stored(), "a marked update keeps the stored flag over the false it carries")
-	assert.True(t, update.ExcludeCachedReadTokens, "the caller's row is left holding what was saved")
-
-	require.NoError(t, store.UpdateRateLimit(ctx, &tables.TableRateLimit{ID: "rate-limit-keep-flag", TokenMaxLimit: &newMax, TokenResetDuration: &window}))
-	assert.False(t, stored(), "an unmarked update writes the false it carries")
-
-	require.NoError(t, store.UpdateRateLimit(ctx, &tables.TableRateLimit{ID: "rate-limit-keep-flag", TokenMaxLimit: &newMax, TokenResetDuration: &window, ExcludeCachedReadTokens: true}))
-	assert.True(t, stored(), "an unmarked update writes the true it carries")
-}
-
 // TestKeepStoredCachedReadFlagMarkStaysOutOfJSONHashAndDatabase: the mark that asks an update to
 // keep the stored exclude_cached_read_tokens is request state only. A JSON answer or config.json
 // never carries it, a body naming it cannot set it, the config hash is the same with it on or off,
-// the table has no column for it, and a row read back never has it set.
+// and the table has no column for it.
 func TestKeepStoredCachedReadFlagMarkStaysOutOfJSONHashAndDatabase(t *testing.T) {
 	tokenMax, window := int64(1000), "1h"
 	marked := tables.TableRateLimit{ID: "rate-limit-mark", TokenMaxLimit: &tokenMax, TokenResetDuration: &window, KeepStoredExcludeCachedReadTokens: true}
@@ -1608,14 +1260,8 @@ func TestKeepStoredCachedReadFlagMarkStaysOutOfJSONHashAndDatabase(t *testing.T)
 	assert.Equal(t, unmarkedHash, markedHash, "the mark is not part of the config hash")
 
 	store := setupRDBTestStore(t)
-	ctx := context.Background()
-	require.NoError(t, store.CreateRateLimit(ctx, &marked))
 	assert.False(t, store.DB().Migrator().HasColumn(&tables.TableRateLimit{}, "keep_stored_exclude_cached_read_tokens"), "no column holds the mark")
 	assert.False(t, store.DB().Migrator().HasColumn(&tables.TableRateLimit{}, "KeepStoredExcludeCachedReadTokens"), "no column holds the mark")
-	require.NoError(t, store.UpdateRateLimit(ctx, &tables.TableRateLimit{ID: "rate-limit-mark", TokenMaxLimit: &tokenMax, TokenResetDuration: &window, KeepStoredExcludeCachedReadTokens: true}))
-	read, err := store.GetRateLimit(ctx, "rate-limit-mark")
-	require.NoError(t, err)
-	assert.False(t, read.KeepStoredExcludeCachedReadTokens, "a row read back is unmarked")
 }
 
 // =============================================================================
@@ -2537,44 +2183,29 @@ func TestDeleteVirtualKey_LogsGrantRevocationOnlyOnceCommitted(t *testing.T) {
 	assert.Equal(t, 1, revocationLogs())
 }
 
-func TestDeleteProvider_CleansUpProviderModelConfigs(t *testing.T) {
+// TestDeleteProviderDeletesTheLimitsOnIt checks a provider's delete takes the limits that name it, and leaves the rows an
+// older version kept for them.
+func TestDeleteProviderDeletesTheLimitsOnIt(t *testing.T) {
 	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	now := time.Now()
-	require.NoError(t, store.DB().Create(&tables.TableProvider{Name: "openai", CreatedAt: now, UpdatedAt: now}).Error)
-	require.NoError(t, store.DB().Create(&tables.TableBudget{ID: "pb", MaxLimit: 100, ResetDuration: "1M", LastReset: now, CreatedAt: now, UpdatedAt: now}).Error)
-	require.NoError(t, store.DB().Create(&tables.TableRateLimit{ID: "prl", TokenMaxLimit: schemas.Ptr(int64(1000)), TokenResetDuration: schemas.Ptr("1h"), TokenLastReset: now, RequestLastReset: now, CreatedAt: now, UpdatedAt: now}).Error)
-
-	providerName := "openai"
-	mc := &tables.TableModelConfig{
-		ID:          "mc-wildcard",
-		ModelName:   tables.ModelConfigAllModels,
-		Provider:    &providerName,
-		Scope:       tables.ModelConfigScopeGlobal,
-		BudgetID:    schemas.Ptr("pb"),
-		RateLimitID: schemas.Ptr("prl"),
-		CreatedAt:   now,
-		UpdatedAt:   now,
+	ctx, now := t.Context(), time.Now()
+	openai, all := "openai", tables.ModelConfigAllModels
+	require.NoError(t, store.DB().Create(&tables.TableProvider{Name: openai, CreatedAt: now, UpdatedAt: now}).Error)
+	require.NoError(t, store.DB().Create(&tables.TableModelConfig{ID: "mc-wildcard", ModelName: all, Provider: &openai, Scope: tables.ModelConfigScopeGlobal}).Error)
+	require.NoError(t, store.DB().Create(&tables.TableBudget{ID: "pb", MaxLimit: 100, ResetDuration: "1M", LastReset: now, ModelConfigID: new("mc-wildcard")}).Error)
+	for id, provider := range map[string]*string{"mc-wildcard": &openai, "mc-all": nil} {
+		require.NoError(t, store.DB().Create(&tables.TableLimit{ID: id, Scope: tables.ModelConfigScopeGlobal, Model: all, Provider: provider}).Error)
+		require.NoError(t, store.DB().Omit("Limit").Create(&tables.TableLimitWindow{ID: "w-" + id, LimitID: id, ResetPeriod: "1M", MaxCost: new(100.0)}).Error)
 	}
-	require.NoError(t, store.CreateModelConfig(ctx, mc))
 
-	require.NoError(t, store.DeleteProvider(ctx, schemas.ModelProvider("openai")))
+	require.NoError(t, store.DeleteProvider(ctx, schemas.ModelProvider(openai)))
 
-	// The provider's wildcard model config and its owned budget/rate-limit are cleaned up.
-	_, err := store.GetModelConfigByID(ctx, "mc-wildcard")
-	assert.Error(t, err, "provider-scoped model config should be deleted with the provider")
-	for _, q := range []struct {
-		model any
-		id    string
-		label string
-	}{
-		{&tables.TableBudget{}, "pb", "budget"},
-		{&tables.TableRateLimit{}, "prl", "rate limit"},
-	} {
-		var count int64
-		require.NoError(t, store.DB().Model(q.model).Where("id = ?", q.id).Count(&count).Error)
-		assert.Equal(t, int64(0), count, "owned "+q.label+" should be deleted")
+	configs, budgets, _ := listedRows(t, store)
+	require.Equal(t, []string{"mc-all"}, configs)
+	require.Equal(t, []string{"w-mc-all"}, budgets)
+	for _, row := range []any{&tables.TableModelConfig{}, &tables.TableBudget{}} {
+		var kept int64
+		require.NoError(t, store.DB().Model(row).Count(&kept).Error)
+		require.EqualValues(t, 1, kept)
 	}
 }
 
@@ -2665,7 +2296,7 @@ func TestCreateVirtualKeyProviderConfig_WithKeys(t *testing.T) {
 }
 
 // TestReplaceVirtualKeyProviderConfigsPreservesParity verifies bulk replacement keeps key associations, and that the budget
-// and rate limit an upgrade left on a replaced config go with it.
+// and rate limit an upgrade left on a replaced config stay.
 func TestReplaceVirtualKeyProviderConfigsPreservesParity(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
@@ -2678,9 +2309,9 @@ func TestReplaceVirtualKeyProviderConfigsPreservesParity(t *testing.T) {
 	require.NoError(t, store.CreateVirtualKey(ctx, vk))
 	old := &tables.TableVirtualKeyProviderConfig{VirtualKeyID: vk.ID, Provider: "anthropic"}
 	require.NoError(t, store.CreateVirtualKeyProviderConfig(ctx, old))
-	require.NoError(t, store.CreateRateLimit(ctx, &tables.TableRateLimit{ID: "old-pc-rate-limit"}))
+	require.NoError(t, store.DB().Create(&tables.TableRateLimit{ID: "old-pc-rate-limit"}).Error)
 	require.NoError(t, store.DB().Model(old).UpdateColumn("rate_limit_id", "old-pc-rate-limit").Error)
-	require.NoError(t, store.CreateBudget(ctx, &tables.TableBudget{ID: "old-pc-budget", MaxLimit: 1, ResetDuration: "1h", ProviderConfigID: &old.ID}))
+	require.NoError(t, store.DB().Create(&tables.TableBudget{ID: "old-pc-budget", MaxLimit: 1, ResetDuration: "1h", ProviderConfigID: &old.ID}).Error)
 
 	tx := store.DB().WithContext(ctx).Begin()
 	require.NoError(t, tx.Error)
@@ -2703,7 +2334,7 @@ func TestReplaceVirtualKeyProviderConfigsPreservesParity(t *testing.T) {
 			table = (&tables.TableRateLimit{}).TableName()
 		}
 		require.NoError(t, store.DB().Table(table).Where("id = ?", id).Count(&count).Error)
-		require.Zero(t, count)
+		require.EqualValues(t, 1, count)
 	}
 }
 
@@ -3745,20 +3376,13 @@ func TestExecuteTransaction_Success(t *testing.T) {
 	ctx := context.Background()
 
 	err := store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		// Create budget in transaction
-		budget := &tables.TableBudget{
-			ID:            "tx-budget",
-			MaxLimit:      100.0,
-			ResetDuration: "1h",
-		}
-		return tx.Create(budget).Error
+		return tx.Create(&tables.TableTeam{ID: "tx-team", Name: "team"}).Error
 	})
 	require.NoError(t, err)
 
-	// Verify budget was created
-	result, err := store.GetBudget(ctx, "tx-budget")
+	result, err := store.GetTeam(ctx, "tx-team")
 	require.NoError(t, err)
-	assert.Equal(t, "tx-budget", result.ID)
+	assert.Equal(t, "tx-team", result.ID)
 }
 
 func TestExecuteTransaction_Rollback(t *testing.T) {
@@ -3766,13 +3390,7 @@ func TestExecuteTransaction_Rollback(t *testing.T) {
 	ctx := context.Background()
 
 	err := store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		// Create budget
-		budget := &tables.TableBudget{
-			ID:            "tx-rollback-budget",
-			MaxLimit:      100.0,
-			ResetDuration: "1h",
-		}
-		if err := tx.Create(budget).Error; err != nil {
+		if err := tx.Create(&tables.TableTeam{ID: "tx-rollback-team", Name: "team"}).Error; err != nil {
 			return err
 		}
 
@@ -3781,9 +3399,8 @@ func TestExecuteTransaction_Rollback(t *testing.T) {
 	})
 	assert.Error(t, err)
 
-	// Verify budget was NOT created (rolled back)
-	_, err = store.GetBudget(ctx, "tx-rollback-budget")
-	assert.Error(t, err, "Budget should not exist after rollback")
+	_, err = store.GetTeam(ctx, "tx-rollback-team")
+	assert.Error(t, err, "the team should not exist after rollback")
 }
 
 // =============================================================================
@@ -3929,27 +3546,11 @@ func TestPing(t *testing.T) {
 // Error Handling Tests
 // =============================================================================
 
-func TestGetBudget_NotFound(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	_, err := store.GetBudget(ctx, "non-existent-budget")
-	assert.ErrorIs(t, err, ErrNotFound)
-}
-
 func TestGetVirtualKey_NotFound(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
 	_, err := store.GetVirtualKey(ctx, "non-existent-vk")
-	assert.ErrorIs(t, err, ErrNotFound)
-}
-
-func TestGetRateLimit_NotFound(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	_, err := store.GetRateLimit(ctx, "non-existent-rate-limit")
 	assert.ErrorIs(t, err, ErrNotFound)
 }
 
@@ -4172,76 +3773,9 @@ func TestGetWeight(t *testing.T) {
 // Concurrent Access Tests
 // =============================================================================
 
-func TestMultipleBudgetUpdates(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	// Create initial budget
-	budget := &tables.TableBudget{
-		ID:            "multi-update-budget",
-		MaxLimit:      100.0,
-		ResetDuration: "1h",
-		CurrentUsage:  0,
-	}
-	err := store.CreateBudget(ctx, budget)
-	require.NoError(t, err)
-
-	// Simulate multiple sequential updates
-	for i := 0; i < 10; i++ {
-		b := &tables.TableBudget{
-			ID:            "multi-update-budget",
-			MaxLimit:      100.0 + float64(i),
-			ResetDuration: "1h",
-		}
-		err := store.UpdateBudget(ctx, b)
-		require.NoError(t, err)
-	}
-
-	// Verify budget exists and has the last value
-	result, err := store.GetBudget(ctx, "multi-update-budget")
-	require.NoError(t, err)
-	assert.NotNil(t, result)
-	assert.Equal(t, 109.0, result.MaxLimit) // 100 + 9
-}
-
 // =============================================================================
 // Duration Validation Tests (for budgets and rate limits)
 // =============================================================================
-
-func TestBudgetDurationFormats(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	validDurations := []string{"30s", "5m", "1h", "1d", "1w", "1M", "1Y"}
-
-	for i, duration := range validDurations {
-		budget := &tables.TableBudget{
-			ID:            "budget-duration-" + string(rune('a'+i)),
-			MaxLimit:      100.0,
-			ResetDuration: duration,
-		}
-		err := store.CreateBudget(ctx, budget)
-		assert.NoError(t, err, "Duration %s should be valid", duration)
-	}
-}
-
-func TestRateLimitDurationFormats(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	validDurations := []string{"30s", "5m", "1h", "1d", "1w", "1M", "1Y"}
-
-	for i, duration := range validDurations {
-		tokenMax := int64(1000)
-		rateLimit := &tables.TableRateLimit{
-			ID:                 "rate-limit-duration-" + string(rune('a'+i)),
-			TokenMaxLimit:      &tokenMax,
-			TokenResetDuration: &duration,
-		}
-		err := store.CreateRateLimit(ctx, rateLimit)
-		assert.NoError(t, err, "Duration %s should be valid", duration)
-	}
-}
 
 // =============================================================================
 // Prompt Deletion Tests
@@ -5899,30 +5433,6 @@ func TestRDBConfigStore_CreatedAtSurvivesConfigSync(t *testing.T) {
 		verify func(t *testing.T, store *RDBConfigStore) time.Time
 	}{
 		{
-			name: "RateLimit",
-			seed: func(t *testing.T, store *RDBConfigStore) time.Time {
-				max := int64(1000)
-				require.NoError(t, store.CreateRateLimit(ctx, &tables.TableRateLimit{
-					ID: "rl-a", TokenMaxLimit: &max, TokenResetDuration: strPtr("1h"),
-				}))
-				created, err := store.GetRateLimit(ctx, "rl-a")
-				require.NoError(t, err)
-				return created.CreatedAt
-			},
-			sync: func(t *testing.T, store *RDBConfigStore) {
-				newMax := int64(2000)
-				require.NoError(t, store.UpdateRateLimit(ctx, &tables.TableRateLimit{
-					ID: "rl-a", TokenMaxLimit: &newMax, TokenResetDuration: strPtr("1h"),
-				}))
-			},
-			verify: func(t *testing.T, store *RDBConfigStore) time.Time {
-				got, err := store.GetRateLimit(ctx, "rl-a")
-				require.NoError(t, err)
-				require.Equal(t, int64(2000), *got.TokenMaxLimit)
-				return got.CreatedAt
-			},
-		},
-		{
 			name: "Team",
 			seed: func(t *testing.T, store *RDBConfigStore) time.Time {
 				require.NoError(t, store.CreateTeam(ctx, &tables.TableTeam{ID: "team-a", Name: "Team A"}))
@@ -5955,28 +5465,6 @@ func TestRDBConfigStore_CreatedAtSurvivesConfigSync(t *testing.T) {
 				got, err := store.GetCustomer(ctx, "cust-a")
 				require.NoError(t, err)
 				require.Equal(t, "Customer A renamed", got.Name)
-				return got.CreatedAt
-			},
-		},
-		{
-			name: "ModelConfig",
-			seed: func(t *testing.T, store *RDBConfigStore) time.Time {
-				require.NoError(t, store.CreateModelConfig(ctx, &tables.TableModelConfig{
-					ID: "mc-a", ModelName: "gpt-4o", Scope: "project", ScopeID: new("p-1"),
-				}))
-				created, err := store.GetModelConfigByID(ctx, "mc-a")
-				require.NoError(t, err)
-				return created.CreatedAt
-			},
-			sync: func(t *testing.T, store *RDBConfigStore) {
-				require.NoError(t, store.UpdateModelConfig(ctx, &tables.TableModelConfig{
-					ID: "mc-a", ModelName: "gpt-4o", Scope: "project", ScopeID: new("p-1"), CalendarAligned: true,
-				}))
-			},
-			verify: func(t *testing.T, store *RDBConfigStore) time.Time {
-				got, err := store.GetModelConfigByID(ctx, "mc-a")
-				require.NoError(t, err)
-				require.True(t, got.CalendarAligned)
 				return got.CreatedAt
 			},
 		},
@@ -7819,55 +7307,6 @@ func TestDatasheetOverride_UpsertCancelledAfterInsertSavesNothing(t *testing.T) 
 	rows, err := store.GetDatasheetOverrides(context.Background())
 	require.NoError(t, err)
 	assert.Empty(t, rows, "an upsert that returns an error must not have committed the row")
-}
-
-// TestUpdateBudgetKeepsTheBusinessUnitOwnerOnAnOwnerlessWrite pins that a budget a business unit
-// holds stays the unit's when a write names no owner, as an edit of the budget's limits alone does.
-// Saving that row as given would null the owner, and the unit would silently stop being capped. A
-// write that names an owner is an ownership change and wins.
-func TestUpdateBudgetKeepsTheBusinessUnitOwnerOnAnOwnerlessWrite(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-	buID := "bu-1"
-	require.NoError(t, store.CreateBudget(ctx, &tables.TableBudget{ID: "bud-bu", MaxLimit: 100, ResetDuration: "1M", BusinessUnitID: &buID}))
-
-	// The file's edit: a new limit, no owner named.
-	require.NoError(t, store.UpdateBudget(ctx, &tables.TableBudget{ID: "bud-bu", MaxLimit: 200, ResetDuration: "1M"}))
-	edited, err := store.GetBudget(ctx, "bud-bu")
-	require.NoError(t, err)
-	assert.Equal(t, 200.0, edited.MaxLimit)
-	require.NotNil(t, edited.BusinessUnitID, "an ownerless write must not detach the budget from its business unit")
-	assert.Equal(t, buID, *edited.BusinessUnitID)
-
-	// Another unit named outright takes it.
-	other := "bu-2"
-	require.NoError(t, store.UpdateBudget(ctx, &tables.TableBudget{ID: "bud-bu", MaxLimit: 200, ResetDuration: "1M", BusinessUnitID: &other}))
-	moved, err := store.GetBudget(ctx, "bud-bu")
-	require.NoError(t, err)
-	require.NotNil(t, moved.BusinessUnitID)
-	assert.Equal(t, other, *moved.BusinessUnitID)
-}
-
-// TestUsageResetEpochConfigUpdatesPreserveRuntime verifies configuration-shaped
-// saves cannot erase durable accounting evidence, including unknown zero input.
-func TestUsageResetEpochConfigUpdatesPreserveRuntime(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-	epoch := time.Now().UnixNano()
-	budget := &tables.TableBudget{ID: "budget-reset-evidence", MaxLimit: 100, ResetDuration: "1h", CurrentUsage: 7, LastReset: time.Now(), UsageResetEpoch: epoch}
-	rate := &tables.TableRateLimit{ID: "rate-reset-evidence", TokenCurrentUsage: 9, RequestCurrentUsage: 3, TokenUsageResetEpoch: epoch, RequestUsageResetEpoch: epoch - 1}
-	require.NoError(t, store.CreateBudget(ctx, budget))
-	require.NoError(t, store.CreateRateLimit(ctx, rate))
-	require.NoError(t, store.UpdateBudget(ctx, &tables.TableBudget{ID: budget.ID, MaxLimit: 200, ResetDuration: "1h"}))
-	require.NoError(t, store.UpdateRateLimit(ctx, &tables.TableRateLimit{ID: rate.ID}))
-	loadedBudget, err := store.GetBudget(ctx, budget.ID)
-	require.NoError(t, err)
-	loadedRate, err := store.GetRateLimit(ctx, rate.ID)
-	require.NoError(t, err)
-	require.Equal(t, epoch, loadedBudget.UsageResetEpoch)
-	require.Equal(t, epoch, loadedRate.TokenUsageResetEpoch)
-	require.Equal(t, epoch-1, loadedRate.RequestUsageResetEpoch)
-	require.Equal(t, 7.0, loadedBudget.CurrentUsage)
 }
 
 func TestProviderSafeguardsClassifierRoundTrip(t *testing.T) {

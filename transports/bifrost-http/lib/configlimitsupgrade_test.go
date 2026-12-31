@@ -33,7 +33,7 @@ func TestLimitsAFileDeclaresAreTheOnesTheUpgradeMakes(t *testing.T) {
 				f.start(c.file, nil)
 				f.start(c.file, func(config *Config) {
 					ctx, db, stored := context.Background(), config.ConfigStore.DB(), governanceOf(t, config)
-					require.Empty(t, log.fatals)
+					require.Empty(t, log.Fatals())
 					set, err := declaredLimits(fileAgainst(t, mode, c.file, stored), stored, nil, nil, nil, t.Logf, t.Logf)
 					require.NoError(t, err)
 					for _, of := range [][2]string{{tables.ModelConfigScopeGlobal, ""}, {tables.ModelConfigScopeVirtualKey, tables.TableVirtualKey{}.TableName()},

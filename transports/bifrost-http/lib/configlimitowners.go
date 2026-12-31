@@ -233,12 +233,6 @@ func limitOwnerOf(scope string) *limitOwner {
 	return nil
 }
 
-// limitsHaveWindows reports whether the limits of scope are stored with windows: those of an owner, the global scope's
-// and those of a scope a build registers (configstore.RegisterLimitModelConfigScope).
-func limitsHaveWindows(scope string) bool {
-	return limitOwnerOf(scope) != nil || configstore.ModelConfigsAreLimits(scope)
-}
-
 // fileStatesLimitsOf reports whether config.json can state a limit of scope: one of an owner, or a model config of a scope
 // the build takes from callers (configstoreTables.RegisterModelConfigScope). It cannot of any other scope a build registers.
 func fileStatesLimitsOf(scope string) bool {

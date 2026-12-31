@@ -17,10 +17,11 @@ import (
 )
 
 // limitSync is the part of one governance sync that keeps the limits stored with windows: those of models, providers and
-// the owners limitOwners describes (limitsHaveWindows). config.json states them as model configs, budgets
+// the owners limitOwners describes. config.json states them as model configs, budgets
 // and rate limits, on their own or on a provider or owner, so the sync compares its entries with the stored limits shown
-// that way (newLimitSync), takes what those limits have out of the rows it writes (split), and saves the limits
-// themselves (save).
+// that way (newLimitSync), works out the limits the file declares (split), and saves them (save).
+//
+// No budget, rate limit or model config is stored as a row: one that no limit has is nowhere (warnUnheld).
 //
 // An entry that did not change in the file keeps what is stored, a dashboard's edit included, one that did replaces
 // it, and fileLimitSet.keeps decides about the caps no entry states. A window has one cap for all the entries that feed
@@ -51,8 +52,6 @@ type limitSync struct {
 	left                    map[string]bool                       // the limits whose model config is a step's from, by ID
 
 	raises map[string][]configstoreTables.TableLimitOverride // the raised caps on the windows of each step's from, by window, as they were stored
-
-	takenBudgets, takenRateLimits []string // the stored rows whose budget or rate limit a limit has from this start on
 }
 
 // limitEntryID names a budget or rate limit of config.json: a TableLimitV2Row's Kind and V2ID.
@@ -594,11 +593,9 @@ func rateLimitOf(limit *configstore.StoredLimit, row *configstoreTables.TableLim
 	return shown
 }
 
-// split works out the limits config.json declares and takes those with windows out of changes and
-// file, so that what is left is written as rows: the model configs and the links of providers and owners go, with the
-// budgets and rate limits those limits have. A budget or rate limit the file gave to another owner since is written as a
-// row again. protected are the virtual keys the prune guard keeps, and governed reports an owner whose limits
-// the file does not decide, and is asked only about those with windows.
+// split works out the limits config.json declares and takes them out of changes and file, so that what is left to write are
+// the owners without what they say about their limits. protected are the virtual keys the prune guard keeps, and
+// governed reports an owner whose limits the file does not decide.
 func (g *limitSync) split(ctx context.Context, tx *gorm.DB, configData *ConfigData, protected map[string]bool, governed func(scope, scopeID string) bool, changes *governanceChanges) error {
 	file := configData.Governance
 	if err := refuseUndeclarable(ctx, tx, configData, changes); err != nil {
@@ -627,7 +624,7 @@ func (g *limitSync) split(ctx context.Context, tx *gorm.DB, configData *ConfigDa
 			return err
 		}
 		g.now, g.file = effective.Governance, limits
-		if g.pair(); !g.findUnsettled() {
+		if g.pair(); !g.findUnsettled() && !g.findUngiven(file) {
 			for _, warning := range warnings {
 				logger.Warn("%s", warning)
 			}
@@ -638,85 +635,13 @@ func (g *limitSync) split(ctx context.Context, tx *gorm.DB, configData *ConfigDa
 		}
 	}
 
-	if err := g.checkListedCaps(changes); err != nil {
+	if err := g.checkListedCaps(file, changes); err != nil {
 		return err
 	}
 
-	asLimit, skipped := map[string]bool{}, map[string]bool{} // the model configs that are limits, and those of a governed owner, by ID
-	for _, configs := range [][]configstoreTables.TableModelConfig{g.before.ModelConfigs, file.ModelConfigs} {
-		for i := range configs {
-			place := modelConfigPlace(&configs[i])
-			asLimit[configs[i].ID] = configstore.ModelConfigsAreLimits(place.Scope)
-			skipped[configs[i].ID] = outside(place)
-		}
-	}
-	budgetTaken := func(id string) bool { return g.has(configstoreTables.V2KindBudget, id) }
-	rateLimitTaken := func(id string) bool { return g.has(configstoreTables.V2KindRateLimit, id) }
-
-	storedAsLimit := func(modelConfigID *string) bool { return modelConfigID != nil && asLimit[*modelConfigID] }
-	onLimit := func(kind, id string) bool { return g.onLimits[limitEntryID{kind, id}] }
-	// left is an owner's budget that no limit has: the owner is governed, or not there to have it.
-	left := func(b configstoreTables.TableBudget) bool {
-		if budgetTaken(b.ID) {
-			return false
-		}
-		return budgetNames(&b) != nil || b.ProviderConfigID != nil || b.ModelConfigID != nil && skipped[*b.ModelConfigID]
-	}
-	var budgets []configstoreTables.TableBudget
-	for i := range file.Budgets {
-		b := &file.Budgets[i]
-		if left(*b) {
-			if !onLimit(configstoreTables.V2KindBudget, b.ID) || g.budgets[b.ID] || b.ModelConfigID != nil {
-				continue
-			}
-			// Its limit gave it up, and its new owner does not get it (unmoved): it stays, without an owner.
-			if o := budgetNames(b); o != nil {
-				*o.budget(b) = nil
-			}
-			b.ProviderConfigID = nil
-		}
-		if storedAsLimit(b.ModelConfigID) && !budgetTaken(b.ID) {
-			b.ModelConfigID = nil // the config's own list leaves it out
-		}
-		if !budgetTaken(b.ID) && onLimit(configstoreTables.V2KindBudget, b.ID) {
-			budgets = append(budgets, *b)
-		}
-	}
-	var rateLimits []configstoreTables.TableRateLimit
-	for i := range file.RateLimits {
-		if rl := &file.RateLimits[i]; !rateLimitTaken(rl.ID) && onLimit(configstoreTables.V2KindRateLimit, rl.ID) {
-			rateLimits = append(rateLimits, *rl)
-		}
-	}
-	moved := func(b configstoreTables.TableBudget) bool {
-		return budgetTaken(b.ID) || onLimit(configstoreTables.V2KindBudget, b.ID) || left(b)
-	}
-	for _, set := range []*[]configstoreTables.TableBudget{&changes.budgetsToAdd, &changes.budgetsToUpdate} {
-		*set = slices.DeleteFunc(*set, moved)
-		for i := range *set {
-			if storedAsLimit((*set)[i].ModelConfigID) {
-				(*set)[i].ModelConfigID = nil
-			}
-		}
-	}
-	movedRateLimit := func(rl configstoreTables.TableRateLimit) bool {
-		return rateLimitTaken(rl.ID) || onLimit(configstoreTables.V2KindRateLimit, rl.ID)
-	}
-	changes.rateLimitsToAdd = slices.DeleteFunc(changes.rateLimitsToAdd, movedRateLimit)
-	changes.rateLimitsToUpdate = slices.DeleteFunc(changes.rateLimitsToUpdate, movedRateLimit)
-	if err := writeAsRows(ctx, tx, budgets, rateLimits, changes); err != nil {
-		return err
-	}
-	if err := g.findTakenRows(ctx, tx); err != nil {
-		return err
-	}
-
-	isLimit := func(mc configstoreTables.TableModelConfig) bool { return configstore.ModelConfigsAreLimits(mc.Scope) }
-	changes.modelConfigsToAdd = slices.DeleteFunc(changes.modelConfigsToAdd, isLimit)
-	changes.modelConfigsToUpdate = slices.DeleteFunc(changes.modelConfigsToUpdate, isLimit)
-	changes.providersToAdd, changes.providersToUpdate = nil, nil
-	written := changes.ownerRows()
-	for _, config := range append(written, file) {
+	changes.budgetsToAdd, changes.budgetsToUpdate, changes.rateLimitsToAdd, changes.rateLimitsToUpdate = nil, nil, nil, nil
+	changes.modelConfigsToAdd, changes.modelConfigsToUpdate, changes.providersToAdd, changes.providersToUpdate = nil, nil, nil, nil
+	for _, config := range append(changes.ownerRows(), file) {
 		for _, o := range limitOwners {
 			for _, e := range o.entries(config) {
 				for j := range e.limits {
@@ -725,34 +650,27 @@ func (g *limitSync) split(ctx context.Context, tx *gorm.DB, configData *ConfigDa
 			}
 		}
 	}
+	return nil
+}
 
-	// The other owners' entries no longer name what these limits have.
-	drop := func(id **string) {
-		if *id != nil && rateLimitTaken(**id) {
-			*id = nil
-		}
-	}
-	own := func(budgets []configstoreTables.TableBudget) []configstoreTables.TableBudget {
-		return slices.DeleteFunc(budgets, func(b configstoreTables.TableBudget) bool { return budgetTaken(b.ID) })
-	}
-	for _, configs := range [][]configstoreTables.TableModelConfig{file.ModelConfigs, changes.modelConfigsToAdd, changes.modelConfigsToUpdate} {
-		for i := range configs {
-			drop(&configs[i].RateLimitID)
-			configs[i].BudgetIDs = slices.DeleteFunc(slices.Clone(configs[i].BudgetIDs), func(id string) bool { return budgetTaken(strings.TrimSpace(id)) })
-		}
-	}
-	for _, config := range written {
-		for _, o := range limitOwners {
-			for _, e := range o.entries(config) {
-				for _, l := range e.limits {
-					drop(l.rateLimitID)
-					if rl := *l.rateLimit; rl != nil && rateLimitTaken(rl.ID) {
-						*l.rateLimit = nil
-					}
-					*l.budgets = own(*l.budgets)
-					if l.budgetID != nil && *l.budgetID != nil && budgetTaken(**l.budgetID) {
-						*l.budgetID = nil
-					}
+// warnUnheld says which of these entries of governance.budgets and governance.rate_limits (unheldCaps) no limit has: they
+// limit nothing, and nothing stores or lists them. With a store, tx has what this sync saved: a limit whose owner the file
+// leaves out, or no longer has name the entry, can keep it.
+func warnUnheld(ctx context.Context, tx *gorm.DB, budgets, rateLimits map[string]bool) error {
+	for _, of := range []struct {
+		section, kind string
+		ids           map[string]bool
+	}{{"budgets", configstoreTables.V2KindBudget, budgets}, {"rate_limits", configstoreTables.V2KindRateLimit, rateLimits}} {
+		for ids := range slices.Chunk(slices.Sorted(maps.Keys(of.ids)), 500) {
+			var held []string
+			if tx != nil {
+				if err := tx.WithContext(ctx).Model(&configstoreTables.TableLimitV2Row{}).Where("kind = ? AND v2_id IN ?", of.kind, ids).Pluck("v2_id", &held).Error; err != nil {
+					return fmt.Errorf("failed to read which limits have the %s of config.json: %w", of.section, err)
+				}
+			}
+			for _, id := range ids {
+				if !slices.Contains(held, id) {
+					logger.Warn("config.json: no owner has %q of governance.%s, so it limits nothing and is not stored", id, of.section)
 				}
 			}
 		}
@@ -760,13 +678,80 @@ func (g *limitSync) split(ctx context.Context, tx *gorm.DB, configData *ConfigDa
 	return nil
 }
 
-// refuseUndeclarable refuses a model config the file adds or changes in a scope config.json cannot declare, which the
-// check of its row would refuse, were it still one. An entry that is as its kept row was applied is neither: its limit is
-// gone, or it never had a cap. Unless the file decides, it is taken out of the file and changes, since it states nothing.
+// unheldCaps returns the IDs of the entries of governance.budgets and governance.rate_limits no owner of file has.
+func unheldCaps(file *configstore.GovernanceConfig) (unheldBudgets, unheldRateLimits map[string]bool) {
+	budgets, rateLimits, listing := map[string]bool{}, map[string]bool{}, map[string]bool{} // what is named, and the model configs whose budget_ids is the whole list
+	name := func(named map[string]bool, id *string) {
+		if id != nil {
+			named[strings.TrimSpace(*id)] = true
+		}
+	}
+	for i := range file.ModelConfigs {
+		mc := &file.ModelConfigs[i]
+		ids := budgetIDsOf(mc)
+		for _, id := range ids {
+			budgets[id] = true
+		}
+		listing[mc.ID] = len(ids) > 0
+		name(rateLimits, mc.RateLimitID)
+	}
+	for i := range file.Providers {
+		name(budgets, file.Providers[i].BudgetID)
+		name(rateLimits, file.Providers[i].RateLimitID)
+	}
+	for _, o := range limitOwners {
+		for _, e := range o.entries(file) {
+			for _, l := range e.limits {
+				for j := range *l.budgets {
+					budgets[(*l.budgets)[j].ID] = true
+				}
+				if l.budgetID != nil {
+					name(budgets, *l.budgetID)
+				}
+				rateLimits[l.rateLimitName()] = true
+			}
+		}
+		for i := range o.fileEntries { // what file has once readRegisteredOwners put them there
+			e := &o.fileEntries[i]
+			for j := range e.Budgets {
+				budgets[e.Budgets[j].ID] = true
+			}
+			name(budgets, e.BudgetID)
+			name(rateLimits, e.RateLimitID)
+		}
+	}
+	unheldBudgets, unheldRateLimits = map[string]bool{}, map[string]bool{}
+	for i := range file.Budgets {
+		b := &file.Budgets[i]
+		ofOwner := budgetNames(b) != nil || b.ProviderConfigID != nil || b.ModelConfigID != nil && !listing[*b.ModelConfigID]
+		if !ofOwner && !budgets[b.ID] {
+			unheldBudgets[b.ID] = true
+		}
+	}
+	for i := range file.RateLimits {
+		if id := file.RateLimits[i].ID; !rateLimits[id] {
+			unheldRateLimits[id] = true
+		}
+	}
+	return unheldBudgets, unheldRateLimits
+}
+
+// refuseUndeclarable refuses a model config the file adds or changes in a scope config.json cannot declare
+// (fileStatesLimitsOf). An entry that is as its row of version 2 was applied is neither: its limit is gone, or it never had
+// a cap. Unless the file decides, it is taken out of the file and changes, since it states nothing. So is one of a project in
+// a build without projects, with a WARN line at every start: the file can be that of a build that has them.
 func refuseUndeclarable(ctx context.Context, tx *gorm.DB, configData *ConfigData, changes *governanceChanges) error {
 	undeclarable := func(mc configstoreTables.TableModelConfig) bool {
-		return configstore.ModelConfigsAreLimits(mc.Scope) && !fileStatesLimitsOf(mc.Scope)
+		return !fileStatesLimitsOf(mc.Scope)
 	}
+	ofProjects := map[string]bool{}
+	for i := range configData.Governance.ModelConfigs {
+		if mc := &configData.Governance.ModelConfigs[i]; mc.Scope == configstoreTables.ModelConfigScopeProject && undeclarable(*mc) {
+			ofProjects[mc.ID] = true
+			logger.Warn("config.json: model config %q is of a project, which this build does not have, so it limits nothing and is not stored", mc.ID)
+		}
+	}
+	leaveOutModelConfigs(configData.Governance, changes, ofProjects)
 	refuse := func(verb string, mc *configstoreTables.TableModelConfig) error {
 		return fmt.Errorf("failed to %s model config %s: invalid scope %q for model config", verb, mc.ID, mc.Scope)
 	}
@@ -809,7 +794,7 @@ func leaveOutOwnersOwn(configData *ConfigData, changes *governanceChanges) {
 	left := map[string]bool{}
 	for i := range configData.Governance.ModelConfigs {
 		mc := &configData.Governance.ModelConfigs[i]
-		if mc.ScopeID == nil || !configstore.ModelConfigsAreLimits(mc.Scope) || configstore.LimitIsModelConfig(mc.Scope, mc.ModelName) {
+		if mc.ScopeID == nil || configstore.LimitIsModelConfig(mc.Scope, mc.ModelName) {
 			continue
 		}
 		left[mc.ID] = true
@@ -834,123 +819,26 @@ func leaveOutModelConfigs(file *configstore.GovernanceConfig, changes *governanc
 	}
 }
 
-// writeAsRows adds to changes the budgets and rate limits the file took from a limit for another owner, and makes
-// an update of each addition whose ID a kept row still has.
-func writeAsRows(ctx context.Context, tx *gorm.DB, budgets []configstoreTables.TableBudget, rateLimits []configstoreTables.TableRateLimit, changes *governanceChanges) error {
-	budgets, rateLimits = slices.Concat(changes.budgetsToAdd, budgets), slices.Concat(changes.rateLimitsToAdd, rateLimits)
-	changes.budgetsToAdd, changes.rateLimitsToAdd = nil, nil
-	var ids []string
-	for i := range budgets {
-		ids = append(ids, budgets[i].ID)
-	}
-	there, err := storedRowIDs(tx.WithContext(ctx).Model(&configstoreTables.TableBudget{}), ids)
-	if err != nil {
-		return err
-	}
-	for _, b := range budgets {
-		if there[b.ID] {
-			changes.budgetsToUpdate = append(changes.budgetsToUpdate, b)
-		} else {
-			changes.budgetsToAdd = append(changes.budgetsToAdd, b)
-		}
-	}
-	ids = nil
-	for i := range rateLimits {
-		ids = append(ids, rateLimits[i].ID)
-	}
-	if there, err = storedRowIDs(tx.WithContext(ctx).Model(&configstoreTables.TableRateLimit{}), ids); err != nil {
-		return err
-	}
-	for _, rl := range rateLimits {
-		if there[rl.ID] {
-			changes.rateLimitsToUpdate = append(changes.rateLimitsToUpdate, rl)
-		} else {
-			changes.rateLimitsToAdd = append(changes.rateLimitsToAdd, rl)
-		}
-	}
-	return nil
-}
-
-// findTakenRows notes the budgets and rate limits that are rows now and that a limit of the file has.
-func (g *limitSync) findTakenRows(ctx context.Context, tx *gorm.DB) error {
-	var budgets, rateLimits []string
-	for i := range g.steps {
-		for _, row := range g.steps[i].rows() {
-			switch row.Kind {
-			case configstoreTables.V2KindBudget:
-				budgets = append(budgets, row.V2ID)
-			case configstoreTables.V2KindRateLimit:
-				rateLimits = append(rateLimits, row.V2ID)
-			}
-		}
-	}
-	db := tx.WithContext(ctx)
-	rows, err := storedRowIDs(configstore.WithoutKeptBudgets(db.Model(&configstoreTables.TableBudget{})), budgets)
-	if err != nil {
-		return err
-	}
-	g.takenBudgets = slices.Sorted(maps.Keys(rows))
-	if rows, err = storedRowIDs(configstore.WithoutKeptRateLimits(db.Model(&configstoreTables.TableRateLimit{})), rateLimits); err != nil {
-		return err
-	}
-	g.takenRateLimits = slices.Sorted(maps.Keys(rows))
-	return nil
-}
-
-// removeTakenRows deletes the rows findTakenRows noted, once their owners are written without them. A rate limit that
-// an owner this sync does not write still names stays as that owner's.
-func (g *limitSync) removeTakenRows(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, locks *governanceLimitLocks) error {
-	if err := lockGovernanceLimits(ctx, tx, locks, g.takenBudgets, g.takenRateLimits); err != nil {
-		return err
-	}
-	for _, id := range g.takenBudgets {
-		if err := store.DeleteBudget(ctx, id, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
-			return fmt.Errorf("failed to remove budget %s, which a limit has now: %w", id, err)
-		}
-	}
-	for _, id := range g.takenRateLimits {
-		err := configstore.RunInSavepoint(ctx, tx, "bifrost_taken_rate_limit", func() error { return store.DeleteRateLimit(ctx, id, tx) })
-		if err != nil && !errors.Is(err, configstore.ErrNotFound) {
-			logger.Warn("rate limit %s is part of a limit of %s now and another owner still names it, which keeps its own: %v", id, g.file.rateLimitPlaces[id], err)
-		}
-	}
-	return nil
-}
-
-// storedRowIDs says which of ids the query rows has a row for.
-func storedRowIDs(rows *gorm.DB, ids []string) (map[string]bool, error) {
-	rows = rows.Session(&gorm.Session{})
-	there := map[string]bool{}
-	for page := range slices.Chunk(ids, 500) {
-		var found []string
-		if err := rows.Where("id IN ?", page).Pluck("id", &found).Error; err != nil {
-			return nil, err
-		}
-		for _, id := range found {
-			there[id] = true
-		}
-	}
-	return there, nil
-}
-
-// checkBudgetCap refuses a budget no row could hold: as a window, a cap without a period would never reset.
+// checkBudgetCap refuses a budget that is none: as a window, a cap without a period would never reset.
 func checkBudgetCap(b *configstoreTables.TableBudget) error {
 	caps := configstoreTables.TableBudget{MaxLimit: b.MaxLimit, ResetDuration: b.ResetDuration, ResetConfig: b.ResetConfig}
 	return caps.BeforeSave(nil)
 }
 
-// checkListedCaps refuses a budget of governance.budgets, or a rate limit of governance.rate_limits, that this sync applies
-// to a limit and that no row could hold. One that no limit gets from the file is not a cap: a row refuses its own.
-func (g *limitSync) checkListedCaps(changes *governanceChanges) error {
+// checkListedCaps refuses a budget of governance.budgets, or a rate limit of governance.rate_limits, that is no valid cap,
+// when this sync applies it to a limit or no owner of the file has it (unheldCaps). One whose owner takes no limit from the
+// file is not looked at.
+func (g *limitSync) checkListedCaps(file *configstore.GovernanceConfig, changes *governanceChanges) error {
+	budgets, rateLimits := unheldCaps(file)
 	for _, b := range slices.Concat(changes.budgetsToAdd, changes.budgetsToUpdate) {
-		if _, given := g.file.budgetPlaces[b.ID]; given {
+		if _, given := g.file.budgetPlaces[b.ID]; given || budgets[b.ID] {
 			if err := checkBudgetCap(&b); err != nil {
 				return fmt.Errorf("budget %q: %w", b.ID, err)
 			}
 		}
 	}
 	for _, rl := range slices.Concat(changes.rateLimitsToAdd, changes.rateLimitsToUpdate) {
-		if _, given := g.file.rateLimitPlaces[rl.ID]; given {
+		if _, given := g.file.rateLimitPlaces[rl.ID]; given || rateLimits[rl.ID] {
 			if err := rl.BeforeSave(nil); err != nil {
 				return fmt.Errorf("rate limit %q: %w", rl.ID, err)
 			}
@@ -1001,7 +889,7 @@ func (g *limitSync) checkCaps(ctx context.Context, tx *gorm.DB, file *configstor
 	}
 	for i := range file.ModelConfigs {
 		mc := &file.ModelConfigs[i]
-		if !configstore.ModelConfigsAreLimits(mc.Scope) || !g.modelConfigs[modelConfigPlace(mc)] {
+		if !g.modelConfigs[modelConfigPlace(mc)] {
 			continue
 		}
 		entry, stored := fmt.Sprintf("model config %q", mc.ID), findModelConfig(g.before.ModelConfigs, mc.ID)
@@ -1121,8 +1009,8 @@ func providerPlace(name string) configstoreTables.LimitPlace {
 	return configstoreTables.LimitPlace{Scope: configstoreTables.ModelConfigScopeGlobal, Provider: name, Model: configstoreTables.ModelConfigAllModels}
 }
 
-// effective is the file's governance section with what the store has now in place of each entry that is a limit and that
-// this sync does not apply, so a limit made from both has the file's caps of one and the stored caps of the other. An
+// effective is the file's governance section with what the store has now in place of each entry that this sync does not
+// apply, so a limit made from both has the file's caps of one and the stored caps of the other. An
 // unsettled entry's stored cap is its window's, which another entry may have lowered, so the file's counts when it is
 // higher; a window above it was raised in the dashboard.
 func (g *limitSync) effective(file *configstore.GovernanceConfig) *configstore.GovernanceConfig {
@@ -1152,23 +1040,17 @@ func (g *limitSync) effective(file *configstore.GovernanceConfig) *configstore.G
 			*rl = stored
 		}
 	}
-	listed := map[string]bool{}
 	for i := range out.Budgets {
 		storedBudget(&out.Budgets[i])
 	}
 	for i := range out.RateLimits {
 		storedRateLimit(&out.RateLimits[i])
-		listed[out.RateLimits[i].ID] = true
 	}
-	names := func(id *string) bool { return id == nil || listed[strings.TrimSpace(*id)] }
 	var without []rateLimitClaim // of the entries this sync does not apply, which name a rate limit and are stored without it
 	for i := range out.ModelConfigs {
 		mc := &out.ModelConfigs[i]
-		if !configstore.ModelConfigsAreLimits(mc.Scope) && !names(mc.RateLimitID) {
-			mc.RateLimitID = nil // its own row keeps the stored rate limit, which none of these limits can have
-		}
 		stored := findModelConfig(g.before.ModelConfigs, mc.ID)
-		if !configstore.ModelConfigsAreLimits(mc.Scope) || stored == nil || g.modelConfigs[modelConfigPlace(mc)] {
+		if stored == nil || g.modelConfigs[modelConfigPlace(mc)] {
 			continue
 		}
 		mc.ModelName, mc.Provider, mc.CalendarAligned = stored.ModelName, stored.Provider, stored.CalendarAligned
@@ -1285,9 +1167,8 @@ type rateLimitClaim struct {
 func giveRateLimits(file *configstore.GovernanceConfig, claims []rateLimitClaim, stored map[string]bool) {
 	named := map[string]bool{}
 	for i := range file.ModelConfigs {
-		if mc := &file.ModelConfigs[i]; configstore.ModelConfigsAreLimits(mc.Scope) {
-			named[(&ownerLimits{rateLimitID: &mc.RateLimitID, rateLimit: &mc.RateLimit}).rateLimitName()] = true
-		}
+		mc := &file.ModelConfigs[i]
+		named[(&ownerLimits{rateLimitID: &mc.RateLimitID, rateLimit: &mc.RateLimit}).rateLimitName()] = true
 	}
 	for _, o := range limitOwners {
 		for _, e := range o.entries(file) {
@@ -1317,7 +1198,7 @@ type limitLinker struct {
 	kind, id              string
 	budgetID, rateLimitID *string
 	budgetIDs             []string
-	asLimit, applied      bool
+	applied               bool
 }
 
 // limitLinkers lists the model configs and providers there are after this start: the file's, and the stored ones it
@@ -1347,12 +1228,11 @@ func (g *limitSync) limitLinkers(configData *ConfigData, changes *governanceChan
 	for i := range file.ModelConfigs {
 		mc := &file.ModelConfigs[i]
 		inFile[mc.ID] = true
-		linkers = append(linkers, limitLinker{kind: "model config", id: mc.ID, budgetID: mc.BudgetID, rateLimitID: mc.RateLimitID, budgetIDs: mc.BudgetIDs,
-			asLimit: configstore.ModelConfigsAreLimits(mc.Scope), applied: applied[mc.ID]})
+		linkers = append(linkers, limitLinker{kind: "model config", id: mc.ID, budgetID: mc.BudgetID, rateLimitID: mc.RateLimitID, budgetIDs: mc.BudgetIDs, applied: applied[mc.ID]})
 	}
 	for i := range g.before.ModelConfigs {
 		if mc := &g.before.ModelConfigs[i]; !inFile[mc.ID] && !(removes("model_configs") && fileManagedModelConfigScope(mc.Scope)) {
-			l := limitLinker{kind: "model config", id: mc.ID, rateLimitID: mc.RateLimitID, asLimit: configstore.ModelConfigsAreLimits(mc.Scope)}
+			l := limitLinker{kind: "model config", id: mc.ID, rateLimitID: mc.RateLimitID}
 			if l.rateLimitID != nil && ofOwners[*l.rateLimitID] {
 				l.rateLimitID = nil
 			}
@@ -1372,19 +1252,18 @@ func (g *limitSync) limitLinkers(configData *ConfigData, changes *governanceChan
 		if !stored[p.Name] {
 			return nil, fmt.Errorf("failed to create provider governance mapping for %s: no provider row found (budget_id=%v, rate_limit_id=%v)", p.Name, p.BudgetID, p.RateLimitID)
 		}
-		linkers = append(linkers, limitLinker{kind: "provider", id: p.Name, budgetID: p.BudgetID, rateLimitID: p.RateLimitID, asLimit: true, applied: g.providers[providerPlace(p.Name)]})
+		linkers = append(linkers, limitLinker{kind: "provider", id: p.Name, budgetID: p.BudgetID, rateLimitID: p.RateLimitID, applied: g.providers[providerPlace(p.Name)]})
 	}
 	for i := range g.before.Providers {
 		if p := &g.before.Providers[i]; !listed[p.Name] && !removes("providers") {
-			linkers = append(linkers, limitLinker{kind: "provider", id: p.Name, budgetID: p.BudgetID, rateLimitID: p.RateLimitID, asLimit: true})
+			linkers = append(linkers, limitLinker{kind: "provider", id: p.Name, budgetID: p.BudgetID, rateLimitID: p.RateLimitID})
 		}
 	}
 	return linkers, nil
 }
 
 // validateLinks refuses an applied entry that names a budget or rate limit that does not exist, and one that names what
-// another owner has when either of the two is a limit. validateModelConfigGovernanceOwnership asks the same
-// of the others from the stored rows. Two more are declaredLimits' to report: what the section of a file that decides leaves
+// another owner has. Two more are declaredLimits' to report: what the section of a file that decides leaves
 // out, and a budget in the budget_ids of a model config that a provider or another one has as its budget_id.
 func (g *limitSync) validateLinks(configData *ConfigData, changes *governanceChanges) error {
 	linkers, err := g.limitLinkers(configData, changes)
@@ -1422,7 +1301,7 @@ func (g *limitSync) validateLinks(configData *ConfigData, changes *governanceCha
 		}
 		for i := range linkers {
 			o := &linkers[i]
-			if named := link(o); (o.kind != l.kind || o.id != l.id) && (o.asLimit || l.asLimit) && named != nil && strings.TrimSpace(*named) == id {
+			if named := link(o); (o.kind != l.kind || o.id != l.id) && named != nil && strings.TrimSpace(*named) == id {
 				return fmt.Errorf("%s %q is already linked to %s %q; cannot link to %s %q", field, id, o.kind, o.id, l.kind, l.id)
 			}
 		}
@@ -1434,7 +1313,7 @@ func (g *limitSync) validateLinks(configData *ConfigData, changes *governanceCha
 		}
 		b := budgets[id]
 		if b == nil {
-			if l.asLimit && (leftOut("budgets") || l.kind == "provider" && stated[id]) {
+			if leftOut("budgets") || l.kind == "provider" && stated[id] {
 				return nil
 			}
 			return fmt.Errorf("budget_id %q referenced by %s %q does not exist", id, l.kind, l.id)
@@ -1448,7 +1327,7 @@ func (g *limitSync) validateLinks(configData *ConfigData, changes *governanceCha
 		if id = strings.TrimSpace(id); id == "" {
 			return nil
 		}
-		if !rateLimits[id] && l.asLimit && leftOut("rate_limits") {
+		if !rateLimits[id] && leftOut("rate_limits") {
 			return nil
 		}
 		if !rateLimits[id] {
@@ -1487,33 +1366,6 @@ func (g *limitSync) validateLinks(configData *ConfigData, changes *governanceCha
 		}
 	}
 	return nil
-}
-
-// withoutLimits takes what is a limit out of the merged governance config, which the prune then compares with the file:
-// save has removed what the file no longer has.
-func (g *limitSync) withoutLimits(governance *configstore.GovernanceConfig) {
-	asLimit, rateLimits := map[string]bool{}, map[string]bool{}
-	for i := range g.stored {
-		l := &g.stored[i]
-		for _, w := range l.Windows {
-			asLimit[w.ID] = true
-		}
-		for _, row := range l.V2Rows {
-			switch row.Kind {
-			case configstoreTables.V2KindBudget:
-				asLimit[row.V2ID] = true
-			case configstoreTables.V2KindRateLimit:
-				rateLimits[row.V2ID] = true
-			}
-		}
-	}
-	governance.Budgets = slices.DeleteFunc(governance.Budgets, func(b configstoreTables.TableBudget) bool {
-		return asLimit[b.ID] || g.has(configstoreTables.V2KindBudget, b.ID)
-	})
-	governance.RateLimits = slices.DeleteFunc(governance.RateLimits, func(rl configstoreTables.TableRateLimit) bool {
-		return rateLimits[rl.ID] || g.has(configstoreTables.V2KindRateLimit, rl.ID)
-	})
-	governance.ModelConfigs = slices.DeleteFunc(governance.ModelConfigs, func(mc configstoreTables.TableModelConfig) bool { return configstore.ModelConfigsAreLimits(mc.Scope) })
 }
 
 // storedPlace is the place of a stored limit.
@@ -1582,8 +1434,8 @@ func (g *limitSync) has(kind, id string) bool {
 	if kind == configstoreTables.V2KindRateLimit {
 		places = g.file.rateLimitPlaces
 	}
-	if place, placed := places[id]; placed {
-		return limitsHaveWindows(place.Scope)
+	if _, placed := places[id]; placed {
+		return true
 	}
 	return slices.ContainsFunc(g.steps, func(s limitStep) bool {
 		return slices.ContainsFunc(s.kept, func(c keptCap) bool { return c.row.Kind == kind && c.row.V2ID == id })
@@ -1648,7 +1500,7 @@ func (g *limitSync) pair() {
 		for i := range g.file.Limits {
 			l := &g.file.Limits[i]
 			held, own := at[l.LimitPlace], byID[l.ID]
-			if !limitsHaveWindows(l.Scope) || placed[i] || own == nil || done[own.ID] || storedPlace(&own.TableLimit) == l.LimitPlace || held != nil && !done[held.ID] {
+			if placed[i] || own == nil || done[own.ID] || storedPlace(&own.TableLimit) == l.LimitPlace || held != nil && !done[held.ID] {
 				continue
 			}
 			from := storedPlace(&own.TableLimit)
@@ -1671,13 +1523,13 @@ func (g *limitSync) pair() {
 	from := make([]*configstore.StoredLimit, len(g.file.Limits))
 	for i := range g.file.Limits {
 		l := &g.file.Limits[i]
-		if own := byID[l.ID]; !placed[i] && limitsHaveWindows(l.Scope) && own != nil && !done[own.ID] && storedPlace(&own.TableLimit) != l.LimitPlace {
+		if own := byID[l.ID]; !placed[i] && own != nil && !done[own.ID] && storedPlace(&own.TableLimit) != l.LimitPlace {
 			from[i], g.left[own.ID] = own, true
 		}
 	}
 	for i := range g.file.Limits {
 		l := &g.file.Limits[i]
-		if placed[i] || !limitsHaveWindows(l.Scope) {
+		if placed[i] {
 			continue
 		}
 		held := at[l.LimitPlace]
@@ -1807,18 +1659,6 @@ func (g *limitSync) applies(row configstoreTables.TableLimitV2Row) bool {
 	return row.Kind == configstoreTables.V2KindBudget && g.budgets[row.V2ID] || row.Kind == configstoreTables.V2KindRateLimit && g.rateLimits[row.V2ID]
 }
 
-// givesAway reports whether the file has a budget of stored on a place whose limits are rows.
-func (g *limitSync) givesAway(stored *configstore.StoredLimit) bool {
-	toRow := func(id string) bool {
-		to, given := g.file.budgetPlaces[id]
-		return id != "" && given && !limitsHaveWindows(to.Scope)
-	}
-	return slices.ContainsFunc(stored.Windows, func(w configstoreTables.TableLimitWindow) bool { return toRow(w.ID) }) ||
-		slices.ContainsFunc(stored.V2Rows, func(row configstoreTables.TableLimitV2Row) bool {
-			return row.Kind == configstoreTables.V2KindBudget && toRow(row.V2ID)
-		})
-}
-
 // findUnsettled adds to unsettled the entries that share a cap of a stored window when one of them is applied or leaves
 // the limit, and reports whether it found new ones.
 func (g *limitSync) findUnsettled() bool {
@@ -1856,6 +1696,19 @@ func (g *limitSync) findUnsettled() bool {
 	return found
 }
 
+// findUngiven takes as applied each budget of file that its limit gave up and that stayed out of the limit its entry names
+// only because the entry did not change (unmoved): no limit would have it. It reports whether it found one.
+func (g *limitSync) findUngiven(file *configstore.GovernanceConfig) bool {
+	found := false
+	for i := range file.Budgets {
+		id := file.Budgets[i].ID
+		if _, stored := g.budgetsAt[id]; stored && !g.budgets[id] && !g.has(configstoreTables.V2KindBudget, id) {
+			g.budgets[id], found = true, true
+		}
+	}
+	return found
+}
+
 // save makes the limits what config.json says. A place none of whose entries this sync applies is left
 // alone, so its limit stays as the dashboard has it.
 func (g *limitSync) save(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB) error {
@@ -1874,9 +1727,7 @@ func (g *limitSync) save(ctx context.Context, store configstore.ConfigStore, tx 
 		if l := storedFor[w.To]; l != nil && windowOf(l, &w.ID) != nil {
 			continue
 		}
-		if limitsHaveWindows(w.To.Scope) {
-			moved[w.ID], touched[w.From], touched[w.To] = true, true, true
-		}
+		moved[w.ID], touched[w.From], touched[w.To] = true, true, true
 	}
 	for i := range g.stored { // no window shows that a rate limit goes to another owner
 		from := storedPlace(&g.stored[i].TableLimit)
@@ -1931,7 +1782,7 @@ func (g *limitSync) save(ctx context.Context, store configstore.ConfigStore, tx 
 	}
 	for i := range g.steps {
 		s := &g.steps[i]
-		applied := g.file.fileDecides && (fileRemovesLimitsOf(s.place.Scope) || s.stored != nil && g.givesAway(s.stored)) || touched[s.place] || g.modelConfigs[s.place] || g.ownerApplied(s.place) || s.stored == nil || s.whole != nil || slices.ContainsFunc(s.rows(), g.applies)
+		applied := g.file.fileDecides && fileRemovesLimitsOf(s.place.Scope) || touched[s.place] || g.modelConfigs[s.place] || g.ownerApplied(s.place) || s.stored == nil || s.whole != nil || slices.ContainsFunc(s.rows(), g.applies)
 		if s.stored != nil {
 			from := storedPlace(&s.stored.TableLimit)
 			applied = applied || from != s.place || touched[from] || g.left[s.stored.ID] || slices.ContainsFunc(s.stored.V2Rows, func(row configstoreTables.TableLimitV2Row) bool {
@@ -2375,9 +2226,6 @@ func (g *limitSync) keptCaps(place configstoreTables.LimitPlace, file *fileLimit
 			places = g.file.rateLimitPlaces
 		}
 		to, given := places[row.V2ID]
-		if given && row.Kind == configstoreTables.V2KindRateLimit && !fileStatesLimitsOf(place.Scope) && !limitsHaveWindows(to.Scope) {
-			given = false // the file cannot take it from here: both owners have one
-		}
 		if row.V2ID != "" && (given && to != place || slices.ContainsFunc(file.Rows, sameEntry(row))) {
 			return false
 		}

@@ -583,7 +583,7 @@ func WriteJSONFile(path string, value any) error {
 // CountKnownTables returns row counts for tables touched by the shared seed.
 func CountKnownTables(ctx context.Context, configDB, logsDB *gorm.DB) (map[string]int64, error) {
 	out := map[string]int64{}
-	for _, table := range []string{"config_providers", "config_keys", "config_models", "governance_customers", "governance_teams", "governance_virtual_keys", "governance_virtual_key_provider_configs", "governance_budgets", "governance_rate_limits", "folders", "prompts", "prompt_versions", "config_mcp_clients"} {
+	for _, table := range []string{"config_providers", "config_keys", "config_models", "governance_customers", "governance_teams", "governance_virtual_keys", "governance_virtual_key_provider_configs", "governance_limits", "governance_limit_windows", "folders", "prompts", "prompt_versions", "config_mcp_clients"} {
 		var count int64
 		if err := configDB.WithContext(ctx).Table(table).Count(&count).Error; err != nil {
 			return nil, fmt.Errorf("count table %s: %w", table, err)

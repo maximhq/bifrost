@@ -14,7 +14,6 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
-	"github.com/maximhq/bifrost/framework/migrator"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -1053,21 +1052,21 @@ func testAVirtualKeysLimits(t *testing.T, s *RDBConfigStore) {
 	require.EqualValues(t, 1, windows)
 }
 
-// TestPagesOfModelConfigsHoldLimitsAndRowsOnce checks the pages of the model config list give every config of either
-// table once, newest first, and count them all.
-func TestPagesOfModelConfigsHoldLimitsAndRowsOnce(t *testing.T) {
+// TestPagesOfModelConfigsHoldEachOnce checks the pages of the model config list give every config once, newest first, and
+// count them all.
+func TestPagesOfModelConfigsHoldEachOnce(t *testing.T) {
 	onEachLimitStore(t, func(t *testing.T, s *RDBConfigStore) {
 		ctx, now := context.Background(), time.Now().UTC().Truncate(time.Second)
+		require.NoError(t, s.CreateVirtualKey(ctx, &tables.TableVirtualKey{ID: "p", Name: "p", Value: *schemas.NewSecretVar("sk-bf-p")}))
 		var want []string
 		for i := range 7 {
 			id, model, at := "config-"+strconv.Itoa(i), "model-"+strconv.Itoa(i), now.Add(-time.Duration(i/2)*time.Minute)
-			if i%2 == 0 {
-				saveModelConfig(t, s, &tables.TableModelConfig{ID: id, ModelName: model}, ModelConfigLimitEdit{V2LimitEdit: tables.V2LimitEdit{Budgets: &[]tables.TableBudget{{MaxLimit: 1, ResetDuration: "1d"}}}}, true)
-				require.NoError(t, s.DB().Model(&tables.TableLimit{}).Where("id = ?", id).UpdateColumn("created_at", at).Error)
-			} else {
-				project := "p"
-				require.NoError(t, s.DB().Create(&tables.TableModelConfig{ID: id, ModelName: model, Scope: "project", ScopeID: &project, CreatedAt: at}).Error)
+			mc := &tables.TableModelConfig{ID: id, ModelName: model}
+			if i%2 == 1 {
+				mc.Scope, mc.ScopeID = tables.ModelConfigScopeVirtualKey, new("p")
 			}
+			saveModelConfig(t, s, mc, ModelConfigLimitEdit{V2LimitEdit: tables.V2LimitEdit{Budgets: &[]tables.TableBudget{{MaxLimit: 1, ResetDuration: "1d"}}}}, true)
+			require.NoError(t, s.DB().Model(&tables.TableLimit{}).Where("id = ?", id).UpdateColumn("created_at", at).Error)
 			want = append(want, id)
 		}
 		// Two of one time come by ID, the higher first.
@@ -1082,86 +1081,36 @@ func TestPagesOfModelConfigsHoldLimitsAndRowsOnce(t *testing.T) {
 			}
 		}
 		require.Equal(t, want, got)
-		page, total, err := s.GetModelConfigsPaginated(ctx, ModelConfigsQueryParams{Scope: "project", ScopeID: "p"})
+		page, total, err := s.GetModelConfigsPaginated(ctx, ModelConfigsQueryParams{Scope: tables.ModelConfigScopeVirtualKey, ScopeID: "p"})
 		require.NoError(t, err)
 		require.EqualValues(t, 3, total)
 		require.Len(t, page, 3)
 	})
 }
 
-// TestARegisteredOwnersKeptRowsAreInNoList checks an owner a build adds with RegisterLimitOwner: its limit is one with
-// windows, the budgets and the rate limit its rows still name are read by no list, and an owner that takes one of their
-// IDs gets it empty. The rate limit is in the lists until the build made the limit from it.
-func TestARegisteredOwnersKeptRowsAreInNoList(t *testing.T) {
-	const clubs = "clubs"
-	owners, kept := slices.Clone(limitOwners), registeredKeptLimits
-	t.Cleanup(func() { limitOwners, registeredKeptLimits = owners, kept })
+// TestARegisteredOwnerHasOneLimit checks an owner a build adds with RegisterLimitOwner: its limit is one with windows, shown
+// with budgets that name the owner.
+func TestARegisteredOwnerHasOneLimit(t *testing.T) {
+	owners := slices.Clone(limitOwners)
+	t.Cleanup(func() { limitOwners = owners })
 	require.False(t, OwnerLimitIsStored("club"))
 	require.False(t, ShownAsBudgets("club"))
 	RegisterLimitOwner("club", "business_unit_id")
 	RegisterLimitOwner("club", "business_unit_id")
 	require.Len(t, limitOwners, len(owners)+1, "an owner is registered once")
-	RegisterKeptLimits(KeptLimits{Migration: "convert_clubs", RateLimits: []string{clubs}})
 	require.True(t, OwnerLimitIsStored("club"))
 	require.True(t, ShownAsBudgets("club"))
 
-	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
-		ctx, s := t.Context(), v2Seed{t: t, db: db, now: time.Now().UTC().Truncate(time.Second)}
-		store := &RDBConfigStore{logger: testMigrationLogger}
-		store.db.Store(raw)
-		lists := func() (budgets, rates []string) {
-			bs, err := store.GetBudgets(ctx)
-			require.NoError(t, err)
-			for _, b := range bs {
-				budgets = append(budgets, b.ID)
-			}
-			rs, err := store.GetRateLimits(ctx)
-			require.NoError(t, err)
-			for _, r := range rs {
-				rates = append(rates, r.ID)
-			}
-			return budgets, rates
-		}
-		s.budget("b-alone", "1d", 1, 0, time.Hour)
-		s.budget("b-club", "1d", 5, 2, time.Hour)
-		require.NoError(t, db.Table("governance_budgets").Where("id = ?", "b-club").Update("business_unit_id", "chess").Error)
-		s.rate("r-alone", "1d", 0, "", 0, time.Hour)
-		s.rate("r-club", "1d", 30, "", 0, time.Hour)
-		budgets, rates := lists()
-		require.Equal(t, []string{"b-alone"}, budgets)
-		require.ElementsMatch(t, []string{"r-alone", "r-club"}, rates, "no club names a rate limit whose limit was made yet")
-
-		type club struct {
-			ID          string `gorm:"primaryKey;type:varchar(255)"`
-			RateLimitID *string
-		}
-		require.NoError(t, db.AutoMigrate(&club{}))
-		t.Cleanup(func() { _ = db.Migrator().DropTable(clubs) })
-		require.NoError(t, db.Create(&club{ID: "chess", RateLimitID: new("r-club")}).Error)
-		require.NoError(t, RunSingleMigration(ctx, nil, raw, testMigrationLogger, &migrator.Migration{ID: "convert_clubs", Migrate: func(*gorm.DB) error { return nil }}))
-		require.NoError(t, FollowKeptLimits(ctx, raw))
-		budgets, rates = lists()
-		require.Equal(t, []string{"b-alone"}, budgets)
-		require.Equal(t, []string{"r-alone"}, rates)
-
-		// The limit of an owner a build adds is shown with budgets that name that owner.
+	onEachLimitStore(t, func(t *testing.T, s *RDBConfigStore) {
+		db := s.DB()
 		limit := &tables.TableLimit{ID: "l-club", Scope: "club", ScopeID: new("chess"), Model: "*"}
 		require.NoError(t, db.Create(limit).Error)
 		require.NoError(t, db.Omit("Limit").Create(&tables.TableLimitWindow{ID: "w-club", LimitID: limit.ID, ResetPeriod: "1d", MaxCost: new(5.0)}).Error)
-		shown, err := ShownOwnerLimits(ctx, raw, "club", []string{"chess", "go"})
+		shown, err := ShownOwnerLimits(t.Context(), db, "club", []string{"chess", "go"})
 		require.NoError(t, err)
 		require.Len(t, shown, 1)
 		require.Len(t, shown["chess"].Budgets, 1)
 		require.Equal(t, []any{"w-club", new("chess")}, []any{shown["chess"].Budgets[0].ID, shown["chess"].Budgets[0].BusinessUnitID})
-
-		require.NoError(t, ReleaseKeptLimits(ctx, raw, []string{"b-club"}, []string{"r-club"}))
-		budgets, rates = lists()
-		require.ElementsMatch(t, []string{"b-alone", "b-club", "w-club"}, budgets, "the limit is in the lists as what shows it")
-		require.ElementsMatch(t, []string{"r-alone", "r-club"}, rates)
-		released, err := store.GetBudget(ctx, "b-club")
-		require.NoError(t, err)
-		require.Zero(t, released.CurrentUsage)
-		require.Nil(t, released.BusinessUnitID)
 	})
 }
 
@@ -1184,21 +1133,21 @@ func TestAPageOfModelConfigsReadsOnlyItsLimits(t *testing.T) {
 			_, _, err := traced.GetModelConfigsPaginated(ctx, params)
 			return err
 		}) {
-			if strings.Contains(plan, "UNION ALL") {
-				pages = append(pages, plan)
-			} else if strings.Contains(plan, "count(*)") {
+			if strings.Contains(plan, "count(*)") {
 				counts = append(counts, plan)
+			} else if strings.Contains(plan, " LIMIT ") {
+				pages = append(pages, plan)
 			}
 		}
 		require.Len(t, pages, 1)
-		require.Len(t, counts, 2)
+		require.Len(t, counts, 1)
 		return pages, counts
 	}
 	for _, ctx := range []context.Context{context.Background(), restricted} {
 		pages, counts := pageOf(ctx, ModelConfigsQueryParams{Limit: 25})
 		require.Contains(t, pages[0], "Index Scan Backward using idx_limits_created_at_id on governance_limits")
 		require.Equal(t, 1, strings.Count(pages[0], "on governance_limits"), pages[0])
-		require.Equal(t, 1, strings.Count(strings.Join(counts, "\n"), "on governance_limits"), counts)
+		require.Equal(t, 1, strings.Count(counts[0], "on governance_limits"), counts)
 	}
 	pages, _ := pageOf(restricted, ModelConfigsQueryParams{Scope: "global", ScopeID: "nobody"})
 	require.Contains(t, pages[0], "idx_limit_place")
@@ -1372,7 +1321,7 @@ func listedRows(t *testing.T, store *RDBConfigStore) (configs, budgets, rates []
 func TestAnOwnersOwnLimitIsNoModelConfig(t *testing.T) {
 	scopes, owners := LimitModelConfigScopes(), modelConfigOwners()
 	t.Cleanup(func() { limitModelConfigScopes, modelConfigOwnerTables = scopes, owners })
-	require.False(t, ModelConfigsAreLimits("club"))
+	require.False(t, ScopeHasModelConfigs("club"))
 	tables.RegisterModelConfigScope("club")
 	RegisterModelConfigOwner("club", "clubs")
 	RegisterModelConfigOwner("club", "clubs")
@@ -1402,7 +1351,7 @@ func TestAnOwnersOwnLimitIsNoModelConfig(t *testing.T) {
 		limit("chess-gpt", "club", "chess", "openai", "gpt-4o")
 		limit("go-gpt", "club", "go", "", "gpt-4o")
 		limit("global", tables.ModelConfigScopeGlobal, "", "", "*")
-		// A row such a scope had before is what a limit was made from.
+		// A row such a scope had before is in no list.
 		require.NoError(t, db.Create(&tables.TableModelConfig{ID: "kept", ModelName: "o1", Scope: "club", ScopeID: new("chess")}).Error)
 		require.NoError(t, db.Create(&tables.TableLimitCounter{WindowID: "w-chess", Cost: 2, Tokens: 20, WindowStart: &now}).Error)
 
@@ -1465,9 +1414,8 @@ func TestAnOwnersOwnLimitIsNoModelConfig(t *testing.T) {
 	})
 }
 
-// TestKeptRowsAreInNoList checks the rows limits were made from are in no list of model configs, budgets or rate limits,
-// also once the limit is deleted, while a row nobody ever held still is, and one that a project's model config holds beside a
-// row no limit was made from.
+// TestKeptRowsAreInNoList checks that no list of model configs, budgets or rate limits has a row of an older version,
+// whether a limit was made from it or not, and that deleting the limit or its owner leaves every one of those rows.
 func TestKeptRowsAreInNoList(t *testing.T) {
 	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
 		ctx, s := t.Context(), v2Seed{t: t, db: db, now: time.Now().UTC().Truncate(time.Second)}
@@ -1503,125 +1451,33 @@ func TestKeptRowsAreInNoList(t *testing.T) {
 		openai := tables.LimitPlace{Scope: "global", Provider: "openai", Model: "*"}.DerivedLimitID()
 		key := tables.LimitPlace{Scope: "virtual_key", ScopeID: "ci", Model: "*"}.DerivedLimitID()
 		keyOpenAI := tables.LimitPlace{Scope: "virtual_key", ScopeID: "ci", Provider: "openai", Model: "*"}.DerivedLimitID()
+		rows := func() (all [3][]map[string]any) {
+			for i, table := range []string{"governance_model_configs", "governance_budgets", "governance_rate_limits"} {
+				require.NoError(t, db.Table(table).Order("id").Find(&all[i]).Error)
+			}
+			return all
+		}
+		before := rows()
 		configs, budgets, rates := lists()
-		require.ElementsMatch(t, []string{openai, "mc-model", "mc-project", "mc-ml", "mc-ops", key, keyOpenAI, "mc-key"}, configs)
-		require.ElementsMatch(t, []string{"b-openai", "b-model", "b-alone", "b-project", "b-key", "b-key-openai", "b-key-model"}, budgets)
-		require.ElementsMatch(t, []string{openai, "mc-model", "r-alone", key, "r-ml", "r-ops"}, rates)
+		require.ElementsMatch(t, []string{openai, "mc-model", key, keyOpenAI, "mc-key"}, configs)
+		require.ElementsMatch(t, []string{"b-openai", "b-model", "b-key", "b-key-openai", "b-key-model"}, budgets)
+		require.ElementsMatch(t, []string{openai, "mc-model", key}, rates)
 		vk, err := store.GetVirtualKey(ctx, "ci")
 		require.NoError(t, err)
 		require.Empty(t, vk.Budgets)
 		require.Nil(t, vk.RateLimitID)
 		require.Empty(t, vk.ProviderConfigs[0].Budgets)
 		require.NoError(t, store.DeleteVirtualKey(ctx, "ci"))
-		var left []string
-		require.NoError(t, db.Table("governance_budgets").Where("id LIKE ?", "b-key%").Pluck("id", &left).Error)
-		require.Empty(t, left, "the rows go with the key")
-		require.NoError(t, db.Table("governance_model_configs").Where("scope_id = ?", "ci").Pluck("id", &left).Error)
-		require.Empty(t, left)
-
 		require.NoError(t, store.DeleteModelConfig(ctx, "mc-model"))
 		require.NoError(t, store.DeleteModelConfig(ctx, openai))
 		require.ErrorIs(t, store.DeleteModelConfig(ctx, "mc-model"), ErrNotFound)
 		_, err = store.GetModelConfigByID(ctx, "mc-model")
 		require.ErrorIs(t, err, ErrNotFound)
 		configs, budgets, rates = lists()
-		require.ElementsMatch(t, []string{"mc-project", "mc-ml", "mc-ops"}, configs)
-		require.ElementsMatch(t, []string{"b-alone", "b-project"}, budgets)
-		require.ElementsMatch(t, []string{"r-alone", "r-ml", "r-ops"}, rates)
-	})
-}
-
-// club, clubBudget, clubRoom and clubPass are the tables of a build whose clubs held budgets and rate limits before their limits had
-// windows.
-type (
-	club struct {
-		ID string `gorm:"primaryKey;type:varchar(255)"`
-	}
-	clubBudget struct {
-		ClubID   string `gorm:"primaryKey;type:varchar(255)"`
-		BudgetID string `gorm:"primaryKey;type:varchar(255);index"`
-	}
-	clubRoom struct {
-		ID          string  `gorm:"primaryKey;type:varchar(255)"`
-		BudgetID    *string `gorm:"type:varchar(255);index"`
-		RateLimitID *string `gorm:"type:varchar(255);index"`
-	}
-	clubPass struct {
-		ClubID      string `gorm:"primaryKey;type:varchar(255)"`
-		RateLimitID string `gorm:"primaryKey;type:varchar(255);index"`
-	}
-)
-
-// keepClubRows registers the rows of clubs as those the step convert_clubs made limits from.
-func keepClubRows(t *testing.T) {
-	t.Helper()
-	registered := registeredKeptLimits
-	t.Cleanup(func() { registeredKeptLimits = registered })
-	RegisterKeptLimits(KeptLimits{Migration: "convert_clubs", Budgets: []string{"club_rooms"}, BudgetLinks: []string{"club_budgets"}, RateLimits: []string{"club_rooms"},
-		RateLimitLinks: []string{"club_passes"}, ModelConfigScopes: []string{"club"}})
-}
-
-// TestRowsABuildKeepsAreInNoList checks the rows a build names with RegisterKeptLimits: a pool opened before the build's
-// step ran lists them, also when the build has not made its tables yet, and one opened after it leaves out the budgets,
-// the rate limits and the model configs, but not a budget another owner has as its own. An owner that takes the ID of one
-// gets it back empty, and the kept row that named it no longer does.
-func TestRowsABuildKeepsAreInNoList(t *testing.T) {
-	keepClubRows(t)
-	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
-		ctx, s := t.Context(), v2Seed{t: t, db: db, now: time.Now().UTC().Truncate(time.Second)}
-		store := &RDBConfigStore{logger: testMigrationLogger}
-		store.db.Store(raw)
-		require.NoError(t, FollowKeptLimits(ctx, raw))
-		requireLists := func(when string, configs, budgets, rates []string) {
-			t.Helper()
-			c, b, r := listedRows(t, store)
-			require.ElementsMatch(t, configs, c, when)
-			require.ElementsMatch(t, budgets, b, when)
-			require.ElementsMatch(t, rates, r, when)
-		}
-		s.budget("b-alone", "1d", 1, 0, time.Hour)
-		s.budget("b-club", "1d", 5, 2, time.Hour)
-		s.budget("b-room", "1d", 5, 2, time.Hour)
-		s.rate("r-alone", "1d", 30, "", 0, time.Hour)
-		s.rate("r-room", "1d", 30, "", 0, time.Hour)
-		s.rate("r-pass", "1d", 30, "", 0, time.Hour)
-		s.rate("r-config", "1d", 30, "", 0, time.Hour)
-		s.config("mc-club", "club", "chess", "gone", "gpt-4o", withRate("r-config"))
-		s.budget("b-config", "1d", 5, 2, time.Hour, ofConfig("mc-club"))
-		s.config("mc-project", "project", "bot", "", "*")
-		s.budget("b-project", "1d", 5, 2, time.Hour, ofConfig("mc-project"))
-		budgets, rates := []string{"b-alone", "b-club", "b-room", "b-project", "b-config"}, []string{"r-alone", "r-room", "r-pass", "r-config"}
-		requireLists("without the tables", []string{"mc-club", "mc-project"}, budgets, rates)
-
-		require.NoError(t, db.AutoMigrate(&club{}, &clubBudget{}, &clubRoom{}, &clubPass{}))
-		require.NoError(t, db.Create(&club{ID: "chess"}).Error)
-		require.NoError(t, db.Create([]clubBudget{{"chess", "b-club"}, {"chess", "b-project"}}).Error)
-		require.NoError(t, db.Create(&clubRoom{ID: "hall", BudgetID: new("b-room"), RateLimitID: new("r-room")}).Error)
-		require.NoError(t, db.Create(&clubPass{ClubID: "chess", RateLimitID: "r-pass"}).Error)
-		require.NoError(t, FollowKeptLimits(ctx, raw))
-		requireLists("before the step", []string{"mc-club", "mc-project"}, budgets, rates)
-
-		require.NoError(t, RunSingleMigration(ctx, nil, raw, testMigrationLogger, &migrator.Migration{ID: "convert_clubs", Migrate: func(*gorm.DB) error { return nil }}))
-		require.NoError(t, FollowKeptLimits(ctx, raw))
-		requireLists("after the step", []string{"mc-project"}, []string{"b-alone", "b-project"}, []string{"r-alone"})
-		require.ErrorIs(t, store.DeleteModelConfig(ctx, "mc-club"), ErrNotFound)
-
-		require.NoError(t, ReleaseKeptLimits(ctx, raw, []string{"b-club", "b-room", "b-config"}, []string{"r-room", "r-pass", "r-config"}))
-		requireLists("once released", []string{"mc-project"}, budgets, rates)
-		for _, id := range []string{"b-club", "b-room", "b-config"} {
-			released, err := store.GetBudget(ctx, id)
-			require.NoError(t, err)
-			require.Zero(t, released.CurrentUsage, id)
-			require.Nil(t, released.ModelConfigID, id)
-		}
-		var links, rooms []string
-		require.NoError(t, db.Table("club_budgets").Pluck("budget_id", &links).Error)
-		require.Equal(t, []string{"b-project"}, links)
-		require.NoError(t, db.Table("club_rooms").Where("budget_id IS NULL AND rate_limit_id IS NULL").Pluck("id", &rooms).Error)
-		require.Equal(t, []string{"hall"}, rooms)
-		var passes int64
-		require.NoError(t, db.Table("club_passes").Count(&passes).Error)
-		require.Zero(t, passes)
+		require.Empty(t, configs)
+		require.Empty(t, budgets)
+		require.Empty(t, rates)
+		require.Equal(t, before, rows())
 	})
 }
 
@@ -1675,54 +1531,6 @@ func postgresPlans(t *testing.T, db *gorm.DB, fn func(db *gorm.DB) error) []stri
 // listReadPerRow matches a plan that goes through the whole list of an IN or NOT IN for each row it tests, which Postgres
 // does once it expects the list not to fit in its memory for one query.
 var listReadPerRow = regexp.MustCompile(`SubPlan \d+\s+->\s+Materialize`)
-
-// TestLeavingOutKeptRowsReadsThemOnce checks Postgres leaves out the budgets and rate limits limits were made from, and
-// gives them back, without going through all kept rows for each row it reads, however many there are, those a build
-// registered included.
-func TestLeavingOutKeptRowsReadsThemOnce(t *testing.T) {
-	keepClubRows(t)
-	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
-		if raw.Name() != "postgres" {
-			t.Skip("reads the plans of Postgres")
-		}
-		const kept = 5000
-		now, day := time.Now().UTC(), "1d"
-		budgets, rates, configs := make([]tables.TableBudget, kept), make([]tables.TableRateLimit, kept), make([]tables.TableModelConfig, kept)
-		for i := range kept {
-			id := strconv.Itoa(i)
-			configs[i] = tables.TableModelConfig{ID: "mc-" + id, Scope: "global", ModelName: "model-" + id, RateLimitID: notEmpty("r-" + id), CreatedAt: now, UpdatedAt: now}
-			budgets[i] = tables.TableBudget{ID: "b-" + id, MaxLimit: 1, ResetDuration: day, LastReset: now, ModelConfigID: &configs[i].ID, CreatedAt: now, UpdatedAt: now}
-			rates[i] = tables.TableRateLimit{ID: "r-" + id, TokenMaxLimit: schemas.Ptr(int64(1)), TokenResetDuration: &day, TokenLastReset: now, RequestLastReset: now, CreatedAt: now, UpdatedAt: now}
-		}
-		require.NoError(t, db.CreateInBatches(rates, 1000).Error)
-		require.NoError(t, db.CreateInBatches(configs, 1000).Error)
-		require.NoError(t, db.CreateInBatches(budgets, 1000).Error)
-		clubBudgets, clubRooms := make([]clubBudget, kept), make([]clubRoom, kept)
-		for i := range kept {
-			id := strconv.Itoa(kept + i)
-			budgets[i].ID, budgets[i].ModelConfigID, rates[i].ID = "b-"+id, nil, "r-"+id
-			clubBudgets[i], clubRooms[i] = clubBudget{"chess", budgets[i].ID}, clubRoom{ID: id, RateLimitID: &rates[i].ID}
-		}
-		require.NoError(t, db.AutoMigrate(&clubBudget{}, &clubRoom{}, &clubPass{}))
-		require.NoError(t, db.CreateInBatches(rates, 1000).Error)
-		require.NoError(t, db.CreateInBatches(budgets, 1000).Error)
-		require.NoError(t, db.CreateInBatches(clubBudgets, 1000).Error)
-		require.NoError(t, db.CreateInBatches(clubRooms, 1000).Error)
-		require.NoError(t, RunSingleMigration(t.Context(), nil, raw, testMigrationLogger, &migrator.Migration{ID: "convert_clubs", Migrate: func(*gorm.DB) error { return nil }}))
-		require.NoError(t, FollowKeptLimits(t.Context(), raw))
-		for _, plan := range postgresPlans(t, raw, func(db *gorm.DB) error {
-			var b []tables.TableBudget
-			var r []tables.TableRateLimit
-			err := errors.Join(WithoutKeptBudgets(db).Find(&b).Error, WithoutKeptRateLimits(db).Find(&r).Error,
-				ReleaseKeptLimits(t.Context(), db, []string{"b-1", "b-2"}, []string{"r-1", "r-2"}))
-			require.Empty(t, b)
-			require.Empty(t, r)
-			return err
-		}) {
-			require.NotRegexp(t, listReadPerRow, plan)
-		}
-	})
-}
 
 // TestATeamAndACustomerLoseARateLimitTheyShareWithAModel checks a team and a customer read without a rate limit that is
 // a model's limit with windows now, by every read, keep one of their own, and leave the shared row where it is.
@@ -1981,7 +1789,7 @@ func TestTwoSavesOfOneOwnerLeaveOneLimit(t *testing.T) {
 }
 
 // TestWhatATeamsLimitWasMadeFromIsInNoRead checks a converted team shows its limit and not the rows it was made from, that
-// a delete of the team leaves its old budgets where they are and in no list, and that a row nobody holds still is in one.
+// a delete of the team leaves its old budgets where they are and in no list, and that a row nobody holds is in none.
 func TestWhatATeamsLimitWasMadeFromIsInNoRead(t *testing.T) {
 	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
 		ctx, s := t.Context(), v2Seed{t: t, db: db, now: time.Now().UTC().Truncate(time.Second)}
@@ -2016,10 +1824,10 @@ func TestWhatATeamsLimitWasMadeFromIsInNoRead(t *testing.T) {
 		require.Len(t, team.Budgets, 1)
 		require.Equal(t, []any{"b-ml", 100.0, 80.0}, []any{team.Budgets[0].ID, team.Budgets[0].MaxLimit, team.Budgets[0].CurrentUsage})
 		require.Equal(t, []any{ownerLimitID(tables.LimitScopeTeam, "ml"), int64(7)}, []any{*team.RateLimitID, team.RateLimit.TokenCurrentUsage})
-		require.ElementsMatch(t, []string{"b-ml", "b-alone", "r-alone", ownerLimitID(tables.LimitScopeTeam, "ml")}, lists())
+		require.ElementsMatch(t, []string{"b-ml", ownerLimitID(tables.LimitScopeTeam, "ml")}, lists())
 
 		require.NoError(t, store.DeleteTeam(ctx, "ml"))
-		require.ElementsMatch(t, []string{"b-alone", "r-alone"}, lists())
+		require.Empty(t, lists())
 		limits, err := store.GetOwnerLimits(ctx, raw, tables.LimitScopeTeam, "ml")
 		require.NoError(t, err)
 		require.Empty(t, limits)
@@ -2030,7 +1838,8 @@ func TestWhatATeamsLimitWasMadeFromIsInNoRead(t *testing.T) {
 }
 
 // TestWhatACustomersLimitWasMadeFromIsInNoRead checks for a customer what TestWhatATeamsLimitWasMadeFromIsInNoRead checks for
-// a team: it shows its limit and not the rows it was made from, a delete leaves its old budgets where they are and in no list, and a row nobody holds still is in one.
+// a team: it shows its limit and not the rows it was made from, a delete leaves its old budgets where they are and in no
+// list, and a row nobody holds is in none.
 func TestWhatACustomersLimitWasMadeFromIsInNoRead(t *testing.T) {
 	eachMigratedDB(t, func(t *testing.T, raw, db *gorm.DB) {
 		ctx, s := t.Context(), v2Seed{t: t, db: db, now: time.Now().UTC().Truncate(time.Second)}
@@ -2065,10 +1874,10 @@ func TestWhatACustomersLimitWasMadeFromIsInNoRead(t *testing.T) {
 		require.Len(t, customer.Budgets, 1)
 		require.Equal(t, []any{"b-ml", 100.0, 80.0}, []any{customer.Budgets[0].ID, customer.Budgets[0].MaxLimit, customer.Budgets[0].CurrentUsage})
 		require.Equal(t, []any{ownerLimitID(tables.LimitScopeCustomer, "ml"), int64(7)}, []any{*customer.RateLimitID, customer.RateLimit.TokenCurrentUsage})
-		require.ElementsMatch(t, []string{"b-ml", "b-alone", "r-alone", ownerLimitID(tables.LimitScopeCustomer, "ml")}, lists())
+		require.ElementsMatch(t, []string{"b-ml", ownerLimitID(tables.LimitScopeCustomer, "ml")}, lists())
 
 		require.NoError(t, store.DeleteCustomer(ctx, "ml"))
-		require.ElementsMatch(t, []string{"b-alone", "r-alone"}, lists())
+		require.Empty(t, lists())
 		limits, err := store.GetOwnerLimits(ctx, raw, tables.LimitScopeCustomer, "ml")
 		require.NoError(t, err)
 		require.Empty(t, limits)
