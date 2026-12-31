@@ -336,7 +336,9 @@ func (progress *converseStreamProgress) observe(message eventstream.Message, eve
 		progress.lastEventType = header.String()
 	}
 	progress.lastPayload = append(progress.lastPayload[:0], message.Payload[:min(len(message.Payload), 4096)]...)
-	if event.StopReason != nil && *event.StopReason != "" {
+	// Presence of stopReason marks messageStop, even when its value is empty:
+	// the turn ended, and each surface defaults the finish reason it reports.
+	if event.StopReason != nil {
 		progress.messageStopped = true
 	}
 }
@@ -1601,7 +1603,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 
 		streamState := NewBedrockStreamStateWithContext(ctx)
 		streamState.model = schemas.ResolveCanonicalModel(ctx, request.Model) // the model an alias resolves to, for labelling
-		var isAccumulatingStructuredOutput, sawCallerToolUse, usedStructuredOutputTool bool
+		var isAccumulatingStructuredOutput, sawCallerToolUse, usedStructuredOutputTool, sawToolUse bool
 		var structuredOutputBuilder strings.Builder
 		var heldSO []heldConverseEvent      // events held from the first text until the turn shows whether bf_so_* answered
 		var heldTextBlocks map[int]struct{} // content block indices of held text
@@ -1759,8 +1761,16 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 					}
 				}
 
+				if streamEvent.Start != nil && streamEvent.Start.ToolUse != nil &&
+					(structuredOutputToolName == "" || streamEvent.Start.ToolUse.Name != structuredOutputToolName) {
+					sawToolUse = true
+				}
+
 				if streamEvent.StopReason != nil {
-					finishReason = schemas.Ptr(anthropic.ConvertAnthropicFinishReasonToBifrost(anthropic.AnthropicStopReason(*streamEvent.StopReason)))
+					finishReason = schemas.Ptr(bedrockFinishReasonOrDefault(
+						anthropic.ConvertAnthropicFinishReasonToBifrost(anthropic.AnthropicStopReason(*streamEvent.StopReason)),
+						sawToolUse,
+					))
 					if bedrockStopReasonIsLossy(*streamEvent.StopReason) {
 						stopSequence = bedrockMatchedStopSequence(streamEvent.AdditionalModelResponseFields)
 					}

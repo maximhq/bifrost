@@ -830,16 +830,21 @@ func testTextCompletionRequest() *schemas.BifrostTextCompletionRequest {
 // testResponsesRequest returns a minimal BifrostResponsesRequest for streaming tests.
 func TestConverseStreamRequiresMessageStop(t *testing.T) {
 	testCases := []struct {
-		name      string
-		payloads  []string
-		wantError bool
+		name       string
+		payloads   []string
+		wantError  bool
+		wantFinish string // finish_reason (chat) / stop reason (responses) on the terminal chunk
 	}{
 		{name: "empty", wantError: true},
 		{name: "unrecognized", payloads: []string{`{"unexpected":"upstream failure"}`}, wantError: true},
 		{name: "partial", payloads: []string{`{"role":"assistant"}`, `{"contentBlockIndex":0,"delta":{"text":"hello"}}`}, wantError: true},
 		{name: "usage_without_stop", payloads: []string{`{"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}`}, wantError: true},
-		{name: "completed", payloads: []string{`{"role":"assistant"}`, `{"contentBlockIndex":0,"delta":{"text":"hello"}}`, `{"stopReason":"end_turn"}`, `{"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}`}},
-		{name: "filtered", payloads: []string{`{"role":"assistant"}`, `{"stopReason":"guardrail_intervened"}`}},
+		{name: "completed", payloads: []string{`{"role":"assistant"}`, `{"contentBlockIndex":0,"delta":{"text":"hello"}}`, `{"stopReason":"end_turn"}`, `{"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}`}, wantFinish: "stop"},
+		{name: "filtered", payloads: []string{`{"role":"assistant"}`, `{"stopReason":"guardrail_intervened"}`}, wantFinish: "guardrail_intervened"},
+		// A messageStop whose stopReason is empty is still a messageStop: the
+		// turn completes and the finish reason defaults from what it produced.
+		{name: "empty_stop_reason", payloads: []string{`{"role":"assistant"}`, `{"contentBlockIndex":0,"delta":{"text":"hello"}}`, `{"stopReason":""}`, `{"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}`}, wantFinish: "stop"},
+		{name: "empty_stop_reason_tool_use", payloads: []string{`{"role":"assistant"}`, `{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"tool-1","name":"get_weather"}}}`, `{"contentBlockIndex":0,"delta":{"toolUse":{"input":"{\"city\":\"Paris\"}"}}}`, `{"stopReason":""}`, `{"usage":{"inputTokens":1,"outputTokens":2,"totalTokens":3}}`}, wantFinish: "tool_calls"},
 	}
 	for _, api := range []string{"chat", "responses"} {
 		for _, testCase := range testCases {
@@ -876,17 +881,22 @@ func TestConverseStreamRequiresMessageStop(t *testing.T) {
 				require.Nil(t, requestError)
 				var streamError *schemas.BifrostError
 				completed := false
+				finishReason := ""
 				for chunk := range stream {
 					if chunk.BifrostError != nil {
 						streamError = chunk.BifrostError
 					}
-					if chunk.BifrostResponsesStreamResponse != nil && chunk.BifrostResponsesStreamResponse.Type == schemas.ResponsesStreamResponseTypeCompleted {
+					if chunk.BifrostResponsesStreamResponse != nil && (chunk.BifrostResponsesStreamResponse.Type == schemas.ResponsesStreamResponseTypeCompleted || chunk.BifrostResponsesStreamResponse.Type == schemas.ResponsesStreamResponseTypeIncomplete) {
 						completed = true
+						if chunk.BifrostResponsesStreamResponse.Response != nil && chunk.BifrostResponsesStreamResponse.Response.StopReason != nil {
+							finishReason = *chunk.BifrostResponsesStreamResponse.Response.StopReason
+						}
 					}
 					if chunk.BifrostChatResponse != nil {
 						for _, choice := range chunk.BifrostChatResponse.Choices {
 							if choice.FinishReason != nil {
 								completed = true
+								finishReason = *choice.FinishReason
 							}
 						}
 					}
@@ -906,6 +916,10 @@ func TestConverseStreamRequiresMessageStop(t *testing.T) {
 					assert.Nil(t, streamError.ExtraFields.BilledUsage)
 				} else {
 					assert.Nil(t, streamError)
+					assert.True(t, completed)
+					if testCase.wantFinish != "" {
+						assert.Equal(t, testCase.wantFinish, finishReason)
+					}
 				}
 			})
 		}
