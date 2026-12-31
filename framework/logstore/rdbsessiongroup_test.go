@@ -358,7 +358,6 @@ func newSessionMoveStore(t *testing.T) (*RDBLogStore, time.Time) {
 // MoveSessionVirtualKey reattributes only the session's rows on the source key,
 // rewrites their owner and budget columns, and reports the rows it changed.
 func TestMoveSessionVirtualKey(t *testing.T) {
-	store, _ := newSessionMoveStore(t)
 	ctx := context.Background()
 	strPtr := func(v string) *string { return &v }
 
@@ -383,7 +382,23 @@ func TestMoveSessionVirtualKey(t *testing.T) {
 		},
 	}
 
+	// Every subtest builds its own store, so each can run alone: movedToB seeds the session
+	// and then moves it from vk-a to vk-b, the state several subtests start from.
+	fresh := func(t *testing.T) *RDBLogStore {
+		t.Helper()
+		store, _ := newSessionMoveStore(t)
+		return store
+	}
+	movedToB := func(t *testing.T) *RDBLogStore {
+		t.Helper()
+		store := fresh(t)
+		_, err := store.MoveSessionVirtualKey(ctx, req)
+		require.NoError(t, err)
+		return store
+	}
+
 	t.Run("dry run reports without writing", func(t *testing.T) {
+		store := fresh(t)
 		dry := req
 		dry.DryRun = true
 		res, err := store.MoveSessionVirtualKey(ctx, dry)
@@ -396,6 +411,7 @@ func TestMoveSessionVirtualKey(t *testing.T) {
 	})
 
 	t.Run("move rewrites rows", func(t *testing.T) {
+		store := fresh(t)
 		res, err := store.MoveSessionVirtualKey(ctx, req)
 		require.NoError(t, err)
 		require.Equal(t, int64(2), res.MovedCount)
@@ -428,6 +444,7 @@ func TestMoveSessionVirtualKey(t *testing.T) {
 	})
 
 	t.Run("a target with no team clears the team", func(t *testing.T) {
+		store := movedToB(t)
 		res, err := store.MoveSessionVirtualKey(ctx, SessionMoveRequest{
 			SessionID:          "sess-move",
 			SourceVirtualKeyID: "vk-b",
@@ -440,14 +457,10 @@ func TestMoveSessionVirtualKey(t *testing.T) {
 		require.Equal(t, "vk-d", *m1.VirtualKeyID)
 		require.Nil(t, m1.TeamID)
 		require.Nil(t, m1.TeamName)
-		// Put the rows back on vk-b so the remaining subtests see the state they expect.
-		_, err = store.MoveSessionVirtualKey(ctx, SessionMoveRequest{
-			SessionID: "sess-move", SourceVirtualKeyID: "vk-d", Target: SessionMoveTarget{VirtualKeyID: "vk-b", VirtualKeyName: "B"},
-		})
-		require.NoError(t, err)
 	})
 
 	t.Run("a refusing check rolls the move back", func(t *testing.T) {
+		store := movedToB(t)
 		before := req
 		refuse := errors.New("over limit")
 		before.Check = func(res *SessionMoveResult) error {
@@ -464,6 +477,7 @@ func TestMoveSessionVirtualKey(t *testing.T) {
 	})
 
 	t.Run("a failing limit lookup aborts the move", func(t *testing.T) {
+		store := movedToB(t)
 		failing := req
 		failing.SourceVirtualKeyID = "vk-b"
 		failing.Target = SessionMoveTarget{VirtualKeyID: "vk-e", VirtualKeyName: "E"}
@@ -477,12 +491,14 @@ func TestMoveSessionVirtualKey(t *testing.T) {
 	})
 
 	t.Run("second move finds nothing", func(t *testing.T) {
+		store := movedToB(t)
 		res, err := store.MoveSessionVirtualKey(ctx, req)
 		require.NoError(t, err)
 		require.Zero(t, res.MovedCount)
 	})
 
 	t.Run("rejects empty ids", func(t *testing.T) {
+		store := fresh(t)
 		_, err := store.MoveSessionVirtualKey(ctx, SessionMoveRequest{SessionID: " ", SourceVirtualKeyID: "a", Target: SessionMoveTarget{VirtualKeyID: "b"}})
 		require.Error(t, err)
 		_, err = store.MoveSessionVirtualKey(ctx, SessionMoveRequest{SessionID: "s", Target: SessionMoveTarget{VirtualKeyID: "b"}})
