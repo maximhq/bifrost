@@ -4,9 +4,11 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ModelSelector } from "@/components/ui/modelSelector";
+import { ProviderSelector } from "@/components/ui/providerSelector";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useLiveSession } from "@/hooks/useLiveSession";
-import { LIVE_MODELS, modelVideoCapability } from "@/lib/live/protocol";
+import { groupTranscript, LIVE_MODELS, modelVideoCapability } from "@/lib/live/protocol";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import LiveMedia from "./views/liveMedia";
@@ -21,26 +23,18 @@ export default function LivePlayground() {
 	const [customVideo, setCustomVideo] = useState(false);
 	const [voice, setVoice] = useState("marin");
 	const [instructions, setInstructions] = useState("");
+	const [delegationMode, setDelegationMode] = useState<"responses" | "client">("responses");
 	const [backendModel, setBackendModel] = useState("");
+	const [clientProvider, setClientProvider] = useState("");
+	const [clientModel, setClientModel] = useState("");
 	const [webSearch, setWebSearch] = useState(false);
 	const knownVideo = modelVideoCapability(model.trim());
 	const video = knownVideo ?? customVideo;
 	const busy = state.status === "connecting" || state.status === "connected" || state.status === "closing";
-	// The API has no end-of-turn marker. Sort fragments by the server's timeline and
-	// group adjacent fragments from one speaker for display, without inserting spaces.
-	// 官方事件没有结束标记；按服务端时间轴排序，同一说话者的相邻片段合并展示。
-	const turns = useMemo(() => {
-		const ordered = [...transcript].sort((a, b) => a.startMs - b.startMs);
-		const groups: typeof transcript = [];
-		for (const fragment of ordered) {
-			const last = groups.at(-1);
-			if (last?.role === fragment.role && fragment.startMs <= last.endMs + 1500) {
-				last.text += fragment.text;
-				last.endMs = Math.max(last.endMs, fragment.endMs);
-			} else groups.push({ ...fragment });
-		}
-		return groups;
-	}, [transcript]);
+	const clientMode = delegationMode === "client";
+	const backendReady = clientMode ? !!clientProvider && !!clientModel.trim() : !!backendModel.trim();
+	const canStart = !busy && !!model.trim() && !!voice.trim() && (!clientMode || backendReady);
+	const turns = useMemo(() => groupTranscript(transcript), [transcript]);
 
 	return (
 		<div className="mx-auto w-full max-w-7xl space-y-4 p-4 md:p-6">
@@ -72,15 +66,16 @@ export default function LivePlayground() {
 							className="space-y-4"
 							onSubmit={(event) => {
 								event.preventDefault();
-								if (!busy && model.trim() && voice.trim())
+								if (canStart)
 									start({
 										virtualKey: virtualKey.trim(),
 										model: model.trim(),
 										video,
 										voice: voice.trim(),
 										instructions,
-										backendModel,
-										webSearch,
+										backendModel: clientMode ? "" : backendModel,
+										webSearch: !clientMode && webSearch,
+										clientBackend: clientMode ? { provider: clientProvider, model: clientModel.trim() } : undefined,
 									});
 							}}
 						>
@@ -145,46 +140,99 @@ export default function LivePlayground() {
 							<details className="space-y-3 rounded-sm border p-3">
 								<summary className="cursor-pointer text-sm font-medium">{t("delegation")}</summary>
 								<div className="space-y-2">
-									<Label htmlFor="live-backend">{t("backendModel")}</Label>
-									<ModelSelector
-										provider="openai"
-										inputId="live-backend"
-										value={backendModel}
-										onChange={setBackendModel}
+									<Label htmlFor="live-delegation-mode">{t("delegationMode")}</Label>
+									<Select
+										value={delegationMode}
+										onValueChange={(value) => setDelegationMode(value === "client" ? "client" : "responses")}
 										disabled={busy}
-										allowCustomModel
-										placeholder={t("noBackend")}
-									/>
-									{backendModel && (
-										<Button
-											type="button"
-											variant="ghost"
-											size="sm"
-											disabled={busy}
-											onClick={() => {
-												setBackendModel("");
-												setWebSearch(false);
-											}}
-										>
-											{t("clearBackend")}
-										</Button>
-									)}
+									>
+										<SelectTrigger id="live-delegation-mode" data-testid="live-delegation-mode">
+											<SelectValue />
+										</SelectTrigger>
+										<SelectContent>
+											<SelectItem value="responses">{t("responsesMode")}</SelectItem>
+											<SelectItem value="client">{t("clientMode")}</SelectItem>
+										</SelectContent>
+									</Select>
 								</div>
-								<div className="flex items-center gap-2">
-									<input
-										id="live-search"
-										type="checkbox"
-										checked={webSearch}
-										onChange={(event) => setWebSearch(event.target.checked)}
-										disabled={busy || !backendModel}
-									/>
-									<Label htmlFor="live-search">{t("webSearch")}</Label>
-								</div>
-								<p className="text-muted-foreground text-xs">{t("delegationHint")}</p>
+								{clientMode ? (
+									<>
+										<div className="space-y-2">
+											<Label htmlFor="live-client-provider">{t("clientProvider")}</Label>
+											<ProviderSelector
+												source="configured"
+												inputId="live-client-provider"
+												data-testid="live-client-provider"
+												value={clientProvider}
+												onChange={(provider) => {
+													setClientProvider(provider);
+													setClientModel("");
+												}}
+												disabled={busy}
+											/>
+										</div>
+										<div className="space-y-2">
+											<Label htmlFor="live-client-model">{t("clientModel")}</Label>
+											<ModelSelector
+												key={clientProvider}
+												provider={clientProvider}
+												inputId="live-client-model"
+												data-testid="live-client-model"
+												value={clientModel}
+												onChange={setClientModel}
+												disabled={busy || !clientProvider}
+												disableDeprecated={false}
+												allowCustomModel
+												openWithEmptySearch
+											/>
+										</div>
+										<p className="text-muted-foreground text-xs">{t("clientDelegationHint")}</p>
+									</>
+								) : (
+									<>
+										<div className="space-y-2">
+											<Label htmlFor="live-backend">{t("backendModel")}</Label>
+											<ModelSelector
+												provider="openai"
+												inputId="live-backend"
+												value={backendModel}
+												onChange={setBackendModel}
+												disabled={busy}
+												allowCustomModel
+												placeholder={t("noBackend")}
+											/>
+											{backendModel && (
+												<Button
+													type="button"
+													variant="ghost"
+													size="sm"
+													disabled={busy}
+													onClick={() => {
+														setBackendModel("");
+														setWebSearch(false);
+													}}
+												>
+													{t("clearBackend")}
+												</Button>
+											)}
+										</div>
+										<div className="flex items-center gap-2">
+											<input
+												id="live-search"
+												type="checkbox"
+												checked={webSearch}
+												onChange={(event) => setWebSearch(event.target.checked)}
+												disabled={busy || !backendModel}
+											/>
+											<Label htmlFor="live-search">{t("webSearch")}</Label>
+										</div>
+										<p className="text-muted-foreground text-xs">{t("delegationHint")}</p>
+									</>
+								)}
 							</details>
 							<p className="text-muted-foreground text-xs">{t("billingHint")}</p>
 							<div className="flex flex-wrap gap-2">
-								<Button type="submit" disabled={busy || !model.trim() || !voice.trim()}>
+								<Button type="submit" disabled={!canStart}>
 									{t("start")}
 								</Button>
 								<Button type="button" variant="destructive" disabled={!busy || state.status === "closing"} onClick={end}>
@@ -193,11 +241,12 @@ export default function LivePlayground() {
 								<Button
 									type="button"
 									variant="outline"
-									disabled={state.status !== "connected" || !backendModel.trim()}
+									disabled={state.status !== "connected" || !backendReady || state.backendBusy}
 									onClick={requestBackend}
-									title={t("requestBackendHint")}
+									data-testid="live-request-backend"
+									title={t(clientMode ? "requestClientBackendHint" : "requestBackendHint")}
 								>
-									{t("requestBackend")}
+									{t(state.backendBusy ? "backendBusy" : clientMode ? "requestClientBackend" : "requestBackend")}
 								</Button>
 							</div>
 							{state.id && (

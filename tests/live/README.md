@@ -43,6 +43,15 @@ make test-live TESTCASE=TestAdmission_LiveWebRTCVideoRTP
 
 中文：第一条命令通过真实的网关 HTTP 路由、模拟上游和 H.264 RTP 数据包验证视频转发，无需真实 API Key 或摄像头。后两条命令验证中继、编码和上游 SDP，并测量视频协商开销。一路 H.264 输入优先选择 Constrained Baseline，但上下游实际协商的封包模式和 profile/level 必须一致；音频仍使用 Opus 直转。当前未验证真实摄像头理解和网络部署；新版统计记录上游报告的活跃、视频、待机时长。OpenAI 实际账单独立计算。
 
+### Playground client delegation
+
+The browser calls the ordinary Bifrost Responses API for client delegation; the media relay is unchanged. `TestClientDelegation_RoutesDifferentConfiguredProvider` exercises a separate configured provider, a shared virtual key, a delegation result on the existing event channel, and the correlated backend log. The playground controller tests simulate the browser transcript/event flow without paid keys.
+
+```bash
+make test-live TESTCASE=TestClientDelegation_RoutesDifferentConfiguredProvider
+(cd ui && npx vitest run lib/live/session.test.ts viteDevProxy.test.ts)
+```
+
 ### Real mode
 
 Start the gateway with a real OpenAI key in scope (the Python integration profile works), then:

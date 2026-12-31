@@ -1,4 +1,5 @@
-import { createLiveSession, LiveHTTPError, parseEvent, type LiveConfig, type LivePayload } from "./protocol";
+import { ClientDelegation } from "./clientDelegation";
+import { asObject, createLiveSession, LiveHTTPError, parseEvent, type LiveConfig, type LivePayload } from "./protocol";
 
 export type LiveStatus = "idle" | "connecting" | "connected" | "closing" | "closed" | "failed";
 export type LiveIssue = "connection" | "camera" | "backend" | "insecure" | "incomplete" | "upstream" | "timeout";
@@ -10,6 +11,7 @@ export interface LiveState {
 	canShare: boolean;
 	cameraBusy: boolean;
 	muted: boolean;
+	backendBusy: boolean;
 	issue?: { code: LiveIssue; detail?: string };
 	usage?: unknown;
 	finalized: boolean;
@@ -23,6 +25,7 @@ export const INITIAL_LIVE_STATE: LiveState = {
 	canShare: false,
 	cameraBusy: false,
 	muted: false,
+	backendBusy: false,
 	finalized: false,
 };
 
@@ -87,6 +90,7 @@ export class LiveSession {
 	private timer?: ReturnType<typeof setTimeout>;
 	private disposed = false;
 	private backendEnabled = false;
+	private clientDelegation?: ClientDelegation;
 
 	constructor(
 		private onState: (state: LiveState) => void,
@@ -123,7 +127,21 @@ export class LiveSession {
 
 	async start(config: LiveConfig) {
 		if (this.state.status !== "idle" || !this.active) return;
-		this.backendEnabled = !!config.backendModel.trim();
+		this.backendEnabled = !config.clientBackend && !!config.backendModel.trim();
+		if (config.clientBackend) {
+			this.clientDelegation = new ClientDelegation(
+				config.clientBackend,
+				config.virtualKey,
+				(event) => this.send(event),
+				(backendBusy) => this.patch({ backendBusy, ...(backendBusy && this.state.issue?.code === "backend" ? { issue: undefined } : {}) }),
+				(error) => {
+					if (error instanceof LiveHTTPError) {
+						this.emit("in", error.body, "Backend HTTP " + error.status);
+						this.patch({ issue: { code: "backend", detail: error.message + "\n" + error.body } });
+					} else this.patch({ issue: { code: "backend", detail: errorDetail(error) } });
+				},
+			);
+		}
 		this.patch({ status: "connecting" });
 		if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia || typeof RTCPeerConnection === "undefined") {
 			this.fail("insecure");
@@ -187,11 +205,13 @@ export class LiveSession {
 		const event = this.emit("in", raw);
 		if (!event) return;
 		switch (event.type) {
-			case "session.started":
+			case "session.started": {
 				if (this.state.status !== "connecting") break;
 				clearTimeout(this.timer);
-				this.patch({ status: "connected", canShare: this.video?.currentDirection === "sendonly" });
+				const sessionId = asObject(event.session)?.id;
+				this.patch({ status: "connected", canShare: this.video?.currentDirection === "sendonly", ...(typeof sessionId === "string" && sessionId ? { id: sessionId } : {}) });
 				break;
+			}
 			case "session.usage.updated":
 				this.patch({ usage: event.usage });
 				break;
@@ -205,6 +225,7 @@ export class LiveSession {
 				this.patch({ issue: { code: "upstream", detail: raw } });
 				break;
 		}
+		if (this.state.status === "connected") this.clientDelegation?.receive(event, this.state.id);
 	}
 
 	private send(event: LivePayload) {
@@ -214,12 +235,18 @@ export class LiveSession {
 		this.emit("out", raw);
 	}
 
-	// Request the configured Responses backend directly over the existing data
-	// channel; no independent API call, model selection, or conversation rewrite.
-	// 通过现有事件通道直接请求已配置的 Responses 后端，不另发 API 请求、
-	// 不重新选择模型，也不改写会话上下文。
+	// Route the manual request according to the active session\u0027s delegation mode.
+	// 根据当前会话的委托模式分发主动调用，不修改正在协商的媒体通道。
 	requestBackend() {
-		if (this.state.status !== "connected" || !this.backendEnabled) return;
+		if (this.state.status !== "connected") return;
+		// Client mode runs an independent text request; null delegation_id marks an
+		// application-initiated update. Responses mode keeps its native command.
+		// 客户端主动调用使用独立文字请求和 null 委托 ID；Responses 模式仍使用官方命令。
+		if (this.clientDelegation) {
+			this.clientDelegation.request(this.state.id);
+			return;
+		}
+		if (!this.backendEnabled) return;
 		try {
 			this.send({ type: "response.create", event_id: crypto.randomUUID() });
 		} catch (error) {
@@ -302,6 +329,7 @@ export class LiveSession {
 		stopStream(this.camera);
 		this.camera = undefined;
 		this.patch({ status: "closing", camera: null });
+		this.clientDelegation?.stop();
 		try {
 			// Keep the data channel and playback alive for final usage, with a bounded wait.
 			// 关闭摄像头和麦克风输入，但保留播放与事件通道，等待最终用量。
@@ -326,6 +354,7 @@ export class LiveSession {
 
 	private release() {
 		this.abort.abort();
+		this.clientDelegation?.stop();
 		clearTimeout(this.timer);
 		stopStream(this.camera);
 		stopStream(this.microphone);

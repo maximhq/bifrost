@@ -26,7 +26,7 @@ export function useLiveSession() {
 		};
 		const pageHide = () => {
 			dispose();
-			setState((previous) => ({ ...previous, status: "closed", camera: null, remoteAudio: null, canShare: false, cameraBusy: false }));
+			setState((previous) => ({ ...previous, status: "closed", camera: null, remoteAudio: null, canShare: false, cameraBusy: false, backendBusy: false }));
 		};
 		window.addEventListener("pagehide", pageHide);
 		return () => {

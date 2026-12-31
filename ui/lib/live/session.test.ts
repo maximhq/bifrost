@@ -112,6 +112,16 @@ function setup() {
 	return { controller: session, state: () => state, events };
 }
 
+function backendResponse(text: string) {
+	return new Response(JSON.stringify({
+		status: "completed",
+		output: [
+			{ type: "reasoning", summary: [{ type: "summary_text", text: "not public message output" }] },
+			{ type: "message", role: "assistant", content: [{ type: "output_text", text }] },
+		],
+	}));
+}
+
 describe("Live WebRTC playground", () => {
 	it("creates a same-origin session, with no provider key or redirects", async () => {
 		const result = await createLiveSession(
@@ -237,6 +247,156 @@ describe("Live WebRTC playground", () => {
 		peer.channel.receive('{"type":"session.started"}');
 		view.controller.requestBackend();
 		expect(peer.channel.send).not.toHaveBeenCalled();
+	});
+
+	it("starts client mode without sending the selected backend model to OpenAI", async () => {
+		await createLiveSession(
+			{ ...config, backendModel: "gpt-6-luna", webSearch: true, clientBackend: { provider: "gemini", model: "gemini-test" } },
+			"offer",
+			new AbortController().signal,
+		);
+		const body = JSON.parse(http.mock.calls[0][1].body);
+		expect(body.session.delegation).toEqual({ type: "client" });
+		expect(body.session.instructions).toContain(config.instructions);
+		expect(JSON.stringify(body)).not.toContain("gemini-test");
+		expect(JSON.stringify(body)).not.toContain("web_search");
+		expect(body.transport).toEqual({ type: "webrtc", sdp: "offer" });
+	});
+
+	it("delegates to the selected gateway provider with the transcript and matching session and delegation IDs", async () => {
+		vi.useFakeTimers();
+		const view = setup();
+		await view.controller.start({ ...config, clientBackend: { provider: "custom-provider", model: "org/model" } });
+		peer.channel.receive('{"type":"session.started","session":{"id":"provider_live_id"}}');
+		// Network arrival order is not conversation order. The later turn is outside this task.
+		// 网络抵达顺序不是对话顺序；后续发言不能进入此前委托的请求。
+		peer.channel.receive('{"type":"session.input_transcript.delta","delta":" question","start_ms":100,"end_ms":200}');
+		peer.channel.receive('{"type":"session.input_transcript.delta","delta":"My","start_ms":0,"end_ms":100}');
+		const delegation = '{"type":"session.delegation.created","offset_ms":250,"delegation":{"id":"task_1","target":"client"}}';
+		peer.channel.receive(delegation);
+		peer.channel.receive(delegation);
+		peer.channel.receive('{"type":"session.delegation.created","delegation":{"id":"ignored","target":"responses"}}');
+		peer.channel.receive('{"type":"session.input_transcript.delta","delta":"later","start_ms":400,"end_ms":500}');
+		http.mockResolvedValueOnce(backendResponse("A concise result."));
+		expect(view.state()?.backendBusy).toBe(true);
+		await vi.advanceTimersByTimeAsync(300);
+		expect(http).toHaveBeenCalledTimes(2);
+		const [url, request] = http.mock.calls[1];
+		expect(url).toBe("/gateway/v1/responses");
+		expect(request).toMatchObject({
+			method: "POST",
+			credentials: "omit",
+			redirect: "error",
+			headers: { "Content-Type": "application/json", "x-bf-vk": "sk-bf-test", "x-bf-session-id": "provider_live_id" },
+		});
+		expect(JSON.parse(request.body)).toMatchObject({
+			model: "custom-provider/org/model",
+			input: [{ role: "user", content: "My question" }],
+		});
+		expect(JSON.parse(peer.channel.send.mock.calls[0][0])).toEqual({
+			type: "session.commentary.append",
+			event_id: expect.any(String),
+			delegation_id: "task_1",
+			content: "A concise result.",
+		});
+		expect(view.state()).toMatchObject({ status: "connected", backendBusy: false, canShare: true });
+		expect(peer.addTransceiver).toHaveBeenCalledTimes(1);
+	});
+
+	it("uses the manual client backend request without fabricating a Live delegation ID", async () => {
+		const view = setup();
+		await view.controller.start({ ...config, clientBackend: { provider: "anthropic", model: "claude-test" } });
+		peer.channel.receive('{"type":"session.started"}');
+		peer.channel.receive('{"type":"session.input_transcript.delta","delta":"Explain this","start_ms":1,"end_ms":2}');
+		http.mockResolvedValueOnce(backendResponse("明白了。"));
+		view.controller.requestBackend();
+		view.controller.requestBackend();
+		await vi.waitFor(() => expect(view.state()?.backendBusy).toBe(false));
+		expect(http).toHaveBeenCalledTimes(2);
+		expect(JSON.parse(http.mock.calls[1][1].body).model).toBe("anthropic/claude-test");
+		expect(JSON.parse(peer.channel.send.mock.calls[0][0])).toMatchObject({
+			type: "session.commentary.append", delegation_id: null, content: "明白了。",
+		});
+	});
+
+	it("collects transcript deltas arriving shortly after delegation and skips a camera-only request without text", async () => {
+		vi.useFakeTimers();
+		const view = setup();
+		await view.controller.start({ ...config, clientBackend: { provider: "gemini", model: "gemini-test" } });
+		peer.channel.receive('{"type":"session.started"}');
+		peer.channel.receive('{"type":"session.delegation.created","offset_ms":100,"delegation":{"id":"camera","target":"client"}}');
+		await vi.advanceTimersByTimeAsync(300);
+		expect(http).toHaveBeenCalledTimes(1);
+		expect(JSON.parse(peer.channel.send.mock.calls[0][0])).toMatchObject({ delegation_id: "camera", type: "session.commentary.append" });
+		peer.channel.receive('{"type":"session.delegation.created","offset_ms":1000,"delegation":{"id":"voice","target":"client"}}');
+		await vi.advanceTimersByTimeAsync(100);
+		peer.channel.receive('{"type":"session.input_transcript.delta","delta":"Late words","start_ms":100,"end_ms":800}');
+		http.mockResolvedValueOnce(backendResponse("answer"));
+		await vi.advanceTimersByTimeAsync(200);
+		expect(JSON.parse(http.mock.calls[1][1].body).input).toEqual([{ role: "user", content: "Late words" }]);
+		expect(JSON.parse(peer.channel.send.mock.calls[1][0])).toMatchObject({ delegation_id: "voice", content: "answer" });
+	});
+
+	it("preserves the backend HTTP error while keeping the Live call connected", async () => {
+		const view = setup();
+		await view.controller.start({ ...config, clientBackend: { provider: "gemini", model: "gemini-test" } });
+		peer.channel.receive('{"type":"session.started"}');
+		peer.channel.receive('{"type":"session.input_transcript.delta","delta":"Hello","start_ms":1,"end_ms":2}');
+		const raw = '{ "error": { "message": "Forbidden", "future": 42 } }\n';
+		http.mockResolvedValueOnce(new Response(raw, { status: 403 }));
+		view.controller.requestBackend();
+		await vi.waitFor(() => expect(view.state()?.backendBusy).toBe(false));
+		expect(view.state()).toMatchObject({ status: "connected", issue: { code: "backend", detail: "HTTP 403\n" + raw } });
+		expect(view.events).toContainEqual(expect.objectContaining({ direction: "in", raw, type: "Backend HTTP 403" }));
+		expect(JSON.parse(peer.channel.send.mock.calls[0][0]).content).not.toContain("Forbidden");
+	});
+
+	it("returns long text without losing Unicode or exposing backend reasoning", async () => {
+		const view = setup();
+		await view.controller.start({ ...config, clientBackend: { provider: "openai", model: "gpt-test" } });
+		peer.channel.receive('{"type":"session.started"}');
+		peer.channel.receive('{"type":"session.input_transcript.delta","delta":"Hello","start_ms":1,"end_ms":2}');
+		const text = "测试😀 ".repeat(250);
+		http.mockResolvedValueOnce(backendResponse(text));
+		view.controller.requestBackend();
+		await vi.waitFor(() => expect(view.state()?.backendBusy).toBe(false));
+		const updates = peer.channel.send.mock.calls.map(([raw]) => JSON.parse(raw));
+		expect(updates.length).toBeGreaterThan(1);
+		expect(updates.every((update) => update.type === "session.commentary.append" && new TextEncoder().encode(update.content).length <= 480)).toBe(true);
+		expect(updates.map((update) => update.content).join("")).toBe(text);
+	});
+
+	it("cancels a pending client backend when ending the Live session and never sends a late result", async () => {
+		const view = setup();
+		await view.controller.start({ ...config, clientBackend: { provider: "deepseek", model: "deepseek-test" } });
+		peer.channel.receive('{"type":"session.started"}');
+		peer.channel.receive('{"type":"session.input_transcript.delta","delta":"Hello","start_ms":1,"end_ms":2}');
+		let resolve!: (response: Response) => void;
+		http.mockImplementationOnce(() => new Promise<Response>((done) => { resolve = done; }));
+		view.controller.requestBackend();
+		const signal = http.mock.calls[1][1].signal as AbortSignal;
+		expect(signal.aborted).toBe(false);
+		view.controller.end();
+		expect(signal.aborted).toBe(true);
+		expect(view.state()).toMatchObject({ status: "closing", backendBusy: false });
+		resolve(backendResponse("late result"));
+		await new Promise((done) => setTimeout(done, 0));
+		expect(peer.channel.send.mock.calls.map(([raw]) => JSON.parse(raw))).toEqual([{ type: "session.close" }]);
+		peer.channel.receive('{"type":"session.closed","usage":{"seconds":2}}');
+		expect(view.state()).toMatchObject({ status: "closed", finalized: true });
+	});
+
+	it("does not send a paid backend request when the session closes during transcript settling", async () => {
+		vi.useFakeTimers();
+		const view = setup();
+		await view.controller.start({ ...config, clientBackend: { provider: "gemini", model: "gemini-test" } });
+		peer.channel.receive('{"type":"session.started"}');
+		peer.channel.receive('{"type":"session.input_transcript.delta","delta":"Hello","start_ms":1,"end_ms":2}');
+		peer.channel.receive('{"type":"session.delegation.created","delegation":{"id":"task_2","target":"client"}}');
+		view.controller.end();
+		await vi.advanceTimersByTimeAsync(300);
+		expect(http).toHaveBeenCalledTimes(1);
+		expect(peer.channel.send.mock.calls.map(([raw]) => JSON.parse(raw))).toEqual([{ type: "session.close" }]);
 	});
 
 	it("shows a permission error name before opening the gateway connection", async () => {

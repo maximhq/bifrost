@@ -193,9 +193,19 @@ describe("Vite dev proxy", () => {
 		}
 	});
 
+	it("forwards the Client Delegation POST to the gateway", async () => {
+		const url = "/v1/responses";
+		expect(await send("POST", url, { origin: `http://localhost:${vitePort}` })).toBe(200);
+		const [r] = seen(url);
+		expect(r).toBeDefined();
+		expect(originMatchesHost(r)).toBe(true);
+	});
+
 	it("leaves paths the UI does not call on Vite, answering promptly", async () => {
 		for (const [method, url] of [
 			["GET", "/oauth2/device/verify"],
+			["GET", "/v1/responses"],
+			["POST", "/v1/responses/unknown"],
 			["GET", "/oauth2/unknown"],
 			["POST", "/oauth2/token"],
 			["GET", "/ws/extra"],

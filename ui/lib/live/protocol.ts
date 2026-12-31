@@ -12,6 +12,11 @@ export function modelVideoCapability(model: string): boolean | undefined {
 	return LIVE_MODELS.find((entry) => entry.id === model)?.video;
 }
 
+export interface ClientBackend {
+	provider: string;
+	model: string;
+}
+
 export interface LiveConfig {
 	virtualKey: string;
 	model: string;
@@ -20,6 +25,9 @@ export interface LiveConfig {
 	instructions: string;
 	backendModel: string;
 	webSearch: boolean;
+	// Present only for Client Delegation; the selected model never goes to OpenAI Live.
+	// 仅客户端委托使用，所选后端模型不传给 OpenAI Live。
+	clientBackend?: ClientBackend;
 }
 
 export type LivePayload = Record<string, unknown>;
@@ -51,7 +59,15 @@ export class LiveHTTPError extends Error {
 export async function createLiveSession(config: LiveConfig, sdp: string, signal: AbortSignal) {
 	const session: LivePayload = { model: config.model, audio: { output: { voice: config.voice } } };
 	if (config.instructions.trim()) session.instructions = config.instructions.trim();
-	if (config.backendModel.trim()) {
+	if (config.clientBackend) {
+		session.delegation = { type: "client" };
+		// Let Live know what the client backend can do, while keeping user instructions.
+		// 告知语音模型后端能力，保留用户自定义指令。
+		session.instructions = [
+			"A text backend can help with requests that need careful reasoning. Delegate when helpful and wait for its findings before claiming results.",
+			config.instructions.trim(),
+		].filter(Boolean).join("\n\n");
+	} else if (config.backendModel.trim()) {
 		session.delegation = {
 			type: "responses",
 			responses: {
@@ -96,4 +112,19 @@ export function transcriptFragment(event: LivePayload): TranscriptFragment | und
 	// Keep spaces, repetitions and session timestamps exactly as received.
 	// 保留原始空格、重复词及会话时间戳，而非按网络抵达时间猜测句子。
 	return { role, text: event.delta, startMs: event.start_ms, endMs: event.end_ms };
+}
+
+// Order by the conversation timeline, not network arrival. Consecutive fragments
+// from the same speaker belong together; preserve the provider's exact whitespace.
+// 按会话时间轴合并同一说话者的相邻字幕，保留原始空格，不按网络到达顺序猜测。
+export function groupTranscript(fragments: TranscriptFragment[]): TranscriptFragment[] {
+	const groups: TranscriptFragment[] = [];
+	for (const fragment of [...fragments].sort((a, b) => a.startMs - b.startMs)) {
+		const last = groups.at(-1);
+		if (last?.role === fragment.role && fragment.startMs <= last.endMs + 1500) {
+			last.text += fragment.text;
+			last.endMs = Math.max(last.endMs, fragment.endMs);
+		} else groups.push({ ...fragment });
+	}
+	return groups;
 }

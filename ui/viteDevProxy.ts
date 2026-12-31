@@ -26,6 +26,13 @@ export function devServerProxy(port: string): Record<string, ProxyOptions> {
 			changeOrigin: false,
 			bypass: (req: IncomingMessage) => (req.method === "POST" ? undefined : req.url),
 		},
+		// Client Delegation invokes the same-origin gateway's normal inference route.
+		// 客户端委托调用同源网关已有推理接口。
+		"^/v1/responses$": {
+			target: `http://localhost:${port}`,
+			changeOrigin: false,
+			bypass: (req: IncomingMessage) => (req.method === "POST" ? undefined : req.url),
+		},
 		// The device sign-in page posts the user code here (app/oauth/device/page.tsx); a GET is a
 		// page navigation and stays on Vite.
 		"^/oauth2/device/verify$": {
