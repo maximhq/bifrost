@@ -24,7 +24,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/maximhq/bifrost/core/internal/mcpvouch"
-	"github.com/maximhq/bifrost/core/mcp/utils"
+	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -231,6 +231,114 @@ func TestConvertMCPToolToBifrostSchema_PreservesDefs(t *testing.T) {
 	assert.Contains(t, s, `"$ref"`, "the property $ref must still be present (resolution happens per-provider)")
 }
 
+// A listed tool's legacy "definitions" reach providers as $defs with its refs rewritten, however the
+// schema declares its dialect, so no $ref is left dangling.
+func TestConvertMCPToolToBifrostSchema_FoldsLegacyDefinitions(t *testing.T) {
+	const window = `{"type": "object", "properties": {"startHour": {"type": "string"}, "next": {"$ref": "#/definitions/Window"}}}`
+	cases := []struct {
+		name, inputSchema string
+		wantDefs          []string
+		wantRefs          []string
+	}{
+		{
+			name:        "undeclared dialect",
+			inputSchema: `{"type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/definitions/Window"}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window"},
+		},
+		{
+			name:        "declared draft-07",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/definitions/Window"}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window"},
+		},
+		{
+			name:        "declared draft-07 with a root union",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {}, "oneOf": [{"type": "object", "properties": {"when": {"$ref": "#/definitions/Window"}}}]}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window"},
+		},
+		{
+			name:        "$defs wins when both are present",
+			inputSchema: `{"type": "object", "$defs": {"Slot": {"type": "string"}}, "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/$defs/Slot"}}}`,
+			wantDefs:    []string{"Slot"},
+			wantRefs:    []string{"#/$defs/Slot"},
+		},
+		{
+			name:        "a $ref inside an enum value is data",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/definitions/Window"}, "sample": {"enum": [{"$ref": "#/definitions/Window"}]}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window", "#/definitions/Window"},
+		},
+		{
+			name:        "a $ref inside a default, const or examples value is data",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/definitions/Window", "default": {"$ref": "#/definitions/Window"}, "const": {"$ref": "#/definitions/Window"}, "examples": [{"$ref": "#/definitions/Window"}]}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window", "#/definitions/Window", "#/definitions/Window", "#/definitions/Window"},
+		},
+		{
+			name:        "a property named like a keyword is still a schema",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"enum": {"$ref": "#/definitions/Window"}, "default": {"type": "array", "items": {"$ref": "#/definitions/Window"}}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window", "#/$defs/Window"},
+		},
+		{
+			name:        "a subschema with its own $id keeps its own definitions",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "$id": "https://example.com/root.json", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$ref": "#/definitions/Window"}, "remote": {"$id": "https://example.com/remote.json", "type": "object", "definitions": {"Local": {"type": "string"}}, "properties": {"zone": {"$ref": "#/definitions/Local"}}}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window", "#/definitions/Local"},
+		},
+		{
+			name:        "a $ref beside an $id still names the root definition",
+			inputSchema: `{"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "definitions": {"Window": ` + window + `}, "properties": {"when": {"$id": "https://example.com/child.json", "$ref": "#/definitions/Window"}}}`,
+			wantDefs:    []string{"Window"},
+			wantRefs:    []string{"#/$defs/Window", "#/$defs/Window"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mcpTool mcp.Tool
+			require.NoError(t, json.Unmarshal([]byte(`{"name": "suggest_time", "inputSchema": `+tc.inputSchema+`}`), &mcpTool))
+
+			params := convertMCPToolToBifrostSchema(&mcpTool, defaultLogger).Function.Parameters
+			data, err := json.Marshal(params)
+			require.NoError(t, err)
+
+			var decoded map[string]any
+			require.NoError(t, json.Unmarshal(data, &decoded))
+			defs, _ := decoded["$defs"].(map[string]any)
+			names := make([]string, 0, len(defs))
+			for name := range defs {
+				names = append(names, name)
+			}
+			slices.Sort(names)
+			assert.Equal(t, tc.wantDefs, names, "definitions offered as $defs: %s", data)
+			assert.NotContains(t, decoded, "definitions", "one definitions container: %s", data)
+			assert.Equal(t, tc.wantRefs, schemaRefs(decoded), "every $ref names a definition that is sent: %s", data)
+		})
+	}
+}
+
+// schemaRefs lists every $ref under node, sorted.
+func schemaRefs(node any) []string {
+	var refs []string
+	switch v := node.(type) {
+	case map[string]any:
+		if ref, ok := v["$ref"].(string); ok {
+			refs = append(refs, ref)
+		}
+		for _, child := range v {
+			refs = append(refs, schemaRefs(child)...)
+		}
+	case []any:
+		for _, child := range v {
+			refs = append(refs, schemaRefs(child)...)
+		}
+	}
+	slices.Sort(refs)
+	return refs
+}
+
 // fetchReportBranches is a tagged union a schema generator emits for one tool's arguments.
 const fetchReportBranches = `[
 	{"type": "object", "properties": {"kind": {"type": "string", "const": "sales"}, "region": {"type": "string"}}, "required": ["kind"]},
@@ -409,6 +517,7 @@ func TestAuthorizeCodeModeToolCall(t *testing.T) {
 
 func injectedToolTestManager(state schemas.MCPConnectionState) *MCPManager {
 	m := &MCPManager{
+		ctx:            context.Background(),
 		logger:         &MockLogger{},
 		discoveryStore: NewDiscoveryStore(nil, nil),
 		account:        newTestAccount(),
@@ -790,7 +899,7 @@ func TestValidateMCPClientConfig_AWSSigV4(t *testing.T) {
 		c := &schemas.MCPClientConfig{
 			ID: "sigv4", Name: "sigv4_client", ConnectionType: schemas.MCPConnectionTypeHTTP,
 			ConnectionString: schemas.NewSecretVar("https://gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp"),
-			AuthType:         schemas.MCPAuthTypeAWSSigV4, AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")},
+			AuthType:         schemas.MCPAuthTypeAWSSigV4, AWSSigV4: &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")},
 		}
 		if mutate != nil {
 			mutate(c)
@@ -840,6 +949,21 @@ func TestValidateMCPClientConfig_STDIONeedsACommand(t *testing.T) {
 		}
 		require.ErrorContains(t, ValidateClientConfig(cfg), "command is required", "command %q", command)
 	}
+}
+
+// TestValidateMCPClientConfig_InheritableSettings pins that an unknown server_type_on_slug or
+// last_user_credential is refused.
+func TestValidateMCPClientConfig_InheritableSettings(t *testing.T) {
+	base := func() *schemas.MCPClientConfig {
+		return &schemas.MCPClientConfig{ID: "c", Name: "notes", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("http://localhost:3001/mcp")}
+	}
+	require.NoError(t, ValidateClientConfig(base()))
+	slug := base()
+	slug.ServerTypeOnSlug = "on"
+	require.ErrorContains(t, ValidateClientConfig(slug), `invalid server_type_on_slug "on"`)
+	credential := base()
+	credential.LastUserCredential = "on"
+	require.ErrorContains(t, ValidateClientConfig(credential), `invalid last_user_credential "on"`)
 }
 
 // TestValidateMCPClientConfig_PerUserDiscovery pins where the flag is valid: on
@@ -1905,7 +2029,7 @@ func TestApplyParamHeaders_PrimitiveTypesAndCachedBindings(t *testing.T) {
 func TestExecuteWithRetry_AWSSigV4CredentialDeadline(t *testing.T) {
 	// connectErr is a credential failure as the connect reports it, through the transport.
 	connectErr := func(ctx context.Context, cause error) error {
-		return fmt.Errorf("transport error: failed to send request: %w", utils.NewAWSSigV4CredentialError(ctx, "us-east-1", cause))
+		return fmt.Errorf("transport error: failed to send request: %w", awsauth.NewAWSSigV4CredentialError(ctx, "us-east-1", cause))
 	}
 	ownDeadline := &smithy.OperationError{ServiceID: "IMDS", OperationName: "GetToken", Err: fmt.Errorf("request canceled: %w", context.DeadlineExceeded)}
 	config := RetryConfig{MaxRetries: 3, InitialBackoff: 10 * time.Millisecond, MaxBackoff: 10 * time.Millisecond}
@@ -1971,11 +2095,11 @@ func TestIsTransientToolCallError_AWSSigV4CredentialFailure(t *testing.T) {
 	asTransport := func(err error) error {
 		return fmt.Errorf("transport error: failed to send request: %w", err)
 	}
-	unreachable := utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithyhttp.RequestSendError{Err: &url.Error{Op: "Get", URL: "http://169.254.170.2/", Err: errors.New("connection refused")}})
-	denied := utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithy.GenericAPIError{Code: "AccessDenied", Fault: smithy.FaultClient})
+	unreachable := awsauth.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithyhttp.RequestSendError{Err: &url.Error{Op: "Get", URL: "http://169.254.170.2/", Err: errors.New("connection refused")}})
+	denied := awsauth.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithy.GenericAPIError{Code: "AccessDenied", Fault: smithy.FaultClient})
 	stopped, cancel := context.WithCancel(context.Background())
 	cancel()
-	cancelled := utils.NewAWSSigV4CredentialError(stopped, "us-east-1", context.Canceled)
+	cancelled := awsauth.NewAWSSigV4CredentialError(stopped, "us-east-1", context.Canceled)
 
 	assert.True(t, isTransientToolCallError(asTransport(unreachable)), "an unreachable credential endpoint")
 	assert.False(t, isTransientToolCallError(asTransport(denied)), "a denied credential")
@@ -2018,7 +2142,7 @@ func (t *continuationCredentialFailure) RoundTrip(req *http.Request) (*http.Resp
 		}
 		req.Body = io.NopCloser(bytes.NewReader(body))
 		if bytes.Contains(body, []byte(`"requestState"`)) && t.failed.CompareAndSwap(false, true) {
-			return nil, utils.NewAWSSigV4CredentialError(req.Context(), "us-east-1", &smithyhttp.RequestSendError{Err: errors.New("connection refused")})
+			return nil, awsauth.NewAWSSigV4CredentialError(req.Context(), "us-east-1", &smithyhttp.RequestSendError{Err: errors.New("connection refused")})
 		}
 	}
 	return t.next.RoundTrip(req)
@@ -2068,6 +2192,6 @@ func TestCallUpstreamTool_ContinuationCredentialFailureRetriesTheUnsentRound(t *
 	assert.Equal(t, int32(1), initial.Load(), "the first round reached the upstream once")
 	assert.Equal(t, int32(1), continuation.Load(), "the continuation reached it once")
 
-	later := &laterRoundError{err: utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithyhttp.RequestSendError{Err: errors.New("connection refused")})}
+	later := &laterRoundError{err: awsauth.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithyhttp.RequestSendError{Err: errors.New("connection refused")})}
 	assert.False(t, isTransientToolCallError(fmt.Errorf("transport error: %w", later)), "a later round's remaining credential failure is not retried from the start")
 }

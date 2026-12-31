@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import type { LogEntry, LogSafeguards, SafeguardVerdict } from "@/lib/types/logs";
+import type { LogEntry, LogSafeguards, SafeguardScores, SafeguardVerdict } from "@/lib/types/logs";
 import { cn } from "@/lib/utils";
 import { safeguardStageLabel } from "./columns";
 import LogEntryDetailsView from "./logEntryDetailsView";
@@ -51,12 +51,23 @@ function sortedTools(safeguards: LogSafeguards): [string, SafeguardVerdict][] {
 	return Object.entries(safeguards.tool_uses ?? {}).sort(([, a], [, b]) => verdictOrder[knownVerdict(a)] - verdictOrder[knownVerdict(b)]);
 }
 
-function ToolLine({ id, name, verdict }: { id: string; name?: string; verdict: SafeguardVerdict }) {
+function ToolLine({ id, name, verdict, scores }: { id: string; name?: string; verdict: SafeguardVerdict; scores?: SafeguardScores }) {
+	const { t } = useTranslation("observability");
 	return (
-		<li className="flex items-center gap-2">
+		<li className="flex flex-wrap items-center gap-2">
 			{name && <span className="font-medium">{name}</span>}
 			<span className="text-muted-foreground font-mono text-xs break-all">{id}</span>
 			<Verdict value={verdict} />
+			{scores?.classifier !== undefined && (
+				<span className="text-muted-foreground text-xs" data-testid={`logdetails-safeguards-classifier-score-${id}`}>
+					{t("logs.detail.safeguardClassifierScore", { score: scores.classifier })}
+				</span>
+			)}
+			{scores?.reviewer !== undefined && (
+				<span className="text-muted-foreground text-xs" data-testid={`logdetails-safeguards-reviewer-score-${id}`}>
+					{t("logs.detail.safeguardReviewerScore", { score: scores.reviewer })}
+				</span>
+			)}
 		</li>
 	);
 }
@@ -85,7 +96,7 @@ export function SafeguardsBadge({ log }: { log: LogEntry }) {
 			<TooltipContent sideOffset={6} className="max-w-md">
 				<ul className="flex flex-col gap-1">
 					{tools.map(([id, v]) => (
-						<ToolLine key={id} id={id} name={names[id]} verdict={v} />
+						<ToolLine key={id} id={id} name={names[id]} verdict={v} scores={log.safeguards?.scores?.[id]} />
 					))}
 				</ul>
 			</TooltipContent>
@@ -93,10 +104,20 @@ export function SafeguardsBadge({ log }: { log: LogEntry }) {
 	);
 }
 
-/** Body of the Safeguards section: the verdict and per-tool results, or a classifier row's stage. */
+/** Whether a row has anything for the Safeguards section to show. */
+export function hasSafeguardsDetail(safeguards: LogSafeguards): boolean {
+	return Boolean(safeguards.outcome || safeguards.stage || safeguards.safeguards_sent || safeguards.safeguard_results_received);
+}
+
+/**
+ * Body of the Safeguards section: whether safeguards reached the provider and results came back,
+ * the verdict and per-tool results, or a classifier row's stage.
+ */
 export function SafeguardsDetail({ safeguards, toolNames = {} }: { safeguards: LogSafeguards; toolNames?: Record<string, string> }) {
 	const { t } = useTranslation("observability");
-	if (!safeguards.outcome && !safeguards.stage) return null;
+	if (!hasSafeguardsDetail(safeguards)) return null;
+	// Rows logged before these flags existed carry neither, so neither row is shown rather than a wrong "No".
+	const presence = safeguards.safeguards_sent || safeguards.safeguard_results_received;
 	const tools = sortedTools(safeguards);
 	return (
 		<div className="grid w-full grid-cols-1 items-start gap-4 md:grid-cols-3">
@@ -108,6 +129,30 @@ export function SafeguardsDetail({ safeguards, toolNames = {} }: { safeguards: L
 					value={<span data-testid="logdetails-safeguards-stage">{safeguardStageLabel(safeguards, t)}</span>}
 				/>
 			) : null}
+			{presence && (
+				<>
+					<LogEntryDetailsView
+						className="w-full"
+						label={t("logs.detail.safeguardsSent")}
+						tooltip={t("logs.detail.safeguardsSentHelp")}
+						value={
+							<span data-testid="logdetails-safeguards-sent">
+								{safeguards.safeguards_sent ? t("yes", { ns: "common" }) : t("no", { ns: "common" })}
+							</span>
+						}
+					/>
+					<LogEntryDetailsView
+						className="w-full"
+						label={t("logs.detail.safeguardResultsReceived")}
+						tooltip={t("logs.detail.safeguardResultsReceivedHelp")}
+						value={
+							<span data-testid="logdetails-safeguards-results-received">
+								{safeguards.safeguard_results_received ? t("yes", { ns: "common" }) : t("no", { ns: "common" })}
+							</span>
+						}
+					/>
+				</>
+			)}
 			{safeguards.outcome && (
 				<LogEntryDetailsView
 					className="w-full"
@@ -122,7 +167,7 @@ export function SafeguardsDetail({ safeguards, toolNames = {} }: { safeguards: L
 					value={
 						<ul className="flex flex-col gap-1" data-testid="logdetails-safeguards-tool-uses">
 							{tools.map(([id, verdict]) => (
-								<ToolLine key={id} id={id} name={toolNames[id]} verdict={verdict} />
+								<ToolLine key={id} id={id} name={toolNames[id]} verdict={verdict} scores={safeguards.scores?.[id]} />
 							))}
 						</ul>
 					}

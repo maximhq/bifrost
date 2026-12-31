@@ -1,6 +1,7 @@
 package routers
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -160,5 +161,36 @@ func TestJSONDocumentMergesMigration(t *testing.T) {
 		out, err := doc.apply(&plan{moved: map[int]int{0: 4}, previousPriority: map[int]int{0: 2}})
 		require.NoError(t, err)
 		assert.Equal(t, `{"model_routers":[{"id":"old","migration":{"chain_group":"split","previous_priority":2},"routing":{"priority":4}}]}`, string(out))
+	}
+}
+
+func TestSpliceReplacesTheRangeInACopy(t *testing.T) {
+	data := []byte(`{"a":1,"b":2}`)
+	for _, tc := range []struct {
+		name       string
+		start, end int
+		insert     string
+		want       string
+	}{
+		{"replace", 5, 6, "10", `{"a":10,"b":2}`},
+		{"delete", 6, 12, "", `{"a":1}`},
+		{"insert", 12, 12, `,"c":3`, `{"a":1,"b":2,"c":3}`},
+		{"whole", 0, len(data), "{}", `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := splice(data, tc.start, tc.end, []byte(tc.insert))
+			assert.Equal(t, tc.want, string(got))
+			assert.Equal(t, `{"a":1,"b":2}`, string(data), "splice leaves its input as it was")
+		})
+	}
+}
+
+func BenchmarkSplice(b *testing.B) {
+	data := []byte(strings.Repeat(`{"name":"router","priority":1},`, 512))
+	insert := []byte(`{"name":"added","priority":2},`)
+	mid := len(data) / 2
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = splice(data, mid, mid+10, insert)
 	}
 }

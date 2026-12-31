@@ -1,4 +1,4 @@
-import { parseJSONExact } from "@/lib/types/schemas";
+import { parseJSONExact } from "@/lib/utils/jsonExact";
 
 /**
  * A response handler for endpoints that return plain text on success but a

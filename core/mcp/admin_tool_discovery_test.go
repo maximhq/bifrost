@@ -63,6 +63,20 @@ func (f *fakeAdminCredStore) AdminConnectionHeaders(_ context.Context, _ *schema
 	return f.headers, nil
 }
 
+func (f *fakeAdminCredStore) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (bool, error)) error {
+	return tryAdminOnce(ctx, config, f.AdminConnectionHeaders, try)
+}
+
+// tryAdminOnce is TryAdminConnectionHeaders for a test store with one admin credential to offer.
+func tryAdminOnce(ctx context.Context, config *schemas.MCPClientConfig, resolve func(context.Context, *schemas.MCPClientConfig) (http.Header, error), try func(http.Header) (bool, error)) error {
+	headers, err := resolve(ctx, config)
+	if err != nil {
+		return err
+	}
+	_, err = try(headers)
+	return err
+}
+
 func (f *fakeAdminCredStore) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -151,7 +165,7 @@ func TestPerformAdminToolDiscovery_PerUserOAuth_ExtractsBearerTokenAndDispatches
 	ts, rec := buildAdminDiscoveryHTTPServer(t)
 
 	cred := &fakeAdminCredStore{headers: http.Header{"Authorization": []string{"Bearer admin-secret-token"}}}
-	m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
+	m := &MCPManager{ctx: context.Background(), credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 
 	config := &schemas.MCPClientConfig{
 		ID:               "client-1",
@@ -179,7 +193,7 @@ func TestPerformAdminToolDiscovery_PerUserOAuth_ExtractsBearerTokenAndDispatches
 // own error instead of ever attempting a connection.
 func TestPerformAdminToolDiscovery_PerUserOAuth_EmptyBearerToken_ErrorsWithoutDialing(t *testing.T) {
 	cred := &fakeAdminCredStore{headers: http.Header{}} // no Authorization header at all
-	m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
+	m := &MCPManager{ctx: context.Background(), credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 
 	config := &schemas.MCPClientConfig{
 		ID:       "client-1b",
@@ -208,7 +222,7 @@ func TestPerformAdminToolDiscovery_PerUserHeaders_ConvertsHeadersAndDispatches(t
 		"X-Api-Key":   []string{"admin-key-1"},
 		"X-Tenant-Id": []string{"tenant-42"},
 	}}
-	m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
+	m := &MCPManager{ctx: context.Background(), credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 
 	config := &schemas.MCPClientConfig{
 		ID:                "client-2",
@@ -242,7 +256,7 @@ func TestPerformAdminToolDiscovery_PerUserHeaders_ConvertsHeadersAndDispatches(t
 // instead of attempting discovery.
 func TestPerformAdminToolDiscovery_UnsupportedAuthType_ReturnsError(t *testing.T) {
 	cred := &fakeAdminCredStore{headers: http.Header{"Authorization": []string{"Bearer x"}}}
-	m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
+	m := &MCPManager{ctx: context.Background(), credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 
 	config := &schemas.MCPClientConfig{
 		ID:       "client-3",
@@ -266,7 +280,7 @@ func TestPerformAdminToolDiscovery_SharedOAuth_PerCall_ExtractsBearerTokenAndDis
 	ts, rec := buildAdminDiscoveryHTTPServer(t)
 
 	cred := &fakeAdminCredStore{headers: http.Header{"Authorization": []string{"Bearer shared-secret-token"}}}
-	m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
+	m := &MCPManager{ctx: context.Background(), credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 
 	config := &schemas.MCPClientConfig{
 		ID:               "client-5",
@@ -369,7 +383,7 @@ func TestPerformAdminToolDiscovery_BearerAuthTypes_DeclareTheirCapabilities(t *t
 		t.Run(string(tc.authType), func(t *testing.T) {
 			ts, rec := buildInitializeRecordingServer(t)
 			cred := &fakeAdminCredStore{headers: http.Header{"Authorization": []string{"Bearer bearer-token-1"}}}
-			m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
+			m := &MCPManager{ctx: context.Background(), credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 			config := &schemas.MCPClientConfig{
 				ID:               "client-bearer",
 				Name:             "bearer-client",
@@ -471,7 +485,7 @@ func TestPerformAdminToolDiscovery_SharedHeadersAndNone_PerCall_ConvertsHeadersA
 			ts, rec := buildAdminDiscoveryHTTPServer(t)
 
 			cred := &fakeAdminCredStore{headers: http.Header{"X-Api-Key": []string{"shared-key-1"}}}
-			m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
+			m := &MCPManager{ctx: context.Background(), credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 
 			config := &schemas.MCPClientConfig{
 				ID:               "client-6",
@@ -505,7 +519,7 @@ func TestPerformAdminToolDiscovery_SharedHeaders_PerCall_EmptyHeadersStillDispat
 	ts, _ := buildAdminDiscoveryHTTPServer(t)
 
 	cred := &fakeAdminCredStore{headers: http.Header{}} // resolves to nothing
-	m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
+	m := &MCPManager{ctx: context.Background(), credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 
 	config := &schemas.MCPClientConfig{
 		ID:               "client-7",
@@ -526,7 +540,7 @@ func TestPerformAdminToolDiscovery_SharedHeaders_PerCall_EmptyHeadersStillDispat
 func TestPerformAdminToolDiscovery_CredStoreError_Propagates(t *testing.T) {
 	credErr := errors.New("admin credential store unavailable")
 	cred := &fakeAdminCredStore{err: credErr}
-	m := &MCPManager{credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
+	m := &MCPManager{ctx: context.Background(), credStore: cred, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
 
 	config := &schemas.MCPClientConfig{
 		ID:       "client-4",
@@ -539,6 +553,59 @@ func TestPerformAdminToolDiscovery_CredStoreError_Propagates(t *testing.T) {
 	require.Nil(t, tools)
 	require.True(t, errors.Is(err, credErr), "expected the credStore error to be wrapped (%%w), got: %v", err)
 	require.Contains(t, err.Error(), "failed to resolve admin credential")
+}
+
+// standInCredStore offers its bearers in turn while the one before was rejected, as the real store
+// does for a per_user_oauth client whose admin credential is dead.
+type standInCredStore struct {
+	fakeAdminCredStore
+	bearers []string
+}
+
+func (s *standInCredStore) TryAdminConnectionHeaders(_ context.Context, _ *schemas.MCPClientConfig, try func(http.Header) (bool, error)) error {
+	var err error
+	for _, bearer := range s.bearers {
+		var rejected bool
+		if rejected, err = try(http.Header{"Authorization": []string{"Bearer " + bearer}}); err == nil || !rejected {
+			return err
+		}
+	}
+	return err
+}
+
+// TestPerformAdminToolDiscovery_RejectedStandInIsFollowedByTheNext: a 401 from the MCP server counts
+// as a rejection, so discovery moves on to the next sign-in and succeeds with it.
+func TestPerformAdminToolDiscovery_RejectedStandInIsFollowedByTheNext(t *testing.T) {
+	upstream, rec := buildAdminDiscoveryHTTPServer(t)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer revoked-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		upstream.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	config := &schemas.MCPClientConfig{
+		ID:               "client-standin",
+		Name:             "oauth-client",
+		AuthType:         schemas.MCPAuthTypePerUserOauth,
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL),
+	}
+	m := &MCPManager{ctx: context.Background(), credStore: &standInCredStore{bearers: []string{"revoked-token", "good-token"}}, logger: &MockLogger{}, discoveryStore: NewDiscoveryStore(nil, nil)}
+	tools, _, err := discoveryParts(m.performAdminToolDiscovery(context.Background(), config, 0))
+	require.NoError(t, err)
+	require.Contains(t, tools, "oauth-client-echo")
+	for _, v := range rec.headerValues("Authorization") {
+		require.Equal(t, "Bearer good-token", v)
+	}
+
+	// With every sign-in rejected, the rejection is what discovery reports.
+	m.credStore = &standInCredStore{bearers: []string{"revoked-token", "revoked-token"}}
+	_, _, err = discoveryParts(m.performAdminToolDiscovery(context.Background(), config, 0))
+	require.Error(t, err)
+	require.True(t, isAuthFailureErrorText(err.Error()), "got: %v", err)
 }
 
 // discoveryParts unpacks a discovery result for assertions, nil-safe on error.

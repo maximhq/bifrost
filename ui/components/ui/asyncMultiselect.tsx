@@ -1,4 +1,4 @@
-import { CheckIcon, ChevronDown, PlusIcon, XIcon } from "lucide-react";
+import { CheckIcon, ChevronDown, PlusIcon, Search, XIcon } from "lucide-react";
 import React, { KeyboardEventHandler, useCallback, useEffect, useRef, useState } from "react";
 import {
 	ClearIndicatorProps,
@@ -25,7 +25,6 @@ import {
 } from "react-select";
 import AsyncCreatableSelect from "react-select/async-creatable";
 import { useDebouncedFunction } from "../../hooks/useDebounce";
-import { Icons } from "./icons";
 import { Label } from "./label";
 import {
 	createOption,
@@ -743,7 +742,7 @@ function CustomPlaceholder<T>(props: PlaceholderProps<Option<T>> & { selectProps
 
 	return (
 		<PlaceholderWrapper {...props} className="text-content-disabled flex flex-row items-center">
-			{props.selectProps.hideSearchIcon !== true && <Icons.search className="mr-2 h-3.5 w-3.5" strokeWidth={1.5} />}{" "}
+			{props.selectProps.hideSearchIcon !== true && <Search className="mr-2 h-3.5 w-3.5" strokeWidth={1.5} />}{" "}
 			{props.selectProps.placeholder}
 		</PlaceholderWrapper>
 	);
