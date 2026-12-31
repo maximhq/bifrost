@@ -2226,8 +2226,12 @@ type BifrostResponseExtraFields struct {
 type RoutingInfo struct {
 	// What actually handled this attempt
 	Provider ModelProvider `json:"provider,omitempty"`
-	Model    string        `json:"model,omitempty"` // model name passed to this attempt's key
-	Key      string        `json:"key,omitempty"`   // KeyName of the key used
+	// BaseProvider is the built-in provider a custom Provider is built on, nil for a built-in one (see
+	// SetBaseProvider). It stays with the response, so an answer replayed from a cache still names the
+	// format it was made in.
+	BaseProvider *ModelProvider `json:"base_provider,omitempty"`
+	Model        string         `json:"model,omitempty"` // model name passed to this attempt's key
+	Key          string         `json:"key,omitempty"`   // KeyName of the key used
 
 	// Populated only when Model matched an entry in this key's Aliases map
 	ResolvedKeyAlias *ResolvedKeyAlias `json:"resolved_key_alias,omitempty"`
@@ -2267,6 +2271,32 @@ const (
 	InferenceGeoUS = "us"
 	InferenceGeoEU = "eu"
 )
+
+// baseProviderRefs holds one pointer per provider a custom provider can be built on, for
+// SetBaseProvider. The values are never written.
+var baseProviderRefs = func() map[ModelProvider]*ModelProvider {
+	refs := make(map[ModelProvider]*ModelProvider, len(SupportedBaseProviders))
+	for _, base := range SupportedBaseProviders {
+		refs[base] = &base
+	}
+	return refs
+}()
+
+// SetBaseProvider records base as the built-in provider ri.Provider is built on, and nothing when
+// they are the same. The pointer is shared between requests, so setting it allocates nothing;
+// callers must not write through it.
+func (ri *RoutingInfo) SetBaseProvider(base ModelProvider) {
+	if base == ri.Provider {
+		ri.BaseProvider = nil
+		return
+	}
+	if ref, ok := baseProviderRefs[base]; ok {
+		ri.BaseProvider = ref
+		return
+	}
+	other := base
+	ri.BaseProvider = &other
+}
 
 // ProcessingRegion is the provider processing region a request was sent to, which
 // selects the model's regional processing uplift. One byte, so RoutingInfo keeps

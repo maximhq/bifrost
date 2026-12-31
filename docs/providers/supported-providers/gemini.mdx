@@ -364,7 +364,7 @@ Speech synthesis uses the underlying chat generation endpoint with audio respons
 |-----------|----------------|
 | `input` | Text to synthesize → `contents[0].parts[0].text` |
 | `voice` | Voice name → `generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName` |
-| `response_format` | Only "wav" supported (default); auto-converted from PCM |
+| `response_format` | `wav` wraps the PCM in a WAV header; `pcm`, or no value, returns the raw PCM. Any other value returns a 400 |
 
 ### Voice Configuration
 
@@ -411,8 +411,8 @@ Speech synthesis uses the underlying chat generation endpoint with audio respons
 
 - Audio data extracted from `candidates[0].content.parts[].inlineData`
 - **Format conversion**: Gemini returns PCM audio (s16le, 24kHz, mono)
-- **Auto-conversion**: PCM → WAV when `response_format: "wav"` (default)
-- Raw audio returned if `response_format` is omitted or empty string
+- **Conversion**: PCM → WAV when `response_format: "wav"`
+- Raw PCM returned if `response_format` is `pcm`, omitted or empty, labelled `audio/L16;codec=pcm;rate=24000` with the filename `speech.pcm`
 
 ### Supported Voices
 

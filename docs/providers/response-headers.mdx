@@ -26,6 +26,7 @@ Sent on success and on errors, by `/v1` and the drop-in routes alike, streams in
 | Header | Sent when | Value |
 |--------|-----------|-------|
 | `x-bifrost-routing-info-provider` | Unless refused before routing | The provider that ran the attempt, for example `openai`. |
+| `x-bifrost-routing-info-base-provider` | A custom provider ran the attempt | The built-in provider it is built on. |
 | `x-bifrost-routing-info-model` | Unless refused before routing | The model sent to that provider. |
 | `x-bifrost-routing-info-key` | A stored key was used | The key's name, never its ID or secret. |
 | `x-bifrost-routing-info-requested-provider` | The caller sent `provider/model` | The provider the caller asked for, before routers, load balancing or session affinity changed it. |

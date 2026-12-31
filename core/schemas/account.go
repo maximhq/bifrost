@@ -802,6 +802,7 @@ func BuildRoutingInfo(ctx *BifrostContext, attemptProvider ModelProvider, attemp
 		Model:    attemptModel,
 		Key:      attemptKey.Name,
 	}
+	info.SetBaseProvider(ResolveBaseProvider(ctx, attemptProvider))
 	info.ApplyRequestRouting(ctx)
 	if ra := GetResolvedAlias(ctx); ra != nil && ra.Config != nil {
 		rka := &ResolvedKeyAlias{

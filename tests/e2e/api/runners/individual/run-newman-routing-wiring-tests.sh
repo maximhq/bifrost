@@ -8,7 +8,10 @@
 # --binary the runner boots a clean one for the run (CI does this); without it,
 # it runs against BIFROST_BASE_URL, else the environment file's base_url.
 #
-# Usage: run-newman-routing-wiring-tests.sh [--binary <bifrost-http> [--port <port>]]
+# The realtime scenarios run on runners/provider-error-fixture.mjs, which this runner starts, and call
+# no provider: --folder runs only the scenarios it names.
+#
+# Usage: run-newman-routing-wiring-tests.sh [--binary <bifrost-http> [--port <port>]] [--fixture-port <port>] [--folder <title>]...
 
 set -e
 set -o pipefail
@@ -37,16 +40,27 @@ YELLOW='\033[1;33m'
 RED='\033[0;31m'
 NC='\033[0m'
 
+CLEAR_FOLDER="Setup: clear providers"
+CLEAR_NOTE="If the server detected providers from keys in its environment, a scenario that creates one of them fails with a 409. --folder \"$CLEAR_FOLDER\" prevents that, but it deletes ALL providers on that server."
+
 BIFROST_BINARY=""
 PORT="8094"
+FIXTURE_PORT="8798"
+FOLDERS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --binary) BIFROST_BINARY="$2"; shift 2 ;;
         --port) PORT="$2"; shift 2 ;;
+        --fixture-port) FIXTURE_PORT="$2"; shift 2 ;;
+        --folder) FOLDERS+=(--folder "$2"); shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--binary <bifrost-http> [--port <port>]]"
+            echo "Usage: $0 [--binary <bifrost-http> [--port <port>]] [--fixture-port <port>] [--folder <title>]..."
             echo "  --binary <path>   Boot a clean server from this binary for the run"
             echo "  --port <port>     Port for that server (default: 8094)"
+            echo "  --fixture-port <port>  Port for the upstream fixture (default: 8798)"
+            echo "  --folder <title>  Run only this scenario (repeatable)"
+            echo "                    Without --binary the server's providers are not cleared first."
+            echo "                    $CLEAR_NOTE"
             exit 0 ;;
         *) echo -e "${RED}Unknown option: $1${NC}" >&2; exit 1 ;;
     esac
@@ -111,7 +125,27 @@ fi
 
 mkdir -p "$REPORT_DIR"
 
-cmd=(newman run "$COLLECTION" "${ENV_FLAG[@]}" -r cli,htmlextra)
+port_in_use() {
+    (echo >"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+if port_in_use "$FIXTURE_PORT"; then
+    echo -e "${RED}Error: fixture port $FIXTURE_PORT is already in use; pass --fixture-port${NC}" >&2
+    exit 1
+fi
+PROVIDER_ERROR_FIXTURE_PORT="$FIXTURE_PORT" node "$API_DIR/runners/provider-error-fixture.mjs" > "$REPORT_DIR/fixture.log" 2>&1 &
+FIXTURE_PID=$!
+trap 'kill "$FIXTURE_PID" 2>/dev/null || true' EXIT
+waited=0
+until port_in_use "$FIXTURE_PORT"; do
+    if ! kill -0 "$FIXTURE_PID" 2>/dev/null || [ $waited -ge 40 ]; then
+        echo -e "${RED}The upstream fixture did not start${NC}" >&2
+        cat "$REPORT_DIR/fixture.log" >&2
+        exit 1
+    fi
+    sleep 0.5; waited=$((waited + 1))
+done
+
+cmd=(newman run "$COLLECTION" "${ENV_FLAG[@]}" -r cli,htmlextra "${FOLDERS[@]}" --env-var "fixture_url=http://127.0.0.1:$FIXTURE_PORT")
 
 # Forward a seed-env value if present, falling back to the process environment
 # so local runs work with credentials exported in the shell.
@@ -148,9 +182,14 @@ fi
 
 if [ -n "$BIFROST_BINARY" ]; then
     source "$SCRIPT_DIR/../lib/clean-bifrost.sh"
-    trap 'stop_clean_bifrost "$API_DIR/$REPORT_DIR"' EXIT
+    # The fixture stops first; the server's stop then sees the run's outcome, so it keeps a failed run's log.
+    trap 'rc=$?; set +e; kill "$FIXTURE_PID" 2>/dev/null; (exit $rc); stop_clean_bifrost "$API_DIR/$REPORT_DIR"' EXIT
     boot_clean_bifrost "$BIFROST_BINARY" "$PORT" || exit 1
     BIFROST_BASE_URL="http://localhost:$PORT"
+    # The server adds a provider for each provider key in its environment, which a full run clears first.
+    if [ ${#FOLDERS[@]} -gt 0 ]; then
+        cmd+=(--folder "$CLEAR_FOLDER")
+    fi
 fi
 if [ -n "${BIFROST_BASE_URL:-}" ]; then
     cmd+=(--env-var "base_url=$BIFROST_BASE_URL")
@@ -159,6 +198,10 @@ fi
 # forward the server's own only when one is set.
 if [ -n "${BIFROST_SETUP_TOKEN:-}" ]; then
     cmd+=(--env-var "setup_token=$BIFROST_SETUP_TOKEN")
+fi
+
+if [ -z "$BIFROST_BINARY" ] && [ ${#FOLDERS[@]} -gt 0 ] && [[ "${FOLDERS[*]}" != *"$CLEAR_FOLDER"* ]]; then
+    echo -e "${YELLOW}Notice: --folder without --binary does not clear the server's providers first. $CLEAR_NOTE${NC}" >&2
 fi
 
 echo -e "Collection: ${YELLOW}$COLLECTION${NC}"

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/fasthttp/router"
@@ -23,6 +25,9 @@ import (
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/providers/vertex"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/vectorstore"
+	"github.com/maximhq/bifrost/plugins/semanticcache"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -1439,26 +1444,43 @@ func (u *speechCaptureUpstream) last() []byte {
 	return u.body
 }
 
-type openAISpeechTestAccount struct{ baseURL string }
+// openAISpeechTestAccount serves one provider (OpenAI unless provider is set) at baseURL. With base set,
+// it is a custom provider built on base.
+type openAISpeechTestAccount struct {
+	baseURL  string
+	provider schemas.ModelProvider
+	base     schemas.ModelProvider
+}
+
+func (a openAISpeechTestAccount) servedProvider() schemas.ModelProvider {
+	if a.provider == "" {
+		return schemas.OpenAI
+	}
+	return a.provider
+}
 
 func (a openAISpeechTestAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
-	return []schemas.ModelProvider{schemas.OpenAI}, nil
+	return []schemas.ModelProvider{a.servedProvider()}, nil
 }
 
 func (a openAISpeechTestAccount) GetKeysForProvider(_ context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
-	if p != schemas.OpenAI {
+	if p != a.servedProvider() {
 		return nil, nil
 	}
-	return []schemas.Key{{ID: "openai-speech-test-key", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 1.0}}, nil
+	return []schemas.Key{{ID: "speech-test-key", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 1.0}}, nil
 }
 
 func (a openAISpeechTestAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
-	if p != schemas.OpenAI {
+	if p != a.servedProvider() {
 		return nil, fmt.Errorf("unsupported provider %s", p)
 	}
 	network := schemas.DefaultNetworkConfig
 	network.BaseURL = a.baseURL
-	return &schemas.ProviderConfig{NetworkConfig: network, ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize}, nil
+	config := &schemas.ProviderConfig{NetworkConfig: network, ConcurrencyAndBufferSize: schemas.DefaultConcurrencyAndBufferSize}
+	if a.base != "" {
+		config.CustomProviderConfig = &schemas.CustomProviderConfig{BaseProviderType: a.base}
+	}
+	return config, nil
 }
 
 // GetConfiguredMCPClients lists no MCP clients: this account configures none.
@@ -1543,6 +1565,241 @@ type speechAudioUpstream struct{ audio []byte }
 func (u speechAudioUpstream) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	_, _ = w.Write(u.audio)
+}
+
+// Gemini TTS answers in headerless 24 kHz PCM, which the gateway passes through when no response_format
+// or pcm is asked for. The label must say so: a client that trusts audio/mpeg or speech.mp3 cannot play it.
+func TestOpenAISpeechRouteLabelsGeminiPCMAsPCM(t *testing.T) {
+	pcm := []byte{0x14, 0x00, 0x0e, 0x00, 0x0a, 0x00, 0x07, 0x00}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/L16;codec=pcm;rate=24000","data":"` +
+			base64.StdEncoding.EncodeToString(pcm) + `"}}]}}]}`))
+	}))
+	defer server.Close()
+
+	for _, account := range []openAISpeechTestAccount{
+		{baseURL: server.URL + "/v1beta", provider: schemas.Gemini},
+		{baseURL: server.URL + "/v1beta", provider: "my-gemini", base: schemas.Gemini},
+	} {
+		client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+			Account: account,
+			Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+		})
+		require.NoError(t, err)
+		t.Cleanup(client.Shutdown)
+		r := router.New()
+		NewOpenAIRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r, func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next })
+
+		for _, tc := range []struct {
+			name, format, contentType, filename string
+			wav                                 bool
+		}{
+			{"no format", "", "audio/L16;codec=pcm;rate=24000", "speech.pcm", false},
+			{"pcm", "pcm", "audio/L16;codec=pcm;rate=24000", "speech.pcm", false},
+			{"wav", "wav", "audio/wav", "speech.wav", true},
+		} {
+			t.Run(string(account.provider)+"/"+tc.name, func(t *testing.T) {
+				body := `{"model":"` + string(account.provider) + `/gemini-2.5-flash-preview-tts","input":"hello","voice":"Kore"`
+				if tc.format != "" {
+					body += `,"response_format":"` + tc.format + `"`
+				}
+				var ctx fasthttp.RequestCtx
+				ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+				ctx.Request.SetRequestURI("/openai/v1/audio/speech")
+				ctx.Request.Header.SetContentType("application/json")
+				ctx.Request.SetBodyString(body + "}")
+				r.Handler(&ctx)
+
+				require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
+				if tc.wav {
+					assert.Equal(t, pcm, ctx.Response.Body()[44:], "the wav wraps the samples unchanged")
+				} else {
+					assert.Equal(t, pcm, ctx.Response.Body())
+				}
+				assert.Equal(t, tc.contentType, string(ctx.Response.Header.ContentType()))
+				assert.Equal(t, "attachment; filename="+tc.filename, string(ctx.Response.Header.Peek("Content-Disposition")))
+			})
+		}
+	}
+}
+
+// speechReplayAccount serves two custom providers from one upstream: my-gemini is built on Gemini and
+// my-openai on OpenAI.
+type speechReplayAccount struct{ openAISpeechTestAccount }
+
+func (a speechReplayAccount) of(p schemas.ModelProvider) openAISpeechTestAccount {
+	if p == "my-gemini" {
+		return openAISpeechTestAccount{baseURL: a.baseURL + "/v1beta", provider: p, base: schemas.Gemini}
+	}
+	return openAISpeechTestAccount{baseURL: a.baseURL, provider: "my-openai", base: schemas.OpenAI}
+}
+
+func (a speechReplayAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	return []schemas.ModelProvider{"my-gemini", "my-openai"}, nil
+}
+
+func (a speechReplayAccount) GetKeysForProvider(ctx context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
+	return a.of(p).GetKeysForProvider(ctx, p)
+}
+
+func (a speechReplayAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+	return a.of(p).GetConfigForProvider(p)
+}
+
+// TestSpeechRoutesLabelAReplayByTheProviderThatMadeIt pins that a cached answer shared between providers
+// (cache_by_provider off) is labelled by the provider that made the audio, not the one asked for it, on
+// the OpenAI route and on both GenAI speech routes, for an exact repeat and for a semantic hit.
+func TestSpeechRoutesLabelAReplayByTheProviderThatMadeIt(t *testing.T) {
+	t.Run("direct", func(t *testing.T) {
+		testSpeechReplayLabels(t, semanticcache.Config{Dimension: 1})
+	})
+	t.Run("semantic", func(t *testing.T) {
+		testSpeechReplayLabels(t, semanticcache.Config{Dimension: 32, Provider: "embedder", EmbeddingModel: "fake"})
+	})
+}
+
+// speechReplayRewording marks an input as a rewording of the input it is appended to.
+const speechReplayRewording = " reworded"
+
+// speechReplayEmbeddings embeds each distinct input on its own axis and its rewording close to it.
+func speechReplayEmbeddings() semanticcache.EmbeddingRequestExecutor {
+	var mu sync.Mutex
+	axes := map[string]int{}
+	return func(_ *schemas.BifrostContext, req *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+		input, reworded := strings.CutSuffix(*req.Input[0].Content[0].Text, speechReplayRewording)
+		mu.Lock()
+		defer mu.Unlock()
+		if _, ok := axes[input]; !ok {
+			axes[input] = len(axes)
+		}
+		vector := make([]float64, 32)
+		vector[axes[input]] = 1
+		if reworded {
+			vector[31] = 0.3
+		}
+		return &schemas.BifrostEmbeddingResponse{
+			Data:  []schemas.EmbeddingData{{Embedding: schemas.EmbeddingStruct{EmbeddingArray: vector}}},
+			Usage: &schemas.BifrostLLMUsage{TotalTokens: 1},
+		}, nil
+	}
+}
+
+func testSpeechReplayLabels(t *testing.T, cacheConfig semanticcache.Config) {
+	const (
+		l16    = "audio/L16;codec=pcm;rate=24000"
+		mp3    = "ID3\x04\x00mp3-frames"
+		gemini = `{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/L16;codec=pcm;rate=24000","data":"FAAOAAoABwA="}}]},"finishReason":"STOP"}]}`
+	)
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case strings.Contains(r.URL.Path, ":streamGenerateContent"):
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: "+gemini+"\n\n")
+		case strings.HasPrefix(r.URL.Path, "/v1beta/"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, gemini)
+		case gjson.GetBytes(body, "stream_format").Exists() || gjson.GetBytes(body, "stream").Bool():
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, `data: {"type":"speech.audio.delta","audio":"`+base64.StdEncoding.EncodeToString([]byte(mp3))+"\"}\n\n"+
+				`data: {"type":"speech.audio.done","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`+"\n\n")
+		default:
+			w.Header().Set("Content-Type", "audio/mpeg")
+			_, _ = io.WriteString(w, mp3)
+		}
+	}))
+	defer upstream.Close()
+	log := bifrost.NewNoOpLogger()
+	store, err := vectorstore.NewVectorStore(t.Context(), &vectorstore.Config{Enabled: true, Type: vectorstore.VectorStoreTypeChromem, Config: vectorstore.ChromemConfig{}}, log)
+	require.NoError(t, err)
+	cacheConfig.DefaultCacheKey, cacheConfig.CacheByProvider = "speech", new(false)
+	plugin, err := semanticcache.Init(t.Context(), &cacheConfig, log, store)
+	require.NoError(t, err)
+	cache := plugin.(*semanticcache.Plugin)
+	cache.SetEmbeddingRequestExecutor(speechReplayEmbeddings())
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{
+		Account:    speechReplayAccount{openAISpeechTestAccount{baseURL: upstream.URL}},
+		Logger:     log,
+		LLMPlugins: []schemas.LLMPlugin{cache},
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	r := router.New()
+	pass := func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next }
+	NewOpenAIRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r, pass)
+	NewGenAIRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r, pass)
+
+	const model = "/gemini-2.5-flash-preview-tts"
+	genAIBody := `{"contents":[{"role":"user","parts":[{"text":"%s"}]}],"generationConfig":{"responseModalities":["AUDIO"],"speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Kore"}}}}}`
+	genAILabel := func(body []byte) string {
+		return gjson.GetBytes(body, "candidates.0.content.parts.0.inlineData.mimeType").String()
+	}
+	for _, route := range []struct {
+		name     string
+		request  func(provider, input string) (uri, body string)
+		label    func(ctx *fasthttp.RequestCtx, body []byte) string
+		pcm, mp3 string
+	}{
+		{"openai", func(provider, input string) (string, string) {
+			return "/openai/v1/audio/speech", `{"model":"` + provider + model + `","voice":"Kore","input":"` + input + `"}`
+		}, func(ctx *fasthttp.RequestCtx, _ []byte) string {
+			return string(ctx.Response.Header.ContentType()) + " " + string(ctx.Response.Header.Peek("Content-Disposition"))
+		}, l16 + " attachment; filename=speech.pcm", "audio/mpeg attachment; filename=speech.mp3"},
+		{"genai", func(provider, input string) (string, string) {
+			return "/genai/v1beta/models/" + provider + model + ":generateContent", fmt.Sprintf(genAIBody, input)
+		}, func(_ *fasthttp.RequestCtx, body []byte) string { return genAILabel(body) }, l16, "audio/mp3"},
+		{"genai stream", func(provider, input string) (string, string) {
+			return "/genai/v1beta/models/" + provider + model + ":streamGenerateContent?alt=sse", fmt.Sprintf(genAIBody, input)
+		}, func(_ *fasthttp.RequestCtx, body []byte) string {
+			first, _, _ := bytes.Cut(bytes.TrimPrefix(body, []byte("data: ")), []byte("\n"))
+			return genAILabel(first)
+		}, l16, "audio/mp3"},
+	} {
+		for _, tc := range []struct {
+			maker, asker, label string
+		}{
+			{"my-openai", "my-gemini", route.mp3},
+			{"my-gemini", "my-openai", route.pcm},
+			{"my-gemini", "my-gemini", route.pcm},
+			{"my-openai", "my-openai", route.mp3},
+		} {
+			name := route.name + "/" + tc.maker + " for " + tc.asker
+			t.Run(name, func(t *testing.T) {
+				send := func(provider, input string) (*fasthttp.RequestCtx, []byte) {
+					uri, body := route.request(provider, input)
+					ctx := &fasthttp.RequestCtx{}
+					ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+					ctx.Request.SetRequestURI(uri)
+					ctx.Request.Header.SetContentType("application/json")
+					ctx.Request.SetBodyString(body)
+					r.Handler(ctx)
+					answer := ctx.Response.Body()
+					require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "body: %s", answer)
+					return ctx, answer
+				}
+				ctx, made := send(tc.maker, name)
+				assert.Equal(t, tc.label, route.label(ctx, made), "as made: %s", made)
+				cache.WaitForPendingOperations()
+				calls := upstreamCalls.Load()
+				replays := []struct{ hitType, input string }{{"direct", name}}
+				if cacheConfig.Provider != "" {
+					replays = append(replays, struct{ hitType, input string }{"semantic", name + speechReplayRewording})
+				}
+				for _, replay := range replays {
+					ctx, answer := send(tc.asker, replay.input)
+					require.Equal(t, calls, upstreamCalls.Load(), "the %s hit comes from the cache", replay.hitType)
+					assert.Equal(t, replay.hitType, string(ctx.Response.Header.Peek(lib.HeaderBifrostCacheHitType)))
+					assert.Equal(t, tc.label, route.label(ctx, answer), "%s hit: %s", replay.hitType, answer)
+					if route.name == "openai" {
+						assert.Equal(t, made, answer, "the %s hit replays the audio", replay.hitType)
+					}
+				}
+			})
+		}
+	}
 }
 
 // TestOpenAISpeechRouteLabelsTheAudioItReturns pins that the Content-Type and the attachment filename

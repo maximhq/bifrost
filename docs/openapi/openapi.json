@@ -345,6 +345,12 @@
               "x-bifrost-routing-info-provider": {
                 "$ref": "#/components/headers/BifrostRoutingInfoProvider"
               },
+              "x-bifrost-routing-info-base-provider": {
+                "description": "Built-in provider the custom provider that ran the attempt is built on. Sent only for a custom provider.",
+                "schema": {
+                  "type": "string"
+                }
+              },
               "x-bifrost-routing-info-model": {
                 "$ref": "#/components/headers/BifrostRoutingInfoModel"
               },
@@ -745,6 +751,12 @@
               "x-bifrost-routing-info-provider": {
                 "$ref": "#/components/headers/BifrostRoutingInfoProvider"
               },
+              "x-bifrost-routing-info-base-provider": {
+                "description": "Built-in provider the custom provider that ran the attempt is built on. Sent only for a custom provider.",
+                "schema": {
+                  "type": "string"
+                }
+              },
               "x-bifrost-routing-info-model": {
                 "$ref": "#/components/headers/BifrostRoutingInfoModel"
               },
@@ -1141,6 +1153,12 @@
               },
               "x-bifrost-routing-info-provider": {
                 "$ref": "#/components/headers/BifrostRoutingInfoProvider"
+              },
+              "x-bifrost-routing-info-base-provider": {
+                "description": "Built-in provider the custom provider that ran the attempt is built on. Sent only for a custom provider.",
+                "schema": {
+                  "type": "string"
+                }
               },
               "x-bifrost-routing-info-model": {
                 "$ref": "#/components/headers/BifrostRoutingInfoModel"
@@ -2384,6 +2402,12 @@
               },
               "x-bifrost-routing-info-provider": {
                 "$ref": "#/components/headers/BifrostRoutingInfoProvider"
+              },
+              "x-bifrost-routing-info-base-provider": {
+                "description": "Built-in provider the custom provider that ran the attempt is built on. Sent only for a custom provider.",
+                "schema": {
+                  "type": "string"
+                }
               },
               "x-bifrost-routing-info-model": {
                 "$ref": "#/components/headers/BifrostRoutingInfoModel"
@@ -133540,6 +133564,12 @@
           "x-bifrost-routing-info-provider": {
             "$ref": "#/components/headers/BifrostRoutingInfoProvider"
           },
+          "x-bifrost-routing-info-base-provider": {
+            "description": "Built-in provider the custom provider that ran the attempt is built on. Sent only for a custom provider.",
+            "schema": {
+              "type": "string"
+            }
+          },
           "x-bifrost-routing-info-model": {
             "$ref": "#/components/headers/BifrostRoutingInfoModel"
           },
@@ -133608,6 +133638,12 @@
           },
           "x-bifrost-routing-info-provider": {
             "$ref": "#/components/headers/BifrostRoutingInfoProvider"
+          },
+          "x-bifrost-routing-info-base-provider": {
+            "description": "Built-in provider the custom provider that ran the attempt is built on. Sent only for a custom provider.",
+            "schema": {
+              "type": "string"
+            }
           },
           "x-bifrost-routing-info-model": {
             "$ref": "#/components/headers/BifrostRoutingInfoModel"
@@ -137080,6 +137116,10 @@
           "provider": {
             "$ref": "#/components/schemas/ModelProvider",
             "description": "Provider that ran the attempt"
+          },
+          "base_provider": {
+            "$ref": "#/components/schemas/ModelProvider",
+            "description": "Built-in provider the custom provider that ran the attempt is built on. Omitted for a built-in provider."
           },
           "model": {
             "type": "string",
@@ -152446,7 +152486,7 @@
               "disable_bifrost_user_agent": {
                 "type": "boolean",
                 "default": false,
-                "description": "Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. Takes a restart."
+                "description": "Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. A User-Agent the request already has is kept. Takes a restart."
               },
               "dual_credential_conflict_behavior": {
                 "type": "string",
@@ -154029,7 +154069,7 @@
               "disable_bifrost_user_agent": {
                 "type": "boolean",
                 "default": false,
-                "description": "Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. Takes a restart."
+                "description": "Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. A User-Agent the request already has is kept. Takes a restart."
               },
               "dual_credential_conflict_behavior": {
                 "type": "string",

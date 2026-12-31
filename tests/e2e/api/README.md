@@ -1197,12 +1197,23 @@ CI runs it this way from `.github/workflows/scripts/test-api-integrations.sh`.
 node runners/build-routing-wiring.mjs                                                  # regenerate after editing scenarios
 ```
 
-It calls real providers through `env.<NAME>` keys, so the server's environment
+The realtime scenarios run on `runners/provider-error-fixture.mjs`, which the
+runner starts (`--fixture-port`, default 8798), and need no provider key;
+`--folder "<scenario title>"` (repeatable) runs only the scenarios it names.
+
+The other scenarios call real providers through `env.<NAME>` keys, so the server's environment
 needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `AZURE_API_KEY` and
 `AZURE_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION`,
 and `VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS`. Both wiring collections send the
 setup token on `/api` calls (`BIFROST_SETUP_TOKEN`, default
 `bifrost-e2e-setup-token`), which a server with a setup token and no admin requires.
+
+A `--folder` run with `--binary` clears the booted server's providers first. Without `--binary` it does
+not: a server that started with no providers has added `openai`, `anthropic` or `mistral` for each of
+their keys in its environment, and a scenario that creates one of them fails with a 409. The realtime
+scenario creates `openai`, so this can hit it too, although it needs no key.
+Add `--folder "Setup: clear providers"` for such a server. **That folder deletes all providers on that
+server**, so use it only on a server whose providers you can lose.
 
 ### Auth Matrix Tests
 

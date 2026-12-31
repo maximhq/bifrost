@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Generate the governance × model-catalog routing Postman collection.
 //
-// Each scenario stands up an isolated custom provider (backed by real OpenAI),
+// Each scenario stands up an isolated custom provider (backed by real OpenAI, or by
+// provider-error-fixture.mjs for realtime),
 // adds gated keys, optionally creates a virtual key (VK) with provider/model/key
 // restrictions, then drives inference and asserts the route taken. Two gates
 // compose, evaluated in order:
@@ -11,8 +12,8 @@
 //                    with 400 "no keys found for provider: <p> and model: <m>".
 //
 // Verification:
-//   * sync — on success assert extra_fields.routing_info {provider, model, key,
-//     resolved_key_alias}; on rejection assert the error message (routing_info is
+//   * sync — on success assert extra_fields.routing_info {provider, base_provider, model,
+//     key, resolved_key_alias} and the matching headers; on rejection assert the error message (routing_info is
 //     empty on errors raised before a route is chosen, and names the route on
 //     errors after one is). Each routing request is sent once and judged once: before a
 //     scenario's first inference request, a polling step waits for the model
@@ -71,6 +72,8 @@ const s3Image = (url) => [{ type: "text", text: "describe" }, { type: "image_url
 
 const PROVIDERS = {
   openai: { base: "openai", env: "OPENAI_API_KEY", model: "gpt-4o-mini", altModel: "gpt-4o" },
+  // provider-error-fixture.mjs, which the runner starts: scenarios on it are offline and need no key.
+  fixture: { base: "openai", keyConfig: { value: "test-key" }, baseUrl: "{{fixture_url}}" },
   anthropic: { base: "anthropic", env: "ANTHROPIC_API_KEY", model: "claude-haiku-4-5", altModel: "claude-sonnet-4-5" },
   gemini: { base: "gemini", env: "GEMINI_API_KEY", model: "gemini-2.5-flash", altModel: "gemini-2.5-flash-lite" },
   // Vertex is config-heavy and standard-only (no custom_provider_config). Its key
@@ -120,6 +123,14 @@ const CLAUDE_CODE_OAUTH = { Authorization: "Bearer sk-ant-oat01-not-a-token", "U
 // Back-compat aliases for the openai-based scenarios.
 const MODEL_A = PROVIDERS.openai.altModel; // gpt-4o
 const MODEL_B = PROVIDERS.openai.model; // gpt-4o-mini
+
+// A browser's WebRTC offer, with only the lines the gateway needs to accept it.
+const SDP_OFFER = [
+  "v=0", "o=- 1 1 IN IP4 0.0.0.0", "s=-", "t=0 0",
+  `a=fingerprint:sha-256 ${Array(32).fill("AB").join(":")}`,
+  "m=audio 9 UDP/TLS/RTP/SAVPF 111", "c=IN IP4 0.0.0.0", "a=setup:actpass", "a=mid:0",
+  "a=ice-ufrag:routingwiring", "a=ice-pwd:routingwiringroutingwiring", "a=rtcp-mux", "a=rtpmap:111 opus/48000/2", "a=sendrecv", "",
+].join("\r\n");
 
 // Models of the caller-credential scenario.
 const CLAUDE_A = "claude-sonnet-5-5";
@@ -199,7 +210,28 @@ function routeHeaderLines(step, jsNameOf) {
   return lines;
 }
 
-function routeAssertLines(sid, step, jsNameOf) {
+// The base provider of the route that served, or failed: the built-in provider behind a custom one, and
+// absent (null here, not an empty value) for a built-in one. The header says it on every route; bodyInfo,
+// when given, is a script expression for a routing_info that must agree with it.
+function baseProviderLines(bases, bodyInfo) {
+  const lines = [
+    "var bases = {};",
+    ...bases.map(({ jsName, base }) => `bases[${jsName}] = ${JSON.stringify(base)};`),
+    "var routed = pm.response.headers.get('x-bifrost-routing-info-provider');",
+    "if (!Object.prototype.hasOwnProperty.call(bases, routed)) { throw new Error('x-bifrost-routing-info-provider=' + routed + ' is no provider of this scenario'); }",
+    "var headerBase = pm.response.headers.get('x-bifrost-routing-info-base-provider');",
+    "if (headerBase === undefined) { headerBase = null; }",
+    "function namesRoute(r) { return r.provider === routed && (r.base_provider === undefined ? null : r.base_provider) === headerBase; }",
+    "if (headerBase !== bases[routed]) { throw new Error('x-bifrost-routing-info-base-provider=' + headerBase + ' expected ' + bases[routed] + ' for ' + routed); }",
+  ];
+  if (bodyInfo) {
+    lines.push(`var info = ${bodyInfo};`);
+    lines.push("if (!namesRoute(info)) { throw new Error('routing_info ' + JSON.stringify(info) + ' disagrees with the headers: provider ' + routed + ', base provider ' + headerBase); }");
+  }
+  return lines;
+}
+
+function routeAssertLines(sid, step, jsNameOf, bases) {
   if (step.expectServedBy != null) {
     // The request succeeded on this key. Error answers carry routing headers too, so the status
     // is checked first: any other status (a storage refusal, auth, a missing object, 5xx) fails.
@@ -222,7 +254,24 @@ function routeAssertLines(sid, step, jsNameOf) {
       lines.push("var served = pm.response.headers.get('x-bifrost-routing-info-provider');");
       lines.push("if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }");
     }
-    return [...lines, ...routeHeaderLines(step, jsNameOf)];
+    return [...lines, ...routeHeaderLines(step, jsNameOf), ...baseProviderLines(bases)];
+  }
+  if (step.expectStatus === 200 && step.stream) {
+    // Core fills routing_info as a whole or leaves it empty, so a chunk that carries any of it names the
+    // provider and base provider of the headers, and at least one chunk does.
+    return [
+      "if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+      "var data = pm.response.text().split('\\n').map(function (l) { return l.trim(); }).filter(function (l) { return l.indexOf('data: ') === 0; });",
+      "if (!data.length || data[data.length - 1] !== 'data: [DONE]') { throw new Error('the stream did not end with data: [DONE]: ' + pm.response.text().slice(-300)); }",
+      "var infos = [];",
+      "data.slice(0, -1).forEach(function (l) { var c = JSON.parse(l.slice(6)); if (c.error) { throw new Error('the stream carried an error event: ' + l.slice(0, 300)); } var r = (c.extra_fields || {}).routing_info; if (r && Object.keys(r).length) { infos.push(r); } });",
+      "if (!infos.length) { throw new Error('no chunk carries routing_info: ' + pm.response.text().slice(0, 300)); }",
+      ...routeHeaderLines(step, jsNameOf),
+      ...baseProviderLines(bases),
+      `var allowedProviders = [${(step.expectProviderOneOf || [step.routeRef]).map((r) => jsNameOf(r)).join(", ")}];`,
+      "if (allowedProviders.indexOf(routed) < 0) { throw new Error('x-bifrost-routing-info-provider=' + routed + ' not in ' + JSON.stringify(allowedProviders)); }",
+      "infos.forEach(function (r) { if (!namesRoute(r)) { throw new Error('routing_info ' + JSON.stringify(r) + ' of a chunk disagrees with the headers: provider ' + routed + ', base provider ' + headerBase); } });",
+    ];
   }
   if (step.expectStatus === 200) {
     const lines = [
@@ -239,6 +288,7 @@ function routeAssertLines(sid, step, jsNameOf) {
       lines.push(`var providerName = ${jsNameOf(step.routeRef)};`);
       lines.push("if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }");
     }
+    lines.push(...baseProviderLines(bases, "ri"));
     if (step.expectKeyId != null) {
       lines.push(`var expectedKey = ${jsKeyName(sid, step.expectKeyId)};`);
       lines.push("if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }");
@@ -273,7 +323,10 @@ function routeAssertLines(sid, step, jsNameOf) {
   if (step.expectErrorType) {
     lines.push(`if (body.type !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('error type=' + body.type + ' expected ${step.expectErrorType}'); }`);
   }
-  return [...lines, ...routeHeaderLines(step, jsNameOf)];
+  lines.push(...routeHeaderLines(step, jsNameOf));
+  // The drop-in routes answer an error in their own shape, without extra_fields.
+  if (step.expectHeaderProviderRef != null) lines.push(...baseProviderLines(bases, step.endpoint ? null : "(body.extra_fields || {}).routing_info || {}"));
+  return lines;
 }
 
 function logAssertLines(sid, step, jsNameOf) {
@@ -457,6 +510,7 @@ function expandScenario(sc) {
   const providerRefs = Object.keys(providerByRef).length ? Object.keys(providerByRef) : ["self"];
   const nameOf = (ref) => (providerByRef[ref || "self"] || {}).name || segFor(ref);
   const jsNameOf = (ref) => (providerByRef[ref || "self"] || {}).jsName || jsSegFor(sid, ref);
+  const bases = Object.values(providerByRef).map(({ jsName, base, std }) => ({ jsName, base: std ? null : base }));
   const items = [];
   let counter = 0;
   let ordinal = 0;
@@ -488,7 +542,7 @@ function expandScenario(sc) {
     }
     catalogPending = [];
   };
-  const inferenceSteps = new Set(["route", "storageRoute", "keyDistribution", "providerDistribution"]);
+  const inferenceSteps = new Set(["route", "storageRoute", "keyDistribution", "providerDistribution", "realtimeCall"]);
 
   for (const step of sc.steps) {
     if (inferenceSteps.has(step.type) && catalogPending.length) awaitCatalog();
@@ -504,6 +558,7 @@ function expandScenario(sc) {
         if (!isStandard) {
           body.custom_provider_config = { base_provider_type: prov.base, is_key_less: false };
         }
+        if (prov.baseUrl) body.network_config = { base_url: prov.baseUrl };
         const name = uniq("add provider" + plabel);
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
           events(null, mutationTest(name, [200, 201], cleanupTarget))));
@@ -563,6 +618,7 @@ function expandScenario(sc) {
           messages: [{ role: "user", content: step.content || "Reply with the single word: ok." }],
           max_tokens: 5,
         };
+        if (step.stream) body.stream = true;
         // Request-level fallbacks. The /v1 OpenAI-compatible endpoint takes the
         // string "provider/model" form (not the {provider,model} object form).
         if (step.fallbacks) {
@@ -579,7 +635,7 @@ function expandScenario(sc) {
           "pm.request.headers.upsert({ key: 'x-request-id', value: rid });",
         ] : null;
         items.push(item(nextId("route"), name, request("POST", url(path), body, headers),
-          events(pre, singleTest(name, routeAssertLines(sid, step, jsNameOf), cleanupTarget))));
+          events(pre, singleTest(name, routeAssertLines(sid, step, jsNameOf, bases), cleanupTarget))));
         break;
       }
       case "storageRoute": {
@@ -595,7 +651,7 @@ function expandScenario(sc) {
         const fileId = encodeURIComponent(step.fileId).replace(/%7B%7B(\w+)%7D%7D/g, "{{$1}}");
         items.push(item(nextId("storage-route"), name,
           request("GET", url(["v1", "files", fileId, "content"], query), null, headers),
-          events(null, singleTest(name, routeAssertLines(sid, step, jsNameOf), cleanupTarget))));
+          events(null, singleTest(name, routeAssertLines(sid, step, jsNameOf, bases), cleanupTarget))));
         break;
       }
       case "updateKey": {
@@ -647,6 +703,16 @@ function expandScenario(sc) {
         ];
         items.push(item(nextId("assert-fallback-row"), name, request("GET", url(["api", "logs"], query), null),
           events(pollPrerequest(step.waitSeconds), pollTest(name, lines, cleanupTarget))));
+        break;
+      }
+      case "realtimeCall": {
+        // A WebRTC call on /v1/realtime/calls that the provider refuses, checked like a refused route.
+        const name = uniq(step.label);
+        const headers = step.useVk === false ? [] : [{ key: "x-bf-vk", value: `{{vkval_${sid}}}` }];
+        const req = request("POST", url(["v1", "realtime", "calls"], [{ key: "model", value: `${nameOf(step.routeRef)}/${step.model}` }]), null,
+          [...headers, { key: "Content-Type", value: "application/sdp" }]);
+        req.body = { mode: "raw", raw: SDP_OFFER };
+        items.push(item(nextId("realtime-call"), name, req, events(null, singleTest(name, routeAssertLines(sid, step, jsNameOf, bases), cleanupTarget))));
         break;
       }
       case "deleteProvider": {
@@ -1161,6 +1227,37 @@ const SCENARIOS = [
     ],
   },
   {
+    id: "base-provider-routing-info",
+    title: "routing_info names the built-in provider behind a custom one, streamed and not",
+    description: "A custom provider on the OpenAI base reports base_provider openai in the body, in every stream chunk that carries routing_info and in the x-bifrost-routing-info-base-provider header. After a failed OpenAI-backed primary, a fallback on the Anthropic base reports anthropic, and the built-in anthropic provider reports none.",
+    steps: [
+      { type: "addProvider", ref: "self", keys: [key({ id: "kgood", models: [MODEL_B] })] },
+      { type: "addProvider", ref: "bad", keys: [key({ id: "kbad", models: [MODEL_B], badKey: true })] },
+      { type: "addProvider", ref: "b", providerType: "anthropic", keys: [key({ id: "ka", models: [PROVIDERS.anthropic.model] })] },
+      { type: "addProvider", ref: "std", providerType: "anthropic", providerKind: "standard", keys: [key({ id: "ks", models: [PROVIDERS.anthropic.model] })] },
+      { type: "route", model: MODEL_B, routeRef: "self", useVk: false, expectStatus: 200, expectHeaderProviderRef: "self", label: "custom provider: body and header name openai" },
+      { type: "route", model: MODEL_B, routeRef: "self", useVk: false, stream: true, expectStatus: 200, expectHeaderProviderRef: "self", label: "custom provider, streamed: chunks and header name openai" },
+      { type: "route", model: MODEL_B, routeRef: "bad", useVk: false, expectStatus: 401, expectErrorSubstr: "Incorrect API key", expectHeaderProviderRef: "bad", label: "custom provider's error: body and header name openai" },
+      { type: "route", model: MODEL_B, routeRef: "bad", useVk: false, fallbacks: [{ providerRef: "b", model: PROVIDERS.anthropic.model }], expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: true, expectHeaderProviderRef: "b", label: "fallback to another base: body and header name anthropic" },
+      { type: "route", model: MODEL_B, routeRef: "bad", useVk: false, stream: true, fallbacks: [{ providerRef: "b", model: PROVIDERS.anthropic.model }], expectStatus: 200, expectProviderOneOf: ["b"], expectHeaderProviderRef: "b", label: "fallback to another base, streamed: chunks and header name anthropic" },
+      { type: "route", model: PROVIDERS.anthropic.model, routeRef: "std", useVk: false, expectStatus: 200, expectHeaderProviderRef: "std", label: "built-in provider: no base provider in body or header" },
+      { type: "route", model: PROVIDERS.anthropic.model, routeRef: "std", useVk: false, stream: true, expectStatus: 200, expectHeaderProviderRef: "std", label: "built-in provider, streamed: no base provider in chunks or header" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "realtime-base-provider-routing-info",
+    title: "A refused realtime WebRTC call names the built-in provider behind a custom one",
+    description: "The provider answers the SDP exchange with a 404. That exchange runs outside the worker that fills routing_info, so the error of a custom provider on the OpenAI base has to name base_provider openai itself, in the body and in the x-bifrost-routing-info-base-provider header. The built-in openai provider names none. Both run on the error fixture, apart from base-provider-routing-info, so they need no provider key.",
+    steps: [
+      { type: "addProvider", ref: "self", providerType: "fixture", keys: [key({ id: "kc", models: ["gpt-realtime"] })] },
+      { type: "addProvider", ref: "std", providerType: "fixture", providerKind: "standard", keys: [key({ id: "ks", models: ["gpt-realtime"] })] },
+      { type: "realtimeCall", model: "gpt-realtime", routeRef: "self", useVk: false, expectStatus: 404, expectErrorSubstr: "not found", expectHeaderProviderRef: "self", label: "custom provider's refusal: body and header name openai" },
+      { type: "realtimeCall", model: "gpt-realtime", routeRef: "std", useVk: false, expectStatus: 404, expectErrorSubstr: "not found", expectHeaderProviderRef: "std", label: "built-in provider's refusal: no base provider in body or header" },
+      { type: "cleanup" },
+    ],
+  },
+  {
     id: "fallback-chain-first-healthy-wins",
     title: "Fallbacks are tried in order until one succeeds",
     description: "The primary and the first fallback both have invalid keys; the second fallback succeeds. routing_info reports the surviving provider and still names the original primary.",
@@ -1457,7 +1554,7 @@ const collection = buildCollection({
     "and asserts the route via extra_fields.routing_info (success), the error message (rejection), and " +
     "the stored log. Machine-generated by runners/build-routing-wiring.mjs — do not hand-edit.",
   expandedScenarios: SCENARIOS.map(expandScenario),
-  extraVariables: [{ key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" }],
+  extraVariables: [{ key: "fixture_url", value: "http://127.0.0.1:8798", type: "string" }, { key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" }],
   // OSS locks /api behind the setup token until an admin exists; the e2e profile sets one.
   setupToken: true,
 });

@@ -7202,6 +7202,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 				if preReq != nil {
 					answered.Provider, answered.Model, _ = preReq.GetRequestFields()
 				}
+				answered.SetBaseProvider(bifrost.baseProviderType(answered.Provider))
 				answered.ApplyRequestRouting(ctx)
 				layerFallbackIdentity(ctx, &answered)
 				ctx.SetRoutingInfoSnapshot(answered)
@@ -8988,6 +8989,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// itself: it also reads BifrostContextKeyResolvedAlias, which at this point on a
 		// fallback still holds the previous attempt's alias (clearCtxForFallback keeps
 		// it), and would pin the primary's alias onto the fallback's error.
+		attemptRoutingInfo.SetBaseProvider(baseProvider)
 		attemptRoutingInfo.ApplyRequestRouting(req.Context)
 		// lastAttemptFinalizer captures the LAST attempt's postHookSpanFinalizer for the
 		// worker-level error fallback below. Single-threaded write (assigned by the retry

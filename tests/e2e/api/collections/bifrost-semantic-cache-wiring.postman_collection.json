@@ -38,7 +38,7 @@
     },
     {
       "key": "scw_lib",
-      "value": "var scw = (function scwLib(pm) {\n  var MAX_ATTEMPTS = 8;\n  // One response header per cache_debug field, and how its value parses.\n  var HEADER_FIELDS = [\n    [\"x-bifrost-cache-hit\", \"cache_hit\", \"bool\"],\n    [\"x-bifrost-cache-id\", \"cache_id\", \"string\"],\n    [\"x-bifrost-cache-hit-type\", \"hit_type\", \"string\"],\n    [\"x-bifrost-cache-hit-latency-ms\", \"cache_hit_latency\", \"int\"],\n    [\"x-bifrost-cache-requested-provider\", \"requested_provider\", \"string\"],\n    [\"x-bifrost-cache-requested-model\", \"requested_model\", \"string\"],\n    [\"x-bifrost-cache-similarity\", \"similarity\", \"float\"],\n    [\"x-bifrost-cache-threshold\", \"threshold\", \"float\"],\n    [\"x-bifrost-cache-provider-used\", \"provider_used\", \"string\"],\n    [\"x-bifrost-cache-model-used\", \"model_used\", \"string\"],\n    [\"x-bifrost-cache-input-tokens\", \"input_tokens\", \"int\"],\n  ];\n  var EMBEDDING_FIELDS = [\"provider_used\", \"model_used\", \"input_tokens\"];\n\n  function fail(msg) {\n    throw new Error(msg);\n  }\n  function check(cond, msg) {\n    if (!cond) fail(msg);\n  }\n  function getVar(name) {\n    var v = pm.collectionVariables.get(name);\n    return v === undefined || v === null ? \"\" : String(v);\n  }\n  function setVar(name, value) {\n    pm.collectionVariables.set(name, value);\n  }\n  function header(name) {\n    var v = pm.response.headers.get(name);\n    return v === undefined || v === null ? undefined : String(v);\n  }\n  function show(v) {\n    var s = typeof v === \"string\" ? v : JSON.stringify(v);\n    return s === undefined ? \"undefined\" : s.length > 600 ? s.slice(0, 600) + \"...\" : s;\n  }\n  function bodyText() {\n    var t = pm.response.text();\n    return t === undefined || t === null ? \"\" : String(t);\n  }\n  function parseJson(text) {\n    try {\n      return JSON.parse(text);\n    } catch (e) {\n      return undefined;\n    }\n  }\n  function isStream() {\n    return (header(\"content-type\") || \"\").toLowerCase().indexOf(\"text/event-stream\") >= 0;\n  }\n\n  // Reads an SSE body into its data events. \"[DONE]\" sets done and is not an event; a data line\n  // that is not JSON is kept as a string so a malformed frame still counts.\n  function parseSse(text) {\n    var out = { events: [], types: [], done: false };\n    var lines = String(text || \"\").split(/\\r?\\n/);\n    var eventName = \"\";\n    for (var i = 0; i < lines.length; i++) {\n      var line = lines[i];\n      if (line.indexOf(\"event:\") === 0) {\n        eventName = line.slice(6).trim();\n        continue;\n      }\n      if (line.indexOf(\"data:\") !== 0) continue;\n      var payload = line.slice(5).trim();\n      if (payload === \"[DONE]\") {\n        out.done = true;\n        continue;\n      }\n      var parsed = parseJson(payload);\n      out.events.push(parsed === undefined ? payload : parsed);\n      out.types.push(eventName || (parsed && parsed.type) || \"\");\n      eventName = \"\";\n    }\n    return out;\n  }\n\n  function debugOf(obj) {\n    return obj && typeof obj === \"object\" && obj.extra_fields && obj.extra_fields.cache_debug ? obj.extra_fields.cache_debug : undefined;\n  }\n\n  // The text a stream event contributes, so a replay can be compared chunk by chunk: chat and\n  // text completion deltas, tool call fragments, and the Responses API's delta events.\n  function eventText(e) {\n    if (!e || typeof e !== \"object\") return String(e);\n    var parts = [];\n    var c = e.choices && e.choices[0];\n    if (c) {\n      if (c.delta) {\n        if (typeof c.delta.content === \"string\") parts.push(c.delta.content);\n        var tcs = c.delta.tool_calls || [];\n        for (var i = 0; i < tcs.length; i++) {\n          var fn = tcs[i] && tcs[i][\"function\"];\n          if (fn) parts.push((fn.name || \"\") + (fn.arguments || \"\"));\n        }\n      }\n      if (typeof c.text === \"string\") parts.push(c.text);\n    }\n    if (typeof e.delta === \"string\") parts.push(e.delta);\n    return parts.join(\"\");\n  }\n\n  // The fields of a stream event a replay must keep besides its text: how the choice ends, every\n  // tool call fragment with its index, id and type, usage, and the output a Responses stream ends\n  // with. extra_fields is left out: latency and cache_debug legitimately differ on a replay.\n  function eventShape(e) {\n    if (!e || typeof e !== \"object\") return \"\";\n    var shape = {};\n    var c = e.choices && e.choices[0];\n    if (c && c.finish_reason) shape.finish_reason = c.finish_reason;\n    var tcs = (c && c.delta && c.delta.tool_calls) || [];\n    if (tcs.length) {\n      shape.tool_calls = [];\n      for (var i = 0; i < tcs.length; i++) {\n        var tc = tcs[i] || {};\n        var fn = tc[\"function\"] || {};\n        shape.tool_calls.push([tc.index, tc.id || \"\", tc.type || \"\", fn.name || \"\", fn.arguments || \"\"]);\n      }\n    }\n    var usage = e.usage || (e.response && e.response.usage);\n    if (usage) shape.usage = usage;\n    var output = e.response && e.response.output;\n    if (output !== undefined && !(Object.prototype.toString.call(output) === \"[object Array]\" && output.length === 0)) shape.output = output;\n    return JSON.stringify(shape);\n  }\n\n  function streamSummary(sse) {\n    var texts = [];\n    var shapes = [];\n    for (var i = 0; i < sse.events.length; i++) {\n      texts.push(eventText(sse.events[i]));\n      shapes.push(eventShape(sse.events[i]));\n    }\n    return { count: sse.events.length, types: sse.types, texts: texts, shapes: shapes };\n  }\n\n  // cache_debug as the x-bifrost-cache-* headers carry it, or undefined when none is sent.\n  function debugFromHeaders() {\n    if (header(\"x-bifrost-cache-hit\") === undefined) return undefined;\n    var out = {};\n    for (var i = 0; i < HEADER_FIELDS.length; i++) {\n      var raw = header(HEADER_FIELDS[i][0]);\n      if (raw === undefined) continue;\n      var kind = HEADER_FIELDS[i][2];\n      out[HEADER_FIELDS[i][1]] = kind === \"bool\" ? raw === \"true\" : kind === \"int\" ? parseInt(raw, 10) : kind === \"float\" ? parseFloat(raw) : raw;\n    }\n    return out;\n  }\n\n  function anyCacheHeader() {\n    for (var i = 0; i < HEADER_FIELDS.length; i++) if (header(HEADER_FIELDS[i][0]) !== undefined) return HEADER_FIELDS[i][0];\n    return undefined;\n  }\n\n  // Compares the headers with the body's cache_debug field by field. skipLatency leaves out the\n  // hit latency, which a stream measures when its headers are written, before the last chunk.\n  function compareHeaders(cd, skipLatency) {\n    var hd = debugFromHeaders() || {};\n    for (var i = 0; i < HEADER_FIELDS.length; i++) {\n      var field = HEADER_FIELDS[i][1];\n      if (skipLatency && field === \"cache_hit_latency\") continue;\n      var a = cd[field];\n      var b = hd[field];\n      if (a === undefined && b === undefined) continue;\n      check(a !== undefined, \"header \" + HEADER_FIELDS[i][0] + \" = \" + show(b) + \" but cache_debug has no \" + field);\n      check(b !== undefined, \"cache_debug.\" + field + \" = \" + show(a) + \" but header \" + HEADER_FIELDS[i][0] + \" is missing\");\n      if (HEADER_FIELDS[i][2] === \"float\") {\n        check(Math.abs(Number(a) - Number(b)) < 1e-9, \"header \" + HEADER_FIELDS[i][0] + \" = \" + b + \" but cache_debug.\" + field + \" = \" + a);\n      } else {\n        check(a === b, \"header \" + HEADER_FIELDS[i][0] + \" = \" + show(b) + \" but cache_debug.\" + field + \" = \" + show(a));\n      }\n    }\n  }\n\n  // Walks a dotted path (\"choices.0.message.content\"); \"\" is the value itself.\n  function pathGet(obj, path) {\n    if (!path) return obj;\n    var parts = String(path).split(\".\");\n    var cur = obj;\n    for (var i = 0; i < parts.length; i++) {\n      if (cur === undefined || cur === null) return undefined;\n      cur = cur[parts[i]];\n    }\n    return cur;\n  }\n\n  // 32-bit FNV-1a over a string, so large payloads (images, audio, vectors) compare by value\n  // without keeping them in collection variables.\n  function fnv(str) {\n    var h = 0x811c9dc5;\n    for (var i = 0; i < str.length; i++) {\n      h ^= str.charCodeAt(i);\n      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;\n    }\n    return (\"00000000\" + h.toString(16)).slice(-8);\n  }\n  function fingerprint(value) {\n    var s = typeof value === \"string\" ? value : JSON.stringify(value);\n    if (s === undefined) s = \"undefined\";\n    return s.length + \":\" + fnv(s);\n  }\n\n  function deepEqual(a, b) {\n    return JSON.stringify(a) === JSON.stringify(b);\n  }\n\n  function statusOk(expected, code) {\n    if (expected === undefined) return true;\n    if (Object.prototype.toString.call(expected) === \"[object Array]\") return expected.indexOf(code) >= 0;\n    if (expected === \"2xx\") return code >= 200 && code < 300;\n    if (expected === \"4xx\") return code >= 400 && code < 500;\n    return code === expected;\n  }\n\n  function errorMessage(json, text) {\n    if (json && json.error && typeof json.error.message === \"string\") return json.error.message;\n    if (json && typeof json.message === \"string\") return json.message;\n    return text;\n  }\n\n  function checkOutcome(cd, spec) {\n    var outcome = spec.outcome;\n    if (outcome === \"none\") {\n      check(cd === undefined, \"expected no cache_debug, got \" + show(cd));\n      var stray = anyCacheHeader();\n      check(stray === undefined, \"expected no x-bifrost-cache-* headers, got \" + stray + \": \" + header(stray));\n      return;\n    }\n    check(cd !== undefined, \"expected cache_debug (\" + outcome + \"), got none\");\n    check(typeof cd.cache_id === \"string\" && cd.cache_id !== \"\", \"cache_debug.cache_id missing: \" + show(cd));\n    if (outcome === \"miss\") {\n      check(cd.cache_hit === false, \"expected a miss, got \" + show(cd));\n      check(cd.hit_type === undefined, \"a miss must carry no hit_type: \" + show(cd));\n      check(cd.cache_hit_latency === undefined, \"a miss must carry no cache_hit_latency: \" + show(cd));\n      check(cd.similarity === undefined && cd.threshold === undefined, \"a miss must carry no similarity or threshold: \" + show(cd));\n    } else {\n      check(cd.cache_hit === true, \"expected a \" + outcome + \" hit, got \" + show(cd));\n      check(cd.hit_type === outcome, \"expected hit_type \" + outcome + \", got \" + show(cd));\n      check(typeof cd.cache_hit_latency === \"number\" && cd.cache_hit_latency >= 0, \"a hit must carry cache_hit_latency: \" + show(cd));\n      if (outcome === \"direct\") {\n        check(cd.similarity === undefined && cd.threshold === undefined, \"a direct hit must carry no similarity or threshold: \" + show(cd));\n      } else {\n        check(typeof cd.similarity === \"number\" && typeof cd.threshold === \"number\", \"a semantic hit must carry similarity and threshold: \" + show(cd));\n        check(cd.similarity >= cd.threshold - 1e-9, \"similarity \" + cd.similarity + \" is below threshold \" + cd.threshold);\n      }\n    }\n    var embedding = spec.embedding;\n    if (embedding === undefined && outcome === \"direct\") embedding = false;\n    if (embedding === undefined && outcome === \"semantic\") embedding = true;\n    if (embedding === true) {\n      check(typeof cd.provider_used === \"string\" && cd.provider_used !== \"\", \"expected provider_used: \" + show(cd));\n      check(typeof cd.model_used === \"string\" && cd.model_used !== \"\", \"expected model_used: \" + show(cd));\n      check(typeof cd.input_tokens === \"number\" && cd.input_tokens > 0, \"expected input_tokens > 0: \" + show(cd));\n    } else if (embedding === false) {\n      for (var i = 0; i < EMBEDDING_FIELDS.length; i++) {\n        check(cd[EMBEDDING_FIELDS[i]] === undefined, \"expected no \" + EMBEDDING_FIELDS[i] + \": \" + show(cd));\n      }\n    }\n    if (spec.providerUsed !== undefined) check(cd.provider_used === spec.providerUsed, \"expected provider_used \" + spec.providerUsed + \": \" + show(cd));\n    if (spec.modelUsed !== undefined) check(cd.model_used === spec.modelUsed, \"expected model_used \" + spec.modelUsed + \": \" + show(cd));\n    if (spec.threshold !== undefined) check(Math.abs(cd.threshold - spec.threshold) < 1e-9, \"expected threshold \" + spec.threshold + \": \" + show(cd));\n    if (spec.same) {\n      var want = getVar(\"cid_\" + spec.same);\n      check(want !== \"\", \"no cache_id was saved as \" + spec.same);\n      check(cd.cache_id === want, \"expected cache_id \" + want + \" (\" + spec.same + \"), got \" + cd.cache_id);\n    }\n    var distinct = spec.distinct || [];\n    for (var j = 0; j < distinct.length; j++) {\n      var other = getVar(\"cid_\" + distinct[j]);\n      check(other !== \"\", \"no cache_id was saved as \" + distinct[j]);\n      check(cd.cache_id !== other, \"cache_id \" + cd.cache_id + \" should differ from \" + distinct[j]);\n    }\n  }\n\n  function checkField(json, f) {\n    var v = pathGet(json, f.path);\n    var where = f.path || \"body\";\n    if (f.eq !== undefined) check(deepEqual(v, f.eq), where + \" = \" + show(v) + \", expected \" + show(f.eq));\n    if (f.equals !== undefined) check(JSON.stringify(v) === getVar(\"f_\" + f.equals), where + \" = \" + show(v) + \", expected the saved \" + f.equals + \" \" + show(getVar(\"f_\" + f.equals)));\n    if (f.equalsVar !== undefined) check(v === getVar(f.equalsVar), where + \" = \" + show(v) + \", expected \" + f.equalsVar + \" \" + show(getVar(f.equalsVar)));\n    if (f.includes !== undefined) check(typeof v === \"string\" && v.indexOf(f.includes) >= 0, where + \" = \" + show(v) + \" does not include \" + show(f.includes));\n    if (f.oneOf !== undefined) check(f.oneOf.indexOf(v) >= 0, where + \" = \" + show(v) + \", expected one of \" + show(f.oneOf));\n    if (f.absentOrFalse) check(v === undefined || v === null || v === false, where + \" = \" + show(v) + \", expected absent or false\");\n    if (f.contains !== undefined) check(Object.prototype.toString.call(v) === \"[object Array]\" && v.indexOf(f.contains) >= 0, where + \" = \" + show(v) + \" does not contain \" + show(f.contains));\n    if (f.containsName !== undefined) {\n      var named = false;\n      for (var i = 0; v && i < v.length; i++) if (v[i] && v[i].name === f.containsName) named = true;\n      check(named, where + \" has no entry named \" + f.containsName + \": \" + show(v));\n    }\n    if (f.gt !== undefined) check(typeof v === \"number\" && v > f.gt, where + \" = \" + show(v) + \", expected > \" + f.gt);\n    if (f.atLeastSavedPlus !== undefined) {\n      var base = Number(getVar(\"f_\" + f.atLeastSavedPlus[0]));\n      check(typeof v === \"number\" && v >= base + f.atLeastSavedPlus[1], where + \" = \" + show(v) + \", expected >= \" + base + \" + \" + f.atLeastSavedPlus[1]);\n    }\n    if (f.nonEmpty) check(v !== undefined && v !== null && v !== \"\" && !(v.length === 0), where + \" is empty: \" + show(v));\n  }\n\n  // plugin_logs on a log row is a JSON string of {plugin: [{level, message}]}.\n  function checkPluginLogs(json, spec) {\n    var raw = json && json.plugin_logs;\n    var parsed = typeof raw === \"string\" ? parseJson(raw) : raw;\n    var entries = (parsed && parsed[spec.plugin]) || [];\n    var matching = [];\n    for (var i = 0; i < entries.length; i++) {\n      var e = entries[i] || {};\n      if (spec.level && e.level !== spec.level) continue;\n      if (spec.includes && String(e.message || \"\").indexOf(spec.includes) < 0) continue;\n      matching.push(e);\n    }\n    if (spec.absent) {\n      check(matching.length === 0, \"expected no \" + spec.plugin + \" \" + (spec.level || \"\") + \" entry, got \" + show(matching));\n    } else {\n      check(matching.length > 0, \"expected a \" + spec.plugin + \" \" + (spec.level || \"\") + \" entry containing \" + show(spec.includes) + \", plugin_logs \" + show(raw));\n    }\n    // excludes: no entry of the plugin at the level carries any of these texts.\n    var excludes = spec.excludes || [];\n    for (var j = 0; j < entries.length; j++) {\n      var entry = entries[j] || {};\n      if (spec.level && entry.level !== spec.level) continue;\n      for (var k = 0; k < excludes.length; k++) {\n        check(String(entry.message || \"\").indexOf(excludes[k]) < 0, \"expected no \" + spec.plugin + \" \" + (spec.level || \"\") + \" entry containing \" + show(excludes[k]) + \", got \" + show(entry.message));\n      }\n    }\n  }\n\n  function checkIds(json, spec) {\n    var rows = pathGet(json, spec.path) || [];\n    var ids = [];\n    for (var i = 0; i < rows.length; i++) ids.push(rows[i] && rows[i].id);\n    var inc = spec.include || [];\n    for (var j = 0; j < inc.length; j++) {\n      var want = getVar(\"rid_\" + inc[j]);\n      check(want !== \"\" && ids.indexOf(want) >= 0, \"expected request \" + inc[j] + \" (\" + want + \") among \" + ids.length + \" rows\");\n    }\n    var exc = spec.exclude || [];\n    for (var k = 0; k < exc.length; k++) {\n      var not = getVar(\"rid_\" + exc[k]);\n      check(not !== \"\", \"no request id was saved as \" + exc[k]);\n      check(ids.indexOf(not) < 0, \"request \" + exc[k] + \" (\" + not + \") should not be listed\");\n    }\n  }\n\n  function checkStream(sse, cdIndex, spec) {\n    var st = spec.stream;\n    if (st.done) check(sse.done, \"stream has no [DONE] terminator\");\n    if (st.minChunks) check(sse.events.length >= st.minChunks, \"expected at least \" + st.minChunks + \" data chunks, got \" + sse.events.length);\n    if (st.finalOnly) {\n      check(cdIndex === sse.events.length - 1, \"cache_debug must ride only on the final data chunk; found it on chunk \" + cdIndex + \" of \" + sse.events.length);\n      for (var i = 0; i < sse.events.length - 1; i++) check(debugOf(sse.events[i]) === undefined, \"chunk \" + i + \" carries cache_debug before the final chunk\");\n    }\n    var summary = streamSummary(sse);\n    if (st.compare) {\n      var saved = parseJson(getVar(\"st_\" + st.compare));\n      check(saved, \"no stream was saved as \" + st.compare);\n      check(summary.count === saved.count, \"replay has \" + summary.count + \" chunks, the original had \" + saved.count);\n      if (st.compareTypes !== false) check(deepEqual(summary.types, saved.types), \"event types differ: \" + show(summary.types) + \" vs \" + show(saved.types));\n      if (st.compareTexts !== false) check(deepEqual(summary.texts, saved.texts), \"chunk contents differ: \" + show(summary.texts) + \" vs \" + show(saved.texts));\n      if (st.compareTexts !== false) check(deepEqual(summary.shapes, saved.shapes), \"chunk finish_reason, tool calls, usage or terminal output differ: \" + show(summary.shapes) + \" vs \" + show(saved.shapes));\n    }\n    if (st.sameCount) {\n      var other = parseJson(getVar(\"st_\" + st.sameCount));\n      check(other, \"no stream was saved as \" + st.sameCount);\n      check(summary.count === other.count, \"stream has \" + summary.count + \" chunks, \" + st.sameCount + \" had \" + other.count);\n    }\n    return summary;\n  }\n\n  // Replaces {{var}} references in every string of a spec, so expectations can name run-scoped\n  // values such as provider names the same way the request does.\n  function resolveSpec(v) {\n    if (typeof v === \"string\") return v.indexOf(\"{{\") >= 0 ? pm.variables.replaceIn(v) : v;\n    if (Object.prototype.toString.call(v) === \"[object Array]\") {\n      var arr = [];\n      for (var i = 0; i < v.length; i++) arr.push(resolveSpec(v[i]));\n      return arr;\n    }\n    if (v && typeof v === \"object\") {\n      var out = {};\n      for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k)) out[k] = resolveSpec(v[k]);\n      return out;\n    }\n    return v;\n  }\n\n  // Runs every assertion in spec against the current response and returns what saves need.\n  function evaluate(spec) {\n    var code = pm.response.code;\n    var text = bodyText();\n    var json = parseJson(text);\n    check(statusOk(spec.status, code), \"status \" + code + \", expected \" + show(spec.status) + \"; body \" + show(text));\n    if (spec.contentType !== undefined) {\n      check((header(\"content-type\") || \"\").indexOf(spec.contentType) >= 0, \"content-type \" + header(\"content-type\") + \", expected \" + spec.contentType);\n    }\n    if (spec.message !== undefined) {\n      var msg = errorMessage(json, text);\n      check(String(msg).indexOf(spec.message) >= 0, \"message \" + show(msg) + \" does not include \" + show(spec.message));\n    }\n    var source = spec.source || \"auto\";\n    var sse = null;\n    var cd;\n    var cdIndex = -1;\n    if (source === \"headers\") {\n      cd = debugFromHeaders();\n    } else if (source === \"log\") {\n      cd = json && json.cache_debug ? json.cache_debug : undefined;\n    } else if (isStream()) {\n      sse = parseSse(text);\n      for (var i = sse.events.length - 1; i >= 0; i--) {\n        if (debugOf(sse.events[i])) {\n          cd = debugOf(sse.events[i]);\n          cdIndex = i;\n          break;\n        }\n      }\n    } else {\n      cd = debugOf(json);\n    }\n    if (spec.noBodyCacheDebug) {\n      check(text.indexOf(\"cache_debug\") < 0, \"the body must carry no cache_debug on this route: \" + show(text));\n    }\n    if (spec.outcome) checkOutcome(cd, spec);\n    if (spec.noHeaders) {\n      var stray = anyCacheHeader();\n      check(stray === undefined, \"expected no x-bifrost-cache-* headers, got \" + stray);\n    }\n    if (cd && source === \"auto\" && spec.outcome && spec.outcome !== \"none\") {\n      // Every inference route that ran a lookup sends the headers; they must agree with the body.\n      if (spec.headersMatch === \"all\") compareHeaders(cd, false);\n      else if (spec.headersMatch === \"stream\") compareHeaders(cd, true);\n      else {\n        check(header(\"x-bifrost-cache-hit\") === String(cd.cache_hit), \"x-bifrost-cache-hit \" + header(\"x-bifrost-cache-hit\") + \" disagrees with cache_debug \" + show(cd));\n        check(header(\"x-bifrost-cache-id\") === cd.cache_id, \"x-bifrost-cache-id \" + header(\"x-bifrost-cache-id\") + \" disagrees with cache_debug \" + show(cd));\n      }\n    }\n    if (spec.cdEquals) {\n      var savedCd = parseJson(getVar(\"cd_\" + spec.cdEquals));\n      check(savedCd, \"no cache_debug was saved as \" + spec.cdEquals);\n      check(deepEqual(sortKeys(cd), sortKeys(savedCd)), \"log cache_debug \" + show(cd) + \" differs from the response's \" + show(savedCd));\n    }\n    var summary = null;\n    if (spec.stream) {\n      check(sse, \"expected an event stream, got content-type \" + header(\"content-type\"));\n      summary = checkStream(sse, cdIndex, spec);\n    }\n    var fields = spec.fields || [];\n    for (var f = 0; f < fields.length; f++) checkField(json, fields[f]);\n    var fps = spec.fingerprint || [];\n    for (var p = 0; p < fps.length; p++) {\n      // A missing payload is not a payload: two responses that both lack it must not match.\n      var target = fps[p].path === undefined ? text : pathGet(json, fps[p].path);\n      check(target !== undefined && target !== null && target !== \"\", (fps[p].path || \"the response body\") + \" is missing, so there is nothing to fingerprint\");\n      if (fps[p].equals) {\n        var fp = fingerprint(target);\n        check(fp === getVar(\"fp_\" + fps[p].equals), \"payload fingerprint \" + fp + \" differs from \" + fps[p].equals + \" \" + getVar(\"fp_\" + fps[p].equals));\n      }\n    }\n    if (spec.pluginLogs) {\n      var pls = Object.prototype.toString.call(spec.pluginLogs) === \"[object Array]\" ? spec.pluginLogs : [spec.pluginLogs];\n      for (var q = 0; q < pls.length; q++) checkPluginLogs(json, pls[q]);\n    }\n    if (spec.ids) checkIds(json, spec.ids);\n    return { cd: cd, json: json, text: text, summary: summary };\n  }\n\n  function sortKeys(o) {\n    if (!o || typeof o !== \"object\") return o;\n    var out = {};\n    var keys = Object.keys(o).sort();\n    for (var i = 0; i < keys.length; i++) out[keys[i]] = o[keys[i]];\n    return out;\n  }\n\n  function saveAll(spec, res) {\n    if (spec.save && res.cd) setVar(\"cid_\" + spec.save, res.cd.cache_id);\n    if (spec.saveCd && res.cd) setVar(\"cd_\" + spec.saveCd, JSON.stringify(res.cd));\n    if (spec.saveReq) setVar(\"rid_\" + spec.saveReq, header(\"x-bifrost-request-id\") || \"\");\n    if (spec.stream && spec.stream.save && res.summary) setVar(\"st_\" + spec.stream.save, JSON.stringify(res.summary));\n    var fields = spec.fields || [];\n    for (var i = 0; i < fields.length; i++) {\n      var v = pathGet(res.json, fields[i].path);\n      if (fields[i].save) setVar(\"f_\" + fields[i].save, JSON.stringify(v));\n      if (fields[i].saveAs) setVar(fields[i].saveAs, v === undefined || v === null ? \"\" : String(v));\n    }\n    var fps = spec.fingerprint || [];\n    for (var j = 0; j < fps.length; j++) {\n      if (fps[j].save) setVar(\"fp_\" + fps[j].save, fingerprint(fps[j].path === undefined ? res.text : pathGet(res.json, fps[j].path)));\n    }\n  }\n\n  function sleep(ms) {\n    var start = Date.now();\n    while (Date.now() - start < ms) {}\n  }\n\n  // Asserts spec against the current response. A polled spec re-sends the same request with\n  // exponential backoff until it passes, and records a test only on the terminal attempt.\n  function run(spec) {\n    var key = \"__poll_\" + pm.info.requestName;\n    var attempt = parseInt(getVar(key) || \"0\", 10);\n    var res = null;\n    var err = null;\n    try {\n      spec = resolveSpec(spec);\n      res = evaluate(spec);\n    } catch (e) {\n      err = e;\n    }\n    if (!err) {\n      setVar(key, \"0\");\n      saveAll(spec, res);\n      pm.test(spec.name, function () {});\n      return true;\n    }\n    if (spec.poll && attempt < MAX_ATTEMPTS) {\n      setVar(key, String(attempt + 1));\n      sleep(Math.min(250 * Math.pow(2, attempt), 4000));\n      pm.execution.setNextRequest(pm.info.requestName);\n      return false;\n    }\n    setVar(key, \"0\");\n    pm.test(spec.name, function () {\n      throw err;\n    });\n    return false;\n  }\n\n  // Busy-waits before the first attempt of a request only, so a polled retry does not wait again.\n  function waitFirst(seconds) {\n    var attempt = parseInt(getVar(\"__poll_\" + pm.info.requestName) || \"0\", 10);\n    if (attempt === 0 && seconds > 0) sleep(seconds * 1000);\n  }\n\n  return {\n    run: run,\n    waitFirst: waitFirst,\n    parseSse: parseSse,\n    streamSummary: streamSummary,\n    debugFromHeaders: debugFromHeaders,\n    fingerprint: fingerprint,\n    pathGet: pathGet,\n  };\n})(pm);",
+      "value": "var scw = (function scwLib(pm) {\n  var MAX_ATTEMPTS = 8;\n  // One response header per cache_debug field, and how its value parses.\n  var HEADER_FIELDS = [\n    [\"x-bifrost-cache-hit\", \"cache_hit\", \"bool\"],\n    [\"x-bifrost-cache-id\", \"cache_id\", \"string\"],\n    [\"x-bifrost-cache-hit-type\", \"hit_type\", \"string\"],\n    [\"x-bifrost-cache-hit-latency-ms\", \"cache_hit_latency\", \"int\"],\n    [\"x-bifrost-cache-requested-provider\", \"requested_provider\", \"string\"],\n    [\"x-bifrost-cache-requested-model\", \"requested_model\", \"string\"],\n    [\"x-bifrost-cache-similarity\", \"similarity\", \"float\"],\n    [\"x-bifrost-cache-threshold\", \"threshold\", \"float\"],\n    [\"x-bifrost-cache-provider-used\", \"provider_used\", \"string\"],\n    [\"x-bifrost-cache-model-used\", \"model_used\", \"string\"],\n    [\"x-bifrost-cache-input-tokens\", \"input_tokens\", \"int\"],\n  ];\n  var EMBEDDING_FIELDS = [\"provider_used\", \"model_used\", \"input_tokens\"];\n\n  function fail(msg) {\n    throw new Error(msg);\n  }\n  function check(cond, msg) {\n    if (!cond) fail(msg);\n  }\n  function getVar(name) {\n    var v = pm.collectionVariables.get(name);\n    return v === undefined || v === null ? \"\" : String(v);\n  }\n  function setVar(name, value) {\n    pm.collectionVariables.set(name, value);\n  }\n  function header(name) {\n    var v = pm.response.headers.get(name);\n    return v === undefined || v === null ? undefined : String(v);\n  }\n  function show(v) {\n    var s = typeof v === \"string\" ? v : JSON.stringify(v);\n    return s === undefined ? \"undefined\" : s.length > 600 ? s.slice(0, 600) + \"...\" : s;\n  }\n  function bodyText() {\n    var t = pm.response.text();\n    return t === undefined || t === null ? \"\" : String(t);\n  }\n  // The body's raw bytes, one character each: text() decodes them as UTF-8, where different invalid\n  // bytes in audio become the same replacement character.\n  function bodyBytes() {\n    return pm.response.stream && pm.response.stream.toString(\"latin1\");\n  }\n  function parseJson(text) {\n    try {\n      return JSON.parse(text);\n    } catch (e) {\n      return undefined;\n    }\n  }\n  function isStream() {\n    return (header(\"content-type\") || \"\").toLowerCase().indexOf(\"text/event-stream\") >= 0;\n  }\n\n  // Reads an SSE body into its data events. \"[DONE]\" sets done and is not an event; a data line\n  // that is not JSON is kept as a string so a malformed frame still counts.\n  function parseSse(text) {\n    var out = { events: [], types: [], done: false };\n    var lines = String(text || \"\").split(/\\r?\\n/);\n    var eventName = \"\";\n    for (var i = 0; i < lines.length; i++) {\n      var line = lines[i];\n      if (line.indexOf(\"event:\") === 0) {\n        eventName = line.slice(6).trim();\n        continue;\n      }\n      if (line.indexOf(\"data:\") !== 0) continue;\n      var payload = line.slice(5).trim();\n      if (payload === \"[DONE]\") {\n        out.done = true;\n        continue;\n      }\n      var parsed = parseJson(payload);\n      out.events.push(parsed === undefined ? payload : parsed);\n      out.types.push(eventName || (parsed && parsed.type) || \"\");\n      eventName = \"\";\n    }\n    return out;\n  }\n\n  function debugOf(obj) {\n    return obj && typeof obj === \"object\" && obj.extra_fields && obj.extra_fields.cache_debug ? obj.extra_fields.cache_debug : undefined;\n  }\n\n  // The text a stream event contributes, so a replay can be compared chunk by chunk: chat and\n  // text completion deltas, tool call fragments, and the Responses API's delta events.\n  function eventText(e) {\n    if (!e || typeof e !== \"object\") return String(e);\n    var parts = [];\n    var c = e.choices && e.choices[0];\n    if (c) {\n      if (c.delta) {\n        if (typeof c.delta.content === \"string\") parts.push(c.delta.content);\n        var tcs = c.delta.tool_calls || [];\n        for (var i = 0; i < tcs.length; i++) {\n          var fn = tcs[i] && tcs[i][\"function\"];\n          if (fn) parts.push((fn.name || \"\") + (fn.arguments || \"\"));\n        }\n      }\n      if (typeof c.text === \"string\") parts.push(c.text);\n    }\n    if (typeof e.delta === \"string\") parts.push(e.delta);\n    return parts.join(\"\");\n  }\n\n  // The fields of a stream event a replay must keep besides its text: how the choice ends, every\n  // tool call fragment with its index, id and type, usage, and the output a Responses stream ends\n  // with. extra_fields is left out: latency and cache_debug legitimately differ on a replay.\n  function eventShape(e) {\n    if (!e || typeof e !== \"object\") return \"\";\n    var shape = {};\n    var c = e.choices && e.choices[0];\n    if (c && c.finish_reason) shape.finish_reason = c.finish_reason;\n    var tcs = (c && c.delta && c.delta.tool_calls) || [];\n    if (tcs.length) {\n      shape.tool_calls = [];\n      for (var i = 0; i < tcs.length; i++) {\n        var tc = tcs[i] || {};\n        var fn = tc[\"function\"] || {};\n        shape.tool_calls.push([tc.index, tc.id || \"\", tc.type || \"\", fn.name || \"\", fn.arguments || \"\"]);\n      }\n    }\n    var usage = e.usage || (e.response && e.response.usage);\n    if (usage) shape.usage = usage;\n    var output = e.response && e.response.output;\n    if (output !== undefined && !(Object.prototype.toString.call(output) === \"[object Array]\" && output.length === 0)) shape.output = output;\n    return JSON.stringify(shape);\n  }\n\n  function streamSummary(sse) {\n    var texts = [];\n    var shapes = [];\n    for (var i = 0; i < sse.events.length; i++) {\n      texts.push(eventText(sse.events[i]));\n      shapes.push(eventShape(sse.events[i]));\n    }\n    return { count: sse.events.length, types: sse.types, texts: texts, shapes: shapes };\n  }\n\n  // cache_debug as the x-bifrost-cache-* headers carry it, or undefined when none is sent.\n  function debugFromHeaders() {\n    if (header(\"x-bifrost-cache-hit\") === undefined) return undefined;\n    var out = {};\n    for (var i = 0; i < HEADER_FIELDS.length; i++) {\n      var raw = header(HEADER_FIELDS[i][0]);\n      if (raw === undefined) continue;\n      var kind = HEADER_FIELDS[i][2];\n      out[HEADER_FIELDS[i][1]] = kind === \"bool\" ? raw === \"true\" : kind === \"int\" ? parseInt(raw, 10) : kind === \"float\" ? parseFloat(raw) : raw;\n    }\n    return out;\n  }\n\n  function anyCacheHeader() {\n    for (var i = 0; i < HEADER_FIELDS.length; i++) if (header(HEADER_FIELDS[i][0]) !== undefined) return HEADER_FIELDS[i][0];\n    return undefined;\n  }\n\n  // Compares the headers with the body's cache_debug field by field. skipLatency leaves out the\n  // hit latency, which a stream measures when its headers are written, before the last chunk.\n  function compareHeaders(cd, skipLatency) {\n    var hd = debugFromHeaders() || {};\n    for (var i = 0; i < HEADER_FIELDS.length; i++) {\n      var field = HEADER_FIELDS[i][1];\n      if (skipLatency && field === \"cache_hit_latency\") continue;\n      var a = cd[field];\n      var b = hd[field];\n      if (a === undefined && b === undefined) continue;\n      check(a !== undefined, \"header \" + HEADER_FIELDS[i][0] + \" = \" + show(b) + \" but cache_debug has no \" + field);\n      check(b !== undefined, \"cache_debug.\" + field + \" = \" + show(a) + \" but header \" + HEADER_FIELDS[i][0] + \" is missing\");\n      if (HEADER_FIELDS[i][2] === \"float\") {\n        check(Math.abs(Number(a) - Number(b)) < 1e-9, \"header \" + HEADER_FIELDS[i][0] + \" = \" + b + \" but cache_debug.\" + field + \" = \" + a);\n      } else {\n        check(a === b, \"header \" + HEADER_FIELDS[i][0] + \" = \" + show(b) + \" but cache_debug.\" + field + \" = \" + show(a));\n      }\n    }\n  }\n\n  // Walks a dotted path (\"choices.0.message.content\"); \"\" is the value itself.\n  function pathGet(obj, path) {\n    if (!path) return obj;\n    var parts = String(path).split(\".\");\n    var cur = obj;\n    for (var i = 0; i < parts.length; i++) {\n      if (cur === undefined || cur === null) return undefined;\n      cur = cur[parts[i]];\n    }\n    return cur;\n  }\n\n  // 32-bit FNV-1a over a string, so large payloads (images, audio, vectors) compare by value\n  // without keeping them in collection variables.\n  function fnv(str) {\n    var h = 0x811c9dc5;\n    for (var i = 0; i < str.length; i++) {\n      h ^= str.charCodeAt(i);\n      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;\n    }\n    return (\"00000000\" + h.toString(16)).slice(-8);\n  }\n  function fingerprint(value) {\n    var s = typeof value === \"string\" ? value : JSON.stringify(value);\n    if (s === undefined) s = \"undefined\";\n    return s.length + \":\" + fnv(s);\n  }\n\n  function deepEqual(a, b) {\n    return JSON.stringify(a) === JSON.stringify(b);\n  }\n\n  function statusOk(expected, code) {\n    if (expected === undefined) return true;\n    if (Object.prototype.toString.call(expected) === \"[object Array]\") return expected.indexOf(code) >= 0;\n    if (expected === \"2xx\") return code >= 200 && code < 300;\n    if (expected === \"4xx\") return code >= 400 && code < 500;\n    return code === expected;\n  }\n\n  function errorMessage(json, text) {\n    if (json && json.error && typeof json.error.message === \"string\") return json.error.message;\n    if (json && typeof json.message === \"string\") return json.message;\n    return text;\n  }\n\n  function checkOutcome(cd, spec) {\n    var outcome = spec.outcome;\n    if (outcome === \"none\") {\n      check(cd === undefined, \"expected no cache_debug, got \" + show(cd));\n      var stray = anyCacheHeader();\n      check(stray === undefined, \"expected no x-bifrost-cache-* headers, got \" + stray + \": \" + header(stray));\n      return;\n    }\n    check(cd !== undefined, \"expected cache_debug (\" + outcome + \"), got none\");\n    check(typeof cd.cache_id === \"string\" && cd.cache_id !== \"\", \"cache_debug.cache_id missing: \" + show(cd));\n    if (outcome === \"miss\") {\n      check(cd.cache_hit === false, \"expected a miss, got \" + show(cd));\n      check(cd.hit_type === undefined, \"a miss must carry no hit_type: \" + show(cd));\n      check(cd.cache_hit_latency === undefined, \"a miss must carry no cache_hit_latency: \" + show(cd));\n      check(cd.similarity === undefined && cd.threshold === undefined, \"a miss must carry no similarity or threshold: \" + show(cd));\n    } else {\n      check(cd.cache_hit === true, \"expected a \" + outcome + \" hit, got \" + show(cd));\n      check(cd.hit_type === outcome, \"expected hit_type \" + outcome + \", got \" + show(cd));\n      check(typeof cd.cache_hit_latency === \"number\" && cd.cache_hit_latency >= 0, \"a hit must carry cache_hit_latency: \" + show(cd));\n      if (outcome === \"direct\") {\n        check(cd.similarity === undefined && cd.threshold === undefined, \"a direct hit must carry no similarity or threshold: \" + show(cd));\n      } else {\n        check(typeof cd.similarity === \"number\" && typeof cd.threshold === \"number\", \"a semantic hit must carry similarity and threshold: \" + show(cd));\n        check(cd.similarity >= cd.threshold - 1e-9, \"similarity \" + cd.similarity + \" is below threshold \" + cd.threshold);\n      }\n    }\n    var embedding = spec.embedding;\n    if (embedding === undefined && outcome === \"direct\") embedding = false;\n    if (embedding === undefined && outcome === \"semantic\") embedding = true;\n    if (embedding === true) {\n      check(typeof cd.provider_used === \"string\" && cd.provider_used !== \"\", \"expected provider_used: \" + show(cd));\n      check(typeof cd.model_used === \"string\" && cd.model_used !== \"\", \"expected model_used: \" + show(cd));\n      check(typeof cd.input_tokens === \"number\" && cd.input_tokens > 0, \"expected input_tokens > 0: \" + show(cd));\n    } else if (embedding === false) {\n      for (var i = 0; i < EMBEDDING_FIELDS.length; i++) {\n        check(cd[EMBEDDING_FIELDS[i]] === undefined, \"expected no \" + EMBEDDING_FIELDS[i] + \": \" + show(cd));\n      }\n    }\n    if (spec.providerUsed !== undefined) check(cd.provider_used === spec.providerUsed, \"expected provider_used \" + spec.providerUsed + \": \" + show(cd));\n    if (spec.modelUsed !== undefined) check(cd.model_used === spec.modelUsed, \"expected model_used \" + spec.modelUsed + \": \" + show(cd));\n    if (spec.threshold !== undefined) check(Math.abs(cd.threshold - spec.threshold) < 1e-9, \"expected threshold \" + spec.threshold + \": \" + show(cd));\n    if (spec.same) {\n      var want = getVar(\"cid_\" + spec.same);\n      check(want !== \"\", \"no cache_id was saved as \" + spec.same);\n      check(cd.cache_id === want, \"expected cache_id \" + want + \" (\" + spec.same + \"), got \" + cd.cache_id);\n    }\n    var distinct = spec.distinct || [];\n    for (var j = 0; j < distinct.length; j++) {\n      var other = getVar(\"cid_\" + distinct[j]);\n      check(other !== \"\", \"no cache_id was saved as \" + distinct[j]);\n      check(cd.cache_id !== other, \"cache_id \" + cd.cache_id + \" should differ from \" + distinct[j]);\n    }\n  }\n\n  function checkField(json, f) {\n    var v = pathGet(json, f.path);\n    var where = f.path || \"body\";\n    if (f.eq !== undefined) check(deepEqual(v, f.eq), where + \" = \" + show(v) + \", expected \" + show(f.eq));\n    if (f.equals !== undefined) check(JSON.stringify(v) === getVar(\"f_\" + f.equals), where + \" = \" + show(v) + \", expected the saved \" + f.equals + \" \" + show(getVar(\"f_\" + f.equals)));\n    if (f.equalsVar !== undefined) check(v === getVar(f.equalsVar), where + \" = \" + show(v) + \", expected \" + f.equalsVar + \" \" + show(getVar(f.equalsVar)));\n    if (f.includes !== undefined) check(typeof v === \"string\" && v.indexOf(f.includes) >= 0, where + \" = \" + show(v) + \" does not include \" + show(f.includes));\n    if (f.oneOf !== undefined) check(f.oneOf.indexOf(v) >= 0, where + \" = \" + show(v) + \", expected one of \" + show(f.oneOf));\n    if (f.absentOrFalse) check(v === undefined || v === null || v === false, where + \" = \" + show(v) + \", expected absent or false\");\n    if (f.contains !== undefined) check(Object.prototype.toString.call(v) === \"[object Array]\" && v.indexOf(f.contains) >= 0, where + \" = \" + show(v) + \" does not contain \" + show(f.contains));\n    if (f.containsName !== undefined) {\n      var named = false;\n      for (var i = 0; v && i < v.length; i++) if (v[i] && v[i].name === f.containsName) named = true;\n      check(named, where + \" has no entry named \" + f.containsName + \": \" + show(v));\n    }\n    if (f.gt !== undefined) check(typeof v === \"number\" && v > f.gt, where + \" = \" + show(v) + \", expected > \" + f.gt);\n    if (f.atLeastSavedPlus !== undefined) {\n      var base = Number(getVar(\"f_\" + f.atLeastSavedPlus[0]));\n      check(typeof v === \"number\" && v >= base + f.atLeastSavedPlus[1], where + \" = \" + show(v) + \", expected >= \" + base + \" + \" + f.atLeastSavedPlus[1]);\n    }\n    if (f.nonEmpty) check(v !== undefined && v !== null && v !== \"\" && !(v.length === 0), where + \" is empty: \" + show(v));\n  }\n\n  // plugin_logs on a log row is a JSON string of {plugin: [{level, message}]}.\n  function checkPluginLogs(json, spec) {\n    var raw = json && json.plugin_logs;\n    var parsed = typeof raw === \"string\" ? parseJson(raw) : raw;\n    var entries = (parsed && parsed[spec.plugin]) || [];\n    var matching = [];\n    for (var i = 0; i < entries.length; i++) {\n      var e = entries[i] || {};\n      if (spec.level && e.level !== spec.level) continue;\n      if (spec.includes && String(e.message || \"\").indexOf(spec.includes) < 0) continue;\n      matching.push(e);\n    }\n    if (spec.absent) {\n      check(matching.length === 0, \"expected no \" + spec.plugin + \" \" + (spec.level || \"\") + \" entry, got \" + show(matching));\n    } else {\n      check(matching.length > 0, \"expected a \" + spec.plugin + \" \" + (spec.level || \"\") + \" entry containing \" + show(spec.includes) + \", plugin_logs \" + show(raw));\n    }\n    // excludes: no entry of the plugin at the level carries any of these texts.\n    var excludes = spec.excludes || [];\n    for (var j = 0; j < entries.length; j++) {\n      var entry = entries[j] || {};\n      if (spec.level && entry.level !== spec.level) continue;\n      for (var k = 0; k < excludes.length; k++) {\n        check(String(entry.message || \"\").indexOf(excludes[k]) < 0, \"expected no \" + spec.plugin + \" \" + (spec.level || \"\") + \" entry containing \" + show(excludes[k]) + \", got \" + show(entry.message));\n      }\n    }\n  }\n\n  function checkIds(json, spec) {\n    var rows = pathGet(json, spec.path) || [];\n    var ids = [];\n    for (var i = 0; i < rows.length; i++) ids.push(rows[i] && rows[i].id);\n    var inc = spec.include || [];\n    for (var j = 0; j < inc.length; j++) {\n      var want = getVar(\"rid_\" + inc[j]);\n      check(want !== \"\" && ids.indexOf(want) >= 0, \"expected request \" + inc[j] + \" (\" + want + \") among \" + ids.length + \" rows\");\n    }\n    var exc = spec.exclude || [];\n    for (var k = 0; k < exc.length; k++) {\n      var not = getVar(\"rid_\" + exc[k]);\n      check(not !== \"\", \"no request id was saved as \" + exc[k]);\n      check(ids.indexOf(not) < 0, \"request \" + exc[k] + \" (\" + not + \") should not be listed\");\n    }\n  }\n\n  function checkStream(sse, cdIndex, spec) {\n    var st = spec.stream;\n    if (st.done) check(sse.done, \"stream has no [DONE] terminator\");\n    if (st.minChunks) check(sse.events.length >= st.minChunks, \"expected at least \" + st.minChunks + \" data chunks, got \" + sse.events.length);\n    if (st.finalOnly) {\n      check(cdIndex === sse.events.length - 1, \"cache_debug must ride only on the final data chunk; found it on chunk \" + cdIndex + \" of \" + sse.events.length);\n      for (var i = 0; i < sse.events.length - 1; i++) check(debugOf(sse.events[i]) === undefined, \"chunk \" + i + \" carries cache_debug before the final chunk\");\n    }\n    var summary = streamSummary(sse);\n    if (st.compare) {\n      var saved = parseJson(getVar(\"st_\" + st.compare));\n      check(saved, \"no stream was saved as \" + st.compare);\n      check(summary.count === saved.count, \"replay has \" + summary.count + \" chunks, the original had \" + saved.count);\n      if (st.compareTypes !== false) check(deepEqual(summary.types, saved.types), \"event types differ: \" + show(summary.types) + \" vs \" + show(saved.types));\n      if (st.compareTexts !== false) check(deepEqual(summary.texts, saved.texts), \"chunk contents differ: \" + show(summary.texts) + \" vs \" + show(saved.texts));\n      if (st.compareTexts !== false) check(deepEqual(summary.shapes, saved.shapes), \"chunk finish_reason, tool calls, usage or terminal output differ: \" + show(summary.shapes) + \" vs \" + show(saved.shapes));\n    }\n    if (st.sameCount) {\n      var other = parseJson(getVar(\"st_\" + st.sameCount));\n      check(other, \"no stream was saved as \" + st.sameCount);\n      check(summary.count === other.count, \"stream has \" + summary.count + \" chunks, \" + st.sameCount + \" had \" + other.count);\n    }\n    return summary;\n  }\n\n  // Replaces {{var}} references in every string of a spec, so expectations can name run-scoped\n  // values such as provider names the same way the request does.\n  function resolveSpec(v) {\n    if (typeof v === \"string\") return v.indexOf(\"{{\") >= 0 ? pm.variables.replaceIn(v) : v;\n    if (Object.prototype.toString.call(v) === \"[object Array]\") {\n      var arr = [];\n      for (var i = 0; i < v.length; i++) arr.push(resolveSpec(v[i]));\n      return arr;\n    }\n    if (v && typeof v === \"object\") {\n      var out = {};\n      for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k)) out[k] = resolveSpec(v[k]);\n      return out;\n    }\n    return v;\n  }\n\n  // Runs every assertion in spec against the current response and returns what saves need.\n  function evaluate(spec) {\n    var code = pm.response.code;\n    var text = bodyText();\n    var json = parseJson(text);\n    check(statusOk(spec.status, code), \"status \" + code + \", expected \" + show(spec.status) + \"; body \" + show(text));\n    if (spec.contentType !== undefined) {\n      check((header(\"content-type\") || \"\").indexOf(spec.contentType) >= 0, \"content-type \" + header(\"content-type\") + \", expected \" + spec.contentType);\n    }\n    if (spec.message !== undefined) {\n      var msg = errorMessage(json, text);\n      check(String(msg).indexOf(spec.message) >= 0, \"message \" + show(msg) + \" does not include \" + show(spec.message));\n    }\n    var source = spec.source || \"auto\";\n    var sse = null;\n    var cd;\n    var cdIndex = -1;\n    if (source === \"headers\") {\n      cd = debugFromHeaders();\n    } else if (source === \"log\") {\n      cd = json && json.cache_debug ? json.cache_debug : undefined;\n    } else if (isStream()) {\n      sse = parseSse(text);\n      for (var i = sse.events.length - 1; i >= 0; i--) {\n        if (debugOf(sse.events[i])) {\n          cd = debugOf(sse.events[i]);\n          cdIndex = i;\n          break;\n        }\n      }\n    } else {\n      cd = debugOf(json);\n    }\n    if (spec.noBodyCacheDebug) {\n      check(text.indexOf(\"cache_debug\") < 0, \"the body must carry no cache_debug on this route: \" + show(text));\n    }\n    if (spec.outcome) checkOutcome(cd, spec);\n    if (spec.noHeaders) {\n      var stray = anyCacheHeader();\n      check(stray === undefined, \"expected no x-bifrost-cache-* headers, got \" + stray);\n    }\n    if (cd && source === \"auto\" && spec.outcome && spec.outcome !== \"none\") {\n      // Every inference route that ran a lookup sends the headers; they must agree with the body.\n      if (spec.headersMatch === \"all\") compareHeaders(cd, false);\n      else if (spec.headersMatch === \"stream\") compareHeaders(cd, true);\n      else {\n        check(header(\"x-bifrost-cache-hit\") === String(cd.cache_hit), \"x-bifrost-cache-hit \" + header(\"x-bifrost-cache-hit\") + \" disagrees with cache_debug \" + show(cd));\n        check(header(\"x-bifrost-cache-id\") === cd.cache_id, \"x-bifrost-cache-id \" + header(\"x-bifrost-cache-id\") + \" disagrees with cache_debug \" + show(cd));\n      }\n    }\n    if (spec.cdEquals) {\n      var savedCd = parseJson(getVar(\"cd_\" + spec.cdEquals));\n      check(savedCd, \"no cache_debug was saved as \" + spec.cdEquals);\n      check(deepEqual(sortKeys(cd), sortKeys(savedCd)), \"log cache_debug \" + show(cd) + \" differs from the response's \" + show(savedCd));\n    }\n    var summary = null;\n    if (spec.stream) {\n      check(sse, \"expected an event stream, got content-type \" + header(\"content-type\"));\n      summary = checkStream(sse, cdIndex, spec);\n    }\n    var fields = spec.fields || [];\n    for (var f = 0; f < fields.length; f++) checkField(json, fields[f]);\n    var fps = spec.fingerprint || [];\n    for (var p = 0; p < fps.length; p++) {\n      // A missing payload is not a payload: two responses that both lack it must not match.\n      var target = fps[p].path === undefined ? bodyBytes() : pathGet(json, fps[p].path);\n      check(target !== undefined && target !== null && target !== \"\", (fps[p].path || \"the response body\") + \" is missing, so there is nothing to fingerprint\");\n      if (fps[p].equals) {\n        var fp = fingerprint(target);\n        check(fp === getVar(\"fp_\" + fps[p].equals), \"payload fingerprint \" + fp + \" differs from \" + fps[p].equals + \" \" + getVar(\"fp_\" + fps[p].equals));\n      }\n    }\n    if (spec.pluginLogs) {\n      var pls = Object.prototype.toString.call(spec.pluginLogs) === \"[object Array]\" ? spec.pluginLogs : [spec.pluginLogs];\n      for (var q = 0; q < pls.length; q++) checkPluginLogs(json, pls[q]);\n    }\n    if (spec.ids) checkIds(json, spec.ids);\n    return { cd: cd, json: json, text: text, summary: summary };\n  }\n\n  function sortKeys(o) {\n    if (!o || typeof o !== \"object\") return o;\n    var out = {};\n    var keys = Object.keys(o).sort();\n    for (var i = 0; i < keys.length; i++) out[keys[i]] = o[keys[i]];\n    return out;\n  }\n\n  function saveAll(spec, res) {\n    if (spec.save && res.cd) setVar(\"cid_\" + spec.save, res.cd.cache_id);\n    if (spec.saveCd && res.cd) setVar(\"cd_\" + spec.saveCd, JSON.stringify(res.cd));\n    if (spec.saveReq) setVar(\"rid_\" + spec.saveReq, header(\"x-bifrost-request-id\") || \"\");\n    if (spec.stream && spec.stream.save && res.summary) setVar(\"st_\" + spec.stream.save, JSON.stringify(res.summary));\n    var fields = spec.fields || [];\n    for (var i = 0; i < fields.length; i++) {\n      var v = pathGet(res.json, fields[i].path);\n      if (fields[i].save) setVar(\"f_\" + fields[i].save, JSON.stringify(v));\n      if (fields[i].saveAs) setVar(fields[i].saveAs, v === undefined || v === null ? \"\" : String(v));\n    }\n    var fps = spec.fingerprint || [];\n    for (var j = 0; j < fps.length; j++) {\n      if (fps[j].save) setVar(\"fp_\" + fps[j].save, fingerprint(fps[j].path === undefined ? bodyBytes() : pathGet(res.json, fps[j].path)));\n    }\n  }\n\n  function sleep(ms) {\n    var start = Date.now();\n    while (Date.now() - start < ms) {}\n  }\n\n  // Asserts spec against the current response. A polled spec re-sends the same request with\n  // exponential backoff until it passes, and records a test only on the terminal attempt.\n  function run(spec) {\n    var key = \"__poll_\" + pm.info.requestName;\n    var attempt = parseInt(getVar(key) || \"0\", 10);\n    var res = null;\n    var err = null;\n    try {\n      spec = resolveSpec(spec);\n      res = evaluate(spec);\n    } catch (e) {\n      err = e;\n    }\n    if (!err) {\n      setVar(key, \"0\");\n      saveAll(spec, res);\n      pm.test(spec.name, function () {});\n      return true;\n    }\n    if (spec.poll && attempt < MAX_ATTEMPTS) {\n      setVar(key, String(attempt + 1));\n      sleep(Math.min(250 * Math.pow(2, attempt), 4000));\n      pm.execution.setNextRequest(pm.info.requestName);\n      return false;\n    }\n    setVar(key, \"0\");\n    pm.test(spec.name, function () {\n      throw err;\n    });\n    return false;\n  }\n\n  // Busy-waits before the first attempt of a request only, so a polled retry does not wait again.\n  function waitFirst(seconds) {\n    var attempt = parseInt(getVar(\"__poll_\" + pm.info.requestName) || \"0\", 10);\n    if (attempt === 0 && seconds > 0) sleep(seconds * 1000);\n  }\n\n  return {\n    run: run,\n    waitFirst: waitFirst,\n    parseSse: parseSse,\n    streamSummary: streamSummary,\n    debugFromHeaders: debugFromHeaders,\n    fingerprint: fingerprint,\n    pathGet: pathGet,\n  };\n})(pm);",
       "type": "string"
     }
   ],
@@ -1010,6 +1010,98 @@
         },
         {
           "id": "scw-020",
+          "name": "P4 create provider scw-gemini-{{run_id}}",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"P4 create provider scw-gemini-{{run_id}}\",",
+                  "  \"status\": [",
+                  "    200,",
+                  "    201",
+                  "  ]",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"scw-gemini-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"gemini\",\"is_key_less\":false}}"
+            }
+          }
+        },
+        {
+          "id": "scw-021",
+          "name": "P4 add key to scw-gemini-{{run_id}}",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"P4 add key to scw-gemini-{{run_id}}\",",
+                  "  \"status\": [",
+                  "    200,",
+                  "    201",
+                  "  ]",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/scw-gemini-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "scw-gemini-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"scw-gemini-{{run_id}}-key\",\"value\":\"env.GEMINI_API_KEY\",\"models\":[\"*\"],\"weight\":1}"
+            }
+          }
+        },
+        {
+          "id": "scw-022",
           "name": "P4 create provider scw-badembed-{{run_id}}",
           "event": [
             {
@@ -1054,7 +1146,7 @@
           }
         },
         {
-          "id": "scw-021",
+          "id": "scw-023",
           "name": "P4 add key to scw-badembed-{{run_id}}",
           "event": [
             {
@@ -1101,7 +1193,7 @@
           }
         },
         {
-          "id": "scw-022",
+          "id": "scw-024",
           "name": "P4 providers are listed",
           "event": [
             {
@@ -1148,6 +1240,10 @@
                   "    },",
                   "    {",
                   "      \"path\": \"providers\",",
+                  "      \"containsName\": \"scw-gemini-{{run_id}}\"",
+                  "    },",
+                  "    {",
+                  "      \"path\": \"providers\",",
                   "      \"containsName\": \"scw-badembed-{{run_id}}\"",
                   "    }",
                   "  ]",
@@ -1177,7 +1273,7 @@
       "name": "M: plugin management",
       "item": [
         {
-          "id": "scw-023",
+          "id": "scw-025",
           "name": "M1 create direct-only plugin",
           "event": [
             {
@@ -1233,7 +1329,7 @@
           }
         },
         {
-          "id": "scw-024",
+          "id": "scw-026",
           "name": "M2 creating it again conflicts",
           "event": [
             {
@@ -1276,7 +1372,7 @@
           }
         },
         {
-          "id": "scw-025",
+          "id": "scw-027",
           "name": "M3 config is echoed",
           "event": [
             {
@@ -1328,7 +1424,7 @@
           }
         },
         {
-          "id": "scw-026",
+          "id": "scw-028",
           "name": "M4 listed in /api/plugins",
           "event": [
             {
@@ -1367,7 +1463,7 @@
           }
         },
         {
-          "id": "scw-027",
+          "id": "scw-029",
           "name": "M4 listed in /api/plugins/loaded",
           "event": [
             {
@@ -1407,7 +1503,7 @@
           }
         },
         {
-          "id": "scw-028",
+          "id": "scw-030",
           "name": "M4 listed in /api/plugins/builtins",
           "event": [
             {
@@ -1447,7 +1543,7 @@
           }
         },
         {
-          "id": "scw-029",
+          "id": "scw-031",
           "name": "M5 PUT with only ttl",
           "event": [
             {
@@ -1490,7 +1586,7 @@
           }
         },
         {
-          "id": "scw-030",
+          "id": "scw-032",
           "name": "M5 ttl changes and the rest is kept",
           "event": [
             {
@@ -1538,7 +1634,7 @@
           }
         },
         {
-          "id": "scw-031",
+          "id": "scw-033",
           "name": "M5 restore baseline",
           "event": [
             {
@@ -1587,7 +1683,7 @@
           }
         },
         {
-          "id": "scw-032",
+          "id": "scw-034",
           "name": "M6 write an entry",
           "event": [
             {
@@ -1636,7 +1732,7 @@
           }
         },
         {
-          "id": "scw-033",
+          "id": "scw-035",
           "name": "M6 the entry hits",
           "event": [
             {
@@ -1690,7 +1786,7 @@
           }
         },
         {
-          "id": "scw-034",
+          "id": "scw-036",
           "name": "M6 disable the plugin",
           "event": [
             {
@@ -1739,7 +1835,7 @@
           }
         },
         {
-          "id": "scw-035",
+          "id": "scw-037",
           "name": "M6 status is disabled",
           "event": [
             {
@@ -1783,7 +1879,7 @@
           }
         },
         {
-          "id": "scw-036",
+          "id": "scw-038",
           "name": "M6 keyed inference is not cached",
           "event": [
             {
@@ -1835,7 +1931,7 @@
           }
         },
         {
-          "id": "scw-037",
+          "id": "scw-039",
           "name": "M6 clear by id is refused",
           "event": [
             {
@@ -1871,7 +1967,7 @@
           }
         },
         {
-          "id": "scw-038",
+          "id": "scw-040",
           "name": "M6 clear by key is refused",
           "event": [
             {
@@ -1907,7 +2003,7 @@
           }
         },
         {
-          "id": "scw-039",
+          "id": "scw-041",
           "name": "M7 enable the plugin",
           "event": [
             {
@@ -1956,7 +2052,7 @@
           }
         },
         {
-          "id": "scw-040",
+          "id": "scw-042",
           "name": "M7 the entry written before the disable hits",
           "event": [
             {
@@ -2010,7 +2106,7 @@
           }
         },
         {
-          "id": "scw-041",
+          "id": "scw-043",
           "name": "M8 delete the plugin",
           "event": [
             {
@@ -2044,7 +2140,7 @@
           }
         },
         {
-          "id": "scw-042",
+          "id": "scw-044",
           "name": "M8 the plugin is gone",
           "event": [
             {
@@ -2078,7 +2174,7 @@
           }
         },
         {
-          "id": "scw-043",
+          "id": "scw-045",
           "name": "M8 keyed inference is not cached",
           "event": [
             {
@@ -2130,7 +2226,7 @@
           }
         },
         {
-          "id": "scw-044",
+          "id": "scw-046",
           "name": "M8 clear by id is refused",
           "event": [
             {
@@ -2166,7 +2262,7 @@
           }
         },
         {
-          "id": "scw-045",
+          "id": "scw-047",
           "name": "M8 clear by key is refused",
           "event": [
             {
@@ -2202,7 +2298,7 @@
           }
         },
         {
-          "id": "scw-046",
+          "id": "scw-048",
           "name": "M8 deleting again is a 404",
           "event": [
             {
@@ -2236,7 +2332,7 @@
           }
         },
         {
-          "id": "scw-047",
+          "id": "scw-049",
           "name": "M10 rejects an empty config",
           "event": [
             {
@@ -2279,7 +2375,7 @@
           }
         },
         {
-          "id": "scw-048",
+          "id": "scw-050",
           "name": "M10 leaves no plugin behind",
           "event": [
             {
@@ -2313,7 +2409,7 @@
           }
         },
         {
-          "id": "scw-049",
+          "id": "scw-051",
           "name": "M10 cleanup",
           "event": [
             {
@@ -2350,7 +2446,7 @@
           }
         },
         {
-          "id": "scw-050",
+          "id": "scw-052",
           "name": "M11 rejects dimension 0",
           "event": [
             {
@@ -2393,7 +2489,7 @@
           }
         },
         {
-          "id": "scw-051",
+          "id": "scw-053",
           "name": "M11 leaves no plugin behind",
           "event": [
             {
@@ -2427,7 +2523,7 @@
           }
         },
         {
-          "id": "scw-052",
+          "id": "scw-054",
           "name": "M11 cleanup",
           "event": [
             {
@@ -2464,7 +2560,7 @@
           }
         },
         {
-          "id": "scw-053",
+          "id": "scw-055",
           "name": "M12 rejects a provider with dimension 1",
           "event": [
             {
@@ -2507,7 +2603,7 @@
           }
         },
         {
-          "id": "scw-054",
+          "id": "scw-056",
           "name": "M12 leaves no plugin behind",
           "event": [
             {
@@ -2541,7 +2637,7 @@
           }
         },
         {
-          "id": "scw-055",
+          "id": "scw-057",
           "name": "M12 cleanup",
           "event": [
             {
@@ -2578,7 +2674,7 @@
           }
         },
         {
-          "id": "scw-056",
+          "id": "scw-058",
           "name": "M13 rejects a provider without embedding_model",
           "event": [
             {
@@ -2621,7 +2717,7 @@
           }
         },
         {
-          "id": "scw-057",
+          "id": "scw-059",
           "name": "M13 leaves no plugin behind",
           "event": [
             {
@@ -2655,7 +2751,7 @@
           }
         },
         {
-          "id": "scw-058",
+          "id": "scw-060",
           "name": "M13 cleanup",
           "event": [
             {
@@ -2692,7 +2788,7 @@
           }
         },
         {
-          "id": "scw-059",
+          "id": "scw-061",
           "name": "M14 rejects an empty embedding_model",
           "event": [
             {
@@ -2735,7 +2831,7 @@
           }
         },
         {
-          "id": "scw-060",
+          "id": "scw-062",
           "name": "M14 leaves no plugin behind",
           "event": [
             {
@@ -2769,7 +2865,7 @@
           }
         },
         {
-          "id": "scw-061",
+          "id": "scw-063",
           "name": "M14 cleanup",
           "event": [
             {
@@ -2806,7 +2902,7 @@
           }
         },
         {
-          "id": "scw-062",
+          "id": "scw-064",
           "name": "M15 rejects a provider that is not configured",
           "event": [
             {
@@ -2849,7 +2945,7 @@
           }
         },
         {
-          "id": "scw-063",
+          "id": "scw-065",
           "name": "M15 leaves no plugin behind",
           "event": [
             {
@@ -2883,7 +2979,7 @@
           }
         },
         {
-          "id": "scw-064",
+          "id": "scw-066",
           "name": "M15 cleanup",
           "event": [
             {
@@ -2920,7 +3016,7 @@
           }
         },
         {
-          "id": "scw-065",
+          "id": "scw-067",
           "name": "M16 rejects ttl abc",
           "event": [
             {
@@ -2962,7 +3058,7 @@
           }
         },
         {
-          "id": "scw-066",
+          "id": "scw-068",
           "name": "M16 leaves no plugin behind",
           "event": [
             {
@@ -2996,7 +3092,7 @@
           }
         },
         {
-          "id": "scw-067",
+          "id": "scw-069",
           "name": "M16 cleanup",
           "event": [
             {
@@ -3033,7 +3129,7 @@
           }
         },
         {
-          "id": "scw-068",
+          "id": "scw-070",
           "name": "M17 rejects a negative ttl",
           "event": [
             {
@@ -3076,7 +3172,7 @@
           }
         },
         {
-          "id": "scw-069",
+          "id": "scw-071",
           "name": "M17 leaves no plugin behind",
           "event": [
             {
@@ -3110,7 +3206,7 @@
           }
         },
         {
-          "id": "scw-070",
+          "id": "scw-072",
           "name": "M17 cleanup",
           "event": [
             {
@@ -3147,7 +3243,7 @@
           }
         },
         {
-          "id": "scw-071",
+          "id": "scw-073",
           "name": "M9 re-create the plugin",
           "event": [
             {
@@ -3195,7 +3291,7 @@
           }
         },
         {
-          "id": "scw-072",
+          "id": "scw-074",
           "name": "M9 the entry written before the delete hits",
           "event": [
             {
@@ -3249,7 +3345,7 @@
           }
         },
         {
-          "id": "scw-073",
+          "id": "scw-075",
           "name": "M18 semantic plugin at dimension 1536",
           "event": [
             {
@@ -3298,7 +3394,7 @@
           }
         },
         {
-          "id": "scw-074",
+          "id": "scw-076",
           "name": "M18 write an entry",
           "event": [
             {
@@ -3348,7 +3444,7 @@
           }
         },
         {
-          "id": "scw-075",
+          "id": "scw-077",
           "name": "M18 the entry hits",
           "event": [
             {
@@ -3402,7 +3498,7 @@
           }
         },
         {
-          "id": "scw-076",
+          "id": "scw-078",
           "name": "M18 PUT dimension 3072 on the 1536 namespace",
           "event": [
             {
@@ -3446,7 +3542,7 @@
           }
         },
         {
-          "id": "scw-077",
+          "id": "scw-079",
           "name": "M18 the saved config is restored",
           "event": [
             {
@@ -3490,7 +3586,7 @@
           }
         },
         {
-          "id": "scw-078",
+          "id": "scw-080",
           "name": "M18 the entry still hits",
           "event": [
             {
@@ -3544,7 +3640,7 @@
           }
         },
         {
-          "id": "scw-079",
+          "id": "scw-081",
           "name": "M18 delete the plugin",
           "event": [
             {
@@ -3578,7 +3674,7 @@
           }
         },
         {
-          "id": "scw-080",
+          "id": "scw-082",
           "name": "M18 POST dimension 3072 on the 1536 namespace",
           "event": [
             {
@@ -3621,7 +3717,7 @@
           }
         },
         {
-          "id": "scw-081",
+          "id": "scw-083",
           "name": "M18 the failed create leaves no plugin",
           "event": [
             {
@@ -3655,7 +3751,7 @@
           }
         },
         {
-          "id": "scw-082",
+          "id": "scw-084",
           "name": "M18 recover on a fresh namespace",
           "event": [
             {
@@ -3704,7 +3800,7 @@
           }
         },
         {
-          "id": "scw-083",
+          "id": "scw-085",
           "name": "M19 disable identity scoping",
           "event": [
             {
@@ -3753,7 +3849,7 @@
           }
         },
         {
-          "id": "scw-084",
+          "id": "scw-086",
           "name": "M19 GET echoes true",
           "event": [
             {
@@ -3793,7 +3889,7 @@
           }
         },
         {
-          "id": "scw-085",
+          "id": "scw-087",
           "name": "M19 enable identity scoping",
           "event": [
             {
@@ -3842,7 +3938,7 @@
           }
         },
         {
-          "id": "scw-086",
+          "id": "scw-088",
           "name": "M19 GET echoes false",
           "event": [
             {
@@ -3882,7 +3978,7 @@
           }
         },
         {
-          "id": "scw-087",
+          "id": "scw-089",
           "name": "M20 switch to direct",
           "event": [
             {
@@ -3931,7 +4027,7 @@
           }
         },
         {
-          "id": "scw-088",
+          "id": "scw-090",
           "name": "M20 direct mode",
           "event": [
             {
@@ -3975,7 +4071,7 @@
           }
         },
         {
-          "id": "scw-089",
+          "id": "scw-091",
           "name": "M20 direct mode caches: write",
           "event": [
             {
@@ -4024,7 +4120,7 @@
           }
         },
         {
-          "id": "scw-090",
+          "id": "scw-092",
           "name": "M20 direct mode caches: read",
           "event": [
             {
@@ -4078,7 +4174,7 @@
           }
         },
         {
-          "id": "scw-091",
+          "id": "scw-093",
           "name": "M20 switch to semantic",
           "event": [
             {
@@ -4127,7 +4223,7 @@
           }
         },
         {
-          "id": "scw-092",
+          "id": "scw-094",
           "name": "M20 semantic mode",
           "event": [
             {
@@ -4171,7 +4267,7 @@
           }
         },
         {
-          "id": "scw-093",
+          "id": "scw-095",
           "name": "M20 semantic mode caches: write",
           "event": [
             {
@@ -4221,7 +4317,7 @@
           }
         },
         {
-          "id": "scw-094",
+          "id": "scw-096",
           "name": "M20 semantic mode caches: read",
           "event": [
             {
@@ -4275,7 +4371,7 @@
           }
         },
         {
-          "id": "scw-095",
+          "id": "scw-097",
           "name": "M20 switch back to direct",
           "event": [
             {
@@ -4324,7 +4420,7 @@
           }
         },
         {
-          "id": "scw-096",
+          "id": "scw-098",
           "name": "M20 direct again caches: write",
           "event": [
             {
@@ -4373,7 +4469,7 @@
           }
         },
         {
-          "id": "scw-097",
+          "id": "scw-099",
           "name": "M20 direct again caches: read",
           "event": [
             {
@@ -4427,7 +4523,7 @@
           }
         },
         {
-          "id": "scw-098",
+          "id": "scw-100",
           "name": "M cleanup: direct baseline",
           "event": [
             {
@@ -4481,7 +4577,7 @@
       "name": "D: direct cache on chat completions",
       "item": [
         {
-          "id": "scw-113",
+          "id": "scw-115",
           "name": "D baseline",
           "event": [
             {
@@ -4530,7 +4626,7 @@
           }
         },
         {
-          "id": "scw-114",
+          "id": "scw-116",
           "name": "D1 A misses with a cache_id",
           "event": [
             {
@@ -4595,7 +4691,7 @@
           }
         },
         {
-          "id": "scw-115",
+          "id": "scw-117",
           "name": "D1 B is a direct hit and D25 replays A",
           "event": [
             {
@@ -4665,7 +4761,7 @@
           }
         },
         {
-          "id": "scw-116",
+          "id": "scw-118",
           "name": "D2 a second cache key misses",
           "event": [
             {
@@ -4720,7 +4816,7 @@
           }
         },
         {
-          "id": "scw-117",
+          "id": "scw-119",
           "name": "D3 set default_cache_key",
           "event": [
             {
@@ -4769,7 +4865,7 @@
           }
         },
         {
-          "id": "scw-118",
+          "id": "scw-120",
           "name": "D3 no header writes under the default key",
           "event": [
             {
@@ -4814,7 +4910,7 @@
           }
         },
         {
-          "id": "scw-119",
+          "id": "scw-121",
           "name": "D3 no header hits under the default key",
           "event": [
             {
@@ -4864,7 +4960,7 @@
           }
         },
         {
-          "id": "scw-120",
+          "id": "scw-122",
           "name": "D3 an explicit key lands in its own bucket",
           "event": [
             {
@@ -4919,7 +5015,7 @@
           }
         },
         {
-          "id": "scw-121",
+          "id": "scw-123",
           "name": "D3 restore baseline",
           "event": [
             {
@@ -4968,7 +5064,7 @@
           }
         },
         {
-          "id": "scw-122",
+          "id": "scw-124",
           "name": "D4 no key and no default: A not cached",
           "event": [
             {
@@ -5012,7 +5108,7 @@
           }
         },
         {
-          "id": "scw-123",
+          "id": "scw-125",
           "name": "D4 no key and no default: B not cached",
           "event": [
             {
@@ -5056,7 +5152,7 @@
           }
         },
         {
-          "id": "scw-124",
+          "id": "scw-126",
           "name": "D5 write on gpt-4o-mini",
           "event": [
             {
@@ -5105,7 +5201,7 @@
           }
         },
         {
-          "id": "scw-125",
+          "id": "scw-127",
           "name": "D5 gpt-4o-mini hits",
           "event": [
             {
@@ -5159,7 +5255,7 @@
           }
         },
         {
-          "id": "scw-126",
+          "id": "scw-128",
           "name": "D5 gpt-4o misses",
           "event": [
             {
@@ -5214,7 +5310,7 @@
           }
         },
         {
-          "id": "scw-127",
+          "id": "scw-129",
           "name": "D6 cache_by_model false",
           "event": [
             {
@@ -5263,7 +5359,7 @@
           }
         },
         {
-          "id": "scw-128",
+          "id": "scw-130",
           "name": "D6 write on gpt-4o-mini",
           "event": [
             {
@@ -5312,7 +5408,7 @@
           }
         },
         {
-          "id": "scw-129",
+          "id": "scw-131",
           "name": "D6 gpt-4o-mini hits",
           "event": [
             {
@@ -5366,7 +5462,7 @@
           }
         },
         {
-          "id": "scw-130",
+          "id": "scw-132",
           "name": "D6 gpt-4o hits the gpt-4o-mini entry",
           "event": [
             {
@@ -5420,7 +5516,7 @@
           }
         },
         {
-          "id": "scw-131",
+          "id": "scw-133",
           "name": "D6 restore baseline",
           "event": [
             {
@@ -5469,7 +5565,7 @@
           }
         },
         {
-          "id": "scw-132",
+          "id": "scw-134",
           "name": "D7 write on openai",
           "event": [
             {
@@ -5518,7 +5614,7 @@
           }
         },
         {
-          "id": "scw-133",
+          "id": "scw-135",
           "name": "D7 openai hits",
           "event": [
             {
@@ -5572,7 +5668,7 @@
           }
         },
         {
-          "id": "scw-134",
+          "id": "scw-136",
           "name": "D7 another provider misses",
           "event": [
             {
@@ -5627,7 +5723,7 @@
           }
         },
         {
-          "id": "scw-135",
+          "id": "scw-137",
           "name": "D8 cache_by_provider false",
           "event": [
             {
@@ -5676,7 +5772,7 @@
           }
         },
         {
-          "id": "scw-136",
+          "id": "scw-138",
           "name": "D8 write on openai",
           "event": [
             {
@@ -5725,7 +5821,7 @@
           }
         },
         {
-          "id": "scw-137",
+          "id": "scw-139",
           "name": "D8 openai hits",
           "event": [
             {
@@ -5779,7 +5875,7 @@
           }
         },
         {
-          "id": "scw-138",
+          "id": "scw-140",
           "name": "D8 another provider hits the openai entry",
           "event": [
             {
@@ -5833,7 +5929,124 @@
           }
         },
         {
-          "id": "scw-139",
+          "id": "scw-141",
+          "name": "D8 speech write on a custom Gemini provider",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"D8 speech write on a custom Gemini provider\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"source\": \"headers\",",
+                  "  \"contentType\": \"audio/L16;codec=pcm;rate=24000\",",
+                  "  \"save\": \"d8s\",",
+                  "  \"fingerprint\": [",
+                  "    {",
+                  "      \"save\": \"d8s\"",
+                  "    }",
+                  "  ]",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "d8s-{{run_id}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/audio/speech",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"scw-gemini-{{run_id}}/gemini-2.5-flash-preview-tts\",\"input\":\"D8: semantic cache wiring.\",\"voice\":\"Kore\"}"
+            }
+          }
+        },
+        {
+          "id": "scw-142",
+          "name": "D8 another provider's speech hit keeps the PCM label",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"D8 another provider's speech hit keeps the PCM label\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"direct\",",
+                  "  \"poll\": true,",
+                  "  \"source\": \"headers\",",
+                  "  \"contentType\": \"audio/L16;codec=pcm;rate=24000\",",
+                  "  \"same\": \"d8s\",",
+                  "  \"fingerprint\": [",
+                  "    {",
+                  "      \"equals\": \"d8s\"",
+                  "    }",
+                  "  ]",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "d8s-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/audio/speech",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"scw-alt-{{run_id}}/gemini-2.5-flash-preview-tts\",\"input\":\"D8: semantic cache wiring.\",\"voice\":\"Kore\"}"
+            }
+          }
+        },
+        {
+          "id": "scw-143",
           "name": "D8 restore baseline",
           "event": [
             {
@@ -5882,7 +6095,7 @@
           }
         },
         {
-          "id": "scw-140",
+          "id": "scw-144",
           "name": "D9 write with one system prompt",
           "event": [
             {
@@ -5931,7 +6144,7 @@
           }
         },
         {
-          "id": "scw-141",
+          "id": "scw-145",
           "name": "D9 same system prompt hits",
           "event": [
             {
@@ -5985,7 +6198,7 @@
           }
         },
         {
-          "id": "scw-142",
+          "id": "scw-146",
           "name": "D9 another system prompt misses",
           "event": [
             {
@@ -6040,7 +6253,7 @@
           }
         },
         {
-          "id": "scw-143",
+          "id": "scw-147",
           "name": "D10 exclude_system_prompt true",
           "event": [
             {
@@ -6089,7 +6302,7 @@
           }
         },
         {
-          "id": "scw-144",
+          "id": "scw-148",
           "name": "D10 write with one system prompt",
           "event": [
             {
@@ -6138,7 +6351,7 @@
           }
         },
         {
-          "id": "scw-145",
+          "id": "scw-149",
           "name": "D10 same system prompt hits",
           "event": [
             {
@@ -6192,7 +6405,7 @@
           }
         },
         {
-          "id": "scw-146",
+          "id": "scw-150",
           "name": "D10 another system prompt hits",
           "event": [
             {
@@ -6246,7 +6459,7 @@
           }
         },
         {
-          "id": "scw-147",
+          "id": "scw-151",
           "name": "D10 restore baseline",
           "event": [
             {
@@ -6295,7 +6508,7 @@
           }
         },
         {
-          "id": "scw-148",
+          "id": "scw-152",
           "name": "D11 four messages: A not cached",
           "event": [
             {
@@ -6343,7 +6556,7 @@
           }
         },
         {
-          "id": "scw-149",
+          "id": "scw-153",
           "name": "D11 four messages: B not cached",
           "event": [
             {
@@ -6391,7 +6604,7 @@
           }
         },
         {
-          "id": "scw-150",
+          "id": "scw-154",
           "name": "D11 three messages write",
           "event": [
             {
@@ -6440,7 +6653,7 @@
           }
         },
         {
-          "id": "scw-151",
+          "id": "scw-155",
           "name": "D11 three messages hit",
           "event": [
             {
@@ -6494,7 +6707,7 @@
           }
         },
         {
-          "id": "scw-152",
+          "id": "scw-156",
           "name": "D12 conversation_history_threshold 1",
           "event": [
             {
@@ -6543,7 +6756,7 @@
           }
         },
         {
-          "id": "scw-153",
+          "id": "scw-157",
           "name": "D12 two messages: A not cached",
           "event": [
             {
@@ -6591,7 +6804,7 @@
           }
         },
         {
-          "id": "scw-154",
+          "id": "scw-158",
           "name": "D12 two messages: B not cached",
           "event": [
             {
@@ -6639,7 +6852,7 @@
           }
         },
         {
-          "id": "scw-155",
+          "id": "scw-159",
           "name": "D12 one message write",
           "event": [
             {
@@ -6688,7 +6901,7 @@
           }
         },
         {
-          "id": "scw-156",
+          "id": "scw-160",
           "name": "D12 one message hits",
           "event": [
             {
@@ -6742,7 +6955,7 @@
           }
         },
         {
-          "id": "scw-157",
+          "id": "scw-161",
           "name": "D12 restore baseline",
           "event": [
             {
@@ -6791,7 +7004,7 @@
           }
         },
         {
-          "id": "scw-158",
+          "id": "scw-162",
           "name": "D13 write mixed case",
           "event": [
             {
@@ -6840,7 +7053,7 @@
           }
         },
         {
-          "id": "scw-159",
+          "id": "scw-163",
           "name": "D13 lowercase hits",
           "event": [
             {
@@ -6894,7 +7107,7 @@
           }
         },
         {
-          "id": "scw-160",
+          "id": "scw-164",
           "name": "D13 surrounding whitespace hits",
           "event": [
             {
@@ -6948,7 +7161,7 @@
           }
         },
         {
-          "id": "scw-161",
+          "id": "scw-165",
           "name": "D14 unicode write",
           "event": [
             {
@@ -6997,7 +7210,7 @@
           }
         },
         {
-          "id": "scw-162",
+          "id": "scw-166",
           "name": "D14 unicode hits",
           "event": [
             {
@@ -7051,7 +7264,7 @@
           }
         },
         {
-          "id": "scw-163",
+          "id": "scw-167",
           "name": "D15 10 KB prompt write",
           "event": [
             {
@@ -7100,7 +7313,7 @@
           }
         },
         {
-          "id": "scw-164",
+          "id": "scw-168",
           "name": "D15 10 KB prompt hits",
           "event": [
             {
@@ -7154,7 +7367,7 @@
           }
         },
         {
-          "id": "scw-165",
+          "id": "scw-169",
           "name": "D16 image attachment write",
           "event": [
             {
@@ -7203,7 +7416,7 @@
           }
         },
         {
-          "id": "scw-166",
+          "id": "scw-170",
           "name": "D16 same image hits",
           "event": [
             {
@@ -7257,7 +7470,7 @@
           }
         },
         {
-          "id": "scw-167",
+          "id": "scw-171",
           "name": "D16 another image misses",
           "event": [
             {
@@ -7312,7 +7525,7 @@
           }
         },
         {
-          "id": "scw-099",
+          "id": "scw-101",
           "name": "D17 base write",
           "event": [
             {
@@ -7361,7 +7574,7 @@
           }
         },
         {
-          "id": "scw-100",
+          "id": "scw-102",
           "name": "D17 base hits",
           "event": [
             {
@@ -7415,7 +7628,7 @@
           }
         },
         {
-          "id": "scw-101",
+          "id": "scw-103",
           "name": "D17 temperature changed misses",
           "event": [
             {
@@ -7471,7 +7684,7 @@
           }
         },
         {
-          "id": "scw-102",
+          "id": "scw-104",
           "name": "D17 top_p changed misses",
           "event": [
             {
@@ -7528,7 +7741,7 @@
           }
         },
         {
-          "id": "scw-103",
+          "id": "scw-105",
           "name": "D17 max_tokens changed misses",
           "event": [
             {
@@ -7586,7 +7799,7 @@
           }
         },
         {
-          "id": "scw-104",
+          "id": "scw-106",
           "name": "D17 stop changed misses",
           "event": [
             {
@@ -7645,7 +7858,7 @@
           }
         },
         {
-          "id": "scw-105",
+          "id": "scw-107",
           "name": "D17 presence_penalty changed misses",
           "event": [
             {
@@ -7705,7 +7918,7 @@
           }
         },
         {
-          "id": "scw-106",
+          "id": "scw-108",
           "name": "D17 response_format changed misses",
           "event": [
             {
@@ -7766,7 +7979,7 @@
           }
         },
         {
-          "id": "scw-107",
+          "id": "scw-109",
           "name": "D17 user changed misses",
           "event": [
             {
@@ -7828,7 +8041,7 @@
           }
         },
         {
-          "id": "scw-108",
+          "id": "scw-110",
           "name": "D17 top_logprobs changed misses",
           "event": [
             {
@@ -7891,7 +8104,7 @@
           }
         },
         {
-          "id": "scw-109",
+          "id": "scw-111",
           "name": "D17 service_tier changed misses",
           "event": [
             {
@@ -7955,7 +8168,7 @@
           }
         },
         {
-          "id": "scw-110",
+          "id": "scw-112",
           "name": "D17 store changed misses",
           "event": [
             {
@@ -8020,7 +8233,7 @@
           }
         },
         {
-          "id": "scw-111",
+          "id": "scw-113",
           "name": "D17 prompt_cache_key changed misses",
           "event": [
             {
@@ -8086,7 +8299,7 @@
           }
         },
         {
-          "id": "scw-112",
+          "id": "scw-114",
           "name": "D17 n changed misses",
           "event": [
             {
@@ -8153,7 +8366,7 @@
           }
         },
         {
-          "id": "scw-168",
+          "id": "scw-172",
           "name": "D18 write with seed 7",
           "event": [
             {
@@ -8202,7 +8415,7 @@
           }
         },
         {
-          "id": "scw-169",
+          "id": "scw-173",
           "name": "D18 seed 7 hits",
           "event": [
             {
@@ -8256,7 +8469,7 @@
           }
         },
         {
-          "id": "scw-170",
+          "id": "scw-174",
           "name": "D18 seed 8 misses",
           "event": [
             {
@@ -8311,7 +8524,7 @@
           }
         },
         {
-          "id": "scw-171",
+          "id": "scw-175",
           "name": "D19 write with two tools",
           "event": [
             {
@@ -8360,7 +8573,7 @@
           }
         },
         {
-          "id": "scw-172",
+          "id": "scw-176",
           "name": "D19 tools reordered hit",
           "event": [
             {
@@ -8414,7 +8627,7 @@
           }
         },
         {
-          "id": "scw-173",
+          "id": "scw-177",
           "name": "D19 a renamed tool misses",
           "event": [
             {
@@ -8469,7 +8682,7 @@
           }
         },
         {
-          "id": "scw-174",
+          "id": "scw-178",
           "name": "D19 another tool_choice misses",
           "event": [
             {
@@ -8524,7 +8737,7 @@
           }
         },
         {
-          "id": "scw-175",
+          "id": "scw-179",
           "name": "D20 forced tool call: A misses",
           "event": [
             {
@@ -8573,7 +8786,7 @@
           }
         },
         {
-          "id": "scw-176",
+          "id": "scw-180",
           "name": "D20 forced tool call: B still misses, nothing was written",
           "event": [
             {
@@ -8632,7 +8845,7 @@
           }
         },
         {
-          "id": "scw-177",
+          "id": "scw-181",
           "name": "D20 cache_tool_call_responses true",
           "event": [
             {
@@ -8681,7 +8894,7 @@
           }
         },
         {
-          "id": "scw-178",
+          "id": "scw-182",
           "name": "D20 forced tool call is written",
           "event": [
             {
@@ -8736,7 +8949,7 @@
           }
         },
         {
-          "id": "scw-179",
+          "id": "scw-183",
           "name": "D20 forced tool call replays its tool_calls",
           "event": [
             {
@@ -8796,7 +9009,7 @@
           }
         },
         {
-          "id": "scw-180",
+          "id": "scw-184",
           "name": "D20 restore baseline",
           "event": [
             {
@@ -8845,7 +9058,7 @@
           }
         },
         {
-          "id": "scw-181",
+          "id": "scw-185",
           "name": "D21 stream write",
           "event": [
             {
@@ -8894,7 +9107,7 @@
           }
         },
         {
-          "id": "scw-182",
+          "id": "scw-186",
           "name": "D21 stream hits",
           "event": [
             {
@@ -8948,7 +9161,7 @@
           }
         },
         {
-          "id": "scw-183",
+          "id": "scw-187",
           "name": "D21 the non-stream request misses",
           "event": [
             {
@@ -9003,7 +9216,7 @@
           }
         },
         {
-          "id": "scw-184",
+          "id": "scw-188",
           "name": "D22 chat completions write",
           "event": [
             {
@@ -9052,7 +9265,7 @@
           }
         },
         {
-          "id": "scw-185",
+          "id": "scw-189",
           "name": "D22 chat completions hits",
           "event": [
             {
@@ -9106,7 +9319,7 @@
           }
         },
         {
-          "id": "scw-186",
+          "id": "scw-190",
           "name": "D22 the same text on /v1/responses misses",
           "event": [
             {
@@ -9160,7 +9373,7 @@
           }
         },
         {
-          "id": "scw-187",
+          "id": "scw-191",
           "name": "D23 unknown model: A is an error",
           "event": [
             {
@@ -9208,7 +9421,7 @@
           }
         },
         {
-          "id": "scw-188",
+          "id": "scw-192",
           "name": "D23 unknown model: B is still an error",
           "event": [
             {
@@ -9266,7 +9479,7 @@
           }
         },
         {
-          "id": "scw-189",
+          "id": "scw-193",
           "name": "D24 input_tokens is not cached",
           "event": [
             {
@@ -9314,7 +9527,7 @@
           }
         },
         {
-          "id": "scw-190",
+          "id": "scw-194",
           "name": "D26 write with a tool and no extra params",
           "event": [
             {
@@ -9363,7 +9576,7 @@
           }
         },
         {
-          "id": "scw-191",
+          "id": "scw-195",
           "name": "D26 the same request hits",
           "event": [
             {
@@ -9417,7 +9630,7 @@
           }
         },
         {
-          "id": "scw-192",
+          "id": "scw-196",
           "name": "D26 an extra param writes its own entry",
           "event": [
             {
@@ -9469,7 +9682,7 @@
           }
         },
         {
-          "id": "scw-193",
+          "id": "scw-197",
           "name": "D26 the same extra param hits its entry",
           "event": [
             {
@@ -9523,7 +9736,7 @@
           }
         },
         {
-          "id": "scw-194",
+          "id": "scw-198",
           "name": "D26 another extra param value misses",
           "event": [
             {
@@ -9579,7 +9792,7 @@
           }
         },
         {
-          "id": "scw-195",
+          "id": "scw-199",
           "name": "D26 an extra param named tools_hash next to the same tool misses",
           "event": [
             {
@@ -9635,7 +9848,7 @@
           }
         },
         {
-          "id": "scw-196",
+          "id": "scw-200",
           "name": "D27 OpenAI SDK route write",
           "event": [
             {
@@ -9685,7 +9898,7 @@
           }
         },
         {
-          "id": "scw-197",
+          "id": "scw-201",
           "name": "D27 the same request hits",
           "event": [
             {
@@ -9740,7 +9953,7 @@
           }
         },
         {
-          "id": "scw-198",
+          "id": "scw-202",
           "name": "D27 n changed misses",
           "event": [
             {
@@ -9796,7 +10009,7 @@
           }
         },
         {
-          "id": "scw-199",
+          "id": "scw-203",
           "name": "D27 OpenAI SDK route stream write",
           "event": [
             {
@@ -9851,7 +10064,7 @@
           }
         },
         {
-          "id": "scw-200",
+          "id": "scw-204",
           "name": "D27 the same stream hits",
           "event": [
             {
@@ -9912,7 +10125,7 @@
           }
         },
         {
-          "id": "scw-201",
+          "id": "scw-205",
           "name": "D27 the stream with n changed misses",
           "event": [
             {
@@ -9972,7 +10185,7 @@
           }
         },
         {
-          "id": "scw-202",
+          "id": "scw-206",
           "name": "D cleanup: direct baseline",
           "event": [
             {
@@ -10026,7 +10239,7 @@
       "name": "X: every other request type",
       "item": [
         {
-          "id": "scw-203",
+          "id": "scw-207",
           "name": "X baseline",
           "event": [
             {
@@ -10075,7 +10288,7 @@
           }
         },
         {
-          "id": "scw-204",
+          "id": "scw-208",
           "name": "X1 text completion write",
           "event": [
             {
@@ -10129,7 +10342,7 @@
           }
         },
         {
-          "id": "scw-205",
+          "id": "scw-209",
           "name": "X1 text completion hits with the same text",
           "event": [
             {
@@ -10188,7 +10401,7 @@
           }
         },
         {
-          "id": "scw-206",
+          "id": "scw-210",
           "name": "X2 and T5 text completion stream write",
           "event": [
             {
@@ -10242,7 +10455,7 @@
           }
         },
         {
-          "id": "scw-207",
+          "id": "scw-211",
           "name": "X2 and T5 text completion stream replays",
           "event": [
             {
@@ -10300,7 +10513,7 @@
           }
         },
         {
-          "id": "scw-208",
+          "id": "scw-212",
           "name": "X3 responses write",
           "event": [
             {
@@ -10354,7 +10567,7 @@
           }
         },
         {
-          "id": "scw-209",
+          "id": "scw-213",
           "name": "X3 responses hits with the same output",
           "event": [
             {
@@ -10413,7 +10626,7 @@
           }
         },
         {
-          "id": "scw-210",
+          "id": "scw-214",
           "name": "X4 and T4 responses stream write",
           "event": [
             {
@@ -10466,7 +10679,7 @@
           }
         },
         {
-          "id": "scw-211",
+          "id": "scw-215",
           "name": "X4 and T4 responses stream replays the same events",
           "event": [
             {
@@ -10523,7 +10736,7 @@
           }
         },
         {
-          "id": "scw-212",
+          "id": "scw-216",
           "name": "X5 seed a response to chain from",
           "event": [
             {
@@ -10572,7 +10785,7 @@
           }
         },
         {
-          "id": "scw-213",
+          "id": "scw-217",
           "name": "X5 write without previous_response_id",
           "event": [
             {
@@ -10620,7 +10833,7 @@
           }
         },
         {
-          "id": "scw-214",
+          "id": "scw-218",
           "name": "X5 the same request hits",
           "event": [
             {
@@ -10673,7 +10886,7 @@
           }
         },
         {
-          "id": "scw-215",
+          "id": "scw-219",
           "name": "X5 a previous_response_id misses",
           "event": [
             {
@@ -10727,7 +10940,7 @@
           }
         },
         {
-          "id": "scw-216",
+          "id": "scw-220",
           "name": "X6 embeddings write",
           "event": [
             {
@@ -10781,7 +10994,7 @@
           }
         },
         {
-          "id": "scw-217",
+          "id": "scw-221",
           "name": "X6 embeddings hit with the same vector",
           "event": [
             {
@@ -10840,7 +11053,7 @@
           }
         },
         {
-          "id": "scw-218",
+          "id": "scw-222",
           "name": "X7 embeddings write",
           "event": [
             {
@@ -10888,7 +11101,7 @@
           }
         },
         {
-          "id": "scw-219",
+          "id": "scw-223",
           "name": "X7 embeddings hit",
           "event": [
             {
@@ -10941,7 +11154,7 @@
           }
         },
         {
-          "id": "scw-220",
+          "id": "scw-224",
           "name": "X7 dimensions changed misses",
           "event": [
             {
@@ -10995,7 +11208,7 @@
           }
         },
         {
-          "id": "scw-221",
+          "id": "scw-225",
           "name": "X7 encoding_format changed misses",
           "event": [
             {
@@ -11049,7 +11262,7 @@
           }
         },
         {
-          "id": "scw-222",
+          "id": "scw-226",
           "name": "X8 speech write",
           "event": [
             {
@@ -11106,7 +11319,7 @@
           }
         },
         {
-          "id": "scw-223",
+          "id": "scw-227",
           "name": "X8 speech hits with the same audio",
           "event": [
             {
@@ -11168,7 +11381,7 @@
           }
         },
         {
-          "id": "scw-224",
+          "id": "scw-228",
           "name": "X8 the write's log row is a miss",
           "event": [
             {
@@ -11206,7 +11419,7 @@
           }
         },
         {
-          "id": "scw-225",
+          "id": "scw-229",
           "name": "X8 the read's log row is a direct hit",
           "event": [
             {
@@ -11244,7 +11457,7 @@
           }
         },
         {
-          "id": "scw-226",
+          "id": "scw-230",
           "name": "X9 transcription write",
           "event": [
             {
@@ -11311,7 +11524,7 @@
           }
         },
         {
-          "id": "scw-227",
+          "id": "scw-231",
           "name": "X9 transcription hits with the same text",
           "event": [
             {
@@ -11383,7 +11596,7 @@
           }
         },
         {
-          "id": "scw-228",
+          "id": "scw-232",
           "name": "X9 another language misses",
           "event": [
             {
@@ -11450,7 +11663,7 @@
           }
         },
         {
-          "id": "scw-229",
+          "id": "scw-233",
           "name": "X10 image generation write",
           "event": [
             {
@@ -11505,7 +11718,7 @@
           }
         },
         {
-          "id": "scw-230",
+          "id": "scw-234",
           "name": "X10 image generation hits with the same image",
           "event": [
             {
@@ -11565,7 +11778,7 @@
           }
         },
         {
-          "id": "scw-231",
+          "id": "scw-235",
           "name": "X11 OpenAI SDK route write",
           "event": [
             {
@@ -11615,7 +11828,7 @@
           }
         },
         {
-          "id": "scw-232",
+          "id": "scw-236",
           "name": "X11 OpenAI SDK route hits",
           "event": [
             {
@@ -11670,7 +11883,7 @@
           }
         },
         {
-          "id": "scw-233",
+          "id": "scw-237",
           "name": "X12 Anthropic SDK route write",
           "event": [
             {
@@ -11726,7 +11939,7 @@
           }
         },
         {
-          "id": "scw-234",
+          "id": "scw-238",
           "name": "X12 Anthropic SDK route hits",
           "event": [
             {
@@ -11787,7 +12000,7 @@
           }
         },
         {
-          "id": "scw-235",
+          "id": "scw-239",
           "name": "X12 the write's log row is a miss",
           "event": [
             {
@@ -11825,7 +12038,7 @@
           }
         },
         {
-          "id": "scw-236",
+          "id": "scw-240",
           "name": "X12 the read's log row is a direct hit",
           "event": [
             {
@@ -11863,7 +12076,7 @@
           }
         },
         {
-          "id": "scw-237",
+          "id": "scw-241",
           "name": "X13 responses write without text.format",
           "event": [
             {
@@ -11911,7 +12124,7 @@
           }
         },
         {
-          "id": "scw-238",
+          "id": "scw-242",
           "name": "X13 the same request hits",
           "event": [
             {
@@ -11964,7 +12177,7 @@
           }
         },
         {
-          "id": "scw-239",
+          "id": "scw-243",
           "name": "X13 text.format text misses",
           "event": [
             {
@@ -12018,7 +12231,7 @@
           }
         },
         {
-          "id": "scw-240",
+          "id": "scw-244",
           "name": "X13 a json_schema format writes its own entry",
           "event": [
             {
@@ -12069,7 +12282,7 @@
           }
         },
         {
-          "id": "scw-241",
+          "id": "scw-245",
           "name": "X13 the same json_schema format hits",
           "event": [
             {
@@ -12122,7 +12335,7 @@
           }
         },
         {
-          "id": "scw-242",
+          "id": "scw-246",
           "name": "X13 another schema name misses",
           "event": [
             {
@@ -12177,7 +12390,7 @@
           }
         },
         {
-          "id": "scw-243",
+          "id": "scw-247",
           "name": "X13 strict false misses",
           "event": [
             {
@@ -12232,7 +12445,7 @@
           }
         },
         {
-          "id": "scw-244",
+          "id": "scw-248",
           "name": "X13 another schema body misses",
           "event": [
             {
@@ -12287,7 +12500,7 @@
           }
         },
         {
-          "id": "scw-245",
+          "id": "scw-249",
           "name": "X13 responses stream write with a json_schema format",
           "event": [
             {
@@ -12339,7 +12552,7 @@
           }
         },
         {
-          "id": "scw-246",
+          "id": "scw-250",
           "name": "X13 the same stream replays",
           "event": [
             {
@@ -12396,7 +12609,7 @@
           }
         },
         {
-          "id": "scw-247",
+          "id": "scw-251",
           "name": "X13 the stream with another schema name misses",
           "event": [
             {
@@ -12453,7 +12666,7 @@
           }
         },
         {
-          "id": "scw-248",
+          "id": "scw-252",
           "name": "X13 the stream with strict false misses",
           "event": [
             {
@@ -12510,7 +12723,7 @@
           }
         },
         {
-          "id": "scw-249",
+          "id": "scw-253",
           "name": "X14 conversation_history_threshold 4",
           "event": [
             {
@@ -12559,7 +12772,7 @@
           }
         },
         {
-          "id": "scw-250",
+          "id": "scw-254",
           "name": "X14 Anthropic SDK route write with tool_use history",
           "event": [
             {
@@ -12614,7 +12827,7 @@
           }
         },
         {
-          "id": "scw-251",
+          "id": "scw-255",
           "name": "X14 the same tool_use history hits",
           "event": [
             {
@@ -12674,7 +12887,7 @@
           }
         },
         {
-          "id": "scw-252",
+          "id": "scw-256",
           "name": "X14 another tool_use id misses",
           "event": [
             {
@@ -12735,7 +12948,7 @@
           }
         },
         {
-          "id": "scw-253",
+          "id": "scw-257",
           "name": "X cleanup: direct baseline",
           "event": [
             {
@@ -12789,7 +13002,7 @@
       "name": "T: streams",
       "item": [
         {
-          "id": "scw-254",
+          "id": "scw-258",
           "name": "T baseline",
           "event": [
             {
@@ -12838,7 +13051,7 @@
           }
         },
         {
-          "id": "scw-255",
+          "id": "scw-259",
           "name": "T1 chat stream write",
           "event": [
             {
@@ -12893,7 +13106,7 @@
           }
         },
         {
-          "id": "scw-256",
+          "id": "scw-260",
           "name": "T2 chat stream replays chunk by chunk",
           "event": [
             {
@@ -12953,7 +13166,7 @@
           }
         },
         {
-          "id": "scw-257",
+          "id": "scw-261",
           "name": "T3 no-store stream misses",
           "event": [
             {
@@ -13006,7 +13219,7 @@
           }
         },
         {
-          "id": "scw-258",
+          "id": "scw-262",
           "name": "T3 the repeat still misses",
           "event": [
             {
@@ -13069,7 +13282,7 @@
           }
         },
         {
-          "id": "scw-259",
+          "id": "scw-263",
           "name": "T6 streamed forced tool call: A misses",
           "event": [
             {
@@ -13118,7 +13331,7 @@
           }
         },
         {
-          "id": "scw-260",
+          "id": "scw-264",
           "name": "T6 streamed forced tool call: B still misses",
           "event": [
             {
@@ -13177,7 +13390,7 @@
           }
         },
         {
-          "id": "scw-261",
+          "id": "scw-265",
           "name": "T6 cache_tool_call_responses true",
           "event": [
             {
@@ -13226,7 +13439,7 @@
           }
         },
         {
-          "id": "scw-262",
+          "id": "scw-266",
           "name": "T6 streamed forced tool call is written",
           "event": [
             {
@@ -13279,7 +13492,7 @@
           }
         },
         {
-          "id": "scw-263",
+          "id": "scw-267",
           "name": "T6 streamed forced tool call replays its tool_calls deltas",
           "event": [
             {
@@ -13337,7 +13550,7 @@
           }
         },
         {
-          "id": "scw-264",
+          "id": "scw-268",
           "name": "T6 restore baseline",
           "event": [
             {
@@ -13386,7 +13599,7 @@
           }
         },
         {
-          "id": "scw-265",
+          "id": "scw-269",
           "name": "T7 the stream hit's log row",
           "event": [
             {
@@ -13435,7 +13648,7 @@
       "name": "H: per-request headers",
       "item": [
         {
-          "id": "scw-266",
+          "id": "scw-270",
           "name": "H baseline",
           "event": [
             {
@@ -13484,7 +13697,7 @@
           }
         },
         {
-          "id": "scw-267",
+          "id": "scw-271",
           "name": "H1 write with x-bf-cache-ttl 3s",
           "event": [
             {
@@ -13537,7 +13750,7 @@
           }
         },
         {
-          "id": "scw-268",
+          "id": "scw-272",
           "name": "H1 hits at once",
           "event": [
             {
@@ -13591,7 +13804,7 @@
           }
         },
         {
-          "id": "scw-269",
+          "id": "scw-273",
           "name": "H2 write with x-bf-cache-ttl 3",
           "event": [
             {
@@ -13644,7 +13857,7 @@
           }
         },
         {
-          "id": "scw-270",
+          "id": "scw-274",
           "name": "H2 hits at once",
           "event": [
             {
@@ -13698,7 +13911,7 @@
           }
         },
         {
-          "id": "scw-271",
+          "id": "scw-275",
           "name": "H3 write with x-bf-cache-ttl abc",
           "event": [
             {
@@ -13751,7 +13964,7 @@
           }
         },
         {
-          "id": "scw-272",
+          "id": "scw-276",
           "name": "H3 hits at once",
           "event": [
             {
@@ -13805,7 +14018,7 @@
           }
         },
         {
-          "id": "scw-273",
+          "id": "scw-277",
           "name": "H4 write with x-bf-cache-ttl 0",
           "event": [
             {
@@ -13858,7 +14071,7 @@
           }
         },
         {
-          "id": "scw-274",
+          "id": "scw-278",
           "name": "H4 hits at once",
           "event": [
             {
@@ -13912,7 +14125,7 @@
           }
         },
         {
-          "id": "scw-275",
+          "id": "scw-279",
           "name": "H1 expiry without another cache lookup",
           "event": [
             {
@@ -13962,7 +14175,7 @@
           }
         },
         {
-          "id": "scw-276",
+          "id": "scw-280",
           "name": "H2 ttl 3 has expired",
           "event": [
             {
@@ -14015,7 +14228,7 @@
           }
         },
         {
-          "id": "scw-277",
+          "id": "scw-281",
           "name": "H3 ttl abc falls back to the plugin ttl",
           "event": [
             {
@@ -14069,7 +14282,7 @@
           }
         },
         {
-          "id": "scw-278",
+          "id": "scw-282",
           "name": "H4 ttl 0 falls back to the plugin ttl",
           "event": [
             {
@@ -14123,7 +14336,7 @@
           }
         },
         {
-          "id": "scw-279",
+          "id": "scw-283",
           "name": "H5 plugin ttl 5s",
           "event": [
             {
@@ -14172,7 +14385,7 @@
           }
         },
         {
-          "id": "scw-280",
+          "id": "scw-284",
           "name": "H5 write",
           "event": [
             {
@@ -14221,7 +14434,7 @@
           }
         },
         {
-          "id": "scw-281",
+          "id": "scw-285",
           "name": "H5 hits at once",
           "event": [
             {
@@ -14275,7 +14488,7 @@
           }
         },
         {
-          "id": "scw-282",
+          "id": "scw-286",
           "name": "H5 the plugin ttl has expired",
           "event": [
             {
@@ -14338,7 +14551,7 @@
           }
         },
         {
-          "id": "scw-283",
+          "id": "scw-287",
           "name": "H5 restore baseline",
           "event": [
             {
@@ -14387,7 +14600,7 @@
           }
         },
         {
-          "id": "scw-284",
+          "id": "scw-288",
           "name": "H6 no-store A misses",
           "event": [
             {
@@ -14440,7 +14653,7 @@
           }
         },
         {
-          "id": "scw-285",
+          "id": "scw-289",
           "name": "H6 no-store B still misses",
           "event": [
             {
@@ -14503,7 +14716,7 @@
           }
         },
         {
-          "id": "scw-286",
+          "id": "scw-290",
           "name": "H6 a plain request writes",
           "event": [
             {
@@ -14552,7 +14765,7 @@
           }
         },
         {
-          "id": "scw-287",
+          "id": "scw-291",
           "name": "H6 a no-store read hits",
           "event": [
             {
@@ -14606,7 +14819,7 @@
           }
         },
         {
-          "id": "scw-288",
+          "id": "scw-292",
           "name": "H7 no-store TRUE",
           "event": [
             {
@@ -14659,7 +14872,7 @@
           }
         },
         {
-          "id": "scw-289",
+          "id": "scw-293",
           "name": "H7 no-store True",
           "event": [
             {
@@ -14722,7 +14935,7 @@
           }
         },
         {
-          "id": "scw-290",
+          "id": "scw-294",
           "name": "H7 no-store true",
           "event": [
             {
@@ -14785,7 +14998,7 @@
           }
         },
         {
-          "id": "scw-291",
+          "id": "scw-295",
           "name": "H7 no-store false writes",
           "event": [
             {
@@ -14838,7 +15051,7 @@
           }
         },
         {
-          "id": "scw-292",
+          "id": "scw-296",
           "name": "H7 the no-store false write hits",
           "event": [
             {
@@ -14892,7 +15105,7 @@
           }
         },
         {
-          "id": "scw-293",
+          "id": "scw-297",
           "name": "H8 cache type direct writes",
           "event": [
             {
@@ -14945,7 +15158,7 @@
           }
         },
         {
-          "id": "scw-294",
+          "id": "scw-298",
           "name": "H8 cache type direct hits",
           "event": [
             {
@@ -15003,7 +15216,7 @@
           }
         },
         {
-          "id": "scw-295",
+          "id": "scw-299",
           "name": "H9 cache type semantic in direct-only mode: A skipped",
           "event": [
             {
@@ -15055,7 +15268,7 @@
           }
         },
         {
-          "id": "scw-296",
+          "id": "scw-300",
           "name": "H9 cache type semantic in direct-only mode: B skipped",
           "event": [
             {
@@ -15107,7 +15320,7 @@
           }
         },
         {
-          "id": "scw-297",
+          "id": "scw-301",
           "name": "H9 nothing was written",
           "event": [
             {
@@ -15169,7 +15382,7 @@
           }
         },
         {
-          "id": "scw-298",
+          "id": "scw-302",
           "name": "H10 cache type bogus: A skipped",
           "event": [
             {
@@ -15221,7 +15434,7 @@
           }
         },
         {
-          "id": "scw-299",
+          "id": "scw-303",
           "name": "H10 cache type bogus: B skipped",
           "event": [
             {
@@ -15273,7 +15486,7 @@
           }
         },
         {
-          "id": "scw-300",
+          "id": "scw-304",
           "name": "H10 nothing was written",
           "event": [
             {
@@ -15335,7 +15548,7 @@
           }
         },
         {
-          "id": "scw-301",
+          "id": "scw-305",
           "name": "H11 write",
           "event": [
             {
@@ -15384,7 +15597,7 @@
           }
         },
         {
-          "id": "scw-302",
+          "id": "scw-306",
           "name": "H11 threshold 0 still hits",
           "event": [
             {
@@ -15442,7 +15655,7 @@
           }
         },
         {
-          "id": "scw-303",
+          "id": "scw-307",
           "name": "H11 threshold 0.99 still hits",
           "event": [
             {
@@ -15500,7 +15713,7 @@
           }
         },
         {
-          "id": "scw-304",
+          "id": "scw-308",
           "name": "H12 set default_cache_key",
           "event": [
             {
@@ -15549,7 +15762,7 @@
           }
         },
         {
-          "id": "scw-305",
+          "id": "scw-309",
           "name": "H12 the header key writes",
           "event": [
             {
@@ -15598,7 +15811,7 @@
           }
         },
         {
-          "id": "scw-306",
+          "id": "scw-310",
           "name": "H12 the header key hits",
           "event": [
             {
@@ -15652,7 +15865,7 @@
           }
         },
         {
-          "id": "scw-307",
+          "id": "scw-311",
           "name": "H12 the default bucket is untouched",
           "event": [
             {
@@ -15703,7 +15916,7 @@
           }
         },
         {
-          "id": "scw-308",
+          "id": "scw-312",
           "name": "H13 write without prewarm",
           "event": [
             {
@@ -15752,7 +15965,7 @@
           }
         },
         {
-          "id": "scw-309",
+          "id": "scw-313",
           "name": "H13 normal read hits",
           "event": [
             {
@@ -15806,7 +16019,7 @@
           }
         },
         {
-          "id": "scw-310",
+          "id": "scw-314",
           "name": "H13 prewarm request bypasses the cache (outcome none)",
           "event": [
             {
@@ -15854,7 +16067,7 @@
           }
         },
         {
-          "id": "scw-311",
+          "id": "scw-315",
           "name": "H13 prewarm on a stream bypasses the cache (outcome none)",
           "event": [
             {
@@ -15902,7 +16115,7 @@
           }
         },
         {
-          "id": "scw-312",
+          "id": "scw-316",
           "name": "H13 responses write without prewarm",
           "event": [
             {
@@ -15950,7 +16163,7 @@
           }
         },
         {
-          "id": "scw-313",
+          "id": "scw-317",
           "name": "H13 responses normal read hits",
           "event": [
             {
@@ -16003,7 +16216,7 @@
           }
         },
         {
-          "id": "scw-314",
+          "id": "scw-318",
           "name": "H13 prewarm on responses bypasses the cache (outcome none)",
           "event": [
             {
@@ -16050,7 +16263,7 @@
           }
         },
         {
-          "id": "scw-315",
+          "id": "scw-319",
           "name": "H14 write without comparison_response_id",
           "event": [
             {
@@ -16099,7 +16312,7 @@
           }
         },
         {
-          "id": "scw-316",
+          "id": "scw-320",
           "name": "H14 same request hits",
           "event": [
             {
@@ -16153,7 +16366,7 @@
           }
         },
         {
-          "id": "scw-317",
+          "id": "scw-321",
           "name": "H14 comparison_response_id changes the hash: different entry",
           "event": [
             {
@@ -16205,7 +16418,7 @@
           }
         },
         {
-          "id": "scw-318",
+          "id": "scw-322",
           "name": "H14 comparison_response_id entry hits with the same id",
           "event": [
             {
@@ -16259,7 +16472,7 @@
           }
         },
         {
-          "id": "scw-319",
+          "id": "scw-323",
           "name": "H14 different comparison_response_id misses",
           "event": [
             {
@@ -16315,7 +16528,7 @@
           }
         },
         {
-          "id": "scw-320",
+          "id": "scw-324",
           "name": "H14 responses write without comparison_response_id",
           "event": [
             {
@@ -16363,7 +16576,7 @@
           }
         },
         {
-          "id": "scw-321",
+          "id": "scw-325",
           "name": "H14 responses comparison_response_id changes the hash: different entry",
           "event": [
             {
@@ -16414,7 +16627,7 @@
           }
         },
         {
-          "id": "scw-322",
+          "id": "scw-326",
           "name": "H14 responses comparison_response_id entry hits with the same id",
           "event": [
             {
@@ -16467,7 +16680,7 @@
           }
         },
         {
-          "id": "scw-323",
+          "id": "scw-327",
           "name": "H14 responses different comparison_response_id misses",
           "event": [
             {
@@ -16522,7 +16735,7 @@
           }
         },
         {
-          "id": "scw-324",
+          "id": "scw-328",
           "name": "H cleanup: direct baseline",
           "event": [
             {
@@ -16576,7 +16789,7 @@
       "name": "C: cache clear endpoints",
       "item": [
         {
-          "id": "scw-325",
+          "id": "scw-329",
           "name": "C baseline",
           "event": [
             {
@@ -16625,7 +16838,7 @@
           }
         },
         {
-          "id": "scw-326",
+          "id": "scw-330",
           "name": "C1 write",
           "event": [
             {
@@ -16674,7 +16887,7 @@
           }
         },
         {
-          "id": "scw-327",
+          "id": "scw-331",
           "name": "C1 hits",
           "event": [
             {
@@ -16728,7 +16941,7 @@
           }
         },
         {
-          "id": "scw-328",
+          "id": "scw-332",
           "name": "C1 clear by cache_id",
           "event": [
             {
@@ -16769,7 +16982,7 @@
           }
         },
         {
-          "id": "scw-329",
+          "id": "scw-333",
           "name": "C1 the next read misses",
           "event": [
             {
@@ -16823,7 +17036,7 @@
           }
         },
         {
-          "id": "scw-330",
+          "id": "scw-334",
           "name": "C1 rewrite",
           "event": [
             {
@@ -16872,7 +17085,7 @@
           }
         },
         {
-          "id": "scw-331",
+          "id": "scw-335",
           "name": "C1 hits again with the same cache_id",
           "event": [
             {
@@ -16926,7 +17139,7 @@
           }
         },
         {
-          "id": "scw-332",
+          "id": "scw-336",
           "name": "C2 first entry under the key",
           "event": [
             {
@@ -16975,7 +17188,7 @@
           }
         },
         {
-          "id": "scw-333",
+          "id": "scw-337",
           "name": "C2 second entry under the key",
           "event": [
             {
@@ -17024,7 +17237,7 @@
           }
         },
         {
-          "id": "scw-334",
+          "id": "scw-338",
           "name": "C2 entry under another key",
           "event": [
             {
@@ -17073,7 +17286,7 @@
           }
         },
         {
-          "id": "scw-335",
+          "id": "scw-339",
           "name": "C2 first entry hits",
           "event": [
             {
@@ -17127,7 +17340,7 @@
           }
         },
         {
-          "id": "scw-336",
+          "id": "scw-340",
           "name": "C2 second entry hits",
           "event": [
             {
@@ -17181,7 +17394,7 @@
           }
         },
         {
-          "id": "scw-337",
+          "id": "scw-341",
           "name": "C2 other key hits",
           "event": [
             {
@@ -17235,7 +17448,7 @@
           }
         },
         {
-          "id": "scw-338",
+          "id": "scw-342",
           "name": "C2 clear by key",
           "event": [
             {
@@ -17276,7 +17489,7 @@
           }
         },
         {
-          "id": "scw-339",
+          "id": "scw-343",
           "name": "C2 first entry is gone",
           "event": [
             {
@@ -17330,7 +17543,7 @@
           }
         },
         {
-          "id": "scw-340",
+          "id": "scw-344",
           "name": "C2 second entry is gone",
           "event": [
             {
@@ -17384,7 +17597,7 @@
           }
         },
         {
-          "id": "scw-341",
+          "id": "scw-345",
           "name": "C2 the other key still hits",
           "event": [
             {
@@ -17438,7 +17651,7 @@
           }
         },
         {
-          "id": "scw-342",
+          "id": "scw-346",
           "name": "C3 clearing an unknown cache_id succeeds",
           "event": [
             {
@@ -17479,7 +17692,7 @@
           }
         },
         {
-          "id": "scw-343",
+          "id": "scw-347",
           "name": "C4 clearing a key with no entries succeeds",
           "event": [
             {
@@ -17520,7 +17733,7 @@
           }
         },
         {
-          "id": "scw-344",
+          "id": "scw-348",
           "name": "C5 write under a key with spaces and colons",
           "event": [
             {
@@ -17569,7 +17782,7 @@
           }
         },
         {
-          "id": "scw-345",
+          "id": "scw-349",
           "name": "C5 hits",
           "event": [
             {
@@ -17623,7 +17836,7 @@
           }
         },
         {
-          "id": "scw-346",
+          "id": "scw-350",
           "name": "C5 clear by the URL-encoded key",
           "event": [
             {
@@ -17664,7 +17877,7 @@
           }
         },
         {
-          "id": "scw-347",
+          "id": "scw-351",
           "name": "C5 the entry is gone",
           "event": [
             {
@@ -17723,7 +17936,7 @@
       "name": "K: cache response headers",
       "item": [
         {
-          "id": "scw-348",
+          "id": "scw-352",
           "name": "K baseline",
           "event": [
             {
@@ -17772,7 +17985,7 @@
           }
         },
         {
-          "id": "scw-349",
+          "id": "scw-353",
           "name": "K1 chat write: headers equal cache_debug",
           "event": [
             {
@@ -17822,7 +18035,7 @@
           }
         },
         {
-          "id": "scw-350",
+          "id": "scw-354",
           "name": "K1 chat hit: headers equal cache_debug",
           "event": [
             {
@@ -17877,7 +18090,7 @@
           }
         },
         {
-          "id": "scw-351",
+          "id": "scw-355",
           "name": "K2 chat stream write: headers equal the final chunk",
           "event": [
             {
@@ -17927,7 +18140,7 @@
           }
         },
         {
-          "id": "scw-352",
+          "id": "scw-356",
           "name": "K2 chat stream hit: headers equal the final chunk",
           "event": [
             {
@@ -17982,7 +18195,7 @@
           }
         },
         {
-          "id": "scw-353",
+          "id": "scw-357",
           "name": "K3 Anthropic messages write",
           "event": [
             {
@@ -18037,7 +18250,7 @@
           }
         },
         {
-          "id": "scw-354",
+          "id": "scw-358",
           "name": "K3 Anthropic messages hits",
           "event": [
             {
@@ -18097,7 +18310,7 @@
           }
         },
         {
-          "id": "scw-355",
+          "id": "scw-359",
           "name": "K3 Anthropic messages stream write",
           "event": [
             {
@@ -18152,7 +18365,7 @@
           }
         },
         {
-          "id": "scw-356",
+          "id": "scw-360",
           "name": "K3 Anthropic messages stream hits",
           "event": [
             {
@@ -18212,7 +18425,7 @@
           }
         },
         {
-          "id": "scw-357",
+          "id": "scw-361",
           "name": "K4 GenAI generateContent write",
           "event": [
             {
@@ -18264,7 +18477,7 @@
           }
         },
         {
-          "id": "scw-358",
+          "id": "scw-362",
           "name": "K4 GenAI generateContent hits",
           "event": [
             {
@@ -18321,7 +18534,7 @@
           }
         },
         {
-          "id": "scw-359",
+          "id": "scw-363",
           "name": "K5 Cohere v2 chat write",
           "event": [
             {
@@ -18372,7 +18585,7 @@
           }
         },
         {
-          "id": "scw-360",
+          "id": "scw-364",
           "name": "K5 Cohere v2 chat hits",
           "event": [
             {
@@ -18428,7 +18641,7 @@
           }
         },
         {
-          "id": "scw-361",
+          "id": "scw-365",
           "name": "K6 Bedrock Converse write",
           "event": [
             {
@@ -18480,7 +18693,7 @@
           }
         },
         {
-          "id": "scw-362",
+          "id": "scw-366",
           "name": "K6 Bedrock Converse hits",
           "event": [
             {
@@ -18537,7 +18750,7 @@
           }
         },
         {
-          "id": "scw-363",
+          "id": "scw-367",
           "name": "K8 chat without a cache key sends no cache headers",
           "event": [
             {
@@ -18581,7 +18794,7 @@
           }
         },
         {
-          "id": "scw-364",
+          "id": "scw-368",
           "name": "K8 Anthropic without a cache key sends no cache headers",
           "event": [
             {
@@ -18630,7 +18843,7 @@
           }
         },
         {
-          "id": "scw-365",
+          "id": "scw-369",
           "name": "K8 a skipped lookup sends no cache headers",
           "event": [
             {
@@ -18687,7 +18900,7 @@
       "name": "G: identity scoping",
       "item": [
         {
-          "id": "scw-366",
+          "id": "scw-370",
           "name": "G baseline",
           "event": [
             {
@@ -18736,7 +18949,7 @@
           }
         },
         {
-          "id": "scw-367",
+          "id": "scw-371",
           "name": "G create virtual key A",
           "event": [
             {
@@ -18794,7 +19007,7 @@
           }
         },
         {
-          "id": "scw-368",
+          "id": "scw-372",
           "name": "G create virtual key B",
           "event": [
             {
@@ -18852,7 +19065,7 @@
           }
         },
         {
-          "id": "scw-369",
+          "id": "scw-373",
           "name": "G1 VK-A writes",
           "event": [
             {
@@ -18905,7 +19118,7 @@
           }
         },
         {
-          "id": "scw-370",
+          "id": "scw-374",
           "name": "G1 VK-A hits",
           "event": [
             {
@@ -18963,7 +19176,7 @@
           }
         },
         {
-          "id": "scw-371",
+          "id": "scw-375",
           "name": "G1 VK-B misses",
           "event": [
             {
@@ -19023,7 +19236,7 @@
           }
         },
         {
-          "id": "scw-372",
+          "id": "scw-376",
           "name": "G1 anonymous misses",
           "event": [
             {
@@ -19080,7 +19293,7 @@
           }
         },
         {
-          "id": "scw-373",
+          "id": "scw-377",
           "name": "G1 VK-A still hits",
           "event": [
             {
@@ -19138,7 +19351,7 @@
           }
         },
         {
-          "id": "scw-374",
+          "id": "scw-378",
           "name": "G3 VK-B writes",
           "event": [
             {
@@ -19191,7 +19404,7 @@
           }
         },
         {
-          "id": "scw-375",
+          "id": "scw-379",
           "name": "G3 VK-B hits",
           "event": [
             {
@@ -19249,7 +19462,7 @@
           }
         },
         {
-          "id": "scw-376",
+          "id": "scw-380",
           "name": "G3 anonymous writes",
           "event": [
             {
@@ -19298,7 +19511,7 @@
           }
         },
         {
-          "id": "scw-377",
+          "id": "scw-381",
           "name": "G3 anonymous hits",
           "event": [
             {
@@ -19352,7 +19565,7 @@
           }
         },
         {
-          "id": "scw-378",
+          "id": "scw-382",
           "name": "G3 clear by the raw key",
           "event": [
             {
@@ -19393,7 +19606,7 @@
           }
         },
         {
-          "id": "scw-379",
+          "id": "scw-383",
           "name": "G3 VK-A's entry is gone",
           "event": [
             {
@@ -19451,7 +19664,7 @@
           }
         },
         {
-          "id": "scw-380",
+          "id": "scw-384",
           "name": "G3 VK-B's entry is gone",
           "event": [
             {
@@ -19509,7 +19722,7 @@
           }
         },
         {
-          "id": "scw-381",
+          "id": "scw-385",
           "name": "G3 anonymous entry is gone",
           "event": [
             {
@@ -19563,7 +19776,7 @@
           }
         },
         {
-          "id": "scw-382",
+          "id": "scw-386",
           "name": "G4 VK-A writes",
           "event": [
             {
@@ -19616,7 +19829,7 @@
           }
         },
         {
-          "id": "scw-383",
+          "id": "scw-387",
           "name": "G4 VK-B writes",
           "event": [
             {
@@ -19669,7 +19882,7 @@
           }
         },
         {
-          "id": "scw-384",
+          "id": "scw-388",
           "name": "G4 VK-A hits",
           "event": [
             {
@@ -19727,7 +19940,7 @@
           }
         },
         {
-          "id": "scw-385",
+          "id": "scw-389",
           "name": "G4 VK-B hits",
           "event": [
             {
@@ -19785,7 +19998,7 @@
           }
         },
         {
-          "id": "scw-386",
+          "id": "scw-390",
           "name": "G4 clear VK-A's entry by cache_id",
           "event": [
             {
@@ -19826,7 +20039,7 @@
           }
         },
         {
-          "id": "scw-387",
+          "id": "scw-391",
           "name": "G4 VK-A's entry is gone",
           "event": [
             {
@@ -19884,7 +20097,7 @@
           }
         },
         {
-          "id": "scw-388",
+          "id": "scw-392",
           "name": "G4 VK-B's entry still hits",
           "event": [
             {
@@ -19942,7 +20155,7 @@
           }
         },
         {
-          "id": "scw-389",
+          "id": "scw-393",
           "name": "G5 set default_cache_key",
           "event": [
             {
@@ -19991,7 +20204,7 @@
           }
         },
         {
-          "id": "scw-390",
+          "id": "scw-394",
           "name": "G5 VK-A writes under the default key",
           "event": [
             {
@@ -20040,7 +20253,7 @@
           }
         },
         {
-          "id": "scw-391",
+          "id": "scw-395",
           "name": "G5 VK-A hits under the default key",
           "event": [
             {
@@ -20094,7 +20307,7 @@
           }
         },
         {
-          "id": "scw-392",
+          "id": "scw-396",
           "name": "G5 VK-B misses under the default key",
           "event": [
             {
@@ -20149,7 +20362,7 @@
           }
         },
         {
-          "id": "scw-393",
+          "id": "scw-397",
           "name": "G6 semantic mode",
           "event": [
             {
@@ -20198,7 +20411,7 @@
           }
         },
         {
-          "id": "scw-394",
+          "id": "scw-398",
           "name": "G6 VK-A writes",
           "event": [
             {
@@ -20252,7 +20465,7 @@
           }
         },
         {
-          "id": "scw-395",
+          "id": "scw-399",
           "name": "G6 VK-A hits",
           "event": [
             {
@@ -20310,7 +20523,7 @@
           }
         },
         {
-          "id": "scw-396",
+          "id": "scw-400",
           "name": "G6 VK-B's paraphrase misses",
           "event": [
             {
@@ -20370,7 +20583,7 @@
           }
         },
         {
-          "id": "scw-397",
+          "id": "scw-401",
           "name": "G6 VK-A's paraphrase is a semantic hit",
           "event": [
             {
@@ -20428,7 +20641,7 @@
           }
         },
         {
-          "id": "scw-398",
+          "id": "scw-402",
           "name": "G7 disable identity scoping",
           "event": [
             {
@@ -20477,7 +20690,7 @@
           }
         },
         {
-          "id": "scw-399",
+          "id": "scw-403",
           "name": "G7 GET echoes true",
           "event": [
             {
@@ -20517,7 +20730,7 @@
           }
         },
         {
-          "id": "scw-400",
+          "id": "scw-404",
           "name": "G7 VK-A writes",
           "event": [
             {
@@ -20570,7 +20783,7 @@
           }
         },
         {
-          "id": "scw-401",
+          "id": "scw-405",
           "name": "G7 VK-A hits",
           "event": [
             {
@@ -20628,7 +20841,7 @@
           }
         },
         {
-          "id": "scw-402",
+          "id": "scw-406",
           "name": "G7 VK-B hits the shared entry",
           "event": [
             {
@@ -20686,7 +20899,7 @@
           }
         },
         {
-          "id": "scw-403",
+          "id": "scw-407",
           "name": "G7 anonymous hits the shared entry",
           "event": [
             {
@@ -20740,7 +20953,7 @@
           }
         },
         {
-          "id": "scw-404",
+          "id": "scw-408",
           "name": "G8 enable identity scoping",
           "event": [
             {
@@ -20789,7 +21002,7 @@
           }
         },
         {
-          "id": "scw-405",
+          "id": "scw-409",
           "name": "G8 VK-B no longer sees the shared entry",
           "event": [
             {
@@ -20848,7 +21061,7 @@
           }
         },
         {
-          "id": "scw-406",
+          "id": "scw-410",
           "name": "G8 VK-A writes its own entry",
           "event": [
             {
@@ -20904,7 +21117,7 @@
           }
         },
         {
-          "id": "scw-407",
+          "id": "scw-411",
           "name": "G8 VK-A hits its own entry",
           "event": [
             {
@@ -20962,7 +21175,7 @@
           }
         },
         {
-          "id": "scw-408",
+          "id": "scw-412",
           "name": "G9 a key shaped like vk:something:key writes",
           "event": [
             {
@@ -21011,7 +21224,7 @@
           }
         },
         {
-          "id": "scw-409",
+          "id": "scw-413",
           "name": "G9 that key hits like any other",
           "event": [
             {
@@ -21065,7 +21278,7 @@
           }
         },
         {
-          "id": "scw-410",
+          "id": "scw-414",
           "name": "G10 VK-A stream writes",
           "event": [
             {
@@ -21122,7 +21335,7 @@
           }
         },
         {
-          "id": "scw-411",
+          "id": "scw-415",
           "name": "G10 VK-A stream replays",
           "event": [
             {
@@ -21184,7 +21397,7 @@
           }
         },
         {
-          "id": "scw-412",
+          "id": "scw-416",
           "name": "G10 VK-B stream misses",
           "event": [
             {
@@ -21243,7 +21456,7 @@
           }
         },
         {
-          "id": "scw-413",
+          "id": "scw-417",
           "name": "G cleanup: direct baseline",
           "event": [
             {
@@ -21297,7 +21510,7 @@
       "name": "S: semantic mode",
       "item": [
         {
-          "id": "scw-414",
+          "id": "scw-418",
           "name": "S0 semantic baseline",
           "event": [
             {
@@ -21346,7 +21559,7 @@
           }
         },
         {
-          "id": "scw-415",
+          "id": "scw-419",
           "name": "S0 config is echoed",
           "event": [
             {
@@ -21394,7 +21607,7 @@
           }
         },
         {
-          "id": "scw-416",
+          "id": "scw-420",
           "name": "S1 canonical write embeds",
           "event": [
             {
@@ -21448,7 +21661,7 @@
           }
         },
         {
-          "id": "scw-417",
+          "id": "scw-421",
           "name": "S1 exact repeat is a direct hit",
           "event": [
             {
@@ -21502,7 +21715,7 @@
           }
         },
         {
-          "id": "scw-418",
+          "id": "scw-422",
           "name": "S2 paraphrase is a semantic hit",
           "event": [
             {
@@ -21562,7 +21775,7 @@
           }
         },
         {
-          "id": "scw-419",
+          "id": "scw-423",
           "name": "S3 unrelated prompt misses",
           "event": [
             {
@@ -21617,7 +21830,7 @@
           }
         },
         {
-          "id": "scw-420",
+          "id": "scw-424",
           "name": "S4 threshold 0 cannot loosen the gate",
           "event": [
             {
@@ -21676,7 +21889,7 @@
           }
         },
         {
-          "id": "scw-421",
+          "id": "scw-425",
           "name": "S5 threshold 0.99 misses the paraphrase",
           "event": [
             {
@@ -21735,7 +21948,7 @@
           }
         },
         {
-          "id": "scw-422",
+          "id": "scw-426",
           "name": "S5 without the header the paraphrase hits",
           "event": [
             {
@@ -21792,7 +22005,7 @@
           }
         },
         {
-          "id": "scw-423",
+          "id": "scw-427",
           "name": "S6 threshold 1.5 is capped at 1",
           "event": [
             {
@@ -21851,7 +22064,7 @@
           }
         },
         {
-          "id": "scw-424",
+          "id": "scw-428",
           "name": "S6 threshold -1 falls back to the configured threshold",
           "event": [
             {
@@ -21912,7 +22125,7 @@
           }
         },
         {
-          "id": "scw-425",
+          "id": "scw-429",
           "name": "S7 cache type semantic on the exact body",
           "event": [
             {
@@ -21973,7 +22186,7 @@
           }
         },
         {
-          "id": "scw-426",
+          "id": "scw-430",
           "name": "S7 cache type direct on a paraphrase",
           "event": [
             {
@@ -22030,7 +22243,7 @@
           }
         },
         {
-          "id": "scw-427",
+          "id": "scw-431",
           "name": "S8 paraphrase under another key misses",
           "event": [
             {
@@ -22088,7 +22301,7 @@
           }
         },
         {
-          "id": "scw-428",
+          "id": "scw-432",
           "name": "S9 write on gpt-4o-mini",
           "event": [
             {
@@ -22140,7 +22353,7 @@
           }
         },
         {
-          "id": "scw-429",
+          "id": "scw-433",
           "name": "S9 gpt-4o-mini hits",
           "event": [
             {
@@ -22194,7 +22407,7 @@
           }
         },
         {
-          "id": "scw-430",
+          "id": "scw-434",
           "name": "S9 paraphrase on gpt-4o misses",
           "event": [
             {
@@ -22252,7 +22465,7 @@
           }
         },
         {
-          "id": "scw-431",
+          "id": "scw-435",
           "name": "S9 cache_by_model false",
           "event": [
             {
@@ -22301,7 +22514,7 @@
           }
         },
         {
-          "id": "scw-432",
+          "id": "scw-436",
           "name": "S9 write on gpt-4o-mini with cache_by_model false",
           "event": [
             {
@@ -22353,7 +22566,7 @@
           }
         },
         {
-          "id": "scw-433",
+          "id": "scw-437",
           "name": "S9 gpt-4o-mini hits with cache_by_model false",
           "event": [
             {
@@ -22407,7 +22620,7 @@
           }
         },
         {
-          "id": "scw-434",
+          "id": "scw-438",
           "name": "S9 paraphrase on gpt-4o is a semantic hit",
           "event": [
             {
@@ -22464,7 +22677,7 @@
           }
         },
         {
-          "id": "scw-435",
+          "id": "scw-439",
           "name": "S10 cache_by_provider and cache_by_model false",
           "event": [
             {
@@ -22513,7 +22726,7 @@
           }
         },
         {
-          "id": "scw-436",
+          "id": "scw-440",
           "name": "S10 write on openai",
           "event": [
             {
@@ -22575,7 +22788,7 @@
           }
         },
         {
-          "id": "scw-437",
+          "id": "scw-441",
           "name": "S10 openai hits",
           "event": [
             {
@@ -22629,7 +22842,7 @@
           }
         },
         {
-          "id": "scw-438",
+          "id": "scw-442",
           "name": "S10 anthropic paraphrase replays the OpenAI response",
           "event": [
             {
@@ -22700,7 +22913,7 @@
           }
         },
         {
-          "id": "scw-439",
+          "id": "scw-443",
           "name": "S10 restore baseline",
           "event": [
             {
@@ -22749,7 +22962,7 @@
           }
         },
         {
-          "id": "scw-440",
+          "id": "scw-444",
           "name": "S11 stream write",
           "event": [
             {
@@ -22805,7 +23018,7 @@
           }
         },
         {
-          "id": "scw-441",
+          "id": "scw-445",
           "name": "S11 exact stream hits",
           "event": [
             {
@@ -22863,7 +23076,7 @@
           }
         },
         {
-          "id": "scw-442",
+          "id": "scw-446",
           "name": "S11 paraphrase stream is a semantic hit",
           "event": [
             {
@@ -22926,7 +23139,7 @@
           }
         },
         {
-          "id": "scw-443",
+          "id": "scw-447",
           "name": "S12 a paraphrase written first",
           "event": [
             {
@@ -22978,7 +23191,7 @@
           }
         },
         {
-          "id": "scw-444",
+          "id": "scw-448",
           "name": "S12 the same paraphrase is a direct hit",
           "event": [
             {
@@ -23032,7 +23245,7 @@
           }
         },
         {
-          "id": "scw-445",
+          "id": "scw-449",
           "name": "S13 write",
           "event": [
             {
@@ -23084,7 +23297,7 @@
           }
         },
         {
-          "id": "scw-446",
+          "id": "scw-450",
           "name": "S13 hits",
           "event": [
             {
@@ -23138,7 +23351,7 @@
           }
         },
         {
-          "id": "scw-447",
+          "id": "scw-451",
           "name": "S13 clear by cache_id",
           "event": [
             {
@@ -23179,7 +23392,7 @@
           }
         },
         {
-          "id": "scw-448",
+          "id": "scw-452",
           "name": "S13 the paraphrase misses after the clear",
           "event": [
             {
@@ -23235,7 +23448,7 @@
           }
         },
         {
-          "id": "scw-449",
+          "id": "scw-453",
           "name": "S14 write",
           "event": [
             {
@@ -23287,7 +23500,7 @@
           }
         },
         {
-          "id": "scw-450",
+          "id": "scw-454",
           "name": "S14 hits",
           "event": [
             {
@@ -23341,7 +23554,7 @@
           }
         },
         {
-          "id": "scw-451",
+          "id": "scw-455",
           "name": "S14 clear by key",
           "event": [
             {
@@ -23382,7 +23595,7 @@
           }
         },
         {
-          "id": "scw-452",
+          "id": "scw-456",
           "name": "S14 the paraphrase misses after the clear",
           "event": [
             {
@@ -23438,7 +23651,7 @@
           }
         },
         {
-          "id": "scw-453",
+          "id": "scw-457",
           "name": "S15 write with ttl 3s",
           "event": [
             {
@@ -23494,7 +23707,7 @@
           }
         },
         {
-          "id": "scw-454",
+          "id": "scw-458",
           "name": "S15 hits at once",
           "event": [
             {
@@ -23548,7 +23761,7 @@
           }
         },
         {
-          "id": "scw-455",
+          "id": "scw-459",
           "name": "S15 the paraphrase misses after the ttl",
           "event": [
             {
@@ -23613,7 +23826,7 @@
           }
         },
         {
-          "id": "scw-456",
+          "id": "scw-460",
           "name": "S16 no-store paraphrase misses",
           "event": [
             {
@@ -23669,7 +23882,7 @@
           }
         },
         {
-          "id": "scw-457",
+          "id": "scw-461",
           "name": "S16 nothing was written",
           "event": [
             {
@@ -23735,7 +23948,7 @@
           }
         },
         {
-          "id": "scw-458",
+          "id": "scw-462",
           "name": "S17 exclude_system_prompt true",
           "event": [
             {
@@ -23784,7 +23997,7 @@
           }
         },
         {
-          "id": "scw-459",
+          "id": "scw-463",
           "name": "S17 write with one system prompt",
           "event": [
             {
@@ -23836,7 +24049,7 @@
           }
         },
         {
-          "id": "scw-460",
+          "id": "scw-464",
           "name": "S17 hits",
           "event": [
             {
@@ -23890,7 +24103,7 @@
           }
         },
         {
-          "id": "scw-461",
+          "id": "scw-465",
           "name": "S17 an unrelated system prompt and a paraphrase hit",
           "event": [
             {
@@ -23947,7 +24160,7 @@
           }
         },
         {
-          "id": "scw-462",
+          "id": "scw-466",
           "name": "S17 exclude_system_prompt false",
           "event": [
             {
@@ -23996,7 +24209,7 @@
           }
         },
         {
-          "id": "scw-463",
+          "id": "scw-467",
           "name": "S17 write with the system prompt included",
           "event": [
             {
@@ -24048,7 +24261,7 @@
           }
         },
         {
-          "id": "scw-464",
+          "id": "scw-468",
           "name": "S17 hits with the system prompt included",
           "event": [
             {
@@ -24102,7 +24315,7 @@
           }
         },
         {
-          "id": "scw-465",
+          "id": "scw-469",
           "name": "S17 an unrelated system prompt and a paraphrase miss",
           "event": [
             {
@@ -24157,7 +24370,7 @@
           }
         },
         {
-          "id": "scw-466",
+          "id": "scw-470",
           "name": "S18 over the conversation threshold is not cached",
           "event": [
             {
@@ -24205,7 +24418,7 @@
           }
         },
         {
-          "id": "scw-467",
+          "id": "scw-471",
           "name": "S19 write with an image",
           "event": [
             {
@@ -24257,7 +24470,7 @@
           }
         },
         {
-          "id": "scw-468",
+          "id": "scw-472",
           "name": "S19 the same image hits",
           "event": [
             {
@@ -24311,7 +24524,7 @@
           }
         },
         {
-          "id": "scw-469",
+          "id": "scw-473",
           "name": "S19 a paraphrase with another image misses",
           "event": [
             {
@@ -24366,7 +24579,7 @@
           }
         },
         {
-          "id": "scw-470",
+          "id": "scw-474",
           "name": "S20 embeddings write takes the direct path",
           "event": [
             {
@@ -24415,7 +24628,7 @@
           }
         },
         {
-          "id": "scw-471",
+          "id": "scw-475",
           "name": "S20 embeddings hit direct",
           "event": [
             {
@@ -24468,7 +24681,7 @@
           }
         },
         {
-          "id": "scw-472",
+          "id": "scw-476",
           "name": "S21 responses write",
           "event": [
             {
@@ -24519,7 +24732,7 @@
           }
         },
         {
-          "id": "scw-473",
+          "id": "scw-477",
           "name": "S21 responses hits",
           "event": [
             {
@@ -24572,7 +24785,7 @@
           }
         },
         {
-          "id": "scw-474",
+          "id": "scw-478",
           "name": "S21 responses paraphrase is a semantic hit",
           "event": [
             {
@@ -24628,7 +24841,7 @@
           }
         },
         {
-          "id": "scw-475",
+          "id": "scw-479",
           "name": "S21 text completion write",
           "event": [
             {
@@ -24679,7 +24892,7 @@
           }
         },
         {
-          "id": "scw-476",
+          "id": "scw-480",
           "name": "S21 text completion hits",
           "event": [
             {
@@ -24732,7 +24945,7 @@
           }
         },
         {
-          "id": "scw-477",
+          "id": "scw-481",
           "name": "S21 text completion paraphrase is a semantic hit",
           "event": [
             {
@@ -24788,7 +25001,7 @@
           }
         },
         {
-          "id": "scw-478",
+          "id": "scw-482",
           "name": "S22 write with two tools",
           "event": [
             {
@@ -24838,7 +25051,7 @@
           }
         },
         {
-          "id": "scw-479",
+          "id": "scw-483",
           "name": "S22 hits",
           "event": [
             {
@@ -24892,7 +25105,7 @@
           }
         },
         {
-          "id": "scw-480",
+          "id": "scw-484",
           "name": "S22 tools reordered hit",
           "event": [
             {
@@ -24946,7 +25159,7 @@
           }
         },
         {
-          "id": "scw-481",
+          "id": "scw-485",
           "name": "S22 paraphrase with the same tools misses",
           "event": [
             {
@@ -25002,7 +25215,7 @@
           }
         },
         {
-          "id": "scw-482",
+          "id": "scw-486",
           "name": "S22 a renamed tool misses",
           "event": [
             {
@@ -25058,7 +25271,7 @@
           }
         },
         {
-          "id": "scw-483",
+          "id": "scw-487",
           "name": "S31 chat tool turn write runs no embedding",
           "event": [
             {
@@ -25110,7 +25323,7 @@
           }
         },
         {
-          "id": "scw-484",
+          "id": "scw-488",
           "name": "S31 chat the same tool turn is a direct hit",
           "event": [
             {
@@ -25165,7 +25378,7 @@
           }
         },
         {
-          "id": "scw-485",
+          "id": "scw-489",
           "name": "S31 chat a paraphrased tool turn misses",
           "event": [
             {
@@ -25221,7 +25434,7 @@
           }
         },
         {
-          "id": "scw-486",
+          "id": "scw-490",
           "name": "S31 chat semantic-only tool turn is not cached",
           "event": [
             {
@@ -25273,7 +25486,7 @@
           }
         },
         {
-          "id": "scw-487",
+          "id": "scw-491",
           "name": "S31 chat the tool turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -25336,7 +25549,7 @@
           }
         },
         {
-          "id": "scw-488",
+          "id": "scw-492",
           "name": "S31 chat tool result turn write runs no embedding",
           "event": [
             {
@@ -25386,7 +25599,7 @@
           }
         },
         {
-          "id": "scw-489",
+          "id": "scw-493",
           "name": "S31 chat the same tool result turn is a direct hit",
           "event": [
             {
@@ -25440,7 +25653,7 @@
           }
         },
         {
-          "id": "scw-490",
+          "id": "scw-494",
           "name": "S31 chat a paraphrased tool result turn misses",
           "event": [
             {
@@ -25496,7 +25709,7 @@
           }
         },
         {
-          "id": "scw-491",
+          "id": "scw-495",
           "name": "S31 chat another tool result misses",
           "event": [
             {
@@ -25552,7 +25765,7 @@
           }
         },
         {
-          "id": "scw-492",
+          "id": "scw-496",
           "name": "S31 chat semantic-only tool result turn is not cached",
           "event": [
             {
@@ -25604,7 +25817,7 @@
           }
         },
         {
-          "id": "scw-493",
+          "id": "scw-497",
           "name": "S31 chat the tool result turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -25667,7 +25880,7 @@
           }
         },
         {
-          "id": "scw-494",
+          "id": "scw-498",
           "name": "S31 chat web search turn write runs no embedding",
           "event": [
             {
@@ -25717,7 +25930,7 @@
           }
         },
         {
-          "id": "scw-495",
+          "id": "scw-499",
           "name": "S31 chat the same web search turn is a direct hit",
           "event": [
             {
@@ -25771,7 +25984,7 @@
           }
         },
         {
-          "id": "scw-496",
+          "id": "scw-500",
           "name": "S31 chat a paraphrased web search turn misses",
           "event": [
             {
@@ -25827,7 +26040,7 @@
           }
         },
         {
-          "id": "scw-497",
+          "id": "scw-501",
           "name": "S31 chat semantic-only web search turn is not cached",
           "event": [
             {
@@ -25879,7 +26092,7 @@
           }
         },
         {
-          "id": "scw-498",
+          "id": "scw-502",
           "name": "S31 chat the web search turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -25942,7 +26155,7 @@
           }
         },
         {
-          "id": "scw-499",
+          "id": "scw-503",
           "name": "S31 chat stream tool turn write runs no embedding",
           "event": [
             {
@@ -25998,7 +26211,7 @@
           }
         },
         {
-          "id": "scw-500",
+          "id": "scw-504",
           "name": "S31 chat stream the same tool turn is a direct hit",
           "event": [
             {
@@ -26058,7 +26271,7 @@
           }
         },
         {
-          "id": "scw-501",
+          "id": "scw-505",
           "name": "S31 chat stream a paraphrased tool turn misses",
           "event": [
             {
@@ -26114,7 +26327,7 @@
           }
         },
         {
-          "id": "scw-502",
+          "id": "scw-506",
           "name": "S31 chat stream semantic-only tool turn is not cached",
           "event": [
             {
@@ -26166,7 +26379,7 @@
           }
         },
         {
-          "id": "scw-503",
+          "id": "scw-507",
           "name": "S31 chat stream the tool turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -26229,7 +26442,7 @@
           }
         },
         {
-          "id": "scw-504",
+          "id": "scw-508",
           "name": "S31 chat stream tool result turn write runs no embedding",
           "event": [
             {
@@ -26285,7 +26498,7 @@
           }
         },
         {
-          "id": "scw-505",
+          "id": "scw-509",
           "name": "S31 chat stream the same tool result turn is a direct hit",
           "event": [
             {
@@ -26345,7 +26558,7 @@
           }
         },
         {
-          "id": "scw-506",
+          "id": "scw-510",
           "name": "S31 chat stream a paraphrased tool result turn misses",
           "event": [
             {
@@ -26401,7 +26614,7 @@
           }
         },
         {
-          "id": "scw-507",
+          "id": "scw-511",
           "name": "S31 chat stream another tool result misses",
           "event": [
             {
@@ -26457,7 +26670,7 @@
           }
         },
         {
-          "id": "scw-508",
+          "id": "scw-512",
           "name": "S31 chat stream semantic-only tool result turn is not cached",
           "event": [
             {
@@ -26509,7 +26722,7 @@
           }
         },
         {
-          "id": "scw-509",
+          "id": "scw-513",
           "name": "S31 chat stream the tool result turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -26572,7 +26785,7 @@
           }
         },
         {
-          "id": "scw-510",
+          "id": "scw-514",
           "name": "S31 chat stream web search turn write runs no embedding",
           "event": [
             {
@@ -26628,7 +26841,7 @@
           }
         },
         {
-          "id": "scw-511",
+          "id": "scw-515",
           "name": "S31 chat stream the same web search turn is a direct hit",
           "event": [
             {
@@ -26688,7 +26901,7 @@
           }
         },
         {
-          "id": "scw-512",
+          "id": "scw-516",
           "name": "S31 chat stream a paraphrased web search turn misses",
           "event": [
             {
@@ -26744,7 +26957,7 @@
           }
         },
         {
-          "id": "scw-513",
+          "id": "scw-517",
           "name": "S31 chat stream semantic-only web search turn is not cached",
           "event": [
             {
@@ -26796,7 +27009,7 @@
           }
         },
         {
-          "id": "scw-514",
+          "id": "scw-518",
           "name": "S31 chat stream the web search turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -26859,7 +27072,7 @@
           }
         },
         {
-          "id": "scw-515",
+          "id": "scw-519",
           "name": "S31 responses tool turn write runs no embedding",
           "event": [
             {
@@ -26908,7 +27121,7 @@
           }
         },
         {
-          "id": "scw-516",
+          "id": "scw-520",
           "name": "S31 responses the same tool turn is a direct hit",
           "event": [
             {
@@ -26961,7 +27174,7 @@
           }
         },
         {
-          "id": "scw-517",
+          "id": "scw-521",
           "name": "S31 responses a paraphrased tool turn misses",
           "event": [
             {
@@ -27016,7 +27229,7 @@
           }
         },
         {
-          "id": "scw-518",
+          "id": "scw-522",
           "name": "S31 responses semantic-only tool turn is not cached",
           "event": [
             {
@@ -27067,7 +27280,7 @@
           }
         },
         {
-          "id": "scw-519",
+          "id": "scw-523",
           "name": "S31 responses the tool turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -27129,7 +27342,7 @@
           }
         },
         {
-          "id": "scw-520",
+          "id": "scw-524",
           "name": "S31 responses tool result turn write runs no embedding",
           "event": [
             {
@@ -27178,7 +27391,7 @@
           }
         },
         {
-          "id": "scw-521",
+          "id": "scw-525",
           "name": "S31 responses the same tool result turn is a direct hit",
           "event": [
             {
@@ -27231,7 +27444,7 @@
           }
         },
         {
-          "id": "scw-522",
+          "id": "scw-526",
           "name": "S31 responses a paraphrased tool result turn misses",
           "event": [
             {
@@ -27286,7 +27499,7 @@
           }
         },
         {
-          "id": "scw-523",
+          "id": "scw-527",
           "name": "S31 responses another tool result misses",
           "event": [
             {
@@ -27341,7 +27554,7 @@
           }
         },
         {
-          "id": "scw-524",
+          "id": "scw-528",
           "name": "S31 responses semantic-only tool result turn is not cached",
           "event": [
             {
@@ -27392,7 +27605,7 @@
           }
         },
         {
-          "id": "scw-525",
+          "id": "scw-529",
           "name": "S31 responses the tool result turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -27454,7 +27667,7 @@
           }
         },
         {
-          "id": "scw-526",
+          "id": "scw-530",
           "name": "S31 responses stream tool turn write runs no embedding",
           "event": [
             {
@@ -27507,7 +27720,7 @@
           }
         },
         {
-          "id": "scw-527",
+          "id": "scw-531",
           "name": "S31 responses stream the same tool turn is a direct hit",
           "event": [
             {
@@ -27564,7 +27777,7 @@
           }
         },
         {
-          "id": "scw-528",
+          "id": "scw-532",
           "name": "S31 responses stream a paraphrased tool turn misses",
           "event": [
             {
@@ -27619,7 +27832,7 @@
           }
         },
         {
-          "id": "scw-529",
+          "id": "scw-533",
           "name": "S31 responses stream semantic-only tool turn is not cached",
           "event": [
             {
@@ -27670,7 +27883,7 @@
           }
         },
         {
-          "id": "scw-530",
+          "id": "scw-534",
           "name": "S31 responses stream the tool turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -27732,7 +27945,7 @@
           }
         },
         {
-          "id": "scw-531",
+          "id": "scw-535",
           "name": "S31 responses stream tool result turn write runs no embedding",
           "event": [
             {
@@ -27785,7 +27998,7 @@
           }
         },
         {
-          "id": "scw-532",
+          "id": "scw-536",
           "name": "S31 responses stream the same tool result turn is a direct hit",
           "event": [
             {
@@ -27842,7 +28055,7 @@
           }
         },
         {
-          "id": "scw-533",
+          "id": "scw-537",
           "name": "S31 responses stream a paraphrased tool result turn misses",
           "event": [
             {
@@ -27897,7 +28110,7 @@
           }
         },
         {
-          "id": "scw-534",
+          "id": "scw-538",
           "name": "S31 responses stream another tool result misses",
           "event": [
             {
@@ -27952,7 +28165,7 @@
           }
         },
         {
-          "id": "scw-535",
+          "id": "scw-539",
           "name": "S31 responses stream semantic-only tool result turn is not cached",
           "event": [
             {
@@ -28003,7 +28216,7 @@
           }
         },
         {
-          "id": "scw-536",
+          "id": "scw-540",
           "name": "S31 responses stream the tool result turn is a direct miss after the semantic-only lookup",
           "event": [
             {
@@ -28065,7 +28278,7 @@
           }
         },
         {
-          "id": "scw-537",
+          "id": "scw-541",
           "name": "S23 write at temperature 0",
           "event": [
             {
@@ -28117,7 +28330,7 @@
           }
         },
         {
-          "id": "scw-538",
+          "id": "scw-542",
           "name": "S23 hits",
           "event": [
             {
@@ -28171,7 +28384,7 @@
           }
         },
         {
-          "id": "scw-539",
+          "id": "scw-543",
           "name": "S23 paraphrase at temperature 0.5 misses",
           "event": [
             {
@@ -28226,7 +28439,7 @@
           }
         },
         {
-          "id": "scw-540",
+          "id": "scw-544",
           "name": "S30 chat turn 1 write",
           "event": [
             {
@@ -28278,7 +28491,7 @@
           }
         },
         {
-          "id": "scw-541",
+          "id": "scw-545",
           "name": "S30 chat turn 1 hits",
           "event": [
             {
@@ -28332,7 +28545,7 @@
           }
         },
         {
-          "id": "scw-542",
+          "id": "scw-546",
           "name": "S30 chat follow-up does not replay turn 1",
           "event": [
             {
@@ -28387,7 +28600,7 @@
           }
         },
         {
-          "id": "scw-543",
+          "id": "scw-547",
           "name": "S30 chat follow-up write",
           "event": [
             {
@@ -28442,7 +28655,7 @@
           }
         },
         {
-          "id": "scw-544",
+          "id": "scw-548",
           "name": "S30 chat the same follow-up hits",
           "event": [
             {
@@ -28496,7 +28709,7 @@
           }
         },
         {
-          "id": "scw-545",
+          "id": "scw-549",
           "name": "S30 chat reworded follow-up after the same history is a semantic hit",
           "event": [
             {
@@ -28553,7 +28766,7 @@
           }
         },
         {
-          "id": "scw-546",
+          "id": "scw-550",
           "name": "S30 chat the same follow-up after a different reply misses",
           "event": [
             {
@@ -28609,7 +28822,7 @@
           }
         },
         {
-          "id": "scw-547",
+          "id": "scw-551",
           "name": "S30 responses turn 1 write",
           "event": [
             {
@@ -28660,7 +28873,7 @@
           }
         },
         {
-          "id": "scw-548",
+          "id": "scw-552",
           "name": "S30 responses turn 1 hits",
           "event": [
             {
@@ -28713,7 +28926,7 @@
           }
         },
         {
-          "id": "scw-549",
+          "id": "scw-553",
           "name": "S30 responses follow-up does not replay turn 1",
           "event": [
             {
@@ -28767,7 +28980,7 @@
           }
         },
         {
-          "id": "scw-550",
+          "id": "scw-554",
           "name": "S30 responses follow-up write",
           "event": [
             {
@@ -28821,7 +29034,7 @@
           }
         },
         {
-          "id": "scw-551",
+          "id": "scw-555",
           "name": "S30 responses the same follow-up hits",
           "event": [
             {
@@ -28874,7 +29087,7 @@
           }
         },
         {
-          "id": "scw-552",
+          "id": "scw-556",
           "name": "S30 responses reworded follow-up after the same history is a semantic hit",
           "event": [
             {
@@ -28930,7 +29143,7 @@
           }
         },
         {
-          "id": "scw-553",
+          "id": "scw-557",
           "name": "S30 responses the same follow-up after a different reply misses",
           "event": [
             {
@@ -28985,7 +29198,7 @@
           }
         },
         {
-          "id": "scw-554",
+          "id": "scw-558",
           "name": "S29 plugin default threshold",
           "event": [
             {
@@ -29034,7 +29247,7 @@
           }
         },
         {
-          "id": "scw-555",
+          "id": "scw-559",
           "name": "S29 write",
           "event": [
             {
@@ -29086,7 +29299,7 @@
           }
         },
         {
-          "id": "scw-556",
+          "id": "scw-560",
           "name": "S29 hits",
           "event": [
             {
@@ -29140,7 +29353,7 @@
           }
         },
         {
-          "id": "scw-557",
+          "id": "scw-561",
           "name": "S29 the same question about another country misses",
           "event": [
             {
@@ -29198,7 +29411,7 @@
           }
         },
         {
-          "id": "scw-558",
+          "id": "scw-562",
           "name": "S29 restore baseline",
           "event": [
             {
@@ -29247,7 +29460,7 @@
           }
         },
         {
-          "id": "scw-559",
+          "id": "scw-563",
           "name": "S24 switch to a new namespace",
           "event": [
             {
@@ -29296,7 +29509,7 @@
           }
         },
         {
-          "id": "scw-560",
+          "id": "scw-564",
           "name": "S24 the paraphrase misses in the new namespace",
           "event": [
             {
@@ -29351,7 +29564,7 @@
           }
         },
         {
-          "id": "scw-561",
+          "id": "scw-565",
           "name": "S24 switch back",
           "event": [
             {
@@ -29400,7 +29613,7 @@
           }
         },
         {
-          "id": "scw-562",
+          "id": "scw-566",
           "name": "S24 the paraphrase hits in the old namespace",
           "event": [
             {
@@ -29457,7 +29670,7 @@
           }
         },
         {
-          "id": "scw-563",
+          "id": "scw-567",
           "name": "S25 image generation write",
           "event": [
             {
@@ -29515,7 +29728,7 @@
           }
         },
         {
-          "id": "scw-564",
+          "id": "scw-568",
           "name": "S25 image generation hits",
           "event": [
             {
@@ -29569,7 +29782,7 @@
           }
         },
         {
-          "id": "scw-565",
+          "id": "scw-569",
           "name": "S25 image paraphrase is a semantic hit with the same image",
           "event": [
             {
@@ -29632,7 +29845,7 @@
           }
         },
         {
-          "id": "scw-566",
+          "id": "scw-570",
           "name": "S26 embedding provider with an invalid key",
           "event": [
             {
@@ -29681,7 +29894,7 @@
           }
         },
         {
-          "id": "scw-567",
+          "id": "scw-571",
           "name": "S26 the request still succeeds and writes",
           "event": [
             {
@@ -29732,7 +29945,7 @@
           }
         },
         {
-          "id": "scw-568",
+          "id": "scw-572",
           "name": "S26 the exact repeat hits direct",
           "event": [
             {
@@ -29787,7 +30000,7 @@
           }
         },
         {
-          "id": "scw-569",
+          "id": "scw-573",
           "name": "S26 the write's log row has the bounded plugin warning",
           "event": [
             {
@@ -29834,7 +30047,7 @@
           }
         },
         {
-          "id": "scw-570",
+          "id": "scw-574",
           "name": "S26 the hit's log row has no warning",
           "event": [
             {
@@ -29877,7 +30090,7 @@
           }
         },
         {
-          "id": "scw-571",
+          "id": "scw-575",
           "name": "S27 semantic baseline",
           "event": [
             {
@@ -29926,7 +30139,7 @@
           }
         },
         {
-          "id": "scw-572",
+          "id": "scw-576",
           "name": "S27 delete the embedding provider",
           "event": [
             {
@@ -29963,7 +30176,7 @@
           }
         },
         {
-          "id": "scw-573",
+          "id": "scw-577",
           "name": "S27 the request still succeeds and writes",
           "event": [
             {
@@ -30014,7 +30227,7 @@
           }
         },
         {
-          "id": "scw-574",
+          "id": "scw-578",
           "name": "S27 the exact repeat hits direct",
           "event": [
             {
@@ -30068,7 +30281,7 @@
           }
         },
         {
-          "id": "scw-575",
+          "id": "scw-579",
           "name": "S27 the write's log row has the bounded plugin warning",
           "event": [
             {
@@ -30114,7 +30327,7 @@
           }
         },
         {
-          "id": "scw-576",
+          "id": "scw-580",
           "name": "S27 recreate the embedding provider",
           "event": [
             {
@@ -30159,7 +30372,7 @@
           }
         },
         {
-          "id": "scw-577",
+          "id": "scw-581",
           "name": "S27 recreate the embedding key",
           "event": [
             {
@@ -30206,7 +30419,7 @@
           }
         },
         {
-          "id": "scw-578",
+          "id": "scw-582",
           "name": "S27 write after the provider is back",
           "event": [
             {
@@ -30258,7 +30471,7 @@
           }
         },
         {
-          "id": "scw-579",
+          "id": "scw-583",
           "name": "S27 hits after the provider is back",
           "event": [
             {
@@ -30312,7 +30525,7 @@
           }
         },
         {
-          "id": "scw-580",
+          "id": "scw-584",
           "name": "S27 paraphrase is a semantic hit again",
           "event": [
             {
@@ -30370,7 +30583,7 @@
           }
         },
         {
-          "id": "scw-581",
+          "id": "scw-585",
           "name": "S27 the semantic hit's log row has no warning",
           "event": [
             {
@@ -30413,7 +30626,7 @@
           }
         },
         {
-          "id": "scw-582",
+          "id": "scw-586",
           "name": "S28 the semantic miss's log row",
           "event": [
             {
@@ -30454,7 +30667,7 @@
           }
         },
         {
-          "id": "scw-583",
+          "id": "scw-587",
           "name": "S28 the semantic hit's log row",
           "event": [
             {
@@ -30495,7 +30708,7 @@
           }
         },
         {
-          "id": "scw-584",
+          "id": "scw-588",
           "name": "S31 the tool turn's log row",
           "event": [
             {
@@ -30534,7 +30747,7 @@
           }
         },
         {
-          "id": "scw-585",
+          "id": "scw-589",
           "name": "K7 Anthropic messages write in semantic mode",
           "event": [
             {
@@ -30592,7 +30805,7 @@
           }
         },
         {
-          "id": "scw-586",
+          "id": "scw-590",
           "name": "K7 Anthropic messages exact repeat",
           "event": [
             {
@@ -30651,7 +30864,7 @@
           }
         },
         {
-          "id": "scw-587",
+          "id": "scw-591",
           "name": "K7 Anthropic messages paraphrase carries every semantic header",
           "event": [
             {
@@ -30714,7 +30927,7 @@
           }
         },
         {
-          "id": "scw-588",
+          "id": "scw-592",
           "name": "S32 responses write with a json_schema format",
           "event": [
             {
@@ -30765,7 +30978,7 @@
           }
         },
         {
-          "id": "scw-589",
+          "id": "scw-593",
           "name": "S32 the exact repeat is a direct hit",
           "event": [
             {
@@ -30818,7 +31031,7 @@
           }
         },
         {
-          "id": "scw-590",
+          "id": "scw-594",
           "name": "S32 the paraphrase with the same format is a semantic hit",
           "event": [
             {
@@ -30874,7 +31087,7 @@
           }
         },
         {
-          "id": "scw-591",
+          "id": "scw-595",
           "name": "S32 the exact prompt with another format misses",
           "event": [
             {
@@ -30931,7 +31144,7 @@
           }
         },
         {
-          "id": "scw-592",
+          "id": "scw-596",
           "name": "S32 the paraphrase with another format misses",
           "event": [
             {
@@ -30988,7 +31201,7 @@
           }
         },
         {
-          "id": "scw-593",
+          "id": "scw-597",
           "name": "S32 the exact prompt with another schema body misses",
           "event": [
             {
@@ -31045,7 +31258,7 @@
           }
         },
         {
-          "id": "scw-594",
+          "id": "scw-598",
           "name": "S32 the paraphrase with another schema body misses",
           "event": [
             {
@@ -31102,7 +31315,7 @@
           }
         },
         {
-          "id": "scw-595",
+          "id": "scw-599",
           "name": "S32 the exact prompt with strict false misses",
           "event": [
             {
@@ -31159,7 +31372,7 @@
           }
         },
         {
-          "id": "scw-596",
+          "id": "scw-600",
           "name": "S32 the paraphrase with strict false misses",
           "event": [
             {
@@ -31216,7 +31429,7 @@
           }
         },
         {
-          "id": "scw-597",
+          "id": "scw-601",
           "name": "S33 responses stream write with a json_schema format",
           "event": [
             {
@@ -31271,7 +31484,7 @@
           }
         },
         {
-          "id": "scw-598",
+          "id": "scw-602",
           "name": "S33 the exact repeat stream is a direct hit",
           "event": [
             {
@@ -31329,7 +31542,7 @@
           }
         },
         {
-          "id": "scw-599",
+          "id": "scw-603",
           "name": "S33 the paraphrase stream with the same format is a semantic hit",
           "event": [
             {
@@ -31390,7 +31603,7 @@
           }
         },
         {
-          "id": "scw-600",
+          "id": "scw-604",
           "name": "S33 the exact prompt stream with another schema body misses",
           "event": [
             {
@@ -31450,7 +31663,7 @@
           }
         },
         {
-          "id": "scw-601",
+          "id": "scw-605",
           "name": "S33 the paraphrase stream with another schema body misses",
           "event": [
             {
@@ -31510,7 +31723,7 @@
           }
         },
         {
-          "id": "scw-602",
+          "id": "scw-606",
           "name": "S33 the exact prompt stream with strict false misses",
           "event": [
             {
@@ -31570,7 +31783,7 @@
           }
         },
         {
-          "id": "scw-603",
+          "id": "scw-607",
           "name": "S33 the paraphrase stream with strict false misses",
           "event": [
             {
@@ -31630,7 +31843,7 @@
           }
         },
         {
-          "id": "scw-604",
+          "id": "scw-608",
           "name": "S34 OpenAI SDK route write",
           "event": [
             {
@@ -31683,7 +31896,7 @@
           }
         },
         {
-          "id": "scw-605",
+          "id": "scw-609",
           "name": "S34 the exact repeat is a direct hit",
           "event": [
             {
@@ -31738,7 +31951,7 @@
           }
         },
         {
-          "id": "scw-606",
+          "id": "scw-610",
           "name": "S34 the paraphrase with the same n is a semantic hit",
           "event": [
             {
@@ -31796,7 +32009,7 @@
           }
         },
         {
-          "id": "scw-607",
+          "id": "scw-611",
           "name": "S34 the exact prompt with n changed misses",
           "event": [
             {
@@ -31855,7 +32068,7 @@
           }
         },
         {
-          "id": "scw-608",
+          "id": "scw-612",
           "name": "S34 the paraphrase with n changed misses",
           "event": [
             {
@@ -31914,7 +32127,7 @@
           }
         },
         {
-          "id": "scw-609",
+          "id": "scw-613",
           "name": "S34 OpenAI SDK route stream write",
           "event": [
             {
@@ -31972,7 +32185,7 @@
           }
         },
         {
-          "id": "scw-610",
+          "id": "scw-614",
           "name": "S34 the exact repeat stream is a direct hit",
           "event": [
             {
@@ -32033,7 +32246,7 @@
           }
         },
         {
-          "id": "scw-611",
+          "id": "scw-615",
           "name": "S34 the paraphrase stream with the same n is a semantic hit",
           "event": [
             {
@@ -32097,7 +32310,7 @@
           }
         },
         {
-          "id": "scw-612",
+          "id": "scw-616",
           "name": "S34 the exact prompt stream with n changed misses",
           "event": [
             {
@@ -32160,7 +32373,7 @@
           }
         },
         {
-          "id": "scw-613",
+          "id": "scw-617",
           "name": "S34 the paraphrase stream with n changed misses",
           "event": [
             {
@@ -32223,7 +32436,240 @@
           }
         },
         {
-          "id": "scw-614",
+          "id": "scw-618",
+          "name": "S35 cache_by_provider false",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S35 cache_by_provider false\",",
+                  "  \"status\": 200,",
+                  "  \"fields\": [",
+                  "    {",
+                  "      \"path\": \"plugin.status.status\",",
+                  "      \"eq\": \"active\"",
+                  "    }",
+                  "  ]",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/plugins/semantic_cache",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "plugins",
+                "semantic_cache"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"enabled\":true,\"config\":{\"provider\":\"scw-embed-{{run_id}}\",\"embedding_model\":\"text-embedding-3-small\",\"threshold\":0.85,\"default_cache_key\":null,\"conversation_history_threshold\":null,\"cache_by_model\":null,\"cache_by_provider\":false,\"exclude_system_prompt\":null,\"cache_tool_call_responses\":null,\"disable_identity_scoping\":null,\"dimension\":1536,\"ttl\":\"10m\",\"vector_store_namespace\":\"ScwSem{{ns}}\"}}"
+            }
+          }
+        },
+        {
+          "id": "scw-619",
+          "name": "S35 speech write on a custom Gemini provider",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S35 speech write on a custom Gemini provider\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"source\": \"headers\",",
+                  "  \"contentType\": \"audio/L16;codec=pcm;rate=24000\",",
+                  "  \"save\": \"s35\",",
+                  "  \"embedding\": true,",
+                  "  \"providerUsed\": \"scw-embed-{{run_id}}\",",
+                  "  \"modelUsed\": \"text-embedding-3-small\",",
+                  "  \"fingerprint\": [",
+                  "    {",
+                  "      \"save\": \"s35\"",
+                  "    }",
+                  "  ]",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s35-{{run_id}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/audio/speech",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"scw-gemini-{{run_id}}/gemini-2.5-flash-preview-tts\",\"input\":\"A bright red apple sitting on a wooden kitchen table in daylight.\",\"voice\":\"Kore\"}"
+            }
+          }
+        },
+        {
+          "id": "scw-620",
+          "name": "S35 another provider's exact repeat is a direct hit with the same audio",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S35 another provider's exact repeat is a direct hit with the same audio\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"direct\",",
+                  "  \"poll\": true,",
+                  "  \"source\": \"headers\",",
+                  "  \"contentType\": \"audio/L16;codec=pcm;rate=24000\",",
+                  "  \"same\": \"s35\",",
+                  "  \"fingerprint\": [",
+                  "    {",
+                  "      \"equals\": \"s35\"",
+                  "    }",
+                  "  ]",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s35-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/audio/speech",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"scw-alt-{{run_id}}/gemini-2.5-flash-preview-tts\",\"input\":\"A bright red apple sitting on a wooden kitchen table in daylight.\",\"voice\":\"Kore\"}"
+            }
+          }
+        },
+        {
+          "id": "scw-621",
+          "name": "S35 another provider's paraphrase is a semantic hit with the same audio",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S35 another provider's paraphrase is a semantic hit with the same audio\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"semantic\",",
+                  "  \"poll\": true,",
+                  "  \"source\": \"headers\",",
+                  "  \"contentType\": \"audio/L16;codec=pcm;rate=24000\",",
+                  "  \"same\": \"s35\",",
+                  "  \"threshold\": 0.85,",
+                  "  \"providerUsed\": \"scw-embed-{{run_id}}\",",
+                  "  \"modelUsed\": \"text-embedding-3-small\",",
+                  "  \"fingerprint\": [",
+                  "    {",
+                  "      \"equals\": \"s35\"",
+                  "    }",
+                  "  ]",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s35-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/audio/speech",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"scw-alt-{{run_id}}/gemini-2.5-flash-preview-tts\",\"input\":\"A vivid red apple resting on a wooden kitchen table in daylight.\",\"voice\":\"Kore\"}"
+            }
+          }
+        },
+        {
+          "id": "scw-622",
           "name": "S cleanup: semantic baseline",
           "event": [
             {
@@ -32277,7 +32723,7 @@
       "name": "O: logs",
       "item": [
         {
-          "id": "scw-615",
+          "id": "scw-623",
           "name": "O1 a direct miss's log row equals the response",
           "event": [
             {
@@ -32315,7 +32761,7 @@
           }
         },
         {
-          "id": "scw-616",
+          "id": "scw-624",
           "name": "O1 a direct hit's log row equals the response",
           "event": [
             {
@@ -32353,7 +32799,7 @@
           }
         },
         {
-          "id": "scw-617",
+          "id": "scw-625",
           "name": "O1 a semantic miss's log row equals the response",
           "event": [
             {
@@ -32391,7 +32837,7 @@
           }
         },
         {
-          "id": "scw-618",
+          "id": "scw-626",
           "name": "O1 a semantic hit's log row equals the response",
           "event": [
             {
@@ -32429,7 +32875,7 @@
           }
         },
         {
-          "id": "scw-619",
+          "id": "scw-627",
           "name": "O2 the direct filter lists the hit and not the miss",
           "event": [
             {
@@ -32481,7 +32927,7 @@
           }
         },
         {
-          "id": "scw-620",
+          "id": "scw-628",
           "name": "O2 the semantic filter lists the hit and not the miss",
           "event": [
             {
@@ -32533,7 +32979,7 @@
           }
         },
         {
-          "id": "scw-621",
+          "id": "scw-629",
           "name": "O3 stats before",
           "event": [
             {
@@ -32577,7 +33023,7 @@
           }
         },
         {
-          "id": "scw-622",
+          "id": "scw-630",
           "name": "O3 semantic baseline",
           "event": [
             {
@@ -32626,7 +33072,7 @@
           }
         },
         {
-          "id": "scw-623",
+          "id": "scw-631",
           "name": "O3 write",
           "event": [
             {
@@ -32676,7 +33122,7 @@
           }
         },
         {
-          "id": "scw-624",
+          "id": "scw-632",
           "name": "O3 a direct hit",
           "event": [
             {
@@ -32730,7 +33176,7 @@
           }
         },
         {
-          "id": "scw-625",
+          "id": "scw-633",
           "name": "O3 a semantic hit",
           "event": [
             {
@@ -32784,7 +33230,7 @@
           }
         },
         {
-          "id": "scw-626",
+          "id": "scw-634",
           "name": "O3 stats count both hits",
           "event": [
             {
@@ -32835,7 +33281,7 @@
           }
         },
         {
-          "id": "scw-627",
+          "id": "scw-635",
           "name": "O4 the speech hit's log row",
           "event": [
             {
@@ -32878,7 +33324,7 @@
       "name": "Teardown",
       "item": [
         {
-          "id": "scw-628",
+          "id": "scw-636",
           "name": "Teardown: delete the plugin",
           "event": [
             {
@@ -32916,7 +33362,7 @@
           }
         },
         {
-          "id": "scw-629",
+          "id": "scw-637",
           "name": "Teardown: delete virtual key A",
           "event": [
             {
@@ -32955,7 +33401,7 @@
           }
         },
         {
-          "id": "scw-630",
+          "id": "scw-638",
           "name": "Teardown: delete virtual key B",
           "event": [
             {
@@ -32994,7 +33440,7 @@
           }
         },
         {
-          "id": "scw-631",
+          "id": "scw-639",
           "name": "Teardown: delete provider openai",
           "event": [
             {
@@ -33032,7 +33478,7 @@
           }
         },
         {
-          "id": "scw-632",
+          "id": "scw-640",
           "name": "Teardown: delete provider anthropic",
           "event": [
             {
@@ -33070,7 +33516,7 @@
           }
         },
         {
-          "id": "scw-633",
+          "id": "scw-641",
           "name": "Teardown: delete provider gemini",
           "event": [
             {
@@ -33108,7 +33554,7 @@
           }
         },
         {
-          "id": "scw-634",
+          "id": "scw-642",
           "name": "Teardown: delete provider cohere",
           "event": [
             {
@@ -33146,7 +33592,7 @@
           }
         },
         {
-          "id": "scw-635",
+          "id": "scw-643",
           "name": "Teardown: delete provider openrouter",
           "event": [
             {
@@ -33184,7 +33630,7 @@
           }
         },
         {
-          "id": "scw-636",
+          "id": "scw-644",
           "name": "Teardown: delete provider bedrock",
           "event": [
             {
@@ -33222,7 +33668,7 @@
           }
         },
         {
-          "id": "scw-637",
+          "id": "scw-645",
           "name": "Teardown: delete provider scw-embed-{{run_id}}",
           "event": [
             {
@@ -33260,7 +33706,7 @@
           }
         },
         {
-          "id": "scw-638",
+          "id": "scw-646",
           "name": "Teardown: delete provider scw-alt-{{run_id}}",
           "event": [
             {
@@ -33298,7 +33744,45 @@
           }
         },
         {
-          "id": "scw-639",
+          "id": "scw-647",
+          "name": "Teardown: delete provider scw-gemini-{{run_id}}",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"Teardown: delete provider scw-gemini-{{run_id}}\",",
+                  "  \"status\": [",
+                  "    200,",
+                  "    204,",
+                  "    404",
+                  "  ]",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/providers/scw-gemini-{{run_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "scw-gemini-{{run_id}}"
+              ]
+            }
+          }
+        },
+        {
+          "id": "scw-648",
           "name": "Teardown: delete provider scw-badembed-{{run_id}}",
           "event": [
             {

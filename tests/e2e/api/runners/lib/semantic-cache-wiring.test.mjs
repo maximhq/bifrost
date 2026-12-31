@@ -72,7 +72,7 @@ function fakePm({ code = 200, body = "", headers = {}, requestName = "req", vars
   const lower = {};
   for (const [k, v] of Object.entries(headers)) lower[k.toLowerCase()] = v;
   const pm = {
-    response: { code, text: () => body, headers: { get: (n) => lower[String(n).toLowerCase()] } },
+    response: { code, text: () => String(body), stream: Buffer.from(body), headers: { get: (n) => lower[String(n).toLowerCase()] } },
     collectionVariables: { get: (k) => store.get(k), set: (k, v) => store.set(k, v) },
     variables: { replaceIn: (s) => s.replace(/\{\{(\w+)\}\}/g, (_, k) => store.get(k) ?? "") },
     info: { requestName },
@@ -298,6 +298,21 @@ test("saved fields and fingerprints compare by value", () => {
   const c = fakePm({ body: JSON.stringify({ data: [{ embedding: [0.1, 0.3] }] }), headers: JSON_CT, vars });
   scwLib(c.pm).run({ name: "X6 B", fingerprint: [{ path: "data.0.embedding", equals: "x6" }] });
   assert.match(c.tests[0].error, /fingerprint/);
+});
+
+// Both bodies decode to the same UTF-8 text, two replacement characters.
+test("a body fingerprint compares the raw bytes, not the decoded text", () => {
+  const audio = { headers: { "content-type": "audio/L16;codec=pcm;rate=24000" } };
+  const original = fakePm({ ...audio, body: Buffer.from([0xff, 0xfe]) });
+  scwLib(original.pm).run({ name: "X8 A", source: "headers", fingerprint: [{ save: "x8" }] });
+  const vars = Object.fromEntries(original.store);
+  const same = fakePm({ ...audio, body: Buffer.from([0xff, 0xfe]), vars });
+  scwLib(same.pm).run({ name: "X8 B", source: "headers", fingerprint: [{ equals: "x8" }] });
+  assert.strictEqual(same.tests[0].ok, true, same.tests[0].error);
+  const other = fakePm({ ...audio, body: Buffer.from([0xfe, 0xff]), vars });
+  assert.strictEqual(other.pm.response.text(), original.pm.response.text());
+  scwLib(other.pm).run({ name: "X8 B", source: "headers", fingerprint: [{ equals: "x8" }] });
+  assert.match(other.tests[0].error, /fingerprint/);
 });
 
 // A missing payload is not a payload: an original and a replay that both lack the image must not

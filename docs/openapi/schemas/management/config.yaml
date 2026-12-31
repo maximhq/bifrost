@@ -318,7 +318,7 @@ ClientConfig:
     disable_bifrost_user_agent:
       type: boolean
       default: false
-      description: Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. Takes a restart.
+      description: Send the HTTP library's default User-Agent to providers and relays instead of bifrost/<version>. A User-Agent the request already has is kept. Takes a restart.
     dual_credential_conflict_behavior:
       type: string
       enum: ['', prefer_idp, prefer_vk, error]

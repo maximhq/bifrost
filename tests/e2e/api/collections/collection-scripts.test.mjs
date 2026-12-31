@@ -1210,6 +1210,60 @@ test("routing-wiring: a trail check resolves run variables in the lines it expec
   assert.throws(() => new Function("pm", probe)(pm), /should not contain/, "an absent line naming {{run_id}} was not resolved before the check");
 });
 
+// routeCheck runs the test script of one base-provider-routing-info request, or of another scenario's,
+// against a canned answer and returns its failure message, or "" when it passes.
+function routeCheck(label, { base, body, code = 200, scenario = "routing_info names the built-in provider", provider = label.startsWith("built-in") ? "anthropic" : ROUTED }) {
+  const item = requestsIn(scenario).find((i) => i.name.includes(label));
+  assert.ok(item, `no request labelled ${label}`);
+  const headers = { "x-bifrost-routing-info-provider": provider, "x-bifrost-routing-info-base-provider": base };
+  let failure = "";
+  new Function("pm", listenScript(item, "test"))({
+    response: { code, text: () => body, json: () => JSON.parse(body), headers: { get: (name) => headers[name] } },
+    variables: { get: () => "run", replaceIn: (v) => v },
+    execution: { setNextRequest: () => {} },
+    test: (_, fn) => { try { fn(); } catch (e) { failure = e.message; } },
+  });
+  return failure;
+}
+const ROUTED = "catwiring-rt-base-provider-routing-info-run";
+const streamOf = (...extras) => [...extras.map((extra_fields) => `data: ${JSON.stringify({ choices: [], extra_fields })}`), "data: [DONE]", ""].join("\n\n");
+
+// Core fills routing_info as a whole, so a chunk with part of it is a fault; one without it is not.
+test("routing-wiring: a streamed chunk with partial routing_info fails, one without any passes", () => {
+  const whole = { routing_info: { provider: ROUTED, base_provider: "openai", model: "gpt-4o-mini" } };
+  const check = (...extras) => routeCheck("custom provider, streamed", { base: "openai", body: streamOf(...extras) });
+  assert.strictEqual(check(whole, undefined, {}, { routing_info: {} }), "");
+  for (const partial of [{ base_provider: "gemini" }, { base_provider: "openai" }, { model: "gpt-4o-mini" }, { provider: ROUTED }, { provider: "other", base_provider: "openai" }]) {
+    assert.match(check(whole, { routing_info: partial }), /of a chunk disagrees with the headers/, JSON.stringify(partial));
+  }
+  assert.match(check({ routing_info: {} }), /no chunk carries routing_info/);
+});
+
+test("routing-wiring: a built-in provider sends no base provider, not an empty one", () => {
+  const info = { provider: "anthropic", model: "claude-haiku-4-5" };
+  const plain = (routing_info, base) => routeCheck("built-in provider: no base", { base, body: JSON.stringify({ choices: [{}], extra_fields: { routing_info } }) });
+  assert.strictEqual(plain(info), "");
+  assert.match(plain({ ...info, base_provider: "" }), /disagrees with the headers/);
+  assert.match(plain(info, ""), /x-bifrost-routing-info-base-provider= expected null/);
+  const streamed = (routing_info) => routeCheck("built-in provider, streamed", { body: streamOf({ routing_info }) });
+  assert.strictEqual(streamed(info), "");
+  assert.match(streamed({ ...info, base_provider: "" }), /of a chunk disagrees with the headers/);
+});
+
+test("routing-wiring: a refused realtime call names its base provider in the body and the header", () => {
+  const custom = "catwiring-rt-realtime-base-provider-routing-info-run";
+  const refused = (label, provider, bodyBase, base) => routeCheck(label, {
+    base, provider, code: 404, scenario: "A refused realtime WebRTC call",
+    body: JSON.stringify({ error: { message: "not found" }, extra_fields: { routing_info: { provider, base_provider: bodyBase } } }),
+  });
+  assert.strictEqual(refused("custom provider's refusal", custom, "openai", "openai"), "");
+  assert.match(refused("custom provider's refusal", custom, undefined, "openai"), /disagrees with the headers/);
+  assert.match(refused("custom provider's refusal", custom, "openai", undefined), /base-provider=null expected openai/);
+  assert.strictEqual(refused("built-in provider's refusal", "openai", undefined, undefined), "");
+  assert.match(refused("built-in provider's refusal", "openai", "openai", undefined), /disagrees with the headers/);
+  assert.match(refused("built-in provider's refusal", "openai", undefined, "openai"), /base-provider=openai expected null/);
+});
+
 // ── Model catalog wiring / list-models-timeout aggregate assertion ────────────
 const modelCatalogWiring = JSON.parse(
   readFileSync(join(here, "bifrost-model-catalog-wiring.postman_collection.json"), "utf8"),

@@ -1858,6 +1858,13 @@ func (p *fallbackAnsweringPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *s
 // fallback the given plugins handle, and returns the routing info the stream's headers are written from.
 func streamFallbackAnsweredByPlugins(t *testing.T, plugins ...schemas.LLMPlugin) schemas.RoutingInfo {
 	t.Helper()
+	return streamFallbackOnAnsweredByPlugins(t, schemas.Anthropic, plugins...)
+}
+
+// streamFallbackOnAnsweredByPlugins is streamFallbackAnsweredByPlugins with the fallback on provider, which
+// is built on Anthropic when it is a custom one.
+func streamFallbackOnAnsweredByPlugins(t *testing.T, provider schemas.ModelProvider, plugins ...schemas.LLMPlugin) schemas.RoutingInfo {
+	t.Helper()
 	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
@@ -1868,12 +1875,15 @@ func streamFallbackAnsweredByPlugins(t *testing.T, plugins ...schemas.LLMPlugin)
 	account := NewMockAccount()
 	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, primary.URL)
 	// Anthropic is configured but never called: the plugin answers for it.
-	account.AddProviderWithBaseURL(schemas.Anthropic, 1, 1, "http://127.0.0.1:1")
+	account.AddProviderWithBaseURL(provider, 1, 1, "http://127.0.0.1:1")
+	if provider != schemas.Anthropic {
+		account.configs[provider].CustomProviderConfig = &schemas.CustomProviderConfig{BaseProviderType: schemas.Anthropic}
+	}
 	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
 	// The primary's key aliases the model, so the failed attempt leaves its alias on the context.
 	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "openai-key", Value: *schemas.NewSecretVar("sk-openai"), Models: schemas.WhiteList{"*"}, Weight: 1,
 		Aliases: schemas.KeyAliases{"gpt-4o-mini": {ModelID: "gpt-4o-mini-deployment"}}}})
-	account.SetKeysForProvider(schemas.Anthropic, []schemas.Key{{ID: "anthropic-key", Value: *schemas.NewSecretVar("sk-anthropic"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+	account.SetKeysForProvider(provider, []schemas.Key{{ID: "anthropic-key", Value: *schemas.NewSecretVar("sk-anthropic"), Models: schemas.WhiteList{"*"}, Weight: 1}})
 	client, err := Init(context.Background(), schemas.BifrostConfig{
 		Account:    account,
 		Logger:     NewDefaultLogger(schemas.LogLevelError),
@@ -1889,7 +1899,7 @@ func streamFallbackAnsweredByPlugins(t *testing.T, plugins ...schemas.LLMPlugin)
 		Provider:  schemas.OpenAI,
 		Model:     "gpt-4o-mini",
 		Input:     []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
-		Fallbacks: []schemas.Fallback{{Provider: schemas.Anthropic, Model: "claude-3-5-haiku-20241022"}},
+		Fallbacks: []schemas.Fallback{{Provider: provider, Model: "claude-3-5-haiku-20241022"}},
 	})
 	if bifrostErr != nil {
 		t.Fatalf("the plugin should have answered the fallback, got %v", bifrostErr.Error.Message)
@@ -1917,6 +1927,18 @@ func TestStreamFallbackAnsweredByAPluginReportsTheFallback(t *testing.T) {
 	}
 	if info.ResolvedKeyAlias != nil {
 		t.Fatalf("headers carry the failed primary's key alias %+v, but no provider key served the plugin's answer", *info.ResolvedKeyAlias)
+	}
+	if info.BaseProvider != nil {
+		t.Fatalf("headers name base %q for a built-in provider, want none", *info.BaseProvider)
+	}
+}
+
+// TestStreamFallbackAnsweredByAPluginNamesTheCustomProvidersBase pins that the headers name the built-in
+// provider behind a custom fallback a plugin answered, as they do when a worker served it.
+func TestStreamFallbackAnsweredByAPluginNamesTheCustomProvidersBase(t *testing.T) {
+	info := streamFallbackOnAnsweredByPlugins(t, "my-anthropic", &fallbackAnsweringPlugin{answers: "my-anthropic"})
+	if info.Provider != "my-anthropic" || info.BaseProvider == nil || *info.BaseProvider != schemas.Anthropic {
+		t.Fatalf("headers name %+v, want my-anthropic on anthropic", info)
 	}
 }
 

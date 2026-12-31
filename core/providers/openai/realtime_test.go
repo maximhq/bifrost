@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -41,6 +43,41 @@ func TestRealtimeWebRTCUpstreamErrorPreservesProviderResponse(t *testing.T) {
 	}
 	if bifrostErr.ExtraFields.RawResponse != nil {
 		t.Fatalf("raw response = %#v, want nil", bifrostErr.ExtraFields.RawResponse)
+	}
+}
+
+// TestWebRTCUpstreamErrorsNameTheBaseProvider pins routing_info.base_provider on the two SDP exchanges
+// that run outside core's worker: set for a custom provider, nil for the built-in one.
+func TestWebRTCUpstreamErrorsNameTheBaseProvider(t *testing.T) {
+	t.Parallel()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"Invalid SDP offer."}}`))
+	}))
+	t.Cleanup(upstream.Close)
+	key := schemas.Key{Value: *schemas.NewSecretVar("sk-test")}
+	for _, tc := range []struct {
+		name     schemas.ModelProvider
+		custom   *schemas.CustomProviderConfig
+		wantBase *schemas.ModelProvider
+	}{
+		{"my-openai", &schemas.CustomProviderConfig{CustomProviderKey: "my-openai", BaseProviderType: schemas.OpenAI}, schemas.Ptr(schemas.OpenAI)},
+		{schemas.OpenAI, nil, nil},
+	} {
+		provider := &OpenAIProvider{client: &fasthttp.Client{}, networkConfig: schemas.NetworkConfig{BaseURL: upstream.URL}, customProviderConfig: tc.custom}
+		_, realtimeErr := provider.ExchangeRealtimeWebRTCSDP(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), key, "gpt-realtime", "v=0", nil)
+		_, liveErr := provider.CreateLiveWebRTCSession(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), key, []byte(`{}`))
+		for route, bifrostErr := range map[string]*schemas.BifrostError{"realtime": realtimeErr, "live": liveErr} {
+			if bifrostErr == nil {
+				t.Fatalf("%s %s: no error", tc.name, route)
+			}
+			info := bifrostErr.ExtraFields.RoutingInfo
+			if info.Provider != tc.name || (info.BaseProvider == nil) != (tc.wantBase == nil) || (tc.wantBase != nil && *info.BaseProvider != *tc.wantBase) {
+				t.Errorf("%s %s: provider = %q, base provider = %v, want base %v", tc.name, route, info.Provider, info.BaseProvider, tc.wantBase)
+			}
+		}
 	}
 }
 
