@@ -314,3 +314,56 @@ func BenchmarkMockerPlugin_PreHook_Template(b *testing.B) {
 		_, _, _ = plugin.PreLLMHook(ctx, bifrostReq)
 	}
 }
+
+// BenchmarkMockerPlugin_PreHook_RequestSizeRule benchmarks a rule with a request_size condition
+func BenchmarkMockerPlugin_PreHook_RequestSizeRule(b *testing.B) {
+	plugin, err := Init(MockerConfig{
+		Enabled: true,
+		Rules: []MockRule{
+			{
+				Name:        "size-rule",
+				Enabled:     true,
+				Priority:    100,
+				Probability: 1.0,
+				Conditions: Conditions{
+					RequestSize: &SizeRange{Min: 1, Max: 5000},
+				},
+				Responses: []Response{
+					{
+						Type: ResponseTypeSuccess,
+						Content: &SuccessResponse{
+							Message: "Size matched response",
+						},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	bifrostReq := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4",
+			Input: []schemas.ChatMessage{
+				{
+					Role: schemas.ChatMessageRoleUser,
+					Content: &schemas.ChatMessageContent{
+						ContentStr: bifrost.Ptr("Hello, benchmark test"),
+					},
+				},
+			},
+		},
+	}
+
+	b.ResetTimer()
+	b.ReportAllocs()
+
+	for i := 0; i < b.N; i++ {
+		_, _, _ = plugin.PreLLMHook(ctx, bifrostReq)
+	}
+}
