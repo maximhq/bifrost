@@ -113,13 +113,15 @@ function setup() {
 }
 
 function backendResponse(text: string) {
-	return new Response(JSON.stringify({
-		status: "completed",
-		output: [
-			{ type: "reasoning", summary: [{ type: "summary_text", text: "not public message output" }] },
-			{ type: "message", role: "assistant", content: [{ type: "output_text", text }] },
-		],
-	}));
+	return new Response(
+		JSON.stringify({
+			status: "completed",
+			output: [
+				{ type: "reasoning", summary: [{ type: "summary_text", text: "not public message output" }] },
+				{ type: "message", role: "assistant", content: [{ type: "output_text", text }] },
+			],
+		}),
+	);
 }
 
 describe("Live WebRTC playground", () => {
@@ -315,7 +317,9 @@ describe("Live WebRTC playground", () => {
 		expect(http).toHaveBeenCalledTimes(2);
 		expect(JSON.parse(http.mock.calls[1][1].body).model).toBe("anthropic/claude-test");
 		expect(JSON.parse(peer.channel.send.mock.calls[0][0])).toMatchObject({
-			type: "session.commentary.append", delegation_id: null, content: "明白了。",
+			type: "session.commentary.append",
+			delegation_id: null,
+			content: "明白了。",
 		});
 	});
 
@@ -362,7 +366,9 @@ describe("Live WebRTC playground", () => {
 		await vi.waitFor(() => expect(view.state()?.backendBusy).toBe(false));
 		const updates = peer.channel.send.mock.calls.map(([raw]) => JSON.parse(raw));
 		expect(updates.length).toBeGreaterThan(1);
-		expect(updates.every((update) => update.type === "session.commentary.append" && new TextEncoder().encode(update.content).length <= 480)).toBe(true);
+		expect(
+			updates.every((update) => update.type === "session.commentary.append" && new TextEncoder().encode(update.content).length <= 480),
+		).toBe(true);
 		expect(updates.map((update) => update.content).join("")).toBe(text);
 	});
 
@@ -372,7 +378,12 @@ describe("Live WebRTC playground", () => {
 		peer.channel.receive('{"type":"session.started"}');
 		peer.channel.receive('{"type":"session.input_transcript.delta","delta":"Hello","start_ms":1,"end_ms":2}');
 		let resolve!: (response: Response) => void;
-		http.mockImplementationOnce(() => new Promise<Response>((done) => { resolve = done; }));
+		http.mockImplementationOnce(
+			() =>
+				new Promise<Response>((done) => {
+					resolve = done;
+				}),
+		);
 		view.controller.requestBackend();
 		const signal = http.mock.calls[1][1].signal as AbortSignal;
 		expect(signal.aborted).toBe(false);

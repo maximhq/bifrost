@@ -66,7 +66,9 @@ export async function createLiveSession(config: LiveConfig, sdp: string, signal:
 		session.instructions = [
 			"A text backend can help with requests that need careful reasoning. Delegate when helpful and wait for its findings before claiming results.",
 			config.instructions.trim(),
-		].filter(Boolean).join("\n\n");
+		]
+			.filter(Boolean)
+			.join("\n\n");
 	} else if (config.backendModel.trim()) {
 		session.delegation = {
 			type: "responses",

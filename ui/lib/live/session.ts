@@ -209,7 +209,11 @@ export class LiveSession {
 				if (this.state.status !== "connecting") break;
 				clearTimeout(this.timer);
 				const sessionId = asObject(event.session)?.id;
-				this.patch({ status: "connected", canShare: this.video?.currentDirection === "sendonly", ...(typeof sessionId === "string" && sessionId ? { id: sessionId } : {}) });
+				this.patch({
+					status: "connected",
+					canShare: this.video?.currentDirection === "sendonly",
+					...(typeof sessionId === "string" && sessionId ? { id: sessionId } : {}),
+				});
 				break;
 			}
 			case "session.usage.updated":

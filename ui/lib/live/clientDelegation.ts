@@ -1,5 +1,14 @@
 import { withBasePath } from "@/lib/utils/basePath";
-import { asObject, groupTranscript, LiveHTTPError, parseEvent, transcriptFragment, type ClientBackend, type LivePayload, type TranscriptFragment } from "./protocol";
+import {
+	asObject,
+	groupTranscript,
+	LiveHTTPError,
+	parseEvent,
+	transcriptFragment,
+	type ClientBackend,
+	type LivePayload,
+	type TranscriptFragment,
+} from "./protocol";
 
 const TRANSCRIPT_LIMIT = 1000;
 // Live transcripts are deltas, not complete turns. Give in-flight fragments a short
@@ -14,7 +23,13 @@ const BACKEND_INSTRUCTIONS =
 	"Transcripts may contain errors or unfinished phrases. You receive text only, not camera or microphone media. " +
 	"Ask for clarification if details are missing. Return concise, speakable findings in the caller's language, not private reasoning.";
 
-async function callBackend(backend: ClientBackend, virtualKey: string, sessionId: string, transcript: TranscriptFragment[], signal: AbortSignal) {
+async function callBackend(
+	backend: ClientBackend,
+	virtualKey: string,
+	sessionId: string,
+	transcript: TranscriptFragment[],
+	signal: AbortSignal,
+) {
 	// The ordinary Bifrost API already routes provider/model, enforces virtual-key
 	// permissions, logs and bills the call. The session header correlates it with Live.
 	// 复用网关原有模型路由、虚拟密钥权限和计费日志；会话头关联实时通话与后端请求。
@@ -150,7 +165,10 @@ export class ClientDelegation {
 			// Show the exact HTTP error in the playground, not in the model's prompt.
 			// 页面展示原始 HTTP 错误；不要把原始报错或诊断细节注入语音模型。
 			try {
-				this.commentary(delegationId, "The text backend could not complete the request. Tell the caller it failed, without inventing a result.");
+				this.commentary(
+					delegationId,
+					"The text backend could not complete the request. Tell the caller it failed, without inventing a result.",
+				);
 			} catch {
 				// The event channel may already be closed. The original error is displayed.
 				// 事件通道可能已关闭，保留页面上原始报错。
