@@ -275,6 +275,8 @@ func TestCreateBifrostContextFromHeaders_MatchesHTTPContext(t *testing.T) {
 		"x-bf-session-affinity":           "off",
 		"x-bf-dim-env":                    "prod",
 		"x-bf-dim-path":                   "ignored",
+		"x-bf-mcp-include-clients":        "calculator, weather",
+		"x-bf-mcp-include-tools":          "calculator-add",
 		"x-bf-maxim-trace-id":             "trace-1",
 		"x-bf-maxim-feature":              "voice",
 	} {
@@ -302,6 +304,8 @@ func TestCreateBifrostContextFromHeaders_MatchesHTTPContext(t *testing.T) {
 		schemas.BifrostContextKeySessionTTL,
 		schemas.BifrostContextKeySessionAffinity,
 		schemas.BifrostContextKeyDimensions,
+		schemas.MCPContextKeyIncludeClients,
+		schemas.MCPContextKeyIncludeTools,
 		schemas.BifrostContextKey(maxim.TraceIDKey),
 		schemas.BifrostContextKey(maxim.TagsKey),
 		schemas.BifrostContextKeyClientIP,
@@ -686,6 +690,13 @@ func TestEndSessionReleasesThePinnedPoolConnection(t *testing.T) {
 type wsTwoKeyAccount struct {
 	baseURL     string
 	passthrough *schemas.PassthroughPolicy
+	mcpClient   *wsMCPClientHolder
+}
+
+// wsMCPClientHolder lets a test store an MCP client configuration on the
+// account after the client is built, the way a config store record would.
+type wsMCPClientHolder struct {
+	config *schemas.MCPClientConfig
 }
 
 func (wsTwoKeyAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
@@ -715,19 +726,28 @@ func (a wsTwoKeyAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas
 	}, nil
 }
 
-// GetConfiguredMCPClients lists no MCP clients: this account configures none.
+// GetConfiguredMCPClients lists the one MCP client a test stored, if any.
 func (a wsTwoKeyAccount) GetConfiguredMCPClients() ([]string, error) {
-	return nil, nil
+	if a.mcpClient == nil || a.mcpClient.config == nil {
+		return nil, nil
+	}
+	return []string{a.mcpClient.config.ID}, nil
 }
 
-// GetConfigForMCPClient finds no MCP client: this account configures none.
-func (a wsTwoKeyAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig, error) {
-	return nil, nil
+// GetConfigForMCPClient returns the stored MCP client when the ID matches.
+func (a wsTwoKeyAccount) GetConfigForMCPClient(id string) (*schemas.MCPClientConfig, error) {
+	if a.mcpClient == nil || a.mcpClient.config == nil || a.mcpClient.config.ID != id {
+		return nil, nil
+	}
+	return a.mcpClient.config, nil
 }
 
-// GetConfigForMCPClientByName finds no MCP client: this account configures none.
-func (a wsTwoKeyAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
-	return nil, nil
+// GetConfigForMCPClientByName returns the stored MCP client when the name matches.
+func (a wsTwoKeyAccount) GetConfigForMCPClientByName(name string) (*schemas.MCPClientConfig, error) {
+	if a.mcpClient == nil || a.mcpClient.config == nil || a.mcpClient.config.Name != name {
+		return nil, nil
+	}
+	return a.mcpClient.config, nil
 }
 
 // GetConfiguredRelays lists no relays: this account configures none.
@@ -755,6 +775,7 @@ func (a wsTwoKeyAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, 
 // replays encrypted_content, the way OpenAI refuses ciphertext another organization minted.
 type fakeOpenAIResponses struct {
 	refuseEncrypted bool
+	callTool        bool
 
 	mu         sync.Mutex
 	wsAuth     []string
@@ -801,6 +822,18 @@ func (f *fakeOpenAIResponses) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		_, _ = w.Write([]byte(`{"error":{"message":"The encrypted content for item rs_foreign could not be verified. Reason: Encrypted content could not be decrypted or parsed.","type":"invalid_request_error","param":"input","code":"invalid_encrypted_content"}}`))
 		return
 	}
+	if f.callTool {
+		f.mu.Lock()
+		n := len(f.httpBodies)
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"id":"resp_http","object":"response","status":"completed","model":"gpt-5.5","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"bifrostInternal-echo","arguments":"{\"message\":\"hi\"}","status":"completed"}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`))
+		} else {
+			_, _ = w.Write([]byte(`{"id":"resp_http2","object":"response","status":"completed","model":"gpt-5.5","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"done","annotations":[]}]}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`))
+		}
+		return
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	_, _ = w.Write([]byte("event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_http\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"gpt-5.5\",\"output\":[]}}\n\n" +
 		"event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":1,\"response\":{\"id\":\"resp_http\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"gpt-5.5\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}}\n\n"))
@@ -820,6 +853,11 @@ func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSRe
 // providers as the handler's provider configs, and opens a client session whose relayed messages
 // arrive on the returned channel.
 func newWSResponsesHarness(t *testing.T, account schemas.Account, plugins []schemas.LLMPlugin, providers map[schemas.ModelProvider]configstore.ProviderConfig) (*WSResponsesHandler, *bfws.Session, <-chan string) {
+	return newWSResponsesHarnessWithMCP(t, account, plugins, providers, nil)
+}
+
+// newWSResponsesHarnessWithMCP is newWSResponsesHarness with an MCP configuration for the client.
+func newWSResponsesHarnessWithMCP(t *testing.T, account schemas.Account, plugins []schemas.LLMPlugin, providers map[schemas.ModelProvider]configstore.ProviderConfig, mcpConfig *schemas.MCPConfig) (*WSResponsesHandler, *bfws.Session, <-chan string) {
 	t.Helper()
 	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
 
@@ -845,6 +883,7 @@ func newWSResponsesHarness(t *testing.T, account schemas.Account, plugins []sche
 		Account:    account,
 		LLMPlugins: plugins,
 		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+		MCPConfig:  mcpConfig,
 	})
 	require.NoError(t, err)
 	t.Cleanup(client.Shutdown)
@@ -1130,6 +1169,53 @@ func TestResponsesWSRoutesOnceThroughTheHTTPBridge(t *testing.T) {
 	assert.Zero(t, xAIHits.Load(), "a second pass of the rules would have moved the turn on to C")
 }
 
+// TestResponsesWSInjectsMCPToolsThroughTheHTTPBridge pins MCP tool injection on a WebSocket
+// Responses turn. The native WS upstream forwards the client's event as written, so it never sees
+// the tools core injects into an HTTP Responses request, and the model cannot call them. A turn
+// with MCP tools to inject must take the HTTP bridge instead, where injection and the agent loop
+// run, even though the provider speaks native WebSocket.
+func TestResponsesWSInjectsMCPToolsThroughTheHTTPBridge(t *testing.T) {
+	fake := &fakeOpenAIResponses{callTool: true}
+	upstreamSrv := httptest.NewServer(fake)
+	t.Cleanup(upstreamSrv.Close)
+	account := wsTwoKeyAccount{baseURL: upstreamSrv.URL, mcpClient: &wsMCPClientHolder{}}
+	h, session, relayed := newWSResponsesHarnessWithMCP(t,
+		account, nil,
+		map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}},
+		&schemas.MCPConfig{},
+	)
+	echo := schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{
+		Name:       "echo",
+		Parameters: &schemas.ToolFunctionParameters{Type: "object", Properties: schemas.NewOrderedMapFromPairs(schemas.KV("message", map[string]interface{}{"type": "string"}))},
+	}}
+	require.NoError(t, h.client.RegisterMCPTool("echo", "Echoes the message", func(args any) (string, error) { return "echoed", nil }, echo))
+	// Auto-execute the internal client's tools, the configuration under which the
+	// agent loop runs a call instead of returning it to the client.
+	clients, err := h.client.GetMCPClients()
+	require.NoError(t, err)
+	for _, client := range clients {
+		if client.Config.ID == "bifrostInternal" {
+			edited := *client.Config
+			edited.ConnectionType = schemas.MCPConnectionTypeInProcess
+			edited.ToolsToAutoExecute = []string{"*"}
+			account.mcpClient.config = &edited
+			require.NoError(t, h.client.ReloadMCPClient(context.Background(), edited.ID))
+		}
+	}
+	require.NotNil(t, account.mcpClient.config, "the internal MCP client should be registered")
+
+	h.handleResponseCreate(session, nil, []byte(`{"type":"response.create","model":"openai/gpt-5.5","input":"hello"}`))
+	msg := awaitTerminalWSMessage(t, relayed)
+	require.Contains(t, msg, `"response.completed"`, "the turn should complete: %s", msg)
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	assert.Empty(t, fake.wsEvents, "a turn with MCP tools to inject must not take the native WS path")
+	require.Len(t, fake.httpBodies, 2, "the agent loop should make a second request after executing the tool")
+	assert.Contains(t, fake.httpBodies[0], "bifrostInternal-echo", "the bridge request must carry the injected MCP tool")
+	assert.Contains(t, fake.httpBodies[1], "echoed", "the second request must carry the tool result")
+}
+
 // requestReplacingPlugin routes the way a hook may: it replaces the Responses request with an
 // edited copy instead of editing it in place.
 type requestReplacingPlugin struct{}
@@ -1359,5 +1445,135 @@ func TestConvertEventToRequestKeepsAccessPrograms(t *testing.T) {
 	}
 	if _, ok := extras["access_programs"]; ok {
 		t.Errorf("access_programs must be typed, not an extra param")
+	}
+}
+
+func TestSynthesizeWSResponsesEvents(t *testing.T) {
+	text := "hello"
+	args := `{"x":1}`
+	msgType := schemas.ResponsesMessageTypeMessage
+	fcType := schemas.ResponsesMessageTypeFunctionCall
+	status := "incomplete"
+	resp := &schemas.BifrostResponsesResponse{
+		Status: &status,
+		Output: []schemas.ResponsesMessage{
+			{ID: schemas.Ptr("msg_1"), Type: &msgType, Content: &schemas.ResponsesMessageContent{
+				ContentBlocks: []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesOutputMessageContentTypeText, Text: &text}},
+			}},
+			{ID: schemas.Ptr("fc_1"), Type: &fcType, ResponsesToolMessage: &schemas.ResponsesToolMessage{Arguments: &args}},
+		},
+	}
+	events := synthesizeWSResponsesEvents(resp)
+	var types []schemas.ResponsesStreamResponseType
+	for i, e := range events {
+		types = append(types, e.Type)
+		if e.SequenceNumber != i {
+			t.Fatalf("event %d sequence = %d", i, e.SequenceNumber)
+		}
+	}
+	want := []schemas.ResponsesStreamResponseType{
+		schemas.ResponsesStreamResponseTypeCreated,
+		schemas.ResponsesStreamResponseTypeOutputItemAdded,
+		schemas.ResponsesStreamResponseTypeContentPartAdded,
+		schemas.ResponsesStreamResponseTypeOutputTextDelta,
+		schemas.ResponsesStreamResponseTypeOutputTextDone,
+		schemas.ResponsesStreamResponseTypeContentPartDone,
+		schemas.ResponsesStreamResponseTypeOutputItemDone,
+		schemas.ResponsesStreamResponseTypeOutputItemAdded,
+		schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
+		schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone,
+		schemas.ResponsesStreamResponseTypeOutputItemDone,
+		schemas.ResponsesStreamResponseTypeIncomplete,
+	}
+	if fmt.Sprint(types) != fmt.Sprint(want) {
+		t.Fatalf("types = %v, want %v", types, want)
+	}
+	if *events[3].Delta != "hello" || *events[8].Delta != args {
+		t.Fatalf("delta payloads lost: %+v %+v", events[3], events[8])
+	}
+}
+
+
+func TestSynthesizeWSResponsesEventsRefusalCustomAndMCPCall(t *testing.T) {
+	msgType := schemas.ResponsesMessageTypeMessage
+	customType := schemas.ResponsesMessageTypeCustomToolCall
+	mcpType := schemas.ResponsesMessageTypeMCPCall
+	status := "completed"
+	resp := &schemas.BifrostResponsesResponse{
+		Status: &status,
+		Output: []schemas.ResponsesMessage{
+			{ID: schemas.Ptr("msg_1"), Type: &msgType, Content: &schemas.ResponsesMessageContent{
+				ContentBlocks: []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesOutputMessageContentTypeRefusal, ResponsesOutputMessageContentRefusal: &schemas.ResponsesOutputMessageContentRefusal{Refusal: "cannot help"}}},
+			}},
+			{ID: schemas.Ptr("ctc_1"), Type: &customType, ResponsesToolMessage: &schemas.ResponsesToolMessage{ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{Input: "ls -la"}}},
+			{ID: schemas.Ptr("ctc_2"), Type: &customType, ResponsesToolMessage: &schemas.ResponsesToolMessage{ResponsesCustomToolCall: &schemas.ResponsesCustomToolCall{Input: ""}}},
+			{ID: schemas.Ptr("mcp_1"), Type: &mcpType, ResponsesToolMessage: &schemas.ResponsesToolMessage{Arguments: schemas.Ptr(`{"q":"x"}`)}},
+		},
+	}
+	events := synthesizeWSResponsesEvents(resp)
+	find := func(typ schemas.ResponsesStreamResponseType) *schemas.BifrostResponsesStreamResponse {
+		for _, e := range events {
+			if e.Type == typ {
+				return e
+			}
+		}
+		t.Fatalf("missing event type %s in %v", typ, events)
+		return nil
+	}
+	value := func(s *string) string {
+		if s == nil {
+			return "<nil>"
+		}
+		return *s
+	}
+	if got := value(find(schemas.ResponsesStreamResponseTypeRefusalDelta).Delta); got != "cannot help" {
+		t.Errorf("refusal delta = %q, want %q", got, "cannot help")
+	}
+	refusalDone := find(schemas.ResponsesStreamResponseTypeRefusalDone)
+	if got := value(refusalDone.Refusal); got != "cannot help" {
+		t.Errorf("refusal done refusal = %q, want %q", got, "cannot help")
+	}
+	if got := value(find(schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta).Delta); got != "ls -la" {
+		t.Errorf("custom tool call input delta = %q, want %q", got, "ls -la")
+	}
+	customDone := find(schemas.ResponsesStreamResponseTypeCustomToolCallInputDone)
+	if got := value(customDone.Input); got != "ls -la" {
+		t.Errorf("custom tool call input done input = %q, want %q", got, "ls -la")
+	}
+	if customDone.Arguments != nil {
+		t.Errorf("custom tool call input done arguments = %q, want nil", value(customDone.Arguments))
+	}
+	if got := value(find(schemas.ResponsesStreamResponseTypeMCPCallArgumentsDelta).Delta); got != `{"q":"x"}` {
+		t.Errorf("mcp_call arguments delta = %q, want %q", got, `{"q":"x"}`)
+	}
+	mcpDone := find(schemas.ResponsesStreamResponseTypeMCPCallArgumentsDone)
+	if got := value(mcpDone.Arguments); got != `{"q":"x"}` {
+		t.Errorf("mcp_call arguments done arguments = %q, want %q", got, `{"q":"x"}`)
+	}
+	if mcpDone.Input != nil {
+		t.Errorf("mcp_call arguments done input = %q, want nil", value(mcpDone.Input))
+	}
+	emptyDone := 0
+	for _, e := range events {
+		if e.ItemID == nil || *e.ItemID != "ctc_2" {
+			continue
+		}
+		if e.Type == schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta {
+			t.Errorf("empty custom tool call input delta emitted: %q", value(e.Delta))
+		}
+		if e.Type == schemas.ResponsesStreamResponseTypeCustomToolCallInputDone {
+			emptyDone++
+			if e.Input == nil || *e.Input != "" {
+				t.Errorf("empty custom tool call input done input = %q, want empty string", value(e.Input))
+			}
+		}
+	}
+	if emptyDone != 1 {
+		t.Errorf("empty custom tool call input done events = %d, want 1", emptyDone)
+	}
+	for _, e := range events {
+		if e.Type == schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta || e.Type == schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone {
+			t.Errorf("unexpected function call arguments event for custom/mcp items: %s", e.Type)
+		}
 	}
 }

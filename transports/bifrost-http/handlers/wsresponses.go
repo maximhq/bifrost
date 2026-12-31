@@ -400,8 +400,11 @@ func (h *WSResponsesHandler) handleResponseCreate(session *bfws.Session, setupHe
 		upstreamEvent = message
 	}
 
-	// Try native WS upstream first
-	if h.tryNativeWSUpstream(session, setupHeaders, bifrostCtx, bifrostReq, upstreamEvent) {
+	// A turn with MCP tools to inject takes the HTTP bridge: the native WS upstream
+	// forwards the client's event as written, so it never sees the tools core
+	// injects into an HTTP Responses request, and no agent loop auto-executes them.
+	// The bridge runs the same injection and loop as POST /v1/responses.
+	if !h.client.HasMCPToolsToInject(bifrostCtx) && h.tryNativeWSUpstream(session, setupHeaders, bifrostCtx, bifrostReq, upstreamEvent) {
 		cancel()
 		return
 	}
@@ -1169,6 +1172,26 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 				if b, err := strconv.ParseBool(v); err == nil {
 					ctx.SetValue(schemas.BifrostContextKeyStoreRawRequestResponse, b)
 				}
+			case k == "x-bf-mcp-include-clients" || k == "x-bf-mcp-include-tools":
+				// The MCP include filters, parsed as ConvertToBifrostContext parses
+				// them on HTTP: comma-separated, trimmed, an empty value kept as one
+				// empty entry. Without them a session could not opt into injection
+				// when auto tool injection is disabled, nor scope it when it is not.
+				key := schemas.MCPContextKeyIncludeClients
+				if k == "x-bf-mcp-include-tools" {
+					key = schemas.MCPContextKeyIncludeTools
+				}
+				parsed := []string{}
+				if v != "" {
+					for _, part := range strings.Split(v, ",") {
+						if trimmed := strings.TrimSpace(part); trimmed != "" {
+							parsed = append(parsed, trimmed)
+						}
+					}
+				} else {
+					parsed = []string{""}
+				}
+				ctx.SetValue(key, parsed)
 			case strings.HasPrefix(k, "x-bf-eh-"):
 				addForwardedHeader(extraHeaders, matcher, strings.TrimPrefix(k, "x-bf-eh-"), v)
 			case matcher != nil && matcher.HasAllowlist() && matcher.MatchesAllow(k):
@@ -1261,7 +1284,93 @@ func hasWebSocketForwardedHeaders(ctx *schemas.BifrostContext) bool {
 	return false
 }
 
-// executeHTTPBridge runs the response through the existing streaming inference pipeline.
+// synthesizeWSResponsesEvents expands a non-streaming response into the
+// event sequence WebSocket clients expect: created, per-item added/delta/done
+// events carrying text and tool calls, then a terminal event chosen from the
+// response status so incomplete/failed turns are not reported as completed.
+func synthesizeWSResponsesEvents(resp *schemas.BifrostResponsesResponse) []*schemas.BifrostResponsesStreamResponse {
+	seq := 0
+	next := func(e *schemas.BifrostResponsesStreamResponse) *schemas.BifrostResponsesStreamResponse {
+		e.SequenceNumber = seq
+		seq++
+		return e
+	}
+	events := []*schemas.BifrostResponsesStreamResponse{
+		next(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCreated, Response: resp}),
+	}
+	if resp != nil {
+		for i := range resp.Output {
+			item := &resp.Output[i]
+			events = append(events, next(&schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(i), Item: item,
+			}))
+			if item.Content != nil {
+				for j := range item.Content.ContentBlocks {
+					block := &item.Content.ContentBlocks[j]
+					if text := wsResponsesContentText(block); text == nil || *text == "" {
+						continue
+					}
+					deltaType := schemas.ResponsesStreamResponseTypeOutputTextDelta
+					doneType := schemas.ResponsesStreamResponseTypeOutputTextDone
+					if block.Type == schemas.ResponsesOutputMessageContentTypeRefusal {
+						deltaType = schemas.ResponsesStreamResponseTypeRefusalDelta
+						doneType = schemas.ResponsesStreamResponseTypeRefusalDone
+					} else if block.Type != schemas.ResponsesOutputMessageContentTypeText {
+						continue
+					}
+					events = append(events,
+						next(&schemas.BifrostResponsesStreamResponse{
+							Type: schemas.ResponsesStreamResponseTypeContentPartAdded, OutputIndex: schemas.Ptr(i),
+							ContentIndex: schemas.Ptr(j), ItemID: item.ID, Part: block,
+						}),
+						next(&schemas.BifrostResponsesStreamResponse{
+							Type: deltaType, OutputIndex: schemas.Ptr(i), ContentIndex: schemas.Ptr(j),
+							ItemID: item.ID, Delta: wsResponsesContentText(block),
+						}),
+						next(&schemas.BifrostResponsesStreamResponse{
+							Type: doneType, OutputIndex: schemas.Ptr(i), ContentIndex: schemas.Ptr(j),
+							ItemID: item.ID, Text: wsResponsesContentText(block), Refusal: wsResponsesContentText(block),
+						}),
+						next(&schemas.BifrostResponsesStreamResponse{
+							Type: schemas.ResponsesStreamResponseTypeContentPartDone, OutputIndex: schemas.Ptr(i),
+							ContentIndex: schemas.Ptr(j), ItemID: item.ID, Part: block,
+						}),
+					)
+				}
+			}
+			if item.ResponsesToolMessage != nil && wsResponsesToolPayload(item) != nil {
+				if *wsResponsesToolPayload(item) != "" {
+					events = append(events, next(&schemas.BifrostResponsesStreamResponse{
+						Type:        wsResponsesToolDeltaType(item),
+						OutputIndex: schemas.Ptr(i), ItemID: item.ID, Delta: wsResponsesToolPayload(item),
+					}))
+				}
+				events = append(events, next(&schemas.BifrostResponsesStreamResponse{
+					Type:        wsResponsesToolDoneType(item),
+					OutputIndex: schemas.Ptr(i), ItemID: item.ID, Arguments: wsResponsesToolArguments(item), Input: wsResponsesToolInput(item),
+				}))
+			}
+			events = append(events, next(&schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: schemas.Ptr(i), Item: item,
+			}))
+		}
+	}
+	terminal := schemas.ResponsesStreamResponseTypeCompleted
+	if resp != nil && resp.Status != nil {
+		switch *resp.Status {
+		case "incomplete":
+			terminal = schemas.ResponsesStreamResponseTypeIncomplete
+		case "failed", "cancelled":
+			terminal = schemas.ResponsesStreamResponseTypeFailed
+		}
+	}
+	if resp != nil && resp.Error != nil {
+		terminal = schemas.ResponsesStreamResponseTypeFailed
+	}
+	return append(events, next(&schemas.BifrostResponsesStreamResponse{Type: terminal, Response: resp}))
+}
+
+// executeHTTPBridge runs the response through the existing streaming inference pipeline. Buffered trade-off: MCP-injection turns run non-streaming (below), so the client sees no incremental output until the turn completes; that latency buys agent-loop tool execution, while other turns keep streaming.
 func (h *WSResponsesHandler) executeHTTPBridge(
 	session *bfws.Session,
 	ctx *schemas.BifrostContext,
@@ -1273,6 +1382,41 @@ func (h *WSResponsesHandler) executeHTTPBridge(
 	// to the log store. Without this, the trace is created by tryStreamRequest
 	// but never flushed — logs won't appear in the dashboard.
 	defer completeTrace(ctx)
+
+	// A turn routed here for MCP injection must run the agent loop, which only
+	// exists on the non-streaming ResponsesRequest path: the streaming path
+	// injects tools but returns the provider stream without auto-executing
+	// calls. Run it non-streaming and emit the terminal events, preserving
+	// ExtraParams (parallel_tool_calls, service_tier, ...) the native path
+	// would have forwarded unchanged.
+	if h.client.HasMCPToolsToInject(ctx) {
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+		resp, bifrostErr := h.client.ResponsesRequest(ctx, req)
+		if bifrostErr != nil {
+			writeWSBifrostError(session, bifrostErr)
+			return
+		}
+		for _, event := range synthesizeWSResponsesEvents(resp) {
+		chunkJSON, err := sonic.Marshal(&schemas.BifrostStreamChunk{
+				BifrostResponsesStreamResponse: event,
+			})
+			if err != nil {
+				logger.Warn("failed to marshal stream chunk: %v", err)
+				continue
+			}
+			if writeErr := session.WriteMessage(ws.TextMessage, chunkJSON); writeErr != nil {
+				return
+			}
+		}
+		session.MarkResponsesTurnCompleted()
+		if resp != nil && resp.ID != nil && *resp.ID != "" {
+			session.SetLastResponseID(*resp.ID)
+		}
+		if keyID, _ := ctx.Value(schemas.BifrostContextKeySelectedKeyID).(string); keyID != "" {
+			session.SetResponsesKey(req.Provider, keyID)
+		}
+		return
+	}
 
 	stream, bifrostErr := h.client.ResponsesStreamRequest(ctx, req)
 	if bifrostErr != nil {
@@ -1451,4 +1595,81 @@ func (e *simpleError) Error() string {
 // changes while the connection stays open.
 func recordUpstreamProcessingRegion(ctx *schemas.BifrostContext, provider any) {
 	ctx.SetValue(schemas.BifrostContextKeyProcessingRegion, schemas.ProviderProcessingRegion(provider))
+}
+
+// wsResponsesContentText returns the payload a synthesized delta/done pair
+// carries for a content block: a refusal part stores it in Refusal, not Text.
+func wsResponsesContentText(block *schemas.ResponsesMessageContentBlock) *string {
+	if block.Type == schemas.ResponsesOutputMessageContentTypeRefusal {
+		if block.ResponsesOutputMessageContentRefusal == nil || block.Refusal == "" {
+			return nil
+		}
+		refusal := block.Refusal
+		return &refusal
+	}
+	return block.Text
+}
+
+func wsResponsesIsCustomToolCall(item *schemas.ResponsesMessage) bool {
+	return item.Type != nil && *item.Type == schemas.ResponsesMessageTypeCustomToolCall
+}
+
+func wsResponsesIsMCPCall(item *schemas.ResponsesMessage) bool {
+	return item.Type != nil && *item.Type == schemas.ResponsesMessageTypeMCPCall
+}
+
+// wsResponsesToolPayload returns the tool payload streamed as delta/done:
+// Input for a custom_tool_call, Arguments for function and mcp_call items.
+func wsResponsesToolPayload(item *schemas.ResponsesMessage) *string {
+	if wsResponsesIsCustomToolCall(item) {
+		if item.ResponsesToolMessage == nil || item.ResponsesCustomToolCall == nil {
+			return nil
+		}
+		input := item.Input
+		return &input
+	}
+	if item.ResponsesToolMessage == nil || item.Arguments == nil || *item.Arguments == "" {
+		return nil
+	}
+	return item.Arguments
+}
+
+// wsResponsesToolArguments is the done event's Arguments field, nil for a
+// custom_tool_call, whose done event carries Input instead.
+func wsResponsesToolArguments(item *schemas.ResponsesMessage) *string {
+	if wsResponsesIsCustomToolCall(item) {
+		return nil
+	}
+	return wsResponsesToolPayload(item)
+}
+
+// wsResponsesToolInput is the done event's Input field, set only for a
+// custom_tool_call.
+func wsResponsesToolInput(item *schemas.ResponsesMessage) *string {
+	if !wsResponsesIsCustomToolCall(item) {
+		return nil
+	}
+	return wsResponsesToolPayload(item)
+}
+
+func wsResponsesToolDeltaType(item *schemas.ResponsesMessage) schemas.ResponsesStreamResponseType {
+	switch {
+	case wsResponsesIsCustomToolCall(item):
+		return schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta
+	case wsResponsesIsMCPCall(item):
+		return schemas.ResponsesStreamResponseTypeMCPCallArgumentsDelta
+	default:
+		return schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta
+	}
+}
+
+func wsResponsesToolDoneType(item *schemas.ResponsesMessage) schemas.ResponsesStreamResponseType {
+	switch {
+	case wsResponsesIsCustomToolCall(item):
+		return schemas.ResponsesStreamResponseTypeCustomToolCallInputDone
+	case wsResponsesIsMCPCall(item):
+		return schemas.ResponsesStreamResponseTypeMCPCallArgumentsDone
+	default:
+		return schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone
+	}
 }
