@@ -33,6 +33,7 @@ const behaviours = {
 	"upstream-429": () => ({ status: 429, headers: { "Retry-After": "7" }, body: errorBody("rate limit exceeded", "rate_limit_error", "rate_limit_exceeded") }),
 	"upstream-429-ms": () => ({ status: 429, headers: { "retry-after-ms": "2500" }, body: errorBody("rate limit exceeded", "rate_limit_error", "rate_limit_exceeded") }),
 	"upstream-ok": () => completionResponse("upstream-ok"),
+	"upstream-finish-citations": () => completionResponse("upstream-finish-citations"),
 	"upstream-zero-cost": () => completionResponse("upstream-zero-cost", { cost: 0 }),
 };
 // Model routers classify through this fixture so their tiers are fixed by the request: a request whose text
@@ -77,6 +78,7 @@ const streamChunks = (completion, includeUsage) => {
 		{ ...base, choices: [{ index: 0, delta: { content: choice.message.content }, finish_reason: null }] },
 		{ ...base, choices: [{ index: 0, delta: {}, finish_reason: choice.finish_reason }] },
 	];
+	if (completion.model === "upstream-finish-citations") chunks[2].citations = ["https://example.org/source"];
 	if (includeUsage) chunks.push({ ...base, choices: [], usage: completion.usage });
 	return chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n";
 };

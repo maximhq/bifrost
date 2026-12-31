@@ -106,6 +106,9 @@ func RunSimpleChatTest(t *testing.T, client *bifrost.Bifrost, ctx context.Contex
 				Input:     responsesMessages,
 				Fallbacks: testConfig.Fallbacks,
 			}
+			if testConfig.ResponsesMaxOutputTokens != nil {
+				responsesReq.Params = &schemas.ResponsesParameters{MaxOutputTokens: testConfig.ResponsesMaxOutputTokens}
+			}
 			response, err := client.ResponsesRequest(bfCtx, responsesReq)
 			if err != nil {
 				return nil, err
