@@ -24,12 +24,14 @@ import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import LiveHistory, { type HistorySelection } from "./views/liveHistory";
 import LiveMedia from "./views/liveMedia";
+import LiveVoiceSettings, { DEFAULT_VOICE_SETTINGS, voiceSettingsFromHistory, voiceConfig } from "./views/liveVoiceSettings";
 
 const liveModelOptions = LIVE_MODELS.map(({ id }) => ({ value: id, label: id }));
 
 export default function LivePlayground() {
 	const { t } = useTranslation("live");
-	const { state, events, transcript, historyLimited, start, end, requestBackend, setMuted, setCamera } = useLiveSession();
+	const { state, events, transcript, historyLimited, start, end, requestBackend, appendInstructions, setMuted, setCamera } =
+		useLiveSession();
 	const [manualKey, setManualKey] = useState("");
 	const [selectedKeyId, setSelectedKeyId] = useState("");
 	const [manualEntry, setManualEntry] = useState(false);
@@ -47,7 +49,8 @@ export default function LivePlayground() {
 	const virtualKey = selectKey ? (selectedKey?.value ?? "") : manualKey;
 	const [model, setModel] = useState<string>(LIVE_MODELS[0].id);
 	const [customVideo, setCustomVideo] = useState(false);
-	const [voice, setVoice] = useState("marin");
+	const [voiceSettings, setVoiceSettings] = useState(DEFAULT_VOICE_SETTINGS);
+	const [runtimeInstruction, setRuntimeInstruction] = useState("");
 	const [instructions, setInstructions] = useState("");
 	const [delegationMode, setDelegationMode] = useState<"responses" | "client">("responses");
 	const [backendModel, setBackendModel] = useState("");
@@ -68,7 +71,10 @@ export default function LivePlayground() {
 	const settingsLocked = busy || fork;
 	const clientMode = delegationMode === "client";
 	const backendReady = clientMode ? !!clientProvider && !!clientModel.trim() : !!backendModel.trim();
-	const canStart = !busy && keyReady && !!model.trim() && !!voice.trim() && (!clientMode || backendReady);
+	const audioConfig = voiceConfig(voiceSettings);
+	const gainReady =
+		audioConfig.gainDb === undefined || (Number.isFinite(audioConfig.gainDb) && audioConfig.gainDb >= -12 && audioConfig.gainDb <= 12);
+	const canStart = !busy && keyReady && !!model.trim() && gainReady && (!clientMode || backendReady);
 	const turns = useMemo(() => groupTranscript(transcript), [transcript]);
 	const canSave =
 		!!state.id && !!activeHistory && (transcript.length > 0 || activeHistory.previous.length > 0 || (state.finalized && state.stored));
@@ -98,7 +104,7 @@ export default function LivePlayground() {
 		const source = next.record.settings;
 		setModel(source.model);
 		setCustomVideo(source.video);
-		setVoice(source.voice);
+		setVoiceSettings(voiceSettingsFromHistory(source));
 		setInstructions("");
 		setDelegationMode(source.clientBackend ? "client" : "responses");
 		setBackendModel(source.backendModel);
@@ -112,7 +118,7 @@ export default function LivePlayground() {
 			virtualKey: virtualKey.trim(),
 			model: model.trim(),
 			video,
-			voice: voice.trim(),
+			...audioConfig,
 			instructions,
 			backendModel: clientMode ? "" : backendModel,
 			webSearch: !clientMode && webSearch,
@@ -124,6 +130,7 @@ export default function LivePlayground() {
 			input: selection?.record.input,
 			forkSessionId: selection?.mode === "fork" ? selection.record.id : undefined,
 		};
+		setRuntimeInstruction("");
 		setActiveHistory({ settings: historySettings(config), previous: selection?.record.input ?? [] });
 		start(config);
 	};
@@ -243,16 +250,7 @@ export default function LivePlayground() {
 								)}
 								<p className="text-muted-foreground text-xs">{t(video ? "videoModel" : "voiceModel")}</p>
 							</div>
-							<div className="space-y-2">
-								<Label htmlFor="live-voice">{t("voice")}</Label>
-								<Input
-									id="live-voice"
-									value={voice}
-									onChange={(event) => setVoice(event.target.value)}
-									disabled={settingsLocked}
-									required
-								/>
-							</div>
+							<LiveVoiceSettings value={voiceSettings} onChange={setVoiceSettings} disabled={settingsLocked} />
 							<div className="space-y-2">
 								<Label htmlFor="live-instructions">{t("instructions")}</Label>
 								<Textarea
@@ -394,6 +392,29 @@ export default function LivePlayground() {
 									{t(state.backendBusy ? "backendBusy" : clientMode ? "requestClientBackend" : "requestBackend")}
 								</Button>
 							</div>
+							{state.status === "connected" && (
+								<div className="space-y-2">
+									<Label htmlFor="live-runtime-instruction">{t("runtimeInstruction")}</Label>
+									<Textarea
+										id="live-runtime-instruction"
+										value={runtimeInstruction}
+										onChange={(event) => setRuntimeInstruction(event.target.value)}
+										placeholder={t("runtimeInstructionHint")}
+										rows={2}
+									/>
+									<Button
+										type="button"
+										variant="outline"
+										disabled={!runtimeInstruction.trim()}
+										onClick={() => {
+											if (appendInstructions(runtimeInstruction)) setRuntimeInstruction("");
+										}}
+										data-testid="live-append-instructions"
+									>
+										{t("sendInstruction")}
+									</Button>
+								</div>
+							)}
 							{state.id && (
 								<p className="text-muted-foreground text-xs break-all">
 									{t("sessionId")}: {state.id}

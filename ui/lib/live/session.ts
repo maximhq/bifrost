@@ -270,6 +270,19 @@ export class LiveSession {
 		}
 	}
 
+	// Append behavior instructions through the same event channel as other Live commands.
+	// 复用 Live 事件通道追加行为指令；不重新协商音视频或重新创建会话。
+	appendInstructions(content: string): boolean {
+		if (this.state.status !== "connected" || !content.trim()) return false;
+		try {
+			this.send({ type: "session.instructions.append", event_id: crypto.randomUUID(), delegation_id: null, content: content.trim() });
+			return true;
+		} catch (error) {
+			this.patch({ issue: { code: "connection", detail: errorDetail(error) } });
+			return false;
+		}
+	}
+
 	private reportCamera(sharing: boolean) {
 		this.send({
 			type: "session.thinking.append",

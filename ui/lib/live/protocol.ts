@@ -12,6 +12,63 @@ export function modelVideoCapability(model: string): boolean | undefined {
 	return LIVE_MODELS.find((entry) => entry.id === model)?.video;
 }
 
+// OpenAI's documented built-in voices and eagerness levels. The voice list is
+// a UI convenience, not a gateway allowlist: new names may be entered directly.
+// 官方内置音色及回应积极程度。音色列表只供界面选择，并非网关白名单。
+export const LIVE_VOICES = [
+	"aabha",
+	"alloy",
+	"ash",
+	"bailin",
+	"ballad",
+	"beacon",
+	"bossa",
+	"brise",
+	"calandria",
+	"cedar",
+	"cinder",
+	"compas",
+	"coral",
+	"delta",
+	"destello",
+	"echo",
+	"flitz",
+	"gleam",
+	"halo",
+	"harema",
+	"hornero",
+	"juni",
+	"lino",
+	"luciernaga",
+	"marin",
+	"meridian",
+	"nader",
+	"nira",
+	"noeul",
+	"nuri",
+	"orkun",
+	"pearl",
+	"quartz",
+	"ripple",
+	"sage",
+	"sandeul",
+	"senda",
+	"shida",
+	"shimmer",
+	"sillage",
+	"stone",
+	"tanyang",
+	"tempo",
+	"verse",
+	"vesper",
+	"willow",
+	"yaz",
+	"yomna",
+] as const;
+export const SPEECH_EAGERNESS = ["low", "medium", "high"] as const;
+export type SpeechEagerness = (typeof SPEECH_EAGERNESS)[number];
+export type LiveVoice = string | { id: string };
+
 export interface ClientBackend {
 	provider: string;
 	model: string;
@@ -27,7 +84,11 @@ export interface LiveConfig {
 	virtualKey: string;
 	model: string;
 	video: boolean;
-	voice: string;
+	voice: LiveVoice;
+	speechEagerness?: SpeechEagerness;
+	gainDb?: number;
+	pace?: string;
+	voiceDescription?: string;
 	instructions: string;
 	backendModel: string;
 	webSearch: boolean;
@@ -66,22 +127,37 @@ export class LiveHTTPError extends Error {
 // upstream connection stay on the gateway. Do not send SDP or credentials to a logger.
 // 浏览器只访问 Bifrost 同源接口；上游密钥由网关管理，不记录 SDP 或任何密钥。
 export async function createLiveSession(config: LiveConfig, sdp: string, signal: AbortSignal) {
-	const session: LivePayload = config.forkSessionId
-		? { store: config.store ?? false }
-		: { model: config.model, audio: { output: { voice: config.voice } } };
+	const session: LivePayload = config.forkSessionId ? { store: config.store ?? false } : { model: config.model };
 	// A fork inherits startup settings. Only the explicit storage override is sent.
 	// Fork 继承源会话的启动配置，只发送本次是否存储的覆盖项。
 	if (!config.forkSessionId) {
 		if (config.store !== undefined) session.store = config.store;
 		if (config.input?.length) session.input = config.input;
-		if (config.instructions.trim()) session.instructions = config.instructions.trim();
+		// Omit blank optional settings so OpenAI applies its own defaults.
+		// 留空的可选项不发送，让 OpenAI 使用自身默认值。
+		const output: LivePayload = {};
+		if (config.voice) output.voice = config.voice;
+		if (config.gainDb !== undefined) output.gain_db = config.gainDb;
+		if (Object.keys(output).length) session.audio = { output };
+		if (config.speechEagerness !== undefined) session.speech_eagerness = config.speechEagerness;
+		// Speaking pace and the original custom voice description are prompts,
+		// not invented API fields or local audio processing parameters.
+		// 语速与原始自定义音色描述是自然语言指令，不是额外的 API 字段或本地音频处理参数。
+		const instructions = [
+			typeof config.voice === "object" ? config.voiceDescription?.trim() : undefined,
+			config.pace?.trim() ? `Speaking pace: ${config.pace.trim()}` : undefined,
+			config.instructions.trim(),
+		]
+			.filter(Boolean)
+			.join("\n\n");
+		if (instructions) session.instructions = instructions;
 		if (config.clientBackend) {
 			session.delegation = { type: "client" };
 			// Let Live know what the client backend can do, while keeping user instructions.
 			// 告知语音模型后端能力，保留用户自定义指令。
 			session.instructions = [
 				"A text backend can help with requests that need careful reasoning. Delegate when helpful and wait for its findings before claiming results.",
-				config.instructions.trim(),
+				instructions,
 			]
 				.filter(Boolean)
 				.join("\n\n");

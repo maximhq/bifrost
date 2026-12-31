@@ -1,6 +1,6 @@
 import { getBasePath } from "@/lib/utils/basePath";
 import { z } from "zod";
-import { groupTranscript, type LiveConfig, type LiveHistoryMessage, type TranscriptFragment } from "./protocol";
+import { groupTranscript, SPEECH_EAGERNESS, type LiveConfig, type LiveHistoryMessage, type TranscriptFragment } from "./protocol";
 
 // Explicit browser-local history: no virtual key, raw events, instructions or media.
 // 仅在用户主动保存时保留本机历史，不保存虚拟密钥、原始事件、指令或媒体。
@@ -15,7 +15,9 @@ const MAX_TEXT_BYTES = 7000;
 const settingsSchema = z.object({
 	model: z.string(),
 	video: z.boolean(),
-	voice: z.string(),
+	voice: z.union([z.string(), z.object({ id: z.string() })]),
+	speechEagerness: z.enum(SPEECH_EAGERNESS).optional(),
+	gainDb: z.number().optional(),
 	backendModel: z.string(),
 	webSearch: z.boolean(),
 	clientBackend: z.object({ provider: z.string(), model: z.string() }).optional(),

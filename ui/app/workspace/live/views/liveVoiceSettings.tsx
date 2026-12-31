@@ -1,0 +1,155 @@
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
+import type { HistorySettings } from "@/lib/live/history";
+import { LIVE_VOICES, SPEECH_EAGERNESS, type LiveConfig, type SpeechEagerness } from "@/lib/live/protocol";
+import { useTranslation } from "react-i18next";
+
+const CUSTOM_VOICE = "__custom__";
+const OTHER_VOICE = "__other__";
+
+export const DEFAULT_VOICE_SETTINGS = {
+	voice: "marin",
+	voiceInput: "",
+	voiceDescription: "",
+	speechEagerness: "medium" as SpeechEagerness,
+	pace: "",
+	gain: "",
+};
+
+type VoiceSettings = typeof DEFAULT_VOICE_SETTINGS;
+
+// Keep form-only choices and empty strings out of the provider's request.
+// 界面专用选择项及空输入不应变成上游 API 参数。
+export function voiceConfig(
+	settings: VoiceSettings,
+): Pick<LiveConfig, "voice" | "speechEagerness" | "voiceDescription" | "pace" | "gainDb"> {
+	const name = settings.voiceInput.trim();
+	return {
+		voice: settings.voice === CUSTOM_VOICE ? (name ? { id: name } : "") : settings.voice === OTHER_VOICE ? name : settings.voice,
+		speechEagerness: settings.speechEagerness,
+		voiceDescription: settings.voice === CUSTOM_VOICE && name ? settings.voiceDescription : undefined,
+		pace: settings.pace,
+		gainDb: settings.gain.trim() ? Number(settings.gain) : undefined,
+	};
+}
+
+// A native fork inherits settings on OpenAI's side. Display the saved public
+// settings without restoring private prompt text from browser storage.
+// 原生 Fork 由 OpenAI 继承配置；仅显示已保存的公开设置，不从浏览器恢复私有提示词。
+export function voiceSettingsFromHistory(source: HistorySettings): VoiceSettings {
+	const { voice } = source;
+	const named = typeof voice === "string" && (LIVE_VOICES as readonly string[]).includes(voice);
+	return {
+		...DEFAULT_VOICE_SETTINGS,
+		voice: typeof voice === "object" ? CUSTOM_VOICE : named ? voice : voice ? OTHER_VOICE : "marin",
+		voiceInput: typeof voice === "object" ? voice.id : named ? "" : voice,
+		speechEagerness: source.speechEagerness ?? "medium",
+		gain: source.gainDb?.toString() ?? "",
+	};
+}
+
+export default function LiveVoiceSettings({
+	value,
+	onChange,
+	disabled,
+}: {
+	value: VoiceSettings;
+	onChange: (settings: VoiceSettings) => void;
+	disabled: boolean;
+}) {
+	const { t } = useTranslation("live");
+	const custom = value.voice === CUSTOM_VOICE;
+	const change = (next: Partial<VoiceSettings>) => onChange({ ...value, ...next });
+	return (
+		<>
+			<div className="space-y-2">
+				<Label htmlFor="live-voice">{t("voice")}</Label>
+				<Select value={value.voice} onValueChange={(voice) => change({ voice, voiceInput: "", voiceDescription: "" })} disabled={disabled}>
+					<SelectTrigger id="live-voice" data-testid="live-voice">
+						<SelectValue />
+					</SelectTrigger>
+					<SelectContent>
+						{LIVE_VOICES.map((voice) => (
+							<SelectItem key={voice} value={voice}>
+								{voice}
+							</SelectItem>
+						))}
+						<SelectItem value={CUSTOM_VOICE}>{t("customVoiceId")}</SelectItem>
+						<SelectItem value={OTHER_VOICE}>{t("otherVoiceName")}</SelectItem>
+					</SelectContent>
+				</Select>
+				{(custom || value.voice === OTHER_VOICE) && (
+					<div className="space-y-2">
+						<Label htmlFor="live-voice-input">{t(custom ? "customVoiceId" : "otherVoiceName")}</Label>
+						<Input
+							id="live-voice-input"
+							value={value.voiceInput}
+							placeholder={t("blankVoiceDefault")}
+							onChange={(event) => change({ voiceInput: event.target.value })}
+							disabled={disabled}
+							maxLength={custom ? 128 : undefined}
+						/>
+					</div>
+				)}
+				{custom && (
+					<div className="space-y-2">
+						<Label htmlFor="live-voice-description">{t("customVoiceDescription")}</Label>
+						<Textarea
+							id="live-voice-description"
+							value={value.voiceDescription}
+							placeholder={t("customVoiceDescriptionHint")}
+							onChange={(event) => change({ voiceDescription: event.target.value })}
+							disabled={disabled || !value.voiceInput.trim()}
+							rows={3}
+						/>
+					</div>
+				)}
+			</div>
+			<div className="space-y-2">
+				<Label htmlFor="live-eagerness">{t("replyEagerness")}</Label>
+				<Select
+					value={value.speechEagerness}
+					onValueChange={(speechEagerness) => change({ speechEagerness: speechEagerness as SpeechEagerness })}
+					disabled={disabled}
+				>
+					<SelectTrigger id="live-eagerness" data-testid="live-eagerness">
+						<SelectValue />
+					</SelectTrigger>
+					<SelectContent>
+						{SPEECH_EAGERNESS.map((level) => (
+							<SelectItem key={level} value={level}>
+								{t(`eagerness.${level}`)}
+							</SelectItem>
+						))}
+					</SelectContent>
+				</Select>
+			</div>
+			<div className="space-y-2">
+				<Label htmlFor="live-pace">{t("pace")}</Label>
+				<Input
+					id="live-pace"
+					value={value.pace}
+					placeholder={t("paceHint")}
+					onChange={(event) => change({ pace: event.target.value })}
+					disabled={disabled}
+				/>
+			</div>
+			<div className="space-y-2">
+				<Label htmlFor="live-gain">{t("gain")}</Label>
+				<Input
+					id="live-gain"
+					type="number"
+					min={-12}
+					max={12}
+					step="any"
+					value={value.gain}
+					placeholder={t("gainHint")}
+					onChange={(event) => change({ gain: event.target.value })}
+					disabled={disabled}
+				/>
+			</div>
+		</>
+	);
+}

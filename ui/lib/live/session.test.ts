@@ -172,7 +172,17 @@ describe("Live history", () => {
 
 	it("forks using the native path, without model, input, voice or delegation overrides", async () => {
 		const view = setup();
-		await view.controller.start({ ...config, input: savedInput, store: true, forkSessionId: "live_old" });
+		await view.controller.start({
+			...config,
+			input: savedInput,
+			store: true,
+			forkSessionId: "live_old",
+			speechEagerness: "high",
+			gainDb: -3,
+			pace: "Slowly",
+			voice: { id: "voice_test" },
+			voiceDescription: "Warm.",
+		});
 		expect(http.mock.calls[0][0]).toBe("/gateway/openai/v1/live/sessions/live_old/fork");
 		expect(JSON.parse(http.mock.calls[0][1].body)).toEqual({ session: { store: true }, transport: { type: "webrtc", sdp: "fake-offer" } });
 		expect(peer.setRemoteDescription).toHaveBeenCalledWith({ type: "answer", sdp: "fake-answer" });
@@ -232,6 +242,53 @@ describe("Live WebRTC playground", () => {
 			type: "responses",
 			responses: { model: "gpt-6-luna", tools: [{ type: "web_search" }], tool_choice: "auto" },
 		});
+	});
+
+	it("uses the provider's voice object, output gain and eagerness, with pace as instructions", async () => {
+		const settings = {
+			...config,
+			voice: { id: "voice_test" },
+			voiceDescription: "Warm, clear.",
+			speechEagerness: "low" as const,
+			gainDb: 0,
+			pace: "A little slower",
+		};
+		await createLiveSession(settings, "offer", new AbortController().signal);
+		expect(JSON.parse(http.mock.calls[0][1].body).session).toEqual({
+			model: config.model,
+			audio: { output: { voice: { id: "voice_test" }, gain_db: 0 } },
+			speech_eagerness: "low",
+			instructions: "Warm, clear.\n\nSpeaking pace: A little slower\n\nReply briefly.",
+		});
+		expect(historySettings(settings)).toMatchObject({ voice: { id: "voice_test" }, speechEagerness: "low", gainDb: 0 });
+		expect(historySettings(settings)).not.toHaveProperty("voiceDescription");
+		expect(historySettings(settings)).not.toHaveProperty("pace");
+	});
+
+	it("omits blank audio and instructions so the provider controls defaults", async () => {
+		await createLiveSession(
+			{ ...config, voice: "", instructions: " ", pace: " ", voiceDescription: "ignored" },
+			"offer",
+			new AbortController().signal,
+		);
+		expect(JSON.parse(http.mock.calls[0][1].body).session).toEqual({ model: config.model });
+	});
+
+	it("appends instructions as a session-wide event without restarting media", async () => {
+		const view = setup();
+		await view.controller.start(config);
+		expect(view.controller.appendInstructions("Speak slower")).toBe(false);
+		peer.channel.receive('{"type":"session.started","session":{"id":"live_test"}}');
+		expect(view.controller.appendInstructions(" ")).toBe(false);
+		expect(view.controller.appendInstructions("Speak slower")).toBe(true);
+		expect(JSON.parse(peer.channel.send.mock.calls[0][0])).toEqual({
+			type: "session.instructions.append",
+			event_id: expect.any(String),
+			delegation_id: null,
+			content: "Speak slower",
+		});
+		expect(http).toHaveBeenCalledTimes(1);
+		expect(getUserMedia).toHaveBeenCalledTimes(1);
 	});
 
 	it("waits for session.started, shares H264 on the existing peer, and waits for final usage", async () => {

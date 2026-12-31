@@ -82,6 +82,7 @@ export function useLiveSession() {
 		start,
 		end: () => controller.current?.end(),
 		requestBackend: () => controller.current?.requestBackend(),
+		appendInstructions: (content: string) => controller.current?.appendInstructions(content) ?? false,
 		setMuted: (muted: boolean) => controller.current?.setMuted(muted),
 		setCamera: (sharing: boolean, deviceId?: string) => controller.current?.setCamera(sharing, deviceId),
 	};

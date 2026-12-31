@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, type ReactNode } from "react";
+import { act, Children, isValidElement, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LiveConfig, TranscriptFragment } from "@/lib/live/protocol";
@@ -9,11 +9,25 @@ import LivePlayground from "./page";
 // Exercise the playground's selection state through the existing selector contracts.
 // 测试页面怎样使用原有选择器及其值变化，不重复测试共享组件自身的搜索和分页。
 vi.mock("@/components/ui/select", () => ({
-	Select: ({ value, onValueChange, children }: { value: string; onValueChange: (value: string) => void; children: ReactNode }) => (
-		<select data-testid="delegation-mode" value={value} onChange={(event) => onValueChange(event.target.value)}>
-			{children}
-		</select>
-	),
+	Select: ({
+		value,
+		onValueChange,
+		disabled,
+		children,
+	}: {
+		value: string;
+		onValueChange: (value: string) => void;
+		disabled?: boolean;
+		children: ReactNode;
+	}) => {
+		const trigger = Children.toArray(children).find((child) => isValidElement<{ id?: string }>(child) && child.props.id);
+		const id = isValidElement<{ id?: string }>(trigger) ? trigger.props.id : undefined;
+		return (
+			<select id={id} data-testid={id} value={value} disabled={disabled} onChange={(event) => onValueChange(event.target.value)}>
+				{children}
+			</select>
+		);
+	},
 	SelectTrigger: () => null,
 	SelectValue: () => null,
 	SelectContent: ({ children }: { children: ReactNode }) => children,
@@ -85,6 +99,7 @@ vi.mock("@/components/entitySelectors/virtualKeySelector", () => ({
 
 const live = vi.hoisted(() => ({
 	start: vi.fn<(config: LiveConfig) => void>(),
+	appendInstructions: vi.fn(() => true),
 	state: { status: "idle", id: "", finalized: false, stored: false } as LiveState,
 	transcript: [] as TranscriptFragment[],
 }));
@@ -97,6 +112,7 @@ vi.mock("@/hooks/useLiveSession", () => ({
 		start: live.start,
 		end: vi.fn(),
 		requestBackend: vi.fn(),
+		appendInstructions: live.appendInstructions,
 		setMuted: vi.fn(),
 		setCamera: vi.fn(),
 	}),
@@ -132,6 +148,7 @@ describe("Live playground client backend selection", () => {
 		Object.defineProperty(window, "localStorage", { configurable: true, value: storage });
 		keys.access = true;
 		live.start.mockClear();
+		live.appendInstructions.mockClear();
 		live.state = { status: "idle", id: "", finalized: false, stored: false } as LiveState;
 		live.transcript = [];
 		container = document.createElement("div");
@@ -158,8 +175,64 @@ describe("Live playground client backend selection", () => {
 		});
 	}
 
+	function input(id: string, value: string) {
+		act(() => {
+			const field = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(`#${id}`)!;
+			Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!.call(field, value);
+			field.dispatchEvent(new Event("input", { bubbles: true }));
+		});
+	}
+
+	it("uses official dropdown values and leaves optional input fields empty", () => {
+		expect(select("live-voice").value).toBe("marin");
+		expect(select("live-voice").options).toHaveLength(50);
+		expect(select("live-eagerness").value).toBe("medium");
+		expect(Array.from(select("live-eagerness").options, (option) => option.value)).toEqual(["low", "medium", "high"]);
+		act(() => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+		expect(live.start).toHaveBeenLastCalledWith(
+			expect.objectContaining({ voice: "marin", speechEagerness: "medium", pace: "", gainDb: undefined }),
+		);
+		change("live-voice", "__custom__");
+		act(() => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+		expect(live.start).toHaveBeenLastCalledWith(expect.objectContaining({ voice: "", gainDb: undefined }));
+		input("live-voice-input", "voice_test");
+		input("live-voice-description", "Warm, quiet.");
+		input("live-pace", "Slightly slower");
+		input("live-gain", "-2.5");
+		change("live-eagerness", "low");
+		act(() => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+		expect(live.start).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				voice: { id: "voice_test" },
+				voiceDescription: "Warm, quiet.",
+				pace: "Slightly slower",
+				gainDb: -2.5,
+				speechEagerness: "low",
+			}),
+		);
+		change("live-voice", "__other__");
+		input("live-voice-input", "future-voice");
+		act(() => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+		expect(live.start).toHaveBeenLastCalledWith(expect.objectContaining({ voice: "future-voice", voiceDescription: undefined }));
+		input("live-gain", "13");
+		expect(container.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
+	});
+
+	it("only offers runtime instructions on a connected call and sends nonempty text", () => {
+		expect(container.querySelector("#live-runtime-instruction")).toBeNull();
+		live.state = { ...live.state, status: "connected" };
+		act(() => root.render(<LivePlayground />));
+		const button = container.querySelector<HTMLButtonElement>('[data-testid="live-append-instructions"]')!;
+		expect(button.disabled).toBe(true);
+		input("live-runtime-instruction", "Speak more slowly.");
+		act(() => button.click());
+		expect(live.appendInstructions).toHaveBeenCalledWith("Speak more slowly.");
+		expect(button.disabled).toBe(true);
+		expect(select("live-eagerness").disabled).toBe(true);
+	});
+
 	it("requires a configured provider and one of its listed models, resetting the model when switching providers", () => {
-		change("delegation-mode", "client");
+		change("live-delegation-mode", "client");
 		expect(select("live-client-provider").dataset.source).toBe("configured");
 		expect(select("live-client-model").disabled).toBe(true);
 		expect(select("live-client-model").dataset.allowCustom).toBe("false");
@@ -205,7 +278,7 @@ describe("Live playground client backend selection", () => {
 		);
 		click("live-history-fork");
 		expect(model().disabled).toBe(true);
-		expect(container.querySelector<HTMLInputElement>("#live-voice")!.disabled).toBe(true);
+		expect(container.querySelector<HTMLSelectElement>("#live-voice")!.disabled).toBe(true);
 		submit();
 		expect(live.start).toHaveBeenLastCalledWith(expect.objectContaining({ forkSessionId: "live_source", model: "gpt-live-1.2" }));
 		// A fresh page can load the saved record without retaining the virtual key.
