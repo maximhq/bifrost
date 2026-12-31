@@ -71,7 +71,15 @@ func (t DecisionType) IsQuestionType() bool {
 type DecisionInput struct {
 	Text       *string
 	Messages   []DecisionInputMessage
-	Structured interface{}
+	Structured interface{} // JSON objects decoded from the wire are OrderedDecisionJSON.
+}
+
+// OrderedDecisionJSON retains a wire input's key order and JSON number
+// precision through to the provider.
+type OrderedDecisionJSON json.RawMessage
+
+func (value OrderedDecisionJSON) MarshalJSON() ([]byte, error) {
+	return json.RawMessage(value).MarshalJSON()
 }
 
 // IsEmpty reports whether no member is set, that is, whether the input is an
@@ -190,11 +198,14 @@ func (in *DecisionInput) UnmarshalJSON(data []byte) error {
 		in.Messages = messages
 		return nil
 	case '{':
-		var structured map[string]interface{}
-		if err := Unmarshal(trimmed, &structured); err != nil {
+		// A structured decision input carries prompt order and JSON number
+		// precision through to the provider.
+		var structured bytes.Buffer
+		structured.Grow(len(trimmed))
+		if err := json.Compact(&structured, trimmed); err != nil {
 			return err
 		}
-		in.Structured = structured
+		in.Structured = OrderedDecisionJSON(structured.Bytes())
 		return nil
 	}
 	return fmt.Errorf("decision input must be a string, an array of messages, or an object")

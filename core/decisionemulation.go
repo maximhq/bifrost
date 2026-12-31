@@ -70,7 +70,7 @@ func (bifrost *Bifrost) emulateDecisionViaResponses(
 		return nil, providerUtils.NewBifrostBadRequestError(err.Error())
 	}
 
-	// Input as the user message: text verbatim, anything else as sorted JSON.
+	// Input as the user message: text verbatim, anything else as JSON text.
 	stateText, marshalErr := decisionStateText(req.Input)
 	if marshalErr != nil {
 		return nil, providerUtils.NewBifrostBadRequestError("decision state could not be serialized: " + marshalErr.Error())
@@ -168,7 +168,8 @@ func decisionToolChoice(ctx *schemas.BifrostContext, provider schemas.ModelProvi
 }
 
 // decisionStateText renders the input into a message body: text verbatim,
-// and messages, a structured input, or null as sorted JSON.
+// and messages, a structured input, or null as JSON text. Structured values
+// retain their original key order. Go maps use sorted keys.
 func decisionStateText(input schemas.DecisionInput) (string, error) {
 	var value interface{} = input.Structured
 	switch {

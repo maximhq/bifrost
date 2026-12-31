@@ -16,8 +16,8 @@ import (
 )
 
 // TestToOpenAIDecisionRequestSendsOnlyText pins how the Typesafe-only parts of
-// a normalized request reach OpenAI: a structured input, instruction, or
-// description becomes sorted JSON text, a predicate's criteria are folded into
+// a normalized request reach OpenAI: Go maps in the input, instructions, or
+// descriptions become sorted JSON text, a predicate's criteria are folded into
 // its instructions, and an unlabelled level is labelled by its index. Names,
 // boolean choices, and the safety identifier pass through.
 func TestToOpenAIDecisionRequestSendsOnlyText(t *testing.T) {
@@ -626,4 +626,54 @@ func BenchmarkToOpenAIDecisionRequestText(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func TestOpenAIDecisionPromptKeepsCallerInputOrder(t *testing.T) {
+	var input schemas.DecisionInput
+	require.NoError(t, input.UnmarshalJSON([]byte(`{ "z": 9007199254740993, "a": "two  spaces" }`)))
+	request, err := ToOpenAIDecisionRequest(&schemas.BifrostDecisionRequest{
+		Input: input,
+		Questions: []schemas.DecisionQuestion{{
+			Type: schemas.DecisionTypePredicate, Instructions: schemas.NewDecisionText("Check the state."),
+		}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, request.Input.Text)
+	require.Equal(t, `{"z":9007199254740993,"a":"two  spaces"}`, *request.Input.Text)
+}
+
+func TestOpenAIDecisionPreservesExplicitRawInput(t *testing.T) {
+	input := schemas.DecisionInput{Structured: json.RawMessage(`{"z":1,"a":2}`)}
+	request, err := ToOpenAIDecisionRequest(&schemas.BifrostDecisionRequest{
+		Input: input,
+		Questions: []schemas.DecisionQuestion{{
+			Type: schemas.DecisionTypePredicate, Instructions: schemas.NewDecisionText("Check the state."),
+		}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, request.Input.Text)
+	require.Equal(t, `{"z":1,"a":2}`, *request.Input.Text)
+}
+
+func TestOpenAIDecisionKeepsCallerQuestionOrder(t *testing.T) {
+	request := &schemas.BifrostDecisionRequest{
+		Input: schemas.DecisionInput{Text: schemas.Ptr("state")},
+		Questions: []schemas.DecisionQuestion{
+			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("z")},
+			{Type: schemas.DecisionTypePredicate, Name: schemas.Ptr("a")},
+		},
+	}
+	wire, err := ToOpenAIDecisionRequest(request)
+	require.NoError(t, err)
+	require.Equal(t, "z", *wire.Questions[0].Name)
+	require.Equal(t, "a", *wire.Questions[1].Name)
+
+	var response OpenAIDecisionResponse
+	require.NoError(t, json.Unmarshal([]byte(`{"answers":[{"type":"predicate","name":"z","probability":0.9},{"type":"predicate","name":"a","probability":0.1}]}`), &response))
+	result, err := response.ToBifrostDecisionResponse(request)
+	require.NoError(t, err)
+	require.Equal(t, "z", *result.Answers[0].Name)
+	require.Equal(t, 0.9, *result.Answers[0].Probability)
+	require.Equal(t, "a", *result.Answers[1].Name)
+	require.Equal(t, 0.1, *result.Answers[1].Probability)
 }

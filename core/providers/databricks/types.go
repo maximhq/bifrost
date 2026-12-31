@@ -5,10 +5,10 @@ import "github.com/maximhq/bifrost/core/providers/typesafe"
 // DatabricksDecisionRequest is the ai_decide body: Typesafe's systemone request without
 // model, which ai_decide rejects, plus the function options.
 type DatabricksDecisionRequest struct {
-	State       interface{}                          `json:"state"`
-	Questions   map[string]typesafe.TypesafeQuestion `json:"questions"`
-	Options     *DatabricksDecisionOptions           `json:"options,omitempty"`
-	ExtraParams map[string]interface{}               `json:"-"`
+	State       interface{}                `json:"state"`
+	Questions   typesafe.TypesafeQuestions `json:"questions"`
+	Options     *DatabricksDecisionOptions `json:"options,omitempty"`
+	ExtraParams map[string]interface{}     `json:"-"`
 }
 
 // DatabricksDecisionOptions selects the ai_decide function API version.
