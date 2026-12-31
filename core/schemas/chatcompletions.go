@@ -3113,6 +3113,19 @@ func (u *BifrostLLMUsage) DeepCopy() *BifrostLLMUsage {
 		su := *u.SearchUnits
 		c.SearchUnits = &su
 	}
+	if u.LiveUsage != nil {
+		live := *u.LiveUsage
+		if live.ActiveSeconds != nil {
+			live.ActiveSeconds = new(*live.ActiveSeconds)
+		}
+		if live.PausedSeconds != nil {
+			live.PausedSeconds = new(*live.PausedSeconds)
+		}
+		if live.VideoSeconds != nil {
+			live.VideoSeconds = new(*live.VideoSeconds)
+		}
+		c.LiveUsage = &live
+	}
 	c.ToolUsage = u.ToolUsage.DeepCopy()
 	c.Avatar = u.Avatar.DeepCopy()
 	c.Cost = u.Cost.DeepCopy()

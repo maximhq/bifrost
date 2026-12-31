@@ -10,11 +10,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore"
 )
 
 const (
@@ -28,12 +28,14 @@ const (
 // publishes a new slice only after both official sources have been read successfully.
 // 中文：请求只读当前快照。后台任务在两份官方资料均解析成功后，才一次性替换列表。
 type liveVoiceCatalog struct {
-	voices atomic.Pointer[[]string]
+	voices *livestore.Table[string, []string]
 }
 
 func (c *liveVoiceCatalog) list() []string {
-	if voices := c.voices.Load(); voices != nil {
-		return *voices
+	if c.voices != nil {
+		if voices, ok := c.voices.Get("built-in"); ok {
+			return voices
+		}
 	}
 	return liveBuiltInVoices[:]
 }
@@ -212,7 +214,9 @@ func (c *liveVoiceCatalog) loadCache(path string) error {
 	}
 	slices.Sort(voices)
 	voices = slices.Compact(voices)
-	c.voices.Store(&voices)
+	if c.voices != nil {
+		c.voices.Put("built-in", voices)
+	}
 	return nil
 }
 
@@ -277,7 +281,9 @@ func (c *liveVoiceCatalog) refresh(ctx context.Context, client *http.Client, log
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	c.voices.Store(&voices)
+	if c.voices != nil {
+		c.voices.Put("built-in", voices)
+	}
 	if err := saveLiveVoiceCache(cachePath, voices); err != nil {
 		logger.Warn("Live voice catalog cache update failed: %v", err)
 	}

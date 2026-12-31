@@ -155,6 +155,7 @@ func NewOpenAIPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.Handle
 		StripPrefix: []string{
 			"/openai_passthrough",
 		},
+		UnaryPath:    liveVoiceManagementPath,
 		ExecuteUnary: directory.execute,
 	})
 }

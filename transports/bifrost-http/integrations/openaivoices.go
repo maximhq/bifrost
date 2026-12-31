@@ -14,6 +14,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
@@ -56,6 +57,7 @@ type voiceDirectory struct {
 	store          configstore.ConfigStore
 	logger         schemas.Logger
 	builtIn        liveVoiceCatalog
+	deleted        *livestore.Table[string, bool]
 }
 
 func newVoiceDirectory(client *bifrost.Bifrost, handlerStore lib.HandlerStore, access AccessResolver, logger schemas.Logger) *voiceDirectory {
@@ -64,6 +66,12 @@ func newVoiceDirectory(client *bifrost.Bifrost, handlerStore lib.HandlerStore, a
 		GetConfigStore() configstore.ConfigStore
 	}); ok {
 		d.store = persistent.GetConfigStore()
+	}
+	if handlerStore != nil {
+		if shared := handlerStore.GetSharedTables(); shared != nil {
+			d.builtIn.voices = shared.LiveVoiceCatalog
+			d.deleted = shared.LiveVoiceDeleted
+		}
 	}
 	return d
 }
@@ -139,6 +147,19 @@ func (d *voiceDirectory) list(ctx *schemas.BifrostContext, provider schemas.Mode
 		return nil, voiceDirectoryError(500, "failed to list saved voices")
 	}
 	for _, record := range records {
+		// A successful upstream delete can be reconciled on the next directory read,
+		// without another provider call. Never drop an unconfirmed voice.
+		// 中文：上游已确认删除后，下次读取目录可独立重试数据库清理，不再请求上游。
+		if d.deleted != nil {
+			if confirmed, _ := d.deleted.Get(record.ID); confirmed {
+				if err := d.store.DeleteProviderObject(ctx, record.ID); err == nil {
+					d.deleted.Delete(record.ID)
+					continue
+				} else {
+					d.logger.Warn("voice directory: failed to reconcile deletion %s: %v", record.ID, err)
+				}
+			}
+		}
 		var voice savedLiveVoice
 		if err := sonic.UnmarshalString(record.VoiceMetadata, &voice); err != nil {
 			d.logger.Error("voice directory: failed to read record %s: %v", record.ID, err)
@@ -195,6 +216,18 @@ func (d *voiceDirectory) lookup(ctx *schemas.BifrostContext, provider schemas.Mo
 	return record, nil
 }
 
+// liveVoiceManagementPath identifies operations that must pass through the directory,
+// even when the request body or the voice ID happens to contain a streaming marker.
+// 中文：音色写操作必须经过目录校验，不能因请求体或 ID 包含 stream 而走流式路径。
+func liveVoiceManagementPath(method, path string) bool {
+	path = strings.TrimPrefix(path, "/v1")
+	id, deletePath := strings.CutPrefix(path, "/audio/voices/")
+	return method == http.MethodPost && path == "/audio/voices" ||
+		method == http.MethodDelete && deletePath && voiceIDValid(id)
+}
+
+type voiceDirectoryWarningKey struct{}
+
 // execute wraps creates/deletes only. The common passthrough still owns admission,
 // key selection, logging and the raw response; directory writes happen on success.
 // 中文：只在音色写操作成功时同步目录，原透传管线负责鉴权、选 key 及原始响应。
@@ -203,7 +236,7 @@ func (d *voiceDirectory) execute(ctx *schemas.BifrostContext, provider schemas.M
 	create := req.Method == "POST" && path == "/audio/voices"
 	id, deletePath := strings.CutPrefix(path, "/audio/voices/")
 	remove := req.Method == "DELETE" && deletePath && voiceIDValid(id)
-	if !create && !remove {
+	if !liveVoiceManagementPath(req.Method, req.Path) {
 		return d.client.Passthrough(ctx, provider, req)
 	}
 	// Voice creation's model is a design version, not an inference model.
@@ -220,6 +253,7 @@ func (d *voiceDirectory) execute(ctx *schemas.BifrostContext, provider schemas.M
 	if denied != nil {
 		return nil, denied
 	}
+	var deletionKey string
 	if remove {
 		enforce := true
 		if settings, ok := d.handlerStore.(interface{ ShouldEnforceVKObjectOwnership() bool }); ok {
@@ -230,6 +264,7 @@ func (d *voiceDirectory) execute(ctx *schemas.BifrostContext, provider schemas.M
 			return nil, denied
 		}
 		if record != nil {
+			deletionKey = record.ID
 			var voice savedLiveVoice
 			if err := sonic.UnmarshalString(record.VoiceMetadata, &voice); err != nil {
 				return nil, voiceDirectoryError(500, "failed to read voice routing metadata")
@@ -242,8 +277,18 @@ func (d *voiceDirectory) execute(ctx *schemas.BifrostContext, provider schemas.M
 		}
 	}
 	resp, upstreamErr := d.client.Passthrough(ctx, provider, req)
-	if upstreamErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if upstreamErr != nil {
 		return resp, upstreamErr
+	}
+	confirmedDeletion := false
+	if remove && resp.StatusCode == http.StatusNotFound && deletionKey != "" && d.deleted != nil {
+		// A 404 alone is not proof of deletion (it may be a different upstream project).
+		// Only reconcile a previously confirmed deletion, preserving the new upstream response.
+		// 中文：不能仅凭 404 删除本地记录；仅重试已经确认过的删除，原样返回本次上游响应。
+		confirmedDeletion, _ = d.deleted.Get(deletionKey)
+	}
+	if !confirmedDeletion && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+		return resp, nil
 	}
 	var directoryErr *schemas.BifrostError
 	if create {
@@ -266,9 +311,14 @@ func (d *voiceDirectory) execute(ctx *schemas.BifrostContext, provider schemas.M
 			ID      string `json:"id"`
 			Deleted bool   `json:"deleted"`
 		}
-		if sonic.Unmarshal(resp.Body, &result) == nil && result.ID == id && result.Deleted {
+		if confirmedDeletion || (sonic.Unmarshal(resp.Body, &result) == nil && result.ID == id && result.Deleted) {
 			if err := d.store.DeleteProviderObject(ctx, tables.ProviderObjectID(tables.ProviderObjectKindVoice, string(provider), id)); err != nil {
 				directoryErr = voiceDirectoryError(500, "upstream deleted voice "+id+" but directory update failed")
+				if deletionKey != "" && d.deleted != nil {
+					d.deleted.Put(deletionKey, true)
+				}
+			} else if deletionKey != "" && d.deleted != nil {
+				d.deleted.Delete(deletionKey)
 			}
 		}
 	}
@@ -277,10 +327,9 @@ func (d *voiceDirectory) execute(ctx *schemas.BifrostContext, provider schemas.M
 		// 中文：目录写入失败不改写上游成功响应，保留 ID，并向客户端报告网关错误。
 		message := directoryErr.Error.Message
 		d.logger.Error("voice directory: %s", message)
-		if resp.Headers == nil {
-			resp.Headers = make(map[string]string)
-		}
-		resp.Headers["x-bifrost-voice-directory-warning"] = message
+		// Keep gateway metadata separate from untrusted provider response headers.
+		// 中文：网关自身的警告与不可信的上游响应头分开传递。
+		ctx.SetTrustedValue(voiceDirectoryWarningKey{}, message)
 	}
 	return resp, nil
 }

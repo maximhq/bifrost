@@ -18,6 +18,7 @@ import (
 func TestHandlerCallerKeyedCachesFollowTheirOwners(t *testing.T) {
 	t.Run("verified gateway tokens", gatewayTokensLeaveWithTheirCaller)
 	t.Run("logs filter data", filterDataLeavesWithItsUserAndRole)
+	t.Run("live tickets", liveTicketsLeaveWithTheirCaller)
 }
 
 // gatewayTokensLeaveWithTheirCaller checks that the verified gateway tokens are indexed by the
@@ -66,4 +67,28 @@ func filterDataLeavesWithItsUserAndRole(t *testing.T) {
 	assert.True(t, carol, "another role's user keeps hers")
 	_, anon := cache.payloads.Get("who=anon|hide_deleted=false|dims=models")
 	assert.True(t, anon, "the anonymous partition belongs to no caller")
+}
+
+func liveTicketsLeaveWithTheirCaller(t *testing.T) {
+	live := livestoretest.New(t)
+	tickets, err := newLiveTicketTable(live)
+	require.NoError(t, err)
+	h := &WebRTCLiveHandler{tickets: tickets}
+	h.watchTicketEviction()
+	closed := make(chan struct{})
+	relay := &webrtcRelay{onClose: func() { close(closed) }}
+	ticket := &liveConnectionTicket{id: "ticket-a", owner: "vk-1"}
+	tickets.Put(ticket.id, ticket)
+	tickets.Put("ticket-b", &liveConnectionTicket{id: "ticket-b", owner: "vk-2"})
+	h.registerRelay("ticket:"+ticket.id, relay)
+	live.DeleteByLabel(registry.CallerLabel(schemas.MCPAuthModeVK, "vk-1"))
+	_, ok := tickets.Get(ticket.id)
+	assert.False(t, ok)
+	_, ok = tickets.Get("ticket-b")
+	assert.True(t, ok)
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("waiting relay was not closed on caller eviction")
+	}
 }

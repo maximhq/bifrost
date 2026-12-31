@@ -36,6 +36,7 @@ type fakeOpenAI struct {
 	sessions       map[string]*fakeSession
 	waiters        map[string]chan *fakeSession // marker → the session that carries it
 	ticketAnswers  map[string]string
+	voices         map[string]string
 }
 
 // fakeSession is one live session on the fake: its connections (primary and sidebands) and
@@ -197,6 +198,7 @@ func startFakeOpenAI(addr string) (*fakeOpenAI, error) {
 		sessions:      map[string]*fakeSession{},
 		waiters:       map[string]chan *fakeSession{},
 		ticketAnswers: map[string]string{},
+		voices:        map[string]string{},
 	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -224,6 +226,36 @@ func (f *fakeOpenAI) route(w http.ResponseWriter, r *http.Request) {
 	}
 	path := strings.TrimPrefix(livePath, "/v1/live/sessions")
 	switch {
+	case livePath == "/v1/audio/voices" && r.Method == http.MethodPost:
+		var input struct {
+			Name   string `json:"name"`
+			Prompt string `json:"prompt"`
+		}
+		if json.NewDecoder(r.Body).Decode(&input) != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid voice")
+			return
+		}
+		f.mu.Lock()
+		f.nextID++
+		id := fmt.Sprintf("voice_stream_%s_%d", f.run, f.nextID)
+		f.voices[id] = r.Header.Get("Authorization")
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"object": "audio.voice", "id": id, "name": input.Name, "prompt": input.Prompt, "type": "prompt"})
+	case strings.HasPrefix(livePath, "/v1/audio/voices/") && r.Method == http.MethodDelete:
+		id := strings.TrimPrefix(livePath, "/v1/audio/voices/")
+		f.mu.Lock()
+		auth, exists := f.voices[id]
+		if exists && auth == r.Header.Get("Authorization") {
+			delete(f.voices, id)
+		}
+		f.mu.Unlock()
+		if !exists || auth != r.Header.Get("Authorization") {
+			writeOpenAIError(w, http.StatusNotFound, "voice_not_found", "unknown voice")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "deleted": true})
 	case livePath == "/v1/live/connections" && r.Method == http.MethodPost:
 		f.serveWebRTCCreate(w, r, upstream)
 	case strings.HasPrefix(livePath, "/v1/live/connections/") && r.Method == http.MethodPost:

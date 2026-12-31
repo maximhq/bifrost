@@ -15,6 +15,7 @@ export default function LiveVoiceLibrary({
 	voices,
 	disabled,
 	onUpdate,
+	onRemove,
 	onRefresh,
 	onSelect,
 }: {
@@ -23,6 +24,7 @@ export default function LiveVoiceLibrary({
 	voices: SavedVoice[];
 	disabled: boolean;
 	onUpdate: (directory: VoiceDirectory) => void;
+	onRemove: (id: string) => void;
 	onRefresh: () => Promise<VoiceDirectory>;
 	onSelect: (voice: SavedVoice) => void;
 }) {
@@ -38,6 +40,7 @@ export default function LiveVoiceLibrary({
 	const [importName, setImportName] = useState("");
 	const [importPrompt, setImportPrompt] = useState("");
 	const [pendingDelete, setPendingDelete] = useState<SavedVoice>();
+	const [created, setCreated] = useState<SavedVoice>();
 
 	const remember = (voice: SavedVoice) => {
 		onSelect(voice);
@@ -56,6 +59,16 @@ export default function LiveVoiceLibrary({
 			setBusy(false);
 		}
 	};
+	// A confirmed upstream mutation is independent of the subsequent directory read.
+	// 中文：已成功的上游写操作与后续目录读取分开；刷新失败时不重复付费创建。
+	const refreshCreated = async (voice: SavedVoice) => {
+		const directory = await onRefresh();
+		onUpdate(directory);
+		const saved = directory.custom.find((entry) => entry.id === voice.id);
+		if (!saved) throw new Error(`${t("voiceStorageError")} ${voice.id}`);
+		setCreated(undefined);
+		remember(saved);
+	};
 	const create = () =>
 		run(async () => {
 			const voice = await createVoice(virtualKey, provider, {
@@ -64,19 +77,22 @@ export default function LiveVoiceLibrary({
 				...(model !== "auto" ? { model } : {}),
 				...(script.trim() ? { script_hint: script.trim() } : {}),
 			});
-			const directory = await onRefresh();
-			const saved = directory.custom.find((entry) => entry.id === voice.id);
-			if (!saved) throw new Error(`${t("voiceStorageError")} ${voice.id}`);
-			remember(saved);
+			setCreated(voice);
 			setName("");
 			setPrompt("");
 			setScript("");
+			try {
+				await refreshCreated(voice);
+			} catch (error) {
+				throw new Error(`${voice.id}: ${String(error)}`);
+			}
 		});
 	const remove = (voice: SavedVoice) =>
 		run(async () => {
 			await deleteVoice(virtualKey, provider, voice);
-			onUpdate(await onRefresh());
+			onRemove(voice.id);
 			setPendingDelete(undefined);
+			onUpdate(await onRefresh());
 		});
 
 	return (
@@ -109,6 +125,14 @@ export default function LiveVoiceLibrary({
 					<DialogTitle>{t("manageVoices")}</DialogTitle>
 					<DialogDescription>{t("voiceLibraryHint")}</DialogDescription>
 				</DialogHeader>
+				{created && (
+					<div className="space-y-2">
+						<p className="text-sm break-all">{created.id}</p>
+						<Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void run(() => refreshCreated(created))}>
+							{t("common:retry")}
+						</Button>
+					</div>
+				)}
 				{issue && (
 					<pre role="alert" className="text-destructive max-h-40 overflow-auto text-xs break-all whitespace-pre-wrap">
 						{issue}
@@ -200,7 +224,7 @@ export default function LiveVoiceLibrary({
 					/>
 					<Button
 						type="button"
-						disabled={busy || !name.trim() || !prompt.trim()}
+						disabled={busy || !!created || !name.trim() || !prompt.trim()}
 						onClick={() => void create()}
 						data-testid="live-voice-create"
 					>

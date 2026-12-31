@@ -201,8 +201,10 @@ describe("Vite dev proxy", () => {
 		expect(originMatchesHost(r)).toBe(true);
 	});
 
-	it("forwards only documented custom voice management methods", async () => {
+	it("forwards Live signaling and documented custom voice management methods", async () => {
 		for (const [method, path] of [
+			["POST", "/openai/v1/live/sessions"],
+			["POST", "/openai/v1/live/sessions/sess_test/fork"],
 			["POST", "/openai/v1/audio/voices"],
 			["GET", "/bifrost/live/voices"],
 			["POST", "/bifrost/live/voices"],
@@ -216,6 +218,8 @@ describe("Vite dev proxy", () => {
 		for (const [method, url] of [
 			["GET", "/oauth2/device/verify"],
 			["GET", "/v1/responses"],
+			["GET", "/openai/v1/live/sessions"],
+			["GET", "/openai/v1/live/sessions/sess_test/fork"],
 			["GET", "/openai/v1/audio/voices"],
 			["DELETE", "/bifrost/live/voices"],
 			["GET", "/openai/v1/audio/voices/voice_test"],

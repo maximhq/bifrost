@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/pion/webrtc/v4"
 	"github.com/valyala/fasthttp"
 )
@@ -32,7 +33,7 @@ type liveConnectionTicket struct {
 	expiresAt      time.Time
 	timer          *time.Timer
 	active, closed bool
-	retire         func(*liveConnectionTicket)
+	retire         func(*liveConnectionTicket, *liveConnectionTicket) bool
 	retired        bool
 }
 
@@ -73,12 +74,12 @@ func (t *liveConnectionTicket) closePending() {
 
 // retireRoute replaces the live handle with a small route-only entry for a possible refresh.
 // 中文：连接已经启动或过期后释放 PeerConnection 引用，只短期保留刷新需要的身份信息。
-func (t *liveConnectionTicket) retireRoute() {
+func (t *liveConnectionTicket) retireRoute() bool {
 	if t.retired || t.id == "" {
-		return
+		return false
 	}
 	t.retired = true
-	t.retire(&liveConnectionTicket{
+	return t.retire(t, &liveConnectionTicket{
 		id: t.id, owner: t.owner, providerKey: t.providerKey, keyID: t.keyID,
 		keyFingerprint: t.keyFingerprint, closed: true, retired: true,
 	})
@@ -93,9 +94,16 @@ func (t *liveConnectionTicket) activate(relay *webrtcRelay, answer string) {
 		go relay.close()
 		return
 	}
+	// An evicted ticket must not start a provider session or reinsert its route.
+	// 中文：被撤销的票据不能激活上游，也不能重新写入缓存。
+	if !t.retireRoute() {
+		t.closed = true
+		t.mu.Unlock()
+		go relay.close()
+		return
+	}
 	t.active = true
 	t.timer.Stop()
-	t.retireRoute()
 	admission := t.admission
 	t.mu.Unlock()
 
@@ -202,7 +210,13 @@ func (h *WebRTCLiveHandler) handleConnection(ctx *fasthttp.RequestCtx) {
 	ticket := &liveConnectionTicket{
 		owner: owner, admission: admission, providerKey: target.providerKey, keyID: admission.key.ID,
 		keyFingerprint: sha256.Sum256([]byte(admission.key.Value.GetValue())),
-		retire:         func(route *liveConnectionTicket) { h.tickets.PutWithTTL(route.id, route, liveTicketRefreshGrace) },
+		retire: func(current, route *liveConnectionTicket) bool {
+			ok := livestore.CompareAndSwap(h.tickets, route.id, current, route)
+			if ok {
+				h.unregisterRelay("ticket:" + route.id)
+			}
+			return ok
+		},
 	}
 	messages := &liveWebRTCMessages{clientEvents: clientEvents, ticket: ticket}
 	ticket.messages = messages
@@ -254,6 +268,7 @@ func (h *WebRTCLiveHandler) handleConnection(ctx *fasthttp.RequestCtx) {
 		onClose: func() {
 			h.unregisterRelay(sessionID)
 			ticket.mu.Lock()
+			h.unregisterRelay("ticket:" + ticket.id)
 			if ticket.admission != nil {
 				ticket.admission.cancel()
 			}
@@ -287,6 +302,7 @@ func (h *WebRTCLiveHandler) handleConnection(ctx *fasthttp.RequestCtx) {
 	}
 	ticket.id, ticket.answer = created.ID, answer
 	ticket.setExpiry(created.ExpiresAt)
+	h.registerRelay("ticket:"+ticket.id, messages.relay)
 	h.tickets.Put(ticket.id, ticket)
 	ticket.mu.Unlock()
 	if previous != nil && !previous.active && previous.messages != nil {

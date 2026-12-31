@@ -16,6 +16,12 @@
           "models": ["*"]
         }
       ],
+      "passthrough": {
+        "allowed_routes": [
+          {"methods": ["POST"], "path": "/v1/audio/voices"},
+          {"methods": ["DELETE"], "path": "/v1/audio/voices/*"}
+        ]
+      },
       "network_config": {
         "base_url": "http://127.0.0.1:9411",
         "default_request_timeout_in_seconds": 60

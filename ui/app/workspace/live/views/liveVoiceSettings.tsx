@@ -149,6 +149,14 @@ export default function LiveVoiceSettings({
 										if (savedVoice && !directory.custom.some((voice) => voice.id === savedVoice.id))
 											change({ voiceInput: "", voiceDescription: "", savedScope: undefined });
 									}}
+									onRemove={(id) => {
+										library.update({
+											built_in: library.builtIn,
+											custom: library.voices.filter((voice) => voice.id !== id),
+											writable: library.writable,
+										});
+										if (value.voiceInput === id) change({ voiceInput: "", voiceDescription: "", savedScope: undefined });
+									}}
 									onRefresh={library.refresh}
 									onSelect={choose}
 								/>

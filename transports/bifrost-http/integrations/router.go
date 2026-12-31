@@ -589,6 +589,7 @@ type PassthroughConfig struct {
 	// admit it on that name while the upstream runs the nested one, so it is refused with a 400.
 	NestedModelPath func(method, path string) bool
 
+	UnaryPath     func(method, path string) bool   // optional: excludes unary operations from generic stream detection
 	StreamingPath func(method, path string) bool   // optional: decides which requests stream, replacing the generic markers
 	ModelFreePath func(method, path string) bool   // optional: requests that run no model, so model allowlists are skipped
 	PathModel     func(path string) string         // optional: the model a provider-shaped path addresses, used for key selection and governance
@@ -609,6 +610,9 @@ type PassthroughConfig struct {
 // stream and an accepted identifier (a knowledge-base id containing "stream") must not change that.
 // Without it the path names a stream or the body asks for one.
 func (c *PassthroughConfig) streams(method, path string, bodyStream bool) bool {
+	if c.UnaryPath != nil && c.UnaryPath(method, path) {
+		return false
+	}
 	if c.StreamingPath != nil {
 		return c.StreamingPath(method, path)
 	}
@@ -4210,6 +4214,11 @@ func (g *GenericRouter) handlePassthroughNonStream(
 		default:
 			ctx.Response.Header.Set(k, v)
 		}
+	}
+	// Only the gateway's own directory operation may emit this warning.
+	// 中文：只透出本地目录操作生成的警告，不接受上游伪造的同名头。
+	if warning, ok := bifrostCtx.TrustedValue(voiceDirectoryWarningKey{}).(string); ok {
+		ctx.Response.Header.Set("x-bifrost-voice-directory-warning", warning)
 	}
 	// Passthrough forwards provider bytes 1:1, so extra_fields can't ride the body —
 	identityFields := resp.ExtraFields

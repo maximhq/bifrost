@@ -28,9 +28,21 @@ type webrtcVideoInput struct {
 // 中文：必须在浏览器 Offer 生效后、上游 Offer 创建前调用；没有视频输入时保持原来
 // 的音频行为。收到多路视频或无法直接转发的编码时明确报错，而不是在 VPS 上转码。
 func (r *webrtcRelay) configureVideoInput(setup webrtcRelaySetup) *schemas.BifrostError {
+	// Pion can retain a recvonly transceiver for a rejected (port-zero) video m-line.
+	// 中文：端口为零表示视频已被拒绝，不应触发仅音频模型的视频能力检查。
+	rejected := make(map[string]bool)
+	if remote := r.downstreamPC.RemoteDescription(); remote != nil {
+		if description, err := remote.Unmarshal(); err == nil {
+			for _, media := range description.MediaDescriptions {
+				if mid, ok := media.Attribute("mid"); ok && media.MediaName.Port.Value == 0 {
+					rejected[mid] = true
+				}
+			}
+		}
+	}
 	var incoming *webrtc.RTPTransceiver
 	for _, transceiver := range r.downstreamPC.GetTransceivers() {
-		if transceiver.Kind() != webrtc.RTPCodecTypeVideo {
+		if transceiver.Kind() != webrtc.RTPCodecTypeVideo || rejected[transceiver.Mid()] {
 			continue
 		}
 		direction := transceiver.Direction()

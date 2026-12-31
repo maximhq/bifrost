@@ -2,6 +2,7 @@ package integrations
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,8 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -108,7 +111,29 @@ func TestOpenAIVoiceRoutes(t *testing.T) {
 // real grants and a real SQLite config store, with a deterministic key resolver.
 type voiceDirectoryTestStore struct {
 	mockHandlerStore
-	store configstore.ConfigStore
+	store  configstore.ConfigStore
+	shared *lib.SharedTables
+}
+
+func (s *voiceDirectoryTestStore) GetSharedTables() *lib.SharedTables { return s.shared }
+
+type failingVoiceDeleteStore struct {
+	configstore.ConfigStore
+	fail bool
+}
+
+func (s *failingVoiceDeleteStore) DeleteProviderObject(ctx context.Context, id string) error {
+	if s.fail {
+		return errors.New("simulated directory delete failure")
+	}
+	return s.ConfigStore.DeleteProviderObject(ctx, id)
+}
+
+func newVoiceCatalogTest(t *testing.T) liveVoiceCatalog {
+	t.Helper()
+	table, err := livestoretest.New(t).NewTable[string, []string](context.Background(), "live-voice-catalog")
+	require.NoError(t, err)
+	return liveVoiceCatalog{voices: table}
 }
 
 func (s *voiceDirectoryTestStore) GetConfigStore() configstore.ConfigStore { return s.store }
@@ -140,19 +165,23 @@ func (voiceDirectoryTestAccess) ResolveAccess(ctx *schemas.BifrostContext) (sche
 // owner scopes, original key pin, import, and delete only after upstream success.
 // 中文：覆盖数据库重启、虚拟密钥隔离、原始上游 key、导入及上游成功后才删除。
 func TestOpenAIVoiceDirectorySync(t *testing.T) {
-	var deleteFails atomic.Bool
+	var deleteFails, alreadyDeleted atomic.Bool
 	deleteFails.Store(true)
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("x-bifrost-voice-directory-warning", "forged provider warning")
 		if r.Method == "POST" {
-			_, _ = io.WriteString(w, `{"object":"audio.voice","id":"voice_tutor","name":"Tutor","prompt":"Warm","type":"prompt","created_at":42}`)
+			_, _ = io.WriteString(w, `{"object":"audio.voice","id":"voice_stream_tutor","name":"Tutor","prompt":"Warm","type":"prompt","created_at":42}`)
 		} else if deleteFails.Load() {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, `{"error":{"message":"try again"}}`)
+		} else if alreadyDeleted.Swap(true) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":{"message":"voice not found"}}`)
 		} else {
-			_, _ = io.WriteString(w, `{"id":"voice_tutor","deleted":true}`)
+			_, _ = io.WriteString(w, `{"id":"voice_stream_tutor","deleted":true}`)
 		}
 	}))
 	defer server.Close()
@@ -166,6 +195,9 @@ func TestOpenAIVoiceDirectorySync(t *testing.T) {
 		return store
 	}
 	store := openStore()
+	wrapped := &failingVoiceDeleteStore{ConfigStore: store}
+	config := &lib.Config{}
+	require.NoError(t, config.AttachLiveStore(livestoretest.New(t)))
 	t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
 		Account: openAIVoiceTestAccount{
@@ -181,12 +213,13 @@ func TestOpenAIVoiceDirectorySync(t *testing.T) {
 	t.Cleanup(client.Shutdown)
 	newRouter := func() *router.Router {
 		r := router.New()
-		handlerStore := &voiceDirectoryTestStore{store: store}
+		handlerStore := &voiceDirectoryTestStore{store: wrapped, shared: config.GetSharedTables()}
 		NewOpenAIVoiceRouter(client, handlerStore, voiceDirectoryTestAccess{}, logger).RegisterRoutes(r)
 		NewOpenAIPassthroughRouter(client, handlerStore, voiceDirectoryTestAccess{}, logger).RegisterRoutes(r)
 		return r
 	}
 	r := newRouter()
+	var warning string
 	send := func(method, path, key, body string, status int) []byte {
 		t.Helper()
 		var ctx fasthttp.RequestCtx
@@ -199,6 +232,7 @@ func TestOpenAIVoiceDirectorySync(t *testing.T) {
 		ctx.Request.SetBodyString(body)
 		r.Handler(&ctx)
 		require.Equal(t, status, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
+		warning = string(ctx.Response.Header.Peek("x-bifrost-voice-directory-warning"))
 		return append([]byte(nil), ctx.Response.Body()...)
 	}
 	list := func(key string) liveVoiceDirectoryResponse {
@@ -215,26 +249,38 @@ func TestOpenAIVoiceDirectorySync(t *testing.T) {
 	require.Empty(t, list(a).Custom)
 	require.Empty(t, list(b).Custom)
 	send("GET", "/bifrost/live/voices", "sk-bf-invalid", "", 401)
-	raw := send("POST", "/openai/v1/audio/voices", a, `{"type":"prompt","name":"Tutor","prompt":"Warm"}`, 200)
-	require.Contains(t, string(raw), "voice_tutor")
+	raw := send("POST", "/openai_passthrough/v1/audio/voices", a, `{"type":"prompt","name":"Tutor","prompt":"Warm","stream":true}`, 200)
+	require.Contains(t, string(raw), "voice_stream_tutor")
+	require.Empty(t, warning, "provider cannot spoof gateway warnings")
 	entries := list(a).Custom
 	require.Len(t, entries, 1)
-	require.Equal(t, "voice_tutor", entries[0].ID)
+	require.Equal(t, "voice_stream_tutor", entries[0].ID)
 	require.Equal(t, "openai-speech-test-key", entries[0].KeyID)
 	require.Empty(t, list(b).Custom)
 	require.Empty(t, list("").Custom)
 	require.EqualValues(t, 1, calls.Load(), "directory listing is local to the gateway")
 	require.NoError(t, store.Close(context.Background()))
 	store = openStore()
+	wrapped.ConfigStore = store
 	r = newRouter()
 	require.Equal(t, entries, list(a).Custom, "a fresh router/database connection loads the same directory")
-	send("POST", "/bifrost/live/voices", b, `{"id":"voice_tutor","name":"Other"}`, 404)
-	send("DELETE", "/openai_passthrough/v1/audio/voices/voice_tutor", b, "", 404)
+	send("POST", "/bifrost/live/voices", b, `{"id":"voice_stream_tutor","name":"Other"}`, 404)
+	send("DELETE", "/openai_passthrough/v1/audio/voices/voice_stream_tutor", b, "", 404)
 	require.EqualValues(t, 1, calls.Load(), "another virtual key never reaches the upstream")
-	send("DELETE", "/openai/v1/audio/voices/voice_tutor", a, "", 429)
+	send("DELETE", "/openai/v1/audio/voices/voice_stream_tutor", a, "", 429)
 	require.Equal(t, entries, list(a).Custom)
 	deleteFails.Store(false)
-	send("DELETE", "/openai/v1/audio/voices/voice_tutor", a, "", 200)
+	wrapped.fail = true
+	send("DELETE", "/openai/v1/audio/voices/voice_stream_tutor", a, "", 200)
+	require.Contains(t, warning, "directory update failed")
+	require.Equal(t, entries, list(a).Custom)
+	wrapped.fail = false
+	beforeRetry := calls.Load()
+	require.Empty(t, list(a).Custom, "a directory read can reconcile deletion without another provider call")
+	require.Equal(t, beforeRetry, calls.Load())
+	retry := send("DELETE", "/openai_passthrough/v1/audio/voices/voice_stream_tutor", a, "", 404)
+	require.JSONEq(t, `{"error":{"message":"voice not found"}}`, string(retry))
+	require.Empty(t, warning)
 	require.Empty(t, list(a).Custom)
 	send("POST", "/bifrost/live/voices", b, `{"id":"voice_imported","name":"Imported","key_id":"untrusted"}`, 200)
 	imported := list(b).Custom
@@ -242,6 +288,8 @@ func TestOpenAIVoiceDirectorySync(t *testing.T) {
 	require.Equal(t, "voice_imported", imported[0].ID)
 	require.Empty(t, imported[0].KeyID)
 	require.Empty(t, list(a).Custom)
+	send("DELETE", "/openai/v1/audio/voices/voice_imported", b, "", 404)
+	require.Equal(t, imported, list(b).Custom, "an unconfirmed 404 is not permission to remove the directory record")
 	send("DELETE", "/bifrost/live/voices", b, "", 405)
 }
 
@@ -289,7 +337,7 @@ func TestOpenAIVoiceCatalogRefresh(t *testing.T) {
 	schema := liveVoiceSchemaFixture("alloy", "marin", "old")
 	cache := filepath.Join(t.TempDir(), liveVoiceCacheFile)
 	logger := bifrost.NewNoOpLogger()
-	directory := &voiceDirectory{logger: logger}
+	directory := &voiceDirectory{logger: logger, builtIn: newVoiceCatalogTest(t)}
 	// The response must read the live snapshot instead of a fixed slice.
 	before, denied := directory.list(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), schemas.OpenAI, "")
 	require.Nil(t, denied)
@@ -338,7 +386,7 @@ func TestOpenAIVoiceCatalogRefresh(t *testing.T) {
 	guide = "<html>Access denied</html>"
 	require.Error(t, directory.builtIn.refresh(ctx, client, logger, cache))
 	require.Equal(t, want, directory.builtIn.list())
-	var restarted liveVoiceCatalog
+	restarted := newVoiceCatalogTest(t)
 	require.NoError(t, restarted.loadCache(cache))
 	require.Equal(t, want, restarted.list())
 }
@@ -376,7 +424,7 @@ func TestOpenAIVoiceCatalogWorker(t *testing.T) {
 	})}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var catalog liveVoiceCatalog
+	catalog := newVoiceCatalogTest(t)
 	cache := filepath.Join(t.TempDir(), liveVoiceCacheFile)
 	done := make(chan struct{})
 	go func() {
@@ -396,7 +444,7 @@ func TestOpenAIVoiceCatalogWorker(t *testing.T) {
 	// The cache and fallback work without an upstream request after restart.
 	t.Setenv("BIFROST_LIVE_VOICE_SYNC_ENABLED", "false")
 	before := calls.Load()
-	router := &OpenAIVoiceRouter{GenericRouter: &GenericRouter{logger: bifrost.NewNoOpLogger()}, directory: &voiceDirectory{}}
+	router := &OpenAIVoiceRouter{GenericRouter: &GenericRouter{logger: bifrost.NewNoOpLogger()}, directory: &voiceDirectory{builtIn: newVoiceCatalogTest(t)}}
 	router.StartVoiceCatalogSync(context.Background(), client, filepath.Dir(cache))
 	require.Equal(t, []string{"marin"}, router.directory.builtIn.list())
 	require.Equal(t, before, calls.Load())

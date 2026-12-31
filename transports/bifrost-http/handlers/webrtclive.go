@@ -11,6 +11,7 @@ import (
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/pion/webrtc/v4"
@@ -45,11 +46,39 @@ func NewWebRTCLiveHandler(client *bifrost.Bifrost, config *lib.Config, network *
 	if config.LiveStore == nil {
 		return nil, MissingDependency("webrtc live", "config.LiveStore")
 	}
-	tickets, err := config.LiveStore.NewTable[string, *liveConnectionTicket](context.Background(), "live-webrtc-tickets", livestore.HoldsHandles())
+	tickets, err := newLiveTicketTable(config.LiveStore)
 	if err != nil {
 		return nil, err
 	}
-	return &WebRTCLiveHandler{gateway: &liveGateway{client: client, config: config, handlerStore: config}, network: network, tickets: tickets}, nil
+	h := &WebRTCLiveHandler{gateway: &liveGateway{client: client, config: config, handlerStore: config}, network: network, tickets: tickets}
+	h.watchTicketEviction()
+	return h, nil
+}
+
+// Caller-keyed: removing a virtual key evicts its waiting and retired tickets.
+// 中文：虚拟密钥撤销时，同步撤销尚未启用以及已失效的连接票据。
+func newLiveTicketTable(live *livestore.Store) (*livestore.Table[string, *liveConnectionTicket], error) {
+	return live.NewTable[string, *liveConnectionTicket](context.Background(), "live-webrtc-tickets",
+		livestore.HoldsHandles(), livestore.WithTTL(liveTicketRefreshGrace),
+		livestore.WithLabels(func(_ string, ticket *liveConnectionTicket) []string {
+			if ticket.owner == "" {
+				return nil
+			}
+			return []string{registry.CallerLabel(schemas.MCPAuthModeVK, ticket.owner)}
+		}))
+}
+
+func (h *WebRTCLiveHandler) watchTicketEviction() {
+	h.tickets.OnDelete(func(id string, _ int64) {
+		// Only a waiting ticket has an entry in the relay registry under this key.
+		// 中文：仅等待启动的连接以票据 ID 登记；已启动的会话仍由原有生命周期管理。
+		h.mu.Lock()
+		relay := h.relays["ticket:"+id]
+		h.mu.Unlock()
+		if relay != nil {
+			go relay.close()
+		}
+	})
 }
 
 // RegisterRoutes registers session create at the base path and the OpenAI integration paths. The

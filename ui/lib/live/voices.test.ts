@@ -77,6 +77,18 @@ describe("Custom voice directory and official API", () => {
 		);
 	});
 
+	it("preserves the returned voice ID when successful creation has a gateway directory warning", async () => {
+		const voice = { id: "voice_paid", name: "Tutor", prompt: "Warm" };
+		const raw = JSON.stringify(voice);
+		http.mockResolvedValueOnce(
+			new Response(raw, { status: 201, headers: { "x-bifrost-voice-directory-warning": "directory unavailable" } }),
+		);
+		expect(await createVoice("", "openai", { name: "Tutor", prompt: "Warm" })).toEqual({
+			...voice,
+			directoryWarning: "directory unavailable\n" + raw,
+		});
+	});
+
 	it("preserves upstream and gateway error bodies", async () => {
 		const raw = '{ "error": {"message":"Voice creation not enabled","future":123} }';
 		http.mockResolvedValueOnce(new Response(raw, { status: 403 }));

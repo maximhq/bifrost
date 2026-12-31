@@ -565,6 +565,16 @@ func TestLiveSidebandRelayReportsHowItEnded(t *testing.T) {
 		require.NotNil(t, err, "the row records the failure the client was told about")
 		assert.Equal(t, 502, *err.StatusCode)
 	})
+	t.Run("upstream abnormal close frame", func(t *testing.T) {
+		app, openai, ended := start(t)
+		require.NoError(t, openai.WriteControl(ws.CloseMessage, ws.FormatCloseMessage(ws.CloseInternalServerErr, "provider failed"), time.Now().Add(time.Second)))
+		_, _, closeErr := app.ReadMessage()
+		require.True(t, ws.IsCloseError(closeErr, ws.CloseInternalServerErr))
+		require.Contains(t, closeErr.Error(), "provider failed")
+		failure := wait(t, ended)
+		require.NotNil(t, failure)
+		assert.Equal(t, 502, *failure.StatusCode)
+	})
 	t.Run("client leaves", func(t *testing.T) {
 		app, _, ended := start(t)
 		require.NoError(t, app.Close())

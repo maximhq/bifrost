@@ -649,10 +649,10 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_on_client_disconnect_json_column"}, run: migrationAddOnClientDisconnectJSONColumn},
 	{IDs: []string{"add_mcp_last_user_credential_columns"}, run: migrationAddMCPLastUserCredentialColumns},
 	{IDs: []string{"add_batch_jobs_target_model_column"}, run: migrationAddBatchJobsTargetModelColumn},
-	{IDs: []string{"add_live_session_route_column"}, run: migrationAddLiveSessionRouteColumn},
-	{IDs: []string{"add_voice_metadata_column"}, run: migrationAddVoiceMetadataColumn},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 	{IDs: []string{safeguardThresholdsMigrationID}, run: migrateSafeguardThresholdColumns},
+	{IDs: []string{"add_live_session_route_column"}, run: migrationAddLiveSessionRouteColumn},
+	{IDs: []string{"add_voice_metadata_column"}, run: migrationAddVoiceMetadataColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added

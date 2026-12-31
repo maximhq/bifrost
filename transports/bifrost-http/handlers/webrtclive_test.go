@@ -960,8 +960,22 @@ func TestLiveWebRTCVideoRTPRelay(t *testing.T) {
 
 func testLiveWebRTCVideoRTPRelay(t *testing.T, dynamic bool, network *WebRTCNetwork) {
 	SetLogger(&mockLogger{})
-	browser := newWebRTCTestPeer(t)
-	_, err := browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	// Register a browser-specific H.264 payload type rather than using Pion's
+	// default on both relay legs. 中文：浏览器与上游使用不同的 Payload Type。
+	engine := &webrtc.MediaEngine{}
+	require.NoError(t, engine.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2, SDPFmtpLine: "minptime=10;useinbandfec=1"},
+		PayloadType:        111,
+	}, webrtc.RTPCodecTypeAudio))
+	require.NoError(t, engine.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", RTCPFeedback: []webrtc.RTCPFeedback{{Type: "nack", Parameter: "pli"}}},
+		PayloadType:        120,
+	}, webrtc.RTPCodecTypeVideo))
+	pc, err := webrtc.NewAPI(webrtc.WithMediaEngine(engine)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pc.Close() })
+	browser := &webrtcTestPeer{pc: pc, messages: make(chan string, 64), opened: make(chan struct{})}
+	_, err = browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
 	require.NoError(t, err)
 
 	camera, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{
@@ -1000,6 +1014,7 @@ func testLiveWebRTCVideoRTPRelay(t *testing.T, dynamic bool, network *WebRTCNetw
 		provider.pc.OnDataChannel(provider.bind)
 	}
 	received := make(chan *rtp.Packet, 16)
+	var upstreamPayloadType webrtc.PayloadType
 	provider.pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		if track.Kind() != webrtc.RTPCodecTypeVideo {
 			return
@@ -1033,6 +1048,13 @@ func testLiveWebRTCVideoRTPRelay(t *testing.T, dynamic bool, network *WebRTCNetw
 		exchangeSDP: func(upstreamOffer string) (string, *schemas.BifrostError) {
 			require.Contains(t, upstreamOffer, "m=video ")
 			require.NoError(t, provider.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: upstreamOffer}))
+			for _, transceiver := range provider.pc.GetTransceivers() {
+				if transceiver.Kind() == webrtc.RTPCodecTypeVideo {
+					upstreamCodec, ok := selectLiveVideoCodec(transceiver.Receiver().GetParameters().Codecs)
+					require.True(t, ok)
+					upstreamPayloadType = upstreamCodec.PayloadType
+				}
+			}
 			providerAnswer, answerErr := provider.pc.CreateAnswer(nil)
 			require.NoError(t, answerErr)
 			return gatheredSDP(t, provider.pc, providerAnswer), nil
@@ -1082,6 +1104,8 @@ func testLiveWebRTCVideoRTPRelay(t *testing.T, dynamic bool, network *WebRTCNetw
 			t.Fatal("provider did not receive camera RTP")
 		}
 	}
+	assert.NotEqual(t, codec.PayloadType, upstreamPayloadType)
+	assert.Equal(t, uint8(upstreamPayloadType), got.PayloadType)
 	assert.Equal(t, payload, got.Payload)
 	assert.True(t, got.Marker)
 	assert.Positive(t, got.SequenceNumber)
@@ -1356,4 +1380,23 @@ func TestLiveWebRTCUnusedTicketNeverBillsDuration(t *testing.T) {
 	assert.Nil(t, posts[0].resp, "an unused ticket never becomes a billable voice session")
 	assert.Zero(t, meter.minimumSeconds)
 	assert.Zero(t, meter.lastReportedSeconds())
+}
+
+func TestLiveRejectedVideoSectionDoesNotBlockAudio(t *testing.T) {
+	browser := newWebRTCTestPeer(t)
+	_, err := browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+	_, err = browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	require.NoError(t, err)
+	offer, err := browser.pc.CreateOffer(nil)
+	require.NoError(t, err)
+	offer.SDP = strings.Replace(offer.SDP, "m=video 9 ", "m=video 0 ", 1)
+	require.Contains(t, offer.SDP, "m=video 0 ")
+	downstream := newWebRTCTestPeer(t)
+	require.NoError(t, downstream.pc.SetRemoteDescription(offer))
+	relay := &webrtcRelay{downstreamPC: downstream.pc}
+	for _, model := range []string{"gpt-live-1", "gpt-live-1.1"} {
+		require.Nil(t, relay.configureVideoInput(webrtcRelaySetup{videoInputError: liveVideoInputError(model)}))
+		require.Nil(t, relay.videoInput)
+	}
 }

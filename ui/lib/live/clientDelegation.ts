@@ -46,8 +46,14 @@ async function callBackend(
 			model: `${backend.provider}/${backend.model}`,
 			instructions: BACKEND_INSTRUCTIONS,
 			input: [
-				...history.map(({ role, content }) => ({ role, content: content[0].text })),
-				...groupTranscript(transcript).map(({ role, text }) => ({ role, content: text })),
+				...history.map(({ role, content }) => ({
+					role,
+					content: content[0].text,
+				})),
+				...groupTranscript(transcript).map(({ role, text }) => ({
+					role,
+					content: text,
+				})),
 			],
 		}),
 		credentials: "omit",
@@ -106,6 +112,7 @@ function commentaryChunks(text: string) {
 interface DelegationTask {
 	id: string | null;
 	context?: TranscriptFragment[];
+	settling?: Promise<unknown>;
 }
 
 /**
@@ -144,20 +151,20 @@ export class ClientDelegation {
 		this.seen.add(delegation.id);
 		const offsetMs = typeof event.offset_ms === "number" ? event.offset_ms : undefined;
 		const manual = this.manual;
-		const manualContext = manual?.context;
-		if (manual?.id === null && manualContext) {
+		const id = delegation.id;
+		// Compare only after the automatic task's transcript has settled. If the
+		// manual reply finishes earlier, hold its result until this decision.
+		// 中文：等待自动委托的字幕完整后再比较；手动结果提前返回时也等待该判断。
+		const decision = new Promise<void>((resolve) => setTimeout(resolve, TRANSCRIPT_SETTLE_MS)).then(() => {
+			if (this.abort.signal.aborted || manual?.id !== null || !manual.context) return false;
 			const context = this.contextAt(offsetMs);
-			// Only adopt an in-flight manual request with the same transcript snapshot.
-			// Fragment identity also distinguishes a later utterance with identical words.
-			// 只复用字幕快照完全相同、尚未完成的手动请求；即使后来重复说了同一句话也不合并。
-			if (context.length === manualContext.length && context.every((fragment, index) => fragment === manualContext[index])) {
-				// Return the result once, under the real Live delegation ID rather than null.
-				// 用官方委托 ID 返回同一请求的结果，不再额外返回一份手动调用结果。
-				manual.id = delegation.id;
-				return;
-			}
-		}
-		void this.run(sessionId, { id: delegation.id }, offsetMs);
+			if (context.length !== manual.context.length || !context.every((fragment, index) => fragment === manual.context![index]))
+				return false;
+			manual.id = id;
+			return true;
+		});
+		if (manual?.id === null) manual.settling = Promise.all([manual.settling, decision]);
+		void this.run(sessionId, { id }, offsetMs, decision);
 	}
 
 	request(sessionId: string) {
@@ -173,11 +180,16 @@ export class ClientDelegation {
 
 	private commentary(delegationId: string | null, content: string) {
 		for (const chunk of commentaryChunks(content)) {
-			this.send({ type: "session.commentary.append", event_id: crypto.randomUUID(), delegation_id: delegationId, content: chunk });
+			this.send({
+				type: "session.commentary.append",
+				event_id: crypto.randomUUID(),
+				delegation_id: delegationId,
+				content: chunk,
+			});
 		}
 	}
 
-	private async run(sessionId: string, task: DelegationTask, offsetMs?: number) {
+	private async run(sessionId: string, task: DelegationTask, offsetMs?: number, adoption?: Promise<boolean>) {
 		const signal = this.abort.signal;
 		this.pending++;
 		this.onBusy(true);
@@ -185,18 +197,25 @@ export class ClientDelegation {
 			// The delegation event contains an ID, not a question. Use relevant
 			// transcript fragments up to its offset rather than subsequent speech.
 			// 委托事件仅含 ID，不含问题正文；以时间戳截取当时的对话，而非后续发言。
-			if (task.context === undefined) await new Promise((resolve) => setTimeout(resolve, TRANSCRIPT_SETTLE_MS));
+			if (adoption && (await adoption)) return;
 			if (signal.aborted) return;
 			const context = task.context ?? this.contextAt(offsetMs);
-			if (!context.some((fragment) => fragment.role === "user" && fragment.text.trim())) {
+			if (
+				!context.some((fragment) => fragment.role === "user" && fragment.text.trim()) &&
+				!this.history.some((message) => message.role === "user" && message.content[0].text.trim())
+			) {
+				await task.settling;
+				if (signal.aborted) return;
 				// A camera-only delegation may have no words to pass to the backend.
 				// 仅由画面触发的委托可能无文字上下文，不能虚构任务或白白调用后端。
 				this.commentary(task.id, "No caller transcript is available for the text backend. Ask the caller to describe what they need.");
 				return;
 			}
 			const answer = await callBackend(this.backend, this.virtualKey, sessionId, context, this.history, signal);
+			await task.settling;
 			if (!signal.aborted) this.commentary(task.id, answer);
 		} catch (error) {
+			await task.settling;
 			if (signal.aborted) return;
 			this.onError(error);
 			// Show the exact HTTP error in the playground, not in the model's prompt.

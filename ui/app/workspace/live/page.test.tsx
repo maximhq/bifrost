@@ -212,6 +212,77 @@ describe("Live playground client backend selection", () => {
 		expect((container.querySelector("#live-voice-input") as HTMLInputElement).value).toBe("");
 		expect(select("live-saved-voice").value).toBe("__manual__");
 	});
+	it("retains a created voice when directory refresh fails and retries only the list request", async () => {
+		change("live-voice", "__custom__");
+		await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="live-voice-library"]')!.click());
+		const formInput = (id: string, value: string) => {
+			act(() => {
+				const field = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(`#${id}`)!;
+				Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!.call(field, value);
+				field.dispatchEvent(new Event("input", { bubbles: true }));
+			});
+		};
+		formInput("voice-create-name", "New tutor");
+		formInput("voice-create-prompt", "Warm");
+		const voice = { id: "voice_paid", name: "New tutor", prompt: "Warm" };
+		vi.mocked(fetch)
+			.mockResolvedValueOnce(new Response(JSON.stringify(voice), { status: 201 }))
+			.mockRejectedValueOnce(new Error("directory offline"));
+		const create = document.querySelector<HTMLButtonElement>('[data-testid="live-voice-create"]')!;
+		await act(async () => create.click());
+		expect(create.disabled).toBe(true);
+		expect(document.querySelector('[role="dialog"]')?.textContent).toContain("voice_paid");
+		expect(document.querySelector('[role="dialog"] [role="alert"]')?.textContent).toContain("directory offline");
+		vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ built_in: ["marin"], custom: [voice], writable: true })));
+		const retry = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')).find((button) =>
+			/try again|retry/i.test(button.textContent ?? ""),
+		)!;
+		await act(async () => retry.click());
+		expect((container.querySelector("#live-voice-input") as HTMLInputElement).value).toBe("voice_paid");
+		expect(
+			vi.mocked(fetch).mock.calls.filter(([url, options]) => url === "/openai/v1/audio/voices" && options?.method === "POST"),
+		).toHaveLength(1);
+	});
+
+	it("clears the selected voice immediately after deletion even when refreshing fails", async () => {
+		change("live-voice", "__custom__");
+		change("live-saved-voice", "voice_tutor");
+		await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="live-voice-library"]')!.click());
+		const remove = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')).find((button) =>
+			/delete upstream voice|deleteVoice/i.test(button.textContent ?? ""),
+		)!;
+		act(() => remove.click());
+		vi.mocked(fetch)
+			.mockResolvedValueOnce(new Response(JSON.stringify({ id: "voice_tutor", deleted: true })))
+			.mockRejectedValueOnce(new Error("directory offline"));
+		await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="live-voice-delete-confirm"]')!.click());
+		expect((container.querySelector("#live-voice-input") as HTMLInputElement).value).toBe("");
+		expect(document.querySelector('[data-testid="live-voice-delete-confirm"]')).toBeNull();
+		expect(document.querySelector('[role="dialog"] [role="alert"]')?.textContent).toContain("directory offline");
+	});
+
+	it("imports a voice through the directory and selects it without creating an upstream voice", async () => {
+		change("live-voice", "__custom__");
+		await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="live-voice-library"]')!.click());
+		for (const [id, value] of [
+			["voice-import-id", "voice_imported"],
+			["voice-import-name", "Imported tutor"],
+		]) {
+			act(() => {
+				const field = document.querySelector<HTMLInputElement>(`#${id}`)!;
+				Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!.call(field, value);
+				field.dispatchEvent(new Event("input", { bubbles: true }));
+			});
+		}
+		vi.mocked(fetch).mockResolvedValueOnce(
+			new Response(JSON.stringify({ built_in: ["marin"], custom: [{ id: "voice_imported", name: "Imported tutor" }], writable: true })),
+		);
+		await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="live-voice-import"]')!.click());
+		expect((container.querySelector("#live-voice-input") as HTMLInputElement).value).toBe("voice_imported");
+		expect(fetch).toHaveBeenLastCalledWith("/bifrost/live/voices", expect.objectContaining({ method: "POST" }));
+		expect(vi.mocked(fetch).mock.calls.some(([url]) => url === "/openai/v1/audio/voices")).toBe(false);
+	});
+
 	it("uses official dropdown values and leaves optional input fields empty", () => {
 		expect(select("live-voice").value).toBe("marin");
 		expect(Array.from(select("live-voice").options, (option) => option.value)).toEqual([

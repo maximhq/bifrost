@@ -1,6 +1,3 @@
-- [feat]: GPT Live automatic-start Instant Connect and stored WebRTC/WebSocket fork routes reuse the existing session controller and RTP relay.
-[feat]: configure shared WebRTC UDP listener and advertised ICE endpoint, including browser-facing fixed port, ordinary upstream ICE, DNS refresh, Docker bridge port mapping, and an optional public port defaulting to the listener [@ethanalexanderxv](https://github.com/ethanalexanderxv)
-[feat]: relay GPT Live H.264 video over WebRTC without transcoding and add a Live playground [@ethanalexanderxv](https://github.com/ethanalexanderxv)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 [fix]: WebSocket Responses, Realtime, Live and speech sessions resolve the session id from their setup headers (`x-bf-session-id`, then a harness session header) and honour `x-bf-session-affinity` and `x-bf-session-ttl` as HTTP requests do, so they get session-based key stickiness, the same opt-out and TTL override, and the session id in logs. Existing WebSocket clients that already send `x-bf-session-id` or a harness session header (Codex sends `session-id`) are now pinned to one key per session unless they send `x-bf-session-affinity: off` [@Xytronix](https://github.com/Xytronix)
 
@@ -28,6 +25,8 @@
 - **Dependency security updates** - `golang.org/x/net` 0.62.0 (CVE-2026-78661 excessive resource use parsing HTML, CVE-2026-97045 incorrect HTML rendering), `github.com/klauspost/compress` 1.20.3 (CVE-2026-116591 crash processing compressed data) and `github.com/andybalholm/brotli` 1.2.8 (CVE-2026-111497 excessive memory use decompressing data).
 
 ## ✨ Features
+
+- **GPT Live** - Relay H.264 video without transcoding, support a configurable shared UDP listener and advertised ICE endpoint (including DNS refresh and Docker bridge mapping), and add the Live playground, automatic-start Instant Connect and stored session forks. [@ethanalexanderxv](https://github.com/ethanalexanderxv)
 
 - **CoreWeave Forge provider** - Added `coreweave_forge` provider config, key schema (`coreweave_forge_key_config.project`), and per-key API/config.json persistence
 - **Alchemy Provider** - New `alchemy` provider for chat, Responses, text completions, audio transcriptions, Decisions and list models

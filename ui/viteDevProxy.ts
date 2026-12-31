@@ -21,7 +21,7 @@ export function devServerProxy(port: string): Record<string, ProxyOptions> {
 		},
 		// Live session signaling is same-origin in development too; media follows the negotiated ICE path.
 		// 开发环境也使用同源会话信令，媒体则沿协商后的 ICE 路径传输。
-		"^/openai/v1/live/sessions$": {
+		"^/openai/v1/live/sessions(?:/[^/]+/fork)?$": {
 			target: `http://localhost:${port}`,
 			changeOrigin: false,
 			bypass: (req: IncomingMessage) => (req.method === "POST" ? undefined : req.url),

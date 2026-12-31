@@ -35,7 +35,7 @@ function headers(virtualKey: string, provider: string, keyID?: string): Record<s
 	};
 }
 
-async function voiceRequest(path: string, init: RequestInit): Promise<string> {
+async function voiceRequest(path: string, init: RequestInit, onWarning?: (warning: string) => void): Promise<string> {
 	const response = await fetch(withBasePath(path), {
 		...init,
 		credentials: "omit",
@@ -48,7 +48,10 @@ async function voiceRequest(path: string, init: RequestInit): Promise<string> {
 	// Show the success body (including the returned ID) with the gateway warning.
 	// 中文：上游成功但目录保存失败时，同时显示网关错误和原始响应中的音色 ID。
 	const warning = response.headers.get("x-bifrost-voice-directory-warning");
-	if (warning) throw new Error(warning + "\n" + raw);
+	if (warning) {
+		if (onWarning) onWarning(warning + "\n" + raw);
+		else throw new Error(warning + "\n" + raw);
+	}
 	return raw;
 }
 
@@ -83,13 +86,25 @@ export async function importVoice(
 	);
 }
 
-export async function createVoice(virtualKey: string, provider: string, input: VoicePrompt): Promise<SavedVoice> {
-	const raw = await voiceRequest("/openai/v1/audio/voices", {
-		method: "POST",
-		headers: headers(virtualKey, provider),
-		body: JSON.stringify({ type: "prompt", ...input }),
-	});
-	return voiceSchema.parse(JSON.parse(raw));
+export async function createVoice(
+	virtualKey: string,
+	provider: string,
+	input: VoicePrompt,
+): Promise<SavedVoice & { directoryWarning?: string }> {
+	let directoryWarning: string | undefined;
+	const raw = await voiceRequest(
+		"/openai/v1/audio/voices",
+		{
+			method: "POST",
+			headers: headers(virtualKey, provider),
+			body: JSON.stringify({ type: "prompt", ...input }),
+		},
+		(warning) => {
+			directoryWarning = warning;
+		},
+	);
+	const voice = voiceSchema.parse(JSON.parse(raw));
+	return directoryWarning ? { ...voice, directoryWarning } : voice;
 }
 
 export async function deleteVoice(virtualKey: string, provider: string, voice: SavedVoice): Promise<void> {

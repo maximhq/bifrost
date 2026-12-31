@@ -557,11 +557,16 @@ func (r *liveSidebandRelay) pumpUpstream() *schemas.BifrostError {
 			if r.clientGone.Load() {
 				return nil
 			}
-			if forwardLiveClose(r.clientConn, err) || isNormalWebSocketClosure(err) {
+			forwarded := forwardLiveClose(r.clientConn, err)
+			if isNormalWebSocketClosure(err) {
 				return nil
 			}
 			ended := newRealtimeWireBifrostError(502, "server_error", "the live session's upstream connection ended")
-			r.clientConn.writeRealtimeError(ended)
+			// A forwarded abnormal close still fails the post-hooks.
+			// 中文：原样转发异常关闭帧，但计费、日志等后置钩子仍收到失败。
+			if !forwarded {
+				r.clientConn.writeRealtimeError(ended)
+			}
 			return ended
 		}
 		if r.clientGone.Load() {

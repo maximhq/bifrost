@@ -613,12 +613,15 @@ func TestLiveAdmitSelectsAmongGovernanceAllowedKeys(t *testing.T) {
 		name    string
 		allowed []string
 		backend string
+		keyID   string
 		wantKey string
 		wantErr string
 	}{
 		{name: "keys serving one model each refuse a two-model session", allowed: []string{"voice-only", "backend-only"}, backend: "gpt-5.6-luna", wantErr: "no keys found"},
 		{name: "the allowed key serving both models is chosen", allowed: []string{"voice-only", "every-model"}, backend: "gpt-5.6-luna", wantKey: "every-model"},
 		{name: "a voice-only session takes the allowed voice key", allowed: []string{"voice-only"}, wantKey: "voice-only"},
+		{name: "fork pins its original key among two eligible keys", allowed: []string{"voice-only", "every-model"}, keyID: "voice-only", wantKey: "voice-only"},
+		{name: "fork refuses a different allowed key", allowed: []string{"every-model"}, keyID: "voice-only", wantErr: "key"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -639,7 +642,7 @@ func TestLiveAdmitSelectsAmongGovernanceAllowedKeys(t *testing.T) {
 			provider, ok := client.GetProviderByKey(schemas.OpenAI).(schemas.LiveProvider)
 			require.True(t, ok, "the OpenAI provider serves live sessions")
 			g := &liveGateway{client: client}
-			target := liveTarget{provider: provider, providerKey: schemas.OpenAI, voiceModel: "gpt-live-1", backendModel: tc.backend}
+			target := liveTarget{provider: provider, providerKey: schemas.OpenAI, voiceModel: "gpt-live-1", backendModel: tc.backend, keyID: tc.keyID}
 			preReqCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 			admission, bifrostErr := g.admit(nil, preReqCtx, nil, "/v1/live/sessions", target, "live-admit-test")
 			if tc.wantErr != "" {

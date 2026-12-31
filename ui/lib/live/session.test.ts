@@ -503,6 +503,42 @@ describe("Live WebRTC playground", () => {
 		});
 	});
 
+	it("compares a manual request with the settled automatic transcript, not a partial question", async () => {
+		vi.useFakeTimers();
+		const view = setup();
+		await view.controller.start({ ...config, clientBackend: { provider: "gemini", model: "gemini-test" } });
+		peer.channel.receive('{"type":"session.started"}');
+		peer.channel.receive('{"type":"session.input_transcript.delta","delta":"What is","start_ms":0,"end_ms":100}');
+		http.mockResolvedValueOnce(backendResponse("Partial answer")).mockResolvedValueOnce(backendResponse("4"));
+		view.controller.requestBackend();
+		peer.channel.receive('{"type":"session.delegation.created","offset_ms":500,"delegation":{"id":"task_full","target":"client"}}');
+		await vi.advanceTimersByTimeAsync(100);
+		expect(peer.channel.send).not.toHaveBeenCalled();
+		peer.channel.receive('{"type":"session.input_transcript.delta","delta":" 2+2?","start_ms":100,"end_ms":200}');
+		await vi.advanceTimersByTimeAsync(200);
+		expect(http).toHaveBeenCalledTimes(3);
+		expect(JSON.parse(http.mock.calls[2][1].body).input).toEqual([{ role: "user", content: "What is 2+2?" }]);
+		expect(peer.channel.send.mock.calls.map(([event]) => JSON.parse(event))).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ delegation_id: null, content: "Partial answer" }),
+				expect.objectContaining({ delegation_id: "task_full", content: "4" }),
+			]),
+		);
+	});
+
+	it("can delegate restored user history before any new speech", async () => {
+		const view = setup();
+		await view.controller.start({ ...config, input: savedInput, clientBackend: { provider: "gemini", model: "gemini-test" } });
+		peer.channel.receive('{"type":"session.started"}');
+		http.mockResolvedValueOnce(backendResponse("A result"));
+		view.controller.requestBackend();
+		await vi.waitFor(() => expect(http).toHaveBeenCalledTimes(2));
+		expect(JSON.parse(http.mock.calls[1][1].body).input).toEqual([
+			{ role: "user", content: "我叫小明 🐱" },
+			{ role: "assistant", content: "你好，小明。" },
+		]);
+	});
+
 	it.each([
 		{ nextTranscript: false, secondId: "distinct_task" },
 		{ nextTranscript: true, secondId: "new_question" },

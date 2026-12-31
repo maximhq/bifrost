@@ -239,3 +239,20 @@ func TestAllowedRequestsLive(t *testing.T) {
 		t.Fatal("file content must not imply live content")
 	}
 }
+
+func TestLiveUsageDeepCopy(t *testing.T) {
+	usage := &BifrostLLMUsage{LiveUsage: &LiveSessionUsage{
+		Seconds: 3, ActiveSeconds: new(1.0), PausedSeconds: new(2.0), VideoSeconds: new(0.0),
+	}}
+	copied := usage.DeepCopy()
+	copied.LiveUsage.Seconds = 99
+	*copied.LiveUsage.ActiveSeconds = 55
+	*copied.LiveUsage.PausedSeconds = 77
+	*copied.LiveUsage.VideoSeconds = 88
+	if usage.LiveUsage.Seconds != 3 || *usage.LiveUsage.ActiveSeconds != 1 || *usage.LiveUsage.PausedSeconds != 2 || *usage.LiveUsage.VideoSeconds != 0 {
+		t.Fatalf("DeepCopy mutated the original usage: %+v", usage.LiveUsage)
+	}
+	if (&BifrostLLMUsage{LiveUsage: &LiveSessionUsage{}}).DeepCopy().LiveUsage.PausedSeconds != nil {
+		t.Fatal("DeepCopy must preserve absent breakdown fields")
+	}
+}
