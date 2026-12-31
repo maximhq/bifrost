@@ -33,7 +33,7 @@ export function RelayGrantsEditor({ value, onChange, label, tooltip, testIdPrefi
 	const resolvedLabel = label ?? t("relayLogs.grants.label");
 	const resolvedTooltip = tooltip ?? (
 		<p>
-			<Trans t={t} i18nKey="relayLogs.grants.tooltip" components={{ strong: emphasis }} />
+			<Trans t={t} i18nKey="relayLogs.grants.tooltip" shouldUnescape components={{ strong: emphasis }} />
 		</p>
 	);
 	const names = value.map((g) => g.relay_name);

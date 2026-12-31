@@ -16,6 +16,20 @@ async function getRelay(request: APIRequestContext, name: string) {
   return res.json();
 }
 
+test("renders angle brackets in the virtual key relay access tooltip", async ({ virtualKeysPage }) => {
+  await virtualKeysPage.goto();
+  await virtualKeysPage.createBtn.click();
+  try {
+    await expect(virtualKeysPage.sheet).toBeVisible();
+    await virtualKeysPage.waitForSheetAnimation();
+    const editor = virtualKeysPage.sheet.getByTestId("vk-relays-editor");
+    await editor.getByRole("button", { name: "About relay access", exact: true }).hover();
+    await expect(virtualKeysPage.page.getByRole("tooltip")).toContainText("/relay/<name>/...");
+  } finally {
+    await virtualKeysPage.closeSheet();
+  }
+});
+
 test.describe("Relays", () => {
   test.afterEach(async ({ relaysPage: page, request }) => {
     await page.closeSheets().catch(() => undefined);
