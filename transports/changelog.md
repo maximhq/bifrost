@@ -84,6 +84,7 @@
 
 ## 🐞 Fixed
 
+- **MCP Saved Session Refresh Warnings** - Refreshing tools on a saved OAuth or header session logs a warning once per invalid tool and client. Subsequent warnings are logged at debug level (#9223).
 - **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
 - **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
 

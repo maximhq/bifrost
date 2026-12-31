@@ -768,8 +768,9 @@ func (h *MCPSessionsHandler) readStoredCredential(ctx context.Context, config *s
 }
 
 // discoverWithStoredCredential discovers config's tools, prompts and resources with credential,
-// the way verifying it at sign-in or submit does.
+// marking discovery as a saved session refresh so the MCP manager deduplicates skipped-tool warnings.
 func (h *MCPSessionsHandler) discoverWithStoredCredential(ctx context.Context, config *schemas.MCPClientConfig, session *refreshSession, credential storedCredential) (*schemas.MCPDiscovery, error) {
+	ctx = context.WithValue(ctx, schemas.BifrostContextKeyMCPSavedSessionRefresh, true)
 	if session.kind == "header" {
 		return h.manager.VerifyHeadersConnection(ctx, config, credential.headers)
 	}

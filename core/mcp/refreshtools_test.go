@@ -3,12 +3,16 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
 
+	"github.com/mark3labs/mcp-go/client"
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -471,6 +475,175 @@ func TestRefreshClientTools_EditedVerifiedClient_StillRefreshes(t *testing.T) {
 		"and the refresh picks up what changed upstream")
 }
 
+// skipWarnLogger counts the "Skipping MCP tool" warnings, which every sync used to repeat.
+type skipWarnLogger struct {
+	MockLogger
+	mu    sync.Mutex
+	warns []string
+}
+
+func (l *skipWarnLogger) Warn(msg string, args ...any) {
+	line := fmt.Sprintf(msg, args...)
+	if !strings.Contains(line, "Skipping MCP tool") {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warns = append(l.warns, line)
+}
+
+func (l *skipWarnLogger) skipWarnCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.warns)
+}
+
+// buildInvalidToolMCPServer serves a valid "echo" tool and a REST-path tool name that
+// Bifrost cannot expose, like the ones an OpenAPI-derived MCP server lists.
+func buildInvalidToolMCPServer(t *testing.T) *httptest.Server {
+	t.Helper()
+
+	s := server.NewMCPServer("invalid-tool", "1.0.0", server.WithToolCapabilities(true))
+	for _, name := range []string{"echo", "PUT_/v1/cloud/project/{serviceName}/storage/{containerId}"} {
+		s.AddTool(mcpgo.NewTool(name), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			return mcpgo.NewToolResultText("ok"), nil
+		})
+	}
+
+	streamable := server.NewStreamableHTTPServer(s)
+	ts := httptest.NewServer(http.HandlerFunc(streamable.ServeHTTP))
+	t.Cleanup(func() {
+		ts.CloseClientConnections()
+		ts.Close()
+	})
+	return ts
+}
+
+func TestToolSync_WarnsOncePerSkippedTool(t *testing.T) {
+	ts := buildInvalidToolMCPServer(t)
+	logger := &skipWarnLogger{}
+
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, logger, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+
+	config := newRefreshConfig("skipwarn", "skipwarn", ts.URL, false)
+	require.NoError(t, addClient(context.Background(), m, config))
+	require.Equal(t, 1, logger.skipWarnCount(), "the invalid tool is warned about when the client connects")
+
+	for i := 0; i < 2; i++ {
+		_, err := m.RefreshClientTools(context.Background(), config.ID)
+		require.NoError(t, err)
+	}
+	require.Equal(t, 1, logger.skipWarnCount(), "later syncs of the same invalid tool must not warn again")
+
+	// A client removed and added back under the same name starts fresh.
+	require.NoError(t, m.RemoveClient(config.ID))
+	require.NoError(t, addClient(context.Background(), m, config))
+	require.Equal(t, 2, logger.skipWarnCount(), "a re-added client warns about its invalid tool again")
+}
+
+func TestToolSync_SkippedToolWarningsAreBoundedAndFollowRename(t *testing.T) {
+	var warned skippedToolWarnings
+	warned.firstTime("a", "stale")
+	warned.firstTime("a", "current")
+	warned.firstTime("b", "other")
+
+	warned.prune("a", map[string]struct{}{"current": {}})
+	require.True(t, warned.firstTime("a", "stale"), "a tool the server no longer lists loses its record")
+	require.False(t, warned.firstTime("a", "current"), "a tool still listed keeps its record")
+	require.False(t, warned.firstTime("b", "other"), "another client's records are untouched")
+
+	ts := buildInvalidToolMCPServer(t)
+	logger := &skipWarnLogger{}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, logger, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+
+	config := newRefreshConfig("skiprename", "skiprename", ts.URL, false)
+	require.NoError(t, addClient(context.Background(), m, config))
+	require.Equal(t, 1, logger.skipWarnCount())
+
+	require.NoError(t, editClient(m, config.ID, func(edit *schemas.MCPClientConfig) {
+		edit.Name = "skiprenamed"
+	}))
+	_, oldKept := m.skippedToolWarned.clients.Load("skiprename")
+	require.False(t, oldKept, "a rename drops the warning record kept under the old name")
+}
+
+// A listing that never prunes (a caller's discovery) must not grow a client's record without
+// limit when the server keeps returning new invalid names; names already in the record stay quiet.
+func TestToolSync_SkippedToolWarningsCappedPerClient(t *testing.T) {
+	var warned skippedToolWarnings
+	for i := 0; i < 3*maxSkippedToolWarningsPerClient; i++ {
+		require.True(t, warned.firstTime("partial", fmt.Sprintf("revision/%d", i)))
+	}
+	v, ok := warned.clients.Load("partial")
+	require.True(t, ok)
+	record := v.(*skippedToolRecord)
+	require.Len(t, record.names, maxSkippedToolWarningsPerClient, "the record keeps at most the cap")
+
+	require.False(t, warned.firstTime("partial", "revision/0"), "a recorded name is still suppressed")
+	last := fmt.Sprintf("revision/%d", 3*maxSkippedToolWarningsPerClient-1)
+	require.True(t, warned.firstTime("partial", last), "names past the cap are not recorded")
+	require.Len(t, record.names, maxSkippedToolWarningsPerClient)
+}
+
+// A server that lists more invalid tools than the cap must not warn about all of them again on
+// every sync: the first cap names stay recorded and quiet, only the overflow repeats.
+func TestToolSync_SkippedToolWarningsOverCapKeepFirstQuiet(t *testing.T) {
+	var warned skippedToolWarnings
+	total := maxSkippedToolWarningsPerClient + 76
+	sync := func() (warnings int) {
+		for i := 0; i < total; i++ {
+			if warned.firstTime("big", fmt.Sprintf("tool/%d", i)) {
+				warnings++
+			}
+		}
+		return warnings
+	}
+	require.Equal(t, total, sync(), "the first sync warns about every invalid tool")
+	require.Equal(t, total-maxSkippedToolWarningsPerClient, sync(), "a repeat sync warns only past the cap")
+}
+
+// A caller's discovery sees only that caller's tools, and a pre-save verification may never
+// be saved: neither may prune the record, and the verification must not add to it.
+func TestToolSync_SkippedToolWarningsPerCallerAndUnsaved(t *testing.T) {
+	logger := &skipWarnLogger{}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, logger, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+
+	list := func(mode skipWarnMode, names ...string) {
+		t.Helper()
+		s := server.NewMCPServer("caller", "1.0.0", server.WithToolCapabilities(true))
+		for _, name := range names {
+			s.AddTool(mcpgo.NewTool(name), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+				return mcpgo.NewToolResultText("ok"), nil
+			})
+		}
+		conn, err := client.NewInProcessClient(s)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		require.NoError(t, conn.Start(context.Background()))
+		_, err = conn.Initialize(context.Background(), mcpgo.InitializeRequest{})
+		require.NoError(t, err)
+		_, err = m.runListToolsWithHooks(context.Background(), conn, "shared", mode)
+		require.NoError(t, err)
+	}
+
+	for i := 0; i < 3; i++ {
+		list(skipWarnPartial, "a/0", "a/1")
+		list(skipWarnPartial, "a/0")
+	}
+	require.Equal(t, 2, logger.skipWarnCount(), "callers with different tool lists must not undo each other's records")
+
+	list(skipWarnUnsaved, "a/2")
+	_, kept := m.skippedToolWarned.clients.Load("shared")
+	require.True(t, kept)
+	list(skipWarnPartial, "a/0", "a/1")
+	require.Equal(t, 3, logger.skipWarnCount(), "an unsaved verification warns and prunes nothing")
+	list(skipWarnPartial, "a/2")
+	require.Equal(t, 4, logger.skipWarnCount(), "an unsaved verification records nothing")
+}
+
 // TestRefreshClientTools_AVerificationThatLandedBeforeItsRecordRefreshes: once a verification's
 // discovery lands, the client is verified in this process, even while the Account still serves the
 // record from before the step. A refresh then runs instead of being refused as awaiting the step.
@@ -505,4 +678,57 @@ func TestRefreshClientTools_AVerificationThatLandedBeforeItsRecordRefreshes(t *t
 	require.Equal(t, 2, count)
 	require.Equal(t, []string{"verified-echo", "verified-ping"}, refreshToolMapKeys(m, config.ID),
 		"and the refresh picks up what changed upstream")
+}
+
+type skippedToolRefreshPipeline struct {
+	listGatePipeline
+	skipped [][]schemas.SkippedMCPTool
+}
+
+func (p *skippedToolRefreshPipeline) RunMCPPostHooks(_ *schemas.BifrostContext, resp *schemas.BifrostMCPResponse, err *schemas.BifrostError, _ int) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
+	if resp != nil && resp.BifrostMCPListToolsResponse != nil {
+		p.skipped = append(p.skipped, resp.BifrostMCPListToolsResponse.SkippedTools)
+	}
+	return resp, err
+}
+
+func TestSavedSessionDiscoveryWarnsOnceAndReportsSkippedTools(t *testing.T) {
+	for _, authType := range []schemas.MCPAuthType{schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypePerUserHeaders} {
+		t.Run(string(authType), func(t *testing.T) {
+			ts := buildInvalidToolMCPServer(t)
+			logger := &skipWarnLogger{}
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, logger, nil)
+			t.Cleanup(func() { _ = m.Cleanup() })
+			pipeline := &skippedToolRefreshPipeline{}
+			m.SetPluginPipeline(func() PluginPipeline { return pipeline }, func(PluginPipeline) {})
+			config := newRefreshConfig("saved", "saved", ts.URL, false)
+			config.AuthType = authType
+
+			verify := func(ctx context.Context) {
+				t.Helper()
+				var discovery *schemas.MCPDiscovery
+				var err error
+				if authType == schemas.MCPAuthTypePerUserOauth {
+					discovery, err = m.VerifyPerUserOAuthConnection(ctx, config, "token")
+				} else {
+					discovery, err = m.VerifyHeadersConnection(ctx, config, map[string]string{"X-Key": "value"})
+				}
+				require.NoError(t, err)
+				require.Contains(t, discovery.Tools, "saved-echo")
+			}
+
+			verify(context.Background())
+			_, retained := m.skippedToolWarned.clients.Load(config.Name)
+			require.False(t, retained)
+
+			saved := context.WithValue(context.Background(), schemas.BifrostContextKeyMCPSavedSessionRefresh, true)
+			verify(saved)
+			verify(saved)
+			require.Len(t, pipeline.skipped, 3)
+			require.Len(t, pipeline.skipped[0], 1)
+			require.Equal(t, pipeline.skipped[0], pipeline.skipped[1])
+			require.Equal(t, pipeline.skipped[0], pipeline.skipped[2])
+			require.Equal(t, 2, logger.skipWarnCount(), "pre-save verification and the first refresh each warn")
+		})
+	}
 }
