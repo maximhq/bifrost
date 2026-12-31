@@ -251,8 +251,8 @@ func (t *Table[K, V]) entry(v V, ttl time.Duration) tableEntry[V] {
 	return e
 }
 
-// OnSet makes fn hear every later write through Put, PutWithTTL, PutIfAbsent, CompareAndSwap and
-// GetOrCompute, replacing the observer an earlier call installed; nil removes it. fn runs on the
+// OnSet makes fn hear every later write through Put, PutWithTTL, PutIfAbsent, CompareAndSwap,
+// CompareAndSwapWithTTL and GetOrCompute, replacing the observer an earlier call installed; nil removes it. fn runs on the
 // writer's goroutine after the write, outside every table lock, with the entry's write time (zero
 // in a table that does not keep write times) and its absolute expiry (zero for none), both in
 // Unix nanoseconds. PutIfNewer does not reach it.
@@ -264,8 +264,8 @@ func (t *Table[K, V]) OnSet(fn func(k K, v V, writtenAt, expiresAt int64)) {
 	t.onSet.Store(&fn)
 }
 
-// OnDelete makes fn hear every later Delete that found k, expired or not, and every GetAndDelete
-// that returned a value, replacing the observer an earlier call installed; nil removes it. fn runs
+// OnDelete makes fn hear every later Delete that found k, expired or not, every GetAndDelete that
+// returned a value and every CompareAndDelete that removed one, replacing the observer an earlier call installed; nil removes it. fn runs
 // on the deleting goroutine after the delete, outside every table lock, with the delete's time in
 // Unix nanoseconds. DeleteIfNewer does not reach it.
 func (t *Table[K, V]) OnDelete(fn func(k K, deletedAt int64)) {
@@ -448,7 +448,12 @@ func (t *Table[K, V]) PutIfAbsent(k K, v V, ttl time.Duration) bool {
 // stored before makes a read of it compare equal again. It is a function rather than a method
 // so the compiler can require V to be comparable.
 func CompareAndSwap[K, V comparable](t *Table[K, V], k K, old, next V) bool {
-	e := t.entry(next, t.opts.ttl)
+	return CompareAndSwapWithTTL(t, k, old, next, t.opts.ttl)
+}
+
+// CompareAndSwapWithTTL is CompareAndSwap with next expiring after ttl; zero never expires.
+func CompareAndSwapWithTTL[K, V comparable](t *Table[K, V], k K, old, next V, ttl time.Duration) bool {
+	e := t.entry(next, ttl)
 	sh := t.shard(k)
 	sh.mu.Lock()
 	var cur V
@@ -482,6 +487,25 @@ func (t *Table[K, V]) Delete(k K) {
 	if ok && fn != nil {
 		(*fn)(k, at)
 	}
+}
+
+// CompareAndDelete removes k from t only if it holds a live value equal to old, and reports whether
+// it did. The delete observer hears it only then. It is a function for the reason CompareAndSwap is.
+//
+// Only what this table holds is checked: a write made elsewhere that has not arrived yet is not seen.
+func CompareAndDelete[K, V comparable](t *Table[K, V], k K, old V) bool {
+	at := now().UnixNano()
+	sh := t.shard(k)
+	sh.mu.Lock()
+	if cur, ok := sh.get(k); !ok || !t.live(cur, at) || cur.v != old {
+		sh.mu.Unlock()
+		return false
+	}
+	t.releaseLocked(sh, k)
+	sh.del(k)
+	sh.mu.Unlock()
+	t.notifyDelete(k, at)
+	return true
 }
 
 // GetAndDelete removes k and returns its value, so of two callers taking the same key only one

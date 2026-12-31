@@ -84,6 +84,7 @@
 
 ## 🐞 Fixed
 
+- **Session affinity for WebSocket Responses** - A turn served on the native WebSocket upstream now binds the session to its key as an HTTP request does, so a second connection with the same `x-bf-session-id` lands on the same key. Later turns refresh the binding when they are served and drop it when they fail, so an active session no longer expires mid-conversation and a reconnect does not land on a key that just failed. `x-bf-session-affinity: off` still records nothing (thanks [@Xytronix](https://github.com/Xytronix)!)
 - **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
 - **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
 

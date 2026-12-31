@@ -1846,6 +1846,68 @@ func TestInitWithoutSessionAffinityLeavesItOff(t *testing.T) {
 	client.observeSessionOutcome(ctx, requested, nil, false, false, nil)
 }
 
+// Two requests of a session follow the same bindings, and one of them loses what it followed and
+// binds the session elsewhere while the other is still running. However the slower one ends, it
+// leaves the newer bindings alone: it followed bindings that are gone. With nothing written
+// meanwhile, serving binds the session again.
+func TestSessionAffinityStaleRequestLeavesNewerBindings(t *testing.T) {
+	requested := routeOf("", "gpt-4o")
+	openai, azure := routeOf(schemas.OpenAI, "gpt-4o"), routeOf(schemas.Azure, "gpt-4o")
+	chain := []schemas.Route{openai, azure}
+	failed := schemas.RouteOutcome{Err: &schemas.BifrostError{}}
+	for _, tc := range []struct {
+		name    string
+		outcome schemas.RouteOutcome
+	}{
+		{"failed", failed},
+		{"served on what it followed", servedBy(openai, "key-a", false)},
+		{"served on another key", servedBy(openai, "key-c", false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kv := newMockKVStore()
+			a := testAffinity(kv)
+			follow := func() *schemas.BifrostContext {
+				ctx := sessionCtx("session-1")
+				a.ResolveRoute(ctx, requested, chain)
+				a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", sessionTestPool)
+				return ctx
+			}
+			a.Observe(sessionCtx("session-1"), requested, servedBy(openai, "key-a", false))
+			slow, quick := follow(), follow()
+
+			a.Observe(quick, requested, failed)
+			if len(kv.data) != 0 {
+				t.Fatalf("setup: the failed request should have dropped both bindings: %+v", kv.data)
+			}
+			a.Observe(follow(), requested, servedBy(azure, "az-1", false))
+			keyKey := SessionStateKey(slow, SessionStateKindKey, "openai", "gpt-4o")
+			kv.PutWithTTL(keyKey, "key-b", time.Minute)
+
+			a.Observe(slow, requested, tc.outcome)
+			if got, _ := kv.Get(SessionStateKey(slow, SessionStateKindRoute, "", "gpt-4o")); got != "azure/gpt-4o" {
+				t.Errorf("route binding = %q, want the newer azure/gpt-4o", got)
+			}
+			if got := kv.data[keyKey]; got.value != "key-b" || got.ttl != time.Minute {
+				t.Errorf("key binding = %+v, want the newer key-b untouched", got)
+			}
+		})
+	}
+
+	t.Run("served after the binding went away", func(t *testing.T) {
+		kv := newMockKVStore()
+		a := testAffinity(kv)
+		ctx := sessionCtx("session-1")
+		key := SessionStateKey(ctx, SessionStateKindKey, "openai", "gpt-4o")
+		kv.PutWithTTL(key, "key-a", time.Minute)
+		a.ResolveKey(ctx, schemas.OpenAI, "gpt-4o", sessionTestPool)
+		kv.Delete(key)
+		a.Observe(ctx, openai, servedBy(openai, "key-a", false))
+		if got, _ := kv.Get(key); got != "key-a" {
+			t.Fatalf("key binding = %q, want key-a bound again", got)
+		}
+	})
+}
+
 func TestSessionAffinityForgetsWhatAnEarlierRequestFollowed(t *testing.T) {
 	kv := newMockKVStore()
 	client, err := Init(context.Background(), schemas.BifrostConfig{Account: NewMockAccount(), Logger: NewDefaultLogger(schemas.LogLevelError), SessionAffinity: storeAffinity(kv)})
@@ -2168,11 +2230,26 @@ func (s *clockKVStore) PutIfAbsent(key, value string, ttl time.Duration) bool {
 	return true
 }
 
-// Delete implements SessionAffinityStore.
-func (s *clockKVStore) Delete(key string) {
+// CompareAndSwap implements SessionAffinityStore: an expired entry counts as absent.
+func (s *clockKVStore) CompareAndSwap(key, old, value string, ttl time.Duration) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if entry, ok := s.live(key); !ok || entry.value != old {
+		return false
+	}
+	s.data[key] = clockKVEntry{value: value, expires: s.now.Add(ttl)}
+	return true
+}
+
+// CompareAndDelete implements SessionAffinityStore: an expired entry counts as absent.
+func (s *clockKVStore) CompareAndDelete(key, old string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry, ok := s.live(key); !ok || entry.value != old {
+		return false
+	}
 	delete(s.data, key)
+	return true
 }
 
 // deleteScenarioProvider deletes a provider from Bifrost as the gateway does: from the account that
