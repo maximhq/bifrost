@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +13,9 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/governance"
+	"github.com/maximhq/bifrost/plugins/logging"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
@@ -678,7 +681,114 @@ func responseRows() []responseRow {
 			},
 			budgets: 1, rateLimits: 1,
 		},
+		{
+			// The move answers its own usage_before/usage_after figures instead of limit rows, so the
+			// row checks them itself: every budget and rate limit the answer names, the provider-config
+			// ones of both keys included, shows what memory counts after the move plus the baselines.
+			name: "session move between virtual keys",
+			write: func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore, r *router.Router) (int, string, heldUsage) {
+				openai(t, server)
+				source := createdID(t, create(t, r, fasthttp.MethodPost, "/api/governance/virtual-keys", contractKeyBody), "virtual_key")
+				target := createdID(t, create(t, r, fasthttp.MethodPost, "/api/governance/virtual-keys", strings.Replace(contractKeyBody, `"name":"app"`, `"name":"app-target"`, 1)), "virtual_key")
+				ctx := context.Background()
+				sourceBudgets, sourceRateLimits, found := gs.VirtualKeyLimitIDs(ctx, source, schemas.OpenAI, "gpt-4o")
+				require.True(t, found)
+				targetBudgets, targetRateLimits, found := gs.VirtualKeyLimitIDs(ctx, target, schemas.OpenAI, "gpt-4o")
+				require.True(t, found)
+				logs := &sessionMoveLogs{rows: []logstore.SessionMoveRow{{
+					Timestamp: time.Now(), Provider: "openai", Model: "gpt-4o", Cost: 2, TotalTokens: 100,
+					BudgetIDs: sourceBudgets, RateLimitIDs: sourceRateLimits,
+				}}}
+				h, err := handlers.NewGovernanceHandler(baselineManager{BifrostHTTPServer: server, store: baselineStore{gs}}, server.Config.ConfigStore, server.Config.LiveStore, logs, nil, nil, nil)
+				require.NoError(t, err)
+				moveRouter := router.New()
+				h.RegisterRoutes(moveRouter)
+				status, body := callGovernanceRoute(moveRouter, fasthttp.MethodPost, "/api/governance/sessions/sess-1/move-virtual-key", `{"source_virtual_key_id":"`+source+`","target_virtual_key_id":"`+target+`"}`)
+				if status != fasthttp.StatusOK {
+					return status, body, heldUsage{}
+				}
+				var resp handlers.MoveSessionVirtualKeyResponse
+				require.NoError(t, json.Unmarshal([]byte(body), &resp), body)
+				var budgetIDs, rateLimitIDs []string
+				for _, change := range resp.Budgets {
+					budgetIDs = append(budgetIDs, change.ID)
+					live := gs.LoadBudget(ctx, change.ID)
+					require.NotNil(t, live, "memory holds budget %s", change.ID)
+					require.InDelta(t, live.CurrentUsage+contractBudgetBaseline, change.UsageAfter, 1e-9, "budget %s shows memory's usage and the baseline", change.ID)
+				}
+				for _, change := range resp.RateLimits {
+					rateLimitIDs = append(rateLimitIDs, change.ID)
+					live := gs.LoadRateLimit(ctx, change.ID)
+					require.NotNil(t, live, "memory holds rate limit %s", change.ID)
+					require.Equal(t, live.TokenCurrentUsage+contractTokenBaseline, change.TokensAfter, "rate limit %s shows memory's token usage and the baseline", change.ID)
+					require.Equal(t, live.RequestCurrentUsage+contractRequestBaseline, change.RequestsAfter, "rate limit %s shows memory's request usage and the baseline", change.ID)
+				}
+				// Both keys hold an openai provider budget and a gpt-4o budget of their own; they all move.
+				require.ElementsMatch(t, append(difference(sourceBudgets, targetBudgets), difference(targetBudgets, sourceBudgets)...), budgetIDs)
+				require.ElementsMatch(t, append(difference(sourceRateLimits, targetRateLimits), difference(targetRateLimits, sourceRateLimits)...), rateLimitIDs)
+				return status, body, heldUsage{}
+			},
+			budgets: 0, rateLimits: 0,
+		},
 	}
+}
+
+// sessionMoveLogs stands in for the log store behind the move route: it serves canned rows and
+// applies the request's limit changes and check the way the store does.
+type sessionMoveLogs struct {
+	logging.LogManager
+	rows []logstore.SessionMoveRow
+}
+
+// MoveSessionVirtualKey applies req.LimitsFor to each row and runs req.Check over the result.
+func (m *sessionMoveLogs) MoveSessionVirtualKey(_ context.Context, req logstore.SessionMoveRequest) (*logstore.SessionMoveResult, error) {
+	res := &logstore.SessionMoveResult{MovedCount: int64(len(m.rows))}
+	for _, in := range m.rows {
+		row := in
+		limits, err := req.LimitsFor(row.Provider, row.Model)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range limits.RemoveBudgetIDs {
+			if slices.Contains(row.BudgetIDs, id) {
+				row.RemovedBudgetIDs = append(row.RemovedBudgetIDs, id)
+			}
+		}
+		for _, id := range limits.AddBudgetIDs {
+			if !slices.Contains(row.BudgetIDs, id) {
+				row.AddedBudgetIDs = append(row.AddedBudgetIDs, id)
+			}
+		}
+		for _, id := range limits.RemoveRateLimitIDs {
+			if slices.Contains(row.RateLimitIDs, id) {
+				row.RemovedRateLimitIDs = append(row.RemovedRateLimitIDs, id)
+			}
+		}
+		for _, id := range limits.AddRateLimitIDs {
+			if !slices.Contains(row.RateLimitIDs, id) {
+				row.AddedRateLimitIDs = append(row.AddedRateLimitIDs, id)
+			}
+		}
+		res.TotalCost += row.Cost
+		res.Rows = append(res.Rows, row)
+	}
+	if req.Check != nil {
+		if err := req.Check(res); err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
+}
+
+// difference lists the ids in a that b does not hold.
+func difference(a, b []string) []string {
+	var out []string
+	for _, id := range a {
+		if !slices.Contains(b, id) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // TestAUsageResetAnswersTheUsageTheResetLeft checks that a write which resets usage resets the

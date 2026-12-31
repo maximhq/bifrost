@@ -61,6 +61,7 @@ var destructiveOperationIDs = map[string]struct{}{
 	"cancelSidekiqJob":               {},
 	"cancelWarpLogEmbeddingBackfill": {},
 	"geminiCancelBatch":              {},
+	"moveSessionVirtualKey":          {},
 	"openaiCancelBatch":              {},
 	"openaiCancelResponse":           {},
 	"rotateVirtualKey":               {},

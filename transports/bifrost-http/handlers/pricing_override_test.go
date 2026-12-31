@@ -33,6 +33,12 @@ func (pricingOverrideTestGovernanceManager) OverlayLiveUsage(context.Context, []
 func (pricingOverrideTestGovernanceManager) ResetBudgetUsageInMemory(context.Context, BudgetUsageResetOwner, []string) error {
 	return nil
 }
+func (pricingOverrideTestGovernanceManager) AdjustUsageInMemory(context.Context, map[string]float64, map[string]RateLimitUsageDelta) error {
+	return nil
+}
+func (pricingOverrideTestGovernanceManager) VirtualKeyLimitIDs(context.Context, string, schemas.ModelProvider, string) ([]string, []string, error) {
+	return nil, nil, nil
+}
 func (pricingOverrideTestGovernanceManager) AdoptCalendarAlignmentInMemory(context.Context, BudgetUsageResetOwner, []string, []string) error {
 	return nil
 }
