@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -438,4 +439,45 @@ func TestCatalogCarriesURLRulesFromConfig(t *testing.T) {
 	require.False(t, publicOnly)
 	require.False(t, mc.datasheet.URLPublicOnly())
 	require.False(t, mc.datasheet.ModelParametersURLPublicOnly())
+}
+
+// communityMCPLibraryCatalogPath returns the path to the community catalog
+// shipped in the repository. Tests run with the package directory as cwd.
+func communityMCPLibraryCatalogPath(t *testing.T) string {
+	t.Helper()
+	rel := filepath.Join("..", "..", "community", "mcp-library", "servers.json")
+	abs, err := filepath.Abs(rel)
+	require.NoError(t, err)
+	require.FileExists(t, abs, "community MCP library catalog must be present in the repo checkout")
+	return abs
+}
+
+// TestCommunityMCPLibraryKeenableEntry pins the shipped Keenable catalog row so
+// endpoint and header-auth metadata are not dropped by mistake.
+func TestCommunityMCPLibraryKeenableEntry(t *testing.T) {
+	t.Parallel()
+
+	catalogPath := communityMCPLibraryCatalogPath(t)
+	catalogURL := url.URL{Scheme: "file", Path: filepath.ToSlash(catalogPath)}
+	entries, err := fetchMCPLibrary(context.Background(), catalogURL.String(), false)
+	require.NoError(t, err)
+
+	var matches []MCPLibraryEntry
+	for _, entry := range entries {
+		if entry.Name == "Keenable" {
+			matches = append(matches, entry)
+		}
+	}
+	require.Len(t, matches, 1, "community catalog must include exactly one Keenable entry")
+	keenable := matches[0]
+
+	require.Equal(t, schemas.MCPConnectionTypeHTTP, keenable.ConnectionType)
+	require.Equal(t, "https://api.keenable.ai/mcp", keenable.ConnectionURL)
+	require.Equal(t, schemas.MCPAuthTypeHeaders, keenable.AuthType)
+	require.Equal(t, []string{"X-API-Key"}, keenable.RequiredHeaderKeys)
+	require.Equal(t, "Search", keenable.Category)
+	require.Equal(t, "Keenable", keenable.Publisher)
+	require.Equal(t, "https://docs.keenable.ai/mcp-server", keenable.DocsURL)
+	require.Equal(t, "https://github.com/keenableai.png", keenable.IconURL)
+	require.Equal(t, []string{"keenable", "search", "web", "content-extraction", "research"}, keenable.Tags)
 }

@@ -2537,6 +2537,27 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "Keenable",
+      "description": "Connect AI tools to Keenable for web search and page fetch. search_web_pages returns ranked results with snippets and URLs to cite, fetch_page_content returns any page as clean markdown, and get_billing shows the price of each call. Hosted remotely by Keenable.",
+      "category": "Search",
+      "connection_type": "http",
+      "connection_url": "https://api.keenable.ai/mcp",
+      "auth_type": "headers",
+      "required_header_keys": [
+        "X-API-Key"
+      ],
+      "docs_url": "https://docs.keenable.ai/mcp-server",
+      "publisher": "Keenable",
+      "tags": [
+        "keenable",
+        "search",
+        "web",
+        "content-extraction",
+        "research"
+      ],
+      "icon_url": "https://github.com/keenableai.png"
     }
   ]
 }
