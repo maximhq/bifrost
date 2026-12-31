@@ -2309,6 +2309,24 @@ func (s *BifrostHTTPServer) ReloadPricing(ctx context.Context) error {
 	return nil
 }
 
+// ReloadModelTags brings the model tags a handler wrote into memory: every tagged model is
+// re-read into the live store, whose ModelTags collection the model catalog reads its listings'
+// tags from, and the records of models whose tags were cleared are removed. The refresh publishes
+// the whole listing at once, so a reader sees every tag of a write or none of it, and a failed
+// refresh keeps the records memory already holds. The write has committed by then, so a failure is
+// a *lib.SavedNotAppliedError. A provider's removal needs no call: its model tag records are
+// removed with the provider's record.
+func (s *BifrostHTTPServer) ReloadModelTags(ctx context.Context) error {
+	live, err := s.liveStore()
+	if err != nil {
+		return &lib.SavedNotAppliedError{Err: err}
+	}
+	if err := live.RefreshKind(ctx, livestore.KindModelTag); err != nil {
+		return &lib.SavedNotAppliedError{Err: fmt.Errorf("failed to reload model tags: %w", err)}
+	}
+	return nil
+}
+
 // ReloadProxyConfig re-reads the global proxy settings record after its row was written, through
 // lib.RefreshLiveStore (RefreshRetry unless opts are given), points every outbound client factory
 // at the record, and rebuilds the providers and relays that inherit the proxy, the relays after

@@ -1,20 +1,29 @@
 // Virtual key metadata rules, mirrored from the server (framework/configstore/tables/virtualkeymetadata.go)
 // so the sheet can flag a bad entry before the save round-trip. The server stays the authority.
 
-export const MAX_VIRTUAL_KEY_METADATA_ENTRIES = 50;
-export const MAX_VIRTUAL_KEY_METADATA_KEY_LENGTH = 256;
-export const MAX_VIRTUAL_KEY_METADATA_VALUE_LENGTH = 512;
+import {
+	MAX_METADATA_ENTRIES,
+	MAX_METADATA_KEY_LENGTH,
+	MAX_METADATA_VALUE_LENGTH,
+	metadataKeyError,
+	validateMetadata,
+} from "@/lib/utils/metadataTags";
 
-const METADATA_KEY_PATTERN = /^[a-zA-Z0-9._-]+$/;
+// The shape rules (limits, key pattern, value length) are the provider and model label rules in
+// metadataTags.ts, which mirror framework/configstore/tables/metadata.go; this file adds only the
+// keys a virtual key's metadata may not use.
+export const MAX_VIRTUAL_KEY_METADATA_ENTRIES = MAX_METADATA_ENTRIES;
+export const MAX_VIRTUAL_KEY_METADATA_KEY_LENGTH = MAX_METADATA_KEY_LENGTH;
+export const MAX_VIRTUAL_KEY_METADATA_VALUE_LENGTH = MAX_METADATA_VALUE_LENGTH;
+
 // Log metadata keys the system writes itself; a virtual key's metadata is merged into the same map.
 const RESERVED_METADATA_KEYS = new Set(["isAsyncRequest"]);
 const RESERVED_METADATA_KEY_PREFIX = "bifrost_alb_";
 
 /** Returns why a metadata key is not accepted, or undefined when it is. */
 export function virtualKeyMetadataKeyError(key: string): string | undefined {
-	if (key === "" || key.length > MAX_VIRTUAL_KEY_METADATA_KEY_LENGTH || !METADATA_KEY_PATTERN.test(key)) {
-		return `Invalid key "${key}": use 1-${MAX_VIRTUAL_KEY_METADATA_KEY_LENGTH} letters, digits, ".", "_" or "-"`;
-	}
+	const shapeError = metadataKeyError(key);
+	if (shapeError) return shapeError;
 	if (RESERVED_METADATA_KEYS.has(key) || key.startsWith(RESERVED_METADATA_KEY_PREFIX)) {
 		return `Invalid key "${key}": reserved for system metadata`;
 	}
@@ -23,22 +32,16 @@ export function virtualKeyMetadataKeyError(key: string): string | undefined {
 
 /** Reports whether key is accepted as a metadata filter key (metadata_<key>), the server's filter rule. */
 export function isValidVirtualKeyMetadataFilterKey(key: string): boolean {
-	return key !== "" && key.length <= MAX_VIRTUAL_KEY_METADATA_KEY_LENGTH && METADATA_KEY_PATTERN.test(key);
+	return metadataKeyError(key) === undefined;
 }
 
 /** Returns the first problem with a metadata map, or undefined when the server would accept it. */
 export function validateVirtualKeyMetadata(metadata: Record<string, string> | undefined): string | undefined {
-	const entries = Object.entries(metadata ?? {});
-	if (entries.length > MAX_VIRTUAL_KEY_METADATA_ENTRIES) {
-		return `At most ${MAX_VIRTUAL_KEY_METADATA_ENTRIES} metadata entries are allowed`;
-	}
-	for (const [key, value] of entries) {
+	const shapeError = validateMetadata(metadata);
+	if (shapeError) return shapeError;
+	for (const key of Object.keys(metadata ?? {})) {
 		const keyError = virtualKeyMetadataKeyError(key);
 		if (keyError) return keyError;
-		// The server counts characters (runes), not UTF-16 code units.
-		if ([...value].length > MAX_VIRTUAL_KEY_METADATA_VALUE_LENGTH) {
-			return `Value for "${key}" is longer than ${MAX_VIRTUAL_KEY_METADATA_VALUE_LENGTH} characters`;
-		}
 	}
 	return undefined;
 }

@@ -289,6 +289,8 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 			SendBackRawRequest:       true, SendBackRawResponse: true, StoreRawRequestResponse: true, IgnoreProviderCost: true,
 			RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly,
 			OpenAIConfig:           &schemas.OpenAIConfig{DisableStore: true},
+			Metadata:               map[string]string{"owner": "team-a"},
+			Tags:                   []string{"prod"},
 			SafeguardsClassifier: &schemas.SafeguardsClassifier{
 				Classifier: schemas.ProviderModel{Provider: schemas.Anthropic, Model: "claude-haiku-4-5"},
 				Reviewer:   schemas.ProviderModel{Provider: schemas.Anthropic, Model: "claude-sonnet-4-5"},
@@ -480,6 +482,15 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	requireLoaderFillsEveryField(t, "pricing override", overrides, map[string]string{
 		"ProviderKeyName": "config.json's name for the key, which its load resolves to ProviderKeyID; no column holds it",
 	})
+
+	require.NoError(t, store.SetModelTags(ctx, "openai", "gpt-5.1", []string{"prod", "approved-for-pii"}))
+	require.NoError(t, store.SetModelTags(ctx, "openai", "my-finetune", []string{"internal"}))
+	require.NoError(t, store.SetModelTags(ctx, "openai", "tagged-then-cleared", []string{"temp"}))
+	require.NoError(t, store.SetModelTags(ctx, "openai", "tagged-then-cleared", nil))
+	modelTags, _, err := ModelTagsPage(ctx, db, "", 100)
+	require.NoError(t, err)
+	require.Len(t, modelTags, 2, "a model whose tags were cleared has no record")
+	requireLoaderFillsEveryField(t, "model tag", modelTags, nil)
 
 	virtualMCP := &tables.TableVirtualMCP{
 		Name: "tools", EndpointSlug: "tools", Description: ptr("support tools"), Enabled: true,
