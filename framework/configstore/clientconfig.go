@@ -3304,10 +3304,18 @@ type AuthConfig struct {
 	IsEnabled     bool               `json:"is_enabled"`
 }
 
-// WithoutAdminPassword returns a copy for UpdateAuthConfig that leaves the
-// stored password row untouched, even when its secret reference cannot resolve.
-func (c AuthConfig) WithoutAdminPassword() *AuthConfig {
-	c.AdminPassword = nil
+// WithoutUnchangedCredentials returns a copy for UpdateAuthConfig. Omitting
+// unchanged credentials keeps their original rows, including secret references
+// that would otherwise be overwritten with resolved values.
+func (c AuthConfig) WithoutUnchangedCredentials(stored *AuthConfig) *AuthConfig {
+	if stored != nil {
+		if c.AdminUserName.Equals(stored.AdminUserName) {
+			c.AdminUserName = nil
+		}
+		if c.AdminPassword.Equals(stored.AdminPassword) {
+			c.AdminPassword = nil
+		}
+	}
 	return &c
 }
 

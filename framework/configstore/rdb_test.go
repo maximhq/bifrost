@@ -233,19 +233,20 @@ func readStoredComplexityRouterSettings(t *testing.T, db *gorm.DB) *ComplexityAn
 	return settings
 }
 
-func TestRDBConfigStore_UpdateAuthConfigWithoutAdminPassword(t *testing.T) {
+func TestRDBConfigStore_UpdateAuthConfigSkipsUnchangedCredentials(t *testing.T) {
 	store := setupRDBTestStore(t)
 	auth := &AuthConfig{AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: schemas.NewSecretVar("original"), IsEnabled: true}
 	require.NoError(t, store.UpdateAuthConfig(t.Context(), auth))
 
 	// Another writer replaces the password after this caller's read.
-	update := auth.WithoutAdminPassword()
+	update := *auth
 	update.AdminUserName = schemas.NewSecretVar("renamed")
 	update.IsEnabled = false
-	require.Equal(t, "original", auth.AdminPassword.GetValue())
+	changes := update.WithoutUnchangedCredentials(auth)
+	require.Equal(t, "original", update.AdminPassword.GetValue())
 	auth.AdminPassword = schemas.NewSecretVar("rotated")
 	require.NoError(t, store.UpdateAuthConfig(t.Context(), auth))
-	require.NoError(t, store.UpdateAuthConfig(t.Context(), update))
+	require.NoError(t, store.UpdateAuthConfig(t.Context(), changes))
 
 	saved, err := store.GetAuthConfig(t.Context())
 	require.NoError(t, err)
@@ -253,6 +254,19 @@ func TestRDBConfigStore_UpdateAuthConfigWithoutAdminPassword(t *testing.T) {
 	assert.Equal(t, "rotated", saved.AdminPassword.GetValue())
 	assert.Equal(t, "renamed", saved.AdminUserName.GetValue())
 	assert.False(t, saved.IsEnabled)
+
+	// A password-only update must likewise leave the current username in place.
+	update = *saved
+	update.AdminPassword = schemas.NewSecretVar("new")
+	changes = update.WithoutUnchangedCredentials(saved)
+	require.Nil(t, changes.AdminUserName)
+	require.Equal(t, "renamed", update.AdminUserName.GetValue())
+	require.NoError(t, store.UpdateAuthConfig(t.Context(), changes))
+	saved, err = store.GetAuthConfig(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, saved)
+	assert.Equal(t, "renamed", saved.AdminUserName.GetValue())
+	assert.Equal(t, "new", saved.AdminPassword.GetValue())
 }
 
 func TestRDBConfigStore_UpsertModelPricesSyncsIsDeprecated(t *testing.T) {

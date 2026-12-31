@@ -7295,11 +7295,13 @@ func ReadAuthConfig(ctx context.Context, db *gorm.DB) (*AuthConfig, error) {
 // UpdateAuthConfig updates the auth configuration in the database.
 func (s *RDBConfigStore) UpdateAuthConfig(ctx context.Context, config *AuthConfig) error {
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Save(&tables.TableGovernanceConfig{
-			Key:   tables.ConfigAdminUsernameKey,
-			Value: config.AdminUserName.GetValue(),
-		}).Error; err != nil {
-			return err
+		if config.AdminUserName != nil {
+			if err := tx.Save(&tables.TableGovernanceConfig{
+				Key:   tables.ConfigAdminUsernameKey,
+				Value: config.AdminUserName.GetValue(),
+			}).Error; err != nil {
+				return err
+			}
 		}
 		if config.AdminPassword != nil {
 			if err := tx.Save(&tables.TableGovernanceConfig{

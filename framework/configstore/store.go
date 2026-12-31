@@ -593,7 +593,7 @@ type ConfigStore interface {
 
 	// Auth config CRUD
 	GetAuthConfig(ctx context.Context) (*AuthConfig, error)
-	// UpdateAuthConfig leaves the password row untouched when AdminPassword is nil.
+	// UpdateAuthConfig skips each credential row whose field is nil.
 	UpdateAuthConfig(ctx context.Context, config *AuthConfig) error
 
 	// Proxy config CRUD

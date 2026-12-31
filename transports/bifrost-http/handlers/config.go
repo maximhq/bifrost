@@ -1337,7 +1337,8 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	if authToSave != nil {
-		if err := h.writeAuthConfig(ctx, existingAuthConfig, authToSave); err != nil {
+		update := authToSave.WithoutUnchangedCredentials(existingAuthConfig)
+		if err := h.store.ConfigStore.UpdateAuthConfig(ctx, update); err != nil {
 			logger.Warn("failed to update auth config: %v", err)
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update auth config: %v", err))
 			return
@@ -1784,20 +1785,6 @@ func validateMCPInstructionCaps(perClient, total int) error {
 	return nil
 }
 
-// writeAuthConfig saves the auth settings rows. Credentials are required while auth is enabled;
-// disabling auth needs none.
-func (h *ConfigHandler) writeAuthConfig(ctx context.Context, stored, authConfig *configstore.AuthConfig) error {
-	if authConfig.IsEnabled && (authConfig.AdminUserName == nil || authConfig.AdminUserName.GetValue() == "" || authConfig.AdminPassword == nil || authConfig.AdminPassword.GetValue() == "") {
-		return fmt.Errorf("username and password are required when auth is enabled")
-	}
-	// Writing a resolved value back would replace a stored env or vault
-	// reference with its contents, or with "" during a secret outage.
-	if stored != nil && authConfig.AdminPassword.Equals(stored.AdminPassword) {
-		authConfig = authConfig.WithoutAdminPassword()
-	}
-	return h.store.ConfigStore.UpdateAuthConfig(ctx, authConfig)
-}
-
 // shouldPreserveAdminPassword recognizes only empty inputs and fixed placeholders.
 // getConfig never returns a partial mask for the admin password.
 func shouldPreserveAdminPassword(password *schemas.SecretVar) bool {
@@ -1820,7 +1807,7 @@ func getAdminPasswordAction(auth *authConfigWithSetupToken, stored *schemas.Secr
 	if shouldPreserveAdminPassword(password) {
 		return adminPasswordPreserve
 	}
-	if !password.IsFromSecret() {
+	if !password.IsFromSecret() || (auth.IsEnabled && password.GetValue() == "") {
 		return adminPasswordReplace
 	}
 	value := password.GetValue()
@@ -1892,6 +1879,10 @@ func (h *ConfigHandler) prepareAuthConfig(ctx *fasthttp.RequestCtx, auth *authCo
 		if isAuthBypassed(ctx) && (auth.IsEnabled || credentialsReplaced) && !h.verifyStoredAdminCredential(ctx, stored, auth) {
 			return false, false
 		}
+		if auth.IsEnabled && auth.AdminUserName.GetValue() == "" {
+			SendError(ctx, fasthttp.StatusBadRequest, "auth username must be provided")
+			return false, false
+		}
 		changed = credentialsReplaced || auth.IsEnabled != stored.IsEnabled
 	}
 
@@ -1899,6 +1890,12 @@ func (h *ConfigHandler) prepareAuthConfig(ctx *fasthttp.RequestCtx, auth *authCo
 	case adminPasswordPreserve:
 		if auth.IsEnabled && stored.AdminPassword.GetValue() == "" {
 			SendError(ctx, fasthttp.StatusBadRequest, "auth password must be provided")
+			return false, false
+		}
+		// Login needs a hash. A matching legacy secret takes the rehash path.
+		// If the two lookups disagree, neither plaintext is safe to persist.
+		if auth.IsEnabled && stored.AdminPassword.IsFromSecret() && !encrypt.IsPasswordHash(stored.AdminPassword.GetValue()) {
+			SendError(ctx, fasthttp.StatusBadRequest, "cannot verify the stored admin password reference, refresh the configuration and retry")
 			return false, false
 		}
 		auth.AdminPassword = stored.AdminPassword
