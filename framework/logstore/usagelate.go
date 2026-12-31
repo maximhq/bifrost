@@ -29,14 +29,10 @@ type lateSweep struct {
 }
 
 // LateUsage is usage from a row that became readable after its counter was retired: the caller charges it.
-// Window names a counter of a limit with windows, whose usage is WindowUsage; Kind, ID and Value are unset then.
+// Since is the start of the counter's window when it was read.
 type LateUsage struct {
-	Kind  UsageKind
-	ID    string
-	Since time.Time
-	Value float64
-
 	Window UsageWindowKey
+	Since  time.Time
 	WindowUsage
 }
 
@@ -194,29 +190,6 @@ func (t *UsageTotals) retiredUsage(rows []UsageRow) []LateUsage {
 	for _, row := range rows {
 		if row.Processing {
 			continue
-		}
-		stamp := row.Timestamp.UnixNano()
-		charge := func(kind UsageKind, ids []string) {
-			for _, id := range ids {
-				retired, ok := t.retired[kind][id]
-				if !ok || stamp < retired.since {
-					continue
-				}
-				// A row whose request ended after the counter's cut was charged live (see SweepLate).
-				if row.End != 0 && row.End > retired.cut[row.Table]>>22 {
-					continue
-				}
-				out = append(out, LateUsage{Kind: kind, ID: id, Since: windowStart(retired.since), Value: row.valueFor(kind, retired.excludeCachedReads)})
-			}
-		}
-		if row.Cost != 0 {
-			charge(UsageBudget, row.BudgetIDs)
-		}
-		if row.Tokens != 0 {
-			charge(UsageRateLimitTokens, row.RateLimitIDs)
-		}
-		if row.Requests != 0 {
-			charge(UsageRateLimitRequests, row.RateLimitIDs)
 		}
 		out = append(out, t.windows.retired(&row)...)
 	}

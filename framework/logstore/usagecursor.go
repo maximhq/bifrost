@@ -525,7 +525,7 @@ func (s *RDBLogStore) scanUsageRows(ctx context.Context, source usageSource, que
 //     every row counts, whatever its status. A request counts for success only. A row marked
 //     MetadataSkipRequests (an interaction settlement) counts no request, and a row marked MetadataSkipTokens
 //     (a read of a stored run) counts no tokens. A rate limit that leaves prompt cache reads out is charged a
-//     row's tokens less its cached reads, so both are read (see UsageRow.valueFor).
+//     row's tokens less its cached reads, so both are read (see UsageRow.tokensFor).
 //   - mcp_tool_logs: a tool call is counted and costed on success only. A failed call is charged nothing,
 //     and its row carries no cost.
 //   - relay_logs: every reply counts one request, success or not, and carries its cost. Governance records
@@ -561,19 +561,13 @@ func usageSourceRow(source usageSource, record usageRecord) UsageRow {
 	return row
 }
 
-// valueFor is what the row adds to a counter of a kind. A token counter that leaves cached reads out gets the
-// row's tokens less its cached reads, never below zero, the way governance charges a request.
-func (r *UsageRow) valueFor(kind UsageKind, excludeCachedReads bool) float64 {
-	switch kind {
-	case UsageBudget:
-		return r.Cost
-	case UsageRateLimitTokens:
-		if excludeCachedReads && r.CachedReads > 0 {
-			return float64(max(r.Tokens-r.CachedReads, 0))
-		}
-		return float64(r.Tokens)
+// tokensFor is what the row adds to a counter of tokens. One that leaves cached reads out gets the row's tokens less
+// its cached reads, never below zero, the way governance charges a request.
+func (r *UsageRow) tokensFor(excludeCachedReads bool) int64 {
+	if excludeCachedReads && r.CachedReads > 0 {
+		return max(r.Tokens-r.CachedReads, 0)
 	}
-	return float64(r.Requests)
+	return r.Tokens
 }
 
 // distinctIDs parses a JSON list of ids and drops repeats, so a row naming one counter twice counts once.

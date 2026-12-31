@@ -59,6 +59,84 @@ func buildUsageIndexes(t *testing.T, db *gorm.DB) {
 	require.Len(t, usageIndexes, built, "every index the sync checks is in performanceIndexes")
 }
 
+// testCounterKind is the unit of a window a test follows.
+type testCounterKind string
+
+const (
+	countsCost     testCounterKind = "cost"
+	countsTokens   testCounterKind = "tokens"
+	countsRequests testCounterKind = "requests"
+)
+
+// testCounter is one unit of a window that continues the budget or rate limit ID, which the rows of these tests name.
+type testCounter struct {
+	Kind               testCounterKind
+	ID                 string
+	Since              time.Time
+	ExcludeCachedReads bool
+}
+
+// key names the counter: its consumer type is the unit, so each unit is followed and retired alone.
+func (c testCounter) key() UsageWindowKey {
+	return UsageWindowKey{WindowID: c.ID, ConsumerType: string(c.Kind)}
+}
+
+// totalsOf follows counters through reader.
+func totalsOf(reader UsageCutReader, counters []testCounter) *UsageTotals {
+	totals := NewUsageTotals(reader)
+	for _, c := range counters {
+		w := UsageWindow{UsageWindowKey: c.key(), LimitID: c.ID, Since: c.Since, ExcludeCachedReads: c.ExcludeCachedReads}
+		if c.Kind == countsCost {
+			w.BudgetID = c.ID
+		} else {
+			w.RateLimitID = c.ID
+		}
+		totals.Follow(w)
+	}
+	return totals
+}
+
+// in is the kind's unit of usage.
+func (k testCounterKind) in(usage WindowUsage) float64 {
+	switch k {
+	case countsCost:
+		return usage.Cost
+	case countsTokens:
+		return float64(usage.Tokens)
+	}
+	return float64(usage.Requests)
+}
+
+// valueOf is what the logs say a counter is, the start of its window, and whether it is followed.
+func valueOf(totals *UsageTotals, kind testCounterKind, id string) (float64, time.Time, bool) {
+	usage, since, ok := totals.WindowValue(testCounter{Kind: kind, ID: id}.key())
+	return kind.in(usage), since, ok
+}
+
+// retire stops following a counter.
+func retire(totals *UsageTotals, kind testCounterKind, id string) {
+	totals.RetireWindows(testCounter{Kind: kind, ID: id}.key())
+}
+
+// testLate is late usage in the unit of the counter it is for.
+type testLate struct {
+	Kind  testCounterKind
+	ID    string
+	Value float64
+}
+
+// lateOf reads late usage as testCounters, without the rows that add nothing in a counter's unit.
+func lateOf(late []LateUsage) []testLate {
+	var out []testLate
+	for _, usage := range late {
+		kind := testCounterKind(usage.Window.ConsumerType)
+		if value := kind.in(usage.WindowUsage); value != 0 {
+			out = append(out, testLate{Kind: kind, ID: usage.Window.WindowID, Value: value})
+		}
+	}
+	return out
+}
+
 // usageRows builds and writes rows of the three tables the sync reads, all naming budget b1 and rate limit r1.
 type usageRows struct {
 	t     *testing.T
@@ -105,23 +183,23 @@ func (u usageRows) relay(id string, when time.Time, kind, status string, cost fl
 }
 
 // counters lists b1 and r1's two windows, all starting at since.
-func usageTestCounters(since time.Time) []UsageCounter {
-	return []UsageCounter{
-		{Kind: UsageBudget, ID: "b1", Since: since},
-		{Kind: UsageRateLimitTokens, ID: "r1", Since: since},
-		{Kind: UsageRateLimitRequests, ID: "r1", Since: since},
+func usageTestCounters(since time.Time) []testCounter {
+	return []testCounter{
+		{Kind: countsCost, ID: "b1", Since: since},
+		{Kind: countsTokens, ID: "r1", Since: since},
+		{Kind: countsRequests, ID: "r1", Since: since},
 	}
 }
 
 // requireTotals checks what the totals hold for b1 and r1.
 func requireTotals(t *testing.T, totals *UsageTotals, cost float64, tokens, requests int64, msg string) {
 	t.Helper()
-	got, _, ok := totals.Value(UsageBudget, "b1")
+	got, _, ok := valueOf(totals, countsCost, "b1")
 	require.True(t, ok)
 	require.InDelta(t, cost, got, 1e-9, msg+": cost")
-	got, _, _ = totals.Value(UsageRateLimitTokens, "r1")
+	got, _, _ = valueOf(totals, countsTokens, "r1")
 	require.Equal(t, float64(tokens), got, msg+": tokens")
-	got, _, _ = totals.Value(UsageRateLimitRequests, "r1")
+	got, _, _ = valueOf(totals, countsRequests, "r1")
 	require.Equal(t, float64(requests), got, msg+": requests")
 }
 
@@ -143,7 +221,7 @@ func TestUsageTotalsChunkedCatchUpAndTailAdvance(t *testing.T) {
 			for i := 0; i < 15; i++ {
 				rows.mcp(fmt.Sprintf("m%d", i), now.Add(-time.Hour), "success", 0.25)
 			}
-			totals := NewUsageTotals(store, usageTestCounters(since))
+			totals := totalsOf(store, usageTestCounters(since))
 			_, err := totals.CatchUp(context.Background())
 			require.NoError(t, err)
 			require.EqualValues(t, 55, totals.Rows())
@@ -185,7 +263,7 @@ func TestUsageTotalsProcessingRowsBecomeFinal(t *testing.T) {
 			rows.log("done", now.Add(-time.Minute), "success", 1, 10, nil)
 			rows.log("slow", now.Add(-time.Minute), "processing", 0, 0, nil)
 			rows.relay("rprocessing", now.Add(-time.Minute), RelayLogKindCall, "processing", 0)
-			totals := NewUsageTotals(store, usageTestCounters(now.Add(-24*time.Hour)))
+			totals := totalsOf(store, usageTestCounters(now.Add(-24*time.Hour)))
 
 			_, err := totals.CatchUp(context.Background())
 			require.NoError(t, err)
@@ -222,7 +300,7 @@ func TestUsageTotalsEvictedRowWithoutIDsCountsWhenFinal(t *testing.T) {
 			count, err := store.CountUsageRows(context.Background(), "logs", now.Add(-24*time.Hour))
 			require.NoError(t, err)
 			require.EqualValues(t, 1, count, "the progress total counts the row the read returns")
-			totals := NewUsageTotals(store, usageTestCounters(now.Add(-24*time.Hour)))
+			totals := totalsOf(store, usageTestCounters(now.Add(-24*time.Hour)))
 			_, err = totals.CatchUp(context.Background())
 			require.NoError(t, err)
 			requireTotals(t, totals, 0, 0, 0, "a processing row counts nothing")
@@ -248,28 +326,28 @@ func TestUsageTotalsWindowsAndRetire(t *testing.T) {
 			rows := usageRows{t, store}
 			rows.log("before", now.Add(-30*time.Hour), "success", 1, 10, nil)
 			rows.log("inside", now.Add(-10*time.Hour), "success", 2, 20, nil)
-			totals := NewUsageTotals(store, []UsageCounter{
-				{Kind: UsageBudget, ID: "b1", Since: now.Add(-48 * time.Hour)},
-				{Kind: UsageRateLimitTokens, ID: "r1", Since: now.Add(-24 * time.Hour)},
+			totals := totalsOf(store, []testCounter{
+				{Kind: countsCost, ID: "b1", Since: now.Add(-48 * time.Hour)},
+				{Kind: countsTokens, ID: "r1", Since: now.Add(-24 * time.Hour)},
 				// r1's request window is not followed: it is shorter than a day, so the sync leaves it.
 			})
 			_, err := totals.CatchUp(context.Background())
 			require.NoError(t, err)
-			cost, _, _ := totals.Value(UsageBudget, "b1")
+			cost, _, _ := valueOf(totals, countsCost, "b1")
 			require.InDelta(t, 3.0, cost, 1e-9, "the budget window holds both rows")
-			tokens, _, _ := totals.Value(UsageRateLimitTokens, "r1")
+			tokens, _, _ := valueOf(totals, countsTokens, "r1")
 			require.EqualValues(t, 20, tokens, "the token window holds the row inside it only")
-			_, _, ok := totals.Value(UsageRateLimitRequests, "r1")
+			_, _, ok := valueOf(totals, countsRequests, "r1")
 			require.False(t, ok, "an unfollowed counter has no total")
 
-			totals.Retire(UsageBudget, "b1")
-			require.Empty(t, totals.retired[UsageBudget], "a store with dense cuts keeps no late-sweep state for a retired counter")
+			retire(totals, countsCost, "b1")
+			require.NotContains(t, totals.windows.byKey, testCounter{Kind: countsCost, ID: "b1"}.key(), "a store with dense cuts keeps no late-sweep state for a retired counter")
 			rows.log("later", now, "success", 5, 5, nil)
 			_, err = totals.CatchUp(context.Background())
 			require.NoError(t, err)
-			_, _, ok = totals.Value(UsageBudget, "b1")
+			_, _, ok = valueOf(totals, countsCost, "b1")
 			require.False(t, ok, "a retired counter is gone")
-			tokens, _, _ = totals.Value(UsageRateLimitTokens, "r1")
+			tokens, _, _ = valueOf(totals, countsTokens, "r1")
 			require.EqualValues(t, 25, tokens)
 		})
 	}
@@ -279,9 +357,9 @@ func TestUsageTotalsWindowsAndRetire(t *testing.T) {
 // order it is listed next to a counter with a window, and that the windowed counter keeps its own start.
 func TestUsageTotalsZeroSinceIsUnbounded(t *testing.T) {
 	now := time.Now().UTC()
-	unbounded := UsageCounter{Kind: UsageBudget, ID: "b1"}
-	windowed := UsageCounter{Kind: UsageRateLimitTokens, ID: "r1", Since: now.Add(-10 * time.Hour)}
-	orders := map[string][]UsageCounter{
+	unbounded := testCounter{Kind: countsCost, ID: "b1"}
+	windowed := testCounter{Kind: countsTokens, ID: "r1", Since: now.Add(-10 * time.Hour)}
+	orders := map[string][]testCounter{
 		"unbounded first": {unbounded, windowed},
 		"unbounded last":  {windowed, unbounded},
 	}
@@ -291,13 +369,13 @@ func TestUsageTotalsZeroSinceIsUnbounded(t *testing.T) {
 		rows.log("recent", now.Add(-time.Hour), "success", 2, 20, nil)
 		for order, counters := range orders {
 			t.Run(name+"/"+order, func(t *testing.T) {
-				totals := NewUsageTotals(store, counters)
+				totals := totalsOf(store, counters)
 				_, err := totals.CatchUp(context.Background())
 				require.NoError(t, err)
-				cost, since, _ := totals.Value(UsageBudget, "b1")
+				cost, since, _ := valueOf(totals, countsCost, "b1")
 				require.InDelta(t, 3.0, cost, 1e-9, "the unbounded budget counts the old row too")
 				require.True(t, since.IsZero(), "an unbounded window reports a zero start")
-				tokens, since, _ := totals.Value(UsageRateLimitTokens, "r1")
+				tokens, since, _ := valueOf(totals, countsTokens, "r1")
 				require.EqualValues(t, 20, tokens, "the windowed counter counts the row inside its window only")
 				require.True(t, since.Equal(windowed.Since))
 			})
@@ -402,7 +480,7 @@ func TestPostgresCutAfterAForwardRestart(t *testing.T) {
 	cut, err := store.GetUsageCut(ctx)
 	require.NoError(t, err)
 	require.Equal(t, highest+99, cut.Seq["logs"], "the cut is just below the next number")
-	totals := NewUsageTotals(store, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(store, usageTestCounters(now.Add(-48*time.Hour)))
 	_, err = totals.CatchUp(ctx)
 	require.NoError(t, err)
 	requireTotals(t, totals, 2, 20, 2, "the rows from before the restart count")
@@ -433,7 +511,7 @@ func TestUsageReadsRecoverRowsWrittenWithoutADefault(t *testing.T) {
 	require.NoError(t, store.CheckUsageIndexes(ctx))
 
 	// A new sync counts the numbered rows and the outage rows, each once.
-	totals := NewUsageTotals(store, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(store, usageTestCounters(now.Add(-48*time.Hour)))
 	_, err := totals.CatchUp(ctx)
 	require.NoError(t, err)
 	requireTotals(t, totals, 4, 40, 4, "every row counted once")
@@ -478,7 +556,7 @@ func TestUsageReadsCountUnnumberedRowsWhateverRowIsLowest(t *testing.T) {
 	}
 	require.Equal(t, []string{"unnumbered-5h", "unnumbered-3h", "unnumbered-2h", "unnumbered-1h"}, legacyIDs, "the read takes every row with no number once, in timestamp order")
 
-	totals := NewUsageTotals(store, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(store, usageTestCounters(now.Add(-48*time.Hour)))
 	_, err = totals.CatchUp(ctx)
 	require.NoError(t, err)
 	requireTotals(t, totals, 5, 50, 5, "every remaining row counted once")
@@ -544,25 +622,25 @@ func (r *sinceRecorder) ReadUsageRows(ctx context.Context, table string, after, 
 	return r.UsageCutReader.ReadUsageRows(ctx, table, after, upTo, since)
 }
 
-// TestUsageTotalsFloorFollowsTheFinalWindows checks that a counter listed twice bounds the reads by the window
-// it keeps: an earlier unbounded entry replaced by a day's window does not make the reads unbounded.
-func TestUsageTotalsFloorFollowsTheFinalWindows(t *testing.T) {
+// TestUsageTotalsFloorFollowsTheWindows checks that every read is bounded by the oldest window start, and not
+// unbounded.
+func TestUsageTotalsFloorFollowsTheWindows(t *testing.T) {
 	now := time.Now().UTC()
 	store := newUsageSQLiteStore(t)
 	usageRows{t, store}.log("recent", now.Add(-time.Hour), "success", 1, 10, nil)
 	day := now.Add(-24 * time.Hour)
 	reader := &sinceRecorder{UsageCutReader: store}
-	totals := NewUsageTotals(reader, []UsageCounter{
-		{Kind: UsageBudget, ID: "b1"},
-		{Kind: UsageBudget, ID: "b1", Since: day},
+	totals := totalsOf(reader, []testCounter{
+		{Kind: countsTokens, ID: "r1", Since: now.Add(-time.Hour)},
+		{Kind: countsCost, ID: "b1", Since: day},
 	})
 	_, err := totals.CatchUp(context.Background())
 	require.NoError(t, err)
 	require.NotEmpty(t, reader.floors)
 	for _, floor := range reader.floors {
-		require.True(t, floor.Equal(day), "a read was bounded by %v, not the counter's final window", floor)
+		require.True(t, floor.Equal(day), "a read was bounded by %v, not the oldest window start", floor)
 	}
-	cost, since, _ := totals.Value(UsageBudget, "b1")
+	cost, since, _ := valueOf(totals, countsCost, "b1")
 	require.InDelta(t, 1.0, cost, 1e-9)
 	require.True(t, since.Equal(day))
 }
@@ -609,7 +687,7 @@ func TestUsageTotalsRulesPerTable(t *testing.T) {
 			rows.relay("reply ok", now, RelayLogKindCall, "success", 0.2)
 			rows.relay("reply failed", now, RelayLogKindCall, "error", 0)
 			rows.relay("job settlement", now, "job", "success", 0.4)
-			totals := NewUsageTotals(store, usageTestCounters(now.Add(-24*time.Hour)))
+			totals := totalsOf(store, usageTestCounters(now.Add(-24*time.Hour)))
 			_, err := totals.CatchUp(context.Background())
 			require.NoError(t, err)
 			// Requests: ok, stored run read, labelled, nested, unreadable, nul escape, escaped backslash,
@@ -677,15 +755,15 @@ func TestUsageTotalsLeaveCachedReadsOutPerCounter(t *testing.T) {
 			if name == "postgres" {
 				require.NoError(t, store.db.Exec("UPDATE logs SET inc_number = NULL WHERE id = 'unnumbered'").Error)
 			}
-			totals := NewUsageTotals(store, append(usageTestCounters(now.Add(-24*time.Hour)),
-				UsageCounter{Kind: UsageRateLimitTokens, ID: "r2", Since: now.Add(-24 * time.Hour), ExcludeCachedReads: true},
-				UsageCounter{Kind: UsageRateLimitRequests, ID: "r2", Since: now.Add(-24 * time.Hour)}))
+			totals := totalsOf(store, append(usageTestCounters(now.Add(-24*time.Hour)),
+				testCounter{Kind: countsTokens, ID: "r2", Since: now.Add(-24 * time.Hour), ExcludeCachedReads: true},
+				testCounter{Kind: countsRequests, ID: "r2", Since: now.Add(-24 * time.Hour)}))
 			_, err := totals.CatchUp(context.Background())
 			require.NoError(t, err)
 			requireTotals(t, totals, 6, 100+10+30+5+200, 6, "a counter that counts cached reads")
-			tokens, _, _ := totals.Value(UsageRateLimitTokens, "r2")
+			tokens, _, _ := valueOf(totals, countsTokens, "r2")
 			require.EqualValues(t, 40+10+0+0+50, tokens, "a counter that leaves cached reads out")
-			requests, _, _ := totals.Value(UsageRateLimitRequests, "r2")
+			requests, _, _ := valueOf(totals, countsRequests, "r2")
 			require.EqualValues(t, 6, requests, "the requests of the counter that leaves cached reads out")
 		})
 	}
@@ -705,19 +783,19 @@ func TestLateSweepLeavesCachedReadsOutPerCounter(t *testing.T) {
 		hidden: map[string]bool{"late": true},
 	}
 	since := now.Add(-48 * time.Hour)
-	totals := NewUsageTotals(reader, []UsageCounter{
-		{Kind: UsageRateLimitTokens, ID: "r1", Since: since},
-		{Kind: UsageRateLimitTokens, ID: "r2", Since: since, ExcludeCachedReads: true},
+	totals := totalsOf(reader, []testCounter{
+		{Kind: countsTokens, ID: "r1", Since: since},
+		{Kind: countsTokens, ID: "r2", Since: since, ExcludeCachedReads: true},
 	})
 	_, err := totals.CatchUp(context.Background())
 	require.NoError(t, err)
-	totals.Retire(UsageRateLimitTokens, "r1")
-	totals.Retire(UsageRateLimitTokens, "r2")
+	retire(totals, countsTokens, "r1")
+	retire(totals, countsTokens, "r2")
 	reader.hidden = nil
 	late, err := totals.SweepLate(context.Background(), true)
 	require.NoError(t, err)
 	charged := make(map[string]float64, len(late))
-	for _, usage := range late {
+	for _, usage := range lateOf(late) {
 		charged[usage.ID] += usage.Value
 	}
 	require.Equal(t, map[string]float64{"r1": 100, "r2": 40}, charged)
@@ -733,7 +811,7 @@ func TestUsageTotalsDeletedProcessingRow(t *testing.T) {
 	store := newUsageSQLiteStore(t)
 	rows := usageRows{t, store}
 	rows.log("gone", now, "processing", 0, 0, nil)
-	totals := NewUsageTotals(store, usageTestCounters(now.Add(-24*time.Hour)))
+	totals := totalsOf(store, usageTestCounters(now.Add(-24*time.Hour)))
 	_, err := totals.CatchUp(context.Background())
 	require.NoError(t, err)
 	require.Len(t, totals.processing["logs"], 1)
@@ -773,7 +851,7 @@ func TestUsageTotalsProcessingRowMissingFromAReplica(t *testing.T) {
 	ClickHouseLateWindow = time.Hour
 	t.Cleanup(func() { ClickHouseLateWindow = oldWindow })
 	reader := &laggingReplicaReader{RDBLogStore: store}
-	totals := NewUsageTotals(reader, usageTestCounters(now.Add(-24*time.Hour)))
+	totals := totalsOf(reader, usageTestCounters(now.Add(-24*time.Hour)))
 	_, err := totals.CatchUp(context.Background())
 	require.NoError(t, err)
 	require.NoError(t, store.db.Exec("UPDATE logs SET status = 'success', cost = 2 WHERE id = 'lagging'").Error)
@@ -788,7 +866,7 @@ func TestUsageTotalsProcessingRowMissingFromAReplica(t *testing.T) {
 	_, err = totals.CatchUp(context.Background())
 	require.NoError(t, err)
 	require.Empty(t, totals.processing["logs"])
-	got, _, ok := totals.Value(UsageBudget, "b1")
+	got, _, ok := valueOf(totals, countsCost, "b1")
 	require.True(t, ok)
 	require.InDelta(t, 2, got, 1e-9, "the row counts once it is read final")
 }
@@ -803,15 +881,15 @@ func BenchmarkUsageTotalsMemory(b *testing.B) {
 	// is reported once.
 	var retained int64
 	for i := 0; i < b.N; i++ {
-		list := make([]UsageCounter, counters)
+		list := make([]testCounter, counters)
 		for n := range list {
 			// A fresh string per counter, as the planner builds them from the config store.
-			list[n] = UsageCounter{Kind: UsageKind(n % 3), ID: fmt.Sprintf("budget-%08x-%04x-%04x-%04x-%012x", n, n%65536, n%4096, n%255, n), Since: since}
+			list[n] = testCounter{Kind: countsCost, ID: fmt.Sprintf("budget-%08x-%04x-%04x-%04x-%012x", n, n%65536, n%4096, n%255, n), Since: since}
 		}
 		var before, after runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&before)
-		totals := NewUsageTotals(nil, list)
+		totals := totalsOf(nil, list)
 		runtime.GC()
 		runtime.ReadMemStats(&after)
 		retained += int64(after.HeapAlloc) - int64(before.HeapAlloc)
@@ -902,7 +980,7 @@ func TestUsageTotalsReportsProgressDuringACatchUp(t *testing.T) {
 		rows.log(fmt.Sprintf("l%d", i), now.Add(-time.Hour), "success", 0.5, 10, nil)
 	}
 	reader := &gatedReader{UsageCutReader: store, atChunk: make(chan struct{}), release: make(chan struct{})}
-	totals := NewUsageTotals(reader, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(reader, usageTestCounters(now.Add(-48*time.Hour)))
 	done := catchUpToSecondChunk(t, totals, reader)
 	require.EqualValues(t, 10, totals.Rows(), "its rows are counted before the CatchUp returns")
 	close(reader.release)
@@ -925,7 +1003,7 @@ func TestUsageTotalsCountsRowsThatNameNoCounter(t *testing.T) {
 			ID: fmt.Sprintf("plain%d", i), Timestamp: now.Add(-time.Hour), Object: "chat.completion", Provider: "openai", Model: "m", Status: "success", Cost: &cost, TotalTokens: 10,
 		}))
 	}
-	totals := NewUsageTotals(store, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(store, usageTestCounters(now.Add(-48*time.Hour)))
 	_, err := totals.CatchUp(context.Background())
 	require.NoError(t, err)
 	require.EqualValues(t, 50, totals.Rows(), "the rows passed are counted though none names a counter")
@@ -981,7 +1059,7 @@ func TestUsageTotalsPacedCatchUpRestsAfterEachChunk(t *testing.T) {
 	legacy := []time.Duration{13 * time.Millisecond, 17 * time.Millisecond, 19 * time.Millisecond}
 	catchUp := func(paced bool) {
 		rests = nil
-		totals := NewUsageTotals(&steppingReader{UsageCutReader: store, clock: &clock, steps: steps, legacy: legacy}, usageTestCounters(now.Add(-48*time.Hour)))
+		totals := totalsOf(&steppingReader{UsageCutReader: store, clock: &clock, steps: steps, legacy: legacy}, usageTestCounters(now.Add(-48*time.Hour)))
 		totals.SetPaced(paced)
 		_, err := totals.CatchUp(context.Background())
 		require.NoError(t, err)
@@ -1023,7 +1101,7 @@ func TestUsageTotalsProgressReportsTheCursorAboveALowerCut(t *testing.T) {
 		rows.log(fmt.Sprintf("l%d", i), now.Add(-time.Hour), "success", 1, 10, nil)
 	}
 	reader := &lowerCutReader{UsageCutReader: store}
-	totals := NewUsageTotals(reader, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(reader, usageTestCounters(now.Add(-48*time.Hour)))
 	first, err := totals.CatchUp(context.Background())
 	require.NoError(t, err)
 	require.Positive(t, first.Cut["logs"])
@@ -1043,7 +1121,7 @@ func TestUsageTotalsCountsACompletedLegacyRowOnce(t *testing.T) {
 	store := newUsageSQLiteStore(t)
 	usageRows{t, store}.log("legacy", now.Add(-time.Hour), "success", 1, 10, nil)
 	reader := &processingLegacyReader{UsageCutReader: store}
-	totals := NewUsageTotals(reader, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(reader, usageTestCounters(now.Add(-48*time.Hour)))
 	_, err := totals.CatchUp(context.Background())
 	require.NoError(t, err)
 	requireTotals(t, totals, 1, 10, 1, "the completed legacy row counts once")
@@ -1073,7 +1151,7 @@ func TestUsageTotalsCountsALegacyRowSettledFirstOnce(t *testing.T) {
 	now := time.Now().UTC()
 	store := newUsageSQLiteStore(t)
 	reader := &legacySettledFirstReader{processingLegacyReader{UsageCutReader: store}}
-	totals := NewUsageTotals(reader, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(reader, usageTestCounters(now.Add(-48*time.Hour)))
 	_, err := totals.CatchUp(context.Background())
 	require.NoError(t, err)
 	requireTotals(t, totals, 1, 10, 1, "settling counts the completed legacy row")
@@ -1126,7 +1204,7 @@ func (f *flakyUnnumberedReader) ReadUnnumberedUsageRows(_ context.Context, table
 func TestUsageTotalsRetriedCatchUpCountsUnnumberedRowsOnce(t *testing.T) {
 	now := time.Now().UTC()
 	reader := &flakyUnnumberedReader{UsageCutReader: newUsageSQLiteStore(t)}
-	totals := NewUsageTotals(reader, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(reader, usageTestCounters(now.Add(-48*time.Hour)))
 	_, err := totals.CatchUp(context.Background())
 	require.Error(t, err)
 	requireTotals(t, totals, 1, 10, 1, "the table read before the failure is kept")
@@ -1191,7 +1269,7 @@ func TestUsageTotalsPagesUnnumberedRows(t *testing.T) {
 	require.NoError(t, store.db.Exec("UPDATE logs SET inc_number = NULL, created_at = timestamp").Error)
 
 	reader := &pagedUnnumberedReader{UsageCutReader: store, failAt: 2}
-	totals := NewUsageTotals(reader, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(reader, usageTestCounters(now.Add(-48*time.Hour)))
 	_, err := totals.CatchUp(context.Background())
 	require.Error(t, err, "the second page fails")
 	requireTotals(t, totals, 2, 2, 2, "the first page is kept")
@@ -1271,7 +1349,7 @@ func TestUsageTotalsCrossAGapInOneRead(t *testing.T) {
 				rows.log("far", now.Add(-time.Hour), "success", 1, 5, nil)
 			}
 			reader := &readCounter{UsageCutReader: store, limit: 4}
-			totals := NewUsageTotals(reader, usageTestCounters(since))
+			totals := totalsOf(reader, usageTestCounters(since))
 			_, err := totals.CatchUp(context.Background())
 			require.NoError(t, err)
 			requireTotals(t, totals, 1.5, 15, 2, "across the gap")
@@ -1303,7 +1381,7 @@ func TestUsageTotalsSkipOldRowsInOneRead(t *testing.T) {
 	require.NoError(t, store.Create(context.Background(), &Log{ID: "unattributed", Timestamp: now.Add(-time.Hour), Object: "chat.completion", Provider: "openai", Model: "m", Status: "success"}))
 	rows.log("recent", now.Add(-time.Hour), "success", 1, 5, nil)
 	reader := &readCounter{UsageCutReader: store, limit: 3}
-	totals := NewUsageTotals(reader, usageTestCounters(since))
+	totals := totalsOf(reader, usageTestCounters(since))
 	_, err := totals.CatchUp(context.Background())
 	require.NoError(t, err)
 	requireTotals(t, totals, 1, 5, 1, "only the recent row")
@@ -1335,7 +1413,7 @@ func TestLateSweepWaitsForTheClockSkewToo(t *testing.T) {
 	oldWindow, oldSkew := ClickHouseLateWindow, ClickHouseMaxClockSkew
 	ClickHouseLateWindow, ClickHouseMaxClockSkew = 300*time.Millisecond, 5*time.Second
 	t.Cleanup(func() { ClickHouseLateWindow, ClickHouseMaxClockSkew = oldWindow, oldSkew })
-	totals := NewUsageTotals(nil, nil)
+	totals := totalsOf(nil, nil)
 	cut := int64(1_000_000) << 22
 	before := time.Now()
 	totals.noteSparseCut("logs", cut, cut)
@@ -1426,7 +1504,7 @@ func TestUsageTotalsLowerCutDoesNotCountARowTwice(t *testing.T) {
 		},
 		hidden: map[string]bool{"late": true},
 	}
-	totals := NewUsageTotals(reader, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(reader, usageTestCounters(now.Add(-48*time.Hour)))
 	ctx := context.Background()
 	for i := range 3 {
 		_, err := totals.CatchUp(ctx)
@@ -1458,7 +1536,7 @@ func TestUsageTotalsLowerCutReachesBelowTheFirstSweep(t *testing.T) {
 		},
 		hidden: map[string]bool{"late": true},
 	}
-	totals := NewUsageTotals(reader, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(reader, usageTestCounters(now.Add(-48*time.Hour)))
 	ctx := context.Background()
 	for i := range 2 {
 		_, err := totals.CatchUp(ctx)
@@ -1569,7 +1647,7 @@ func TestUsageReadsRefuseASequenceThatStartsAtZeroOrBelow(t *testing.T) {
 	runRepair(t, store, err, ErrUsageSequenceNotAscending, notAscendingRepair, "logs", "logs_inc_number_seq")
 	require.NoError(t, store.CheckUsageIndexes(ctx))
 
-	totals := NewUsageTotals(store, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(store, usageTestCounters(now.Add(-48*time.Hour)))
 	_, err = totals.CatchUp(ctx)
 	require.NoError(t, err)
 	requireTotals(t, totals, 1, 10, 1, "the renumbered row counted once")
@@ -1598,7 +1676,7 @@ func TestUsageReadsRefuseASequenceBehindTheTable(t *testing.T) {
 
 	runRepair(t, store, err, ErrUsageSequenceNotAscending, notAscendingRepair, "logs", "logs_inc_number_seq")
 	require.NoError(t, store.CheckUsageIndexes(ctx))
-	totals := NewUsageTotals(store, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(store, usageTestCounters(now.Add(-48*time.Hour)))
 	_, err = totals.CatchUp(ctx)
 	require.NoError(t, err)
 	requireTotals(t, totals, 3, 30, 3, "every row counted once")

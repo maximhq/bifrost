@@ -336,7 +336,7 @@ func (g *limitedGateway) usageOf(at limitPlace, id string) placeUsage {
 		used := counterOf(g.t, g.store, id, schemas.LimitRef{}).TotalUsage
 		return placeUsage{cost: used.Cost, tokens: used.Tokens, requests: used.Requests}
 	}
-	data := g.store.GetGovernanceData(context.Background())
+	data := limitsShown(g.t, g.store)
 	if budget := data.Budgets[id]; budget != nil {
 		return placeUsage{cost: budget.CurrentUsage}
 	}

@@ -28,32 +28,19 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-type (
-	EntityWiseBudgets    map[string][]*configstoreTables.TableBudget
-	EntityWiseRateLimits map[string][]*configstoreTables.TableRateLimit
-)
-
 // LocalGovernanceStore answers governance questions from the live store's collections (keys,
-// teams, customers, model configs, providers, virtual MCPs, and budget and rate limit settings)
-// and keeps budget and rate limit usage in live store state tables, seeded from those collections.
+// teams, customers, limits, providers and virtual MCPs) and keeps the usage of the limits' windows in a
+// live store state table.
 type LocalGovernanceStore struct {
 	// live holds the configuration records this store reads.
 	live *livestore.Store
-	// unsubscribe cancels the subscriptions that keep the usage states and the limit index
-	// following the collections.
+	// unsubscribe cancels the subscriptions that keep the limit index following the limits.
 	unsubscribe []func()
 	closeOnce   sync.Once
-	// limitHooks is what SetLimitHooks set, nil until then.
-	limitHooks atomic.Pointer[LimitHooks]
 	// logTimestampPrecision is the precision the log store keeps request timestamps at; zero keeps
 	// them exact. Init sets it from Config before any usage is charged.
 	logTimestampPrecision time.Duration
 
-	// budgetUsage and rateLimitUsage hold every limit's live usage, keyed by limit ID. They are
-	// state of the budget and rate limit kinds, so a limit the live store removes loses its usage
-	// with it. Every change is a compare-and-swap of the state pointer.
-	budgetUsage    *livestore.Table[string, *LimitState]
-	rateLimitUsage *livestore.Table[string, *LimitState]
 	// limitCounters holds the usage of the limits' windows, one counter per window and template
 	// consumer, made by the first charge: a missing counter is zero. Every change is a compare-and-swap.
 	// termsOfConsumer is what SetConsumerTerms set, nil until then.
@@ -70,12 +57,6 @@ type LocalGovernanceStore struct {
 	// usageMovesMu.
 	usageMovesMu sync.Mutex
 	usageMoves   []usageMove
-	// budgetIncarnations numbers the budget states this store seeds; see LimitState.ResetGen.
-	budgetIncarnations atomic.Uint64
-
-	// rateLimitDeletions invalidates captures that might include a deleted rate limit.
-	rateLimitDeletions atomic.Uint64
-
 	// permitViews holds what each grant set confers, keyed by the set's ID. permitGen counts the
 	// changes to what a view reads besides its set (providers, MCP clients and virtual MCPs): a
 	// view from an older generation, or older than permitViewTTL, reads as missing and is rebuilt.
@@ -88,18 +69,13 @@ type LocalGovernanceStore struct {
 	// Model catalog for cross-provider model matching (optional)
 	modelCatalog *modelcatalog.ModelCatalog
 
-	// Reset hooks allow wrappers to observe request-time local resets.
-	resetHooksMu      sync.RWMutex
-	onBudgetsReset    func([]*configstoreTables.TableBudget)
-	onRateLimitsReset func([]*configstoreTables.TableRateLimit)
-
 	// Logger
 	logger schemas.Logger
 }
 
 // GovernanceData is the governance configuration as the config store holds it, which the
 // from_memory admin reads serve: every key, team and customer row under its ID, every model config
-// row in creation order, and every budget and rate limit by ID with its live usage.
+// row in creation order, and every budget and rate limit that shows a limit, by ID with its live usage.
 // GovernanceDataFromRows builds it.
 type GovernanceData struct {
 	VirtualKeys  map[string]*configstoreTables.TableVirtualKey `json:"virtual_keys"`
@@ -110,24 +86,14 @@ type GovernanceData struct {
 	ModelConfigs []*configstoreTables.TableModelConfig         `json:"model_configs"`
 }
 
-// GovernanceSnapshot is what a governance store holds in memory: the live-store records of every
-// virtual key, team, customer and model config, each list in ID order, and every budget and rate
-// limit by ID, each a copy of its settings with its live usage. The records are the collections'
-// own, shared and read-only, and include a key whose value could not be resolved. It carries no
-// row column the records leave out; GovernanceDataFromRows serves the rows.
+// GovernanceSnapshot is what a governance store holds in memory of the owners of limits: the live-store
+// records of every virtual key, team and customer, each list in ID order. The records are the
+// collections' own, shared and read-only, and include a key whose value could not be resolved. It carries
+// no row column the records leave out; GovernanceDataFromRows serves the rows.
 type GovernanceSnapshot struct {
-	VirtualKeys  []*registry.VirtualKey
-	Teams        []*registry.Team
-	Customers    []*registry.Customer
-	ModelConfigs []*registry.ModelConfig
-	Budgets      map[string]*configstoreTables.TableBudget
-	RateLimits   map[string]*configstoreTables.TableRateLimit
-}
-
-// UserGovernance holds governance data for a user (enterprise-only)
-type UserGovernance struct {
-	BudgetID    *string `json:"budget_id,omitempty"`
-	RateLimitID *string `json:"rate_limit_id,omitempty"`
+	VirtualKeys []*registry.VirtualKey
+	Teams       []*registry.Team
+	Customers   []*registry.Customer
 }
 
 // BudgetAndRateLimitStatus represents the current budget and rate limit usage state
@@ -155,8 +121,7 @@ type GovernanceStore interface {
 	// ModelConfigIndexKey is the model spelling a config for (model, provider) is indexed under:
 	// the catalog base name for a provider-less config, the canonical spelling otherwise.
 	ModelConfigIndexKey(model string, provider *string) string
-	// GetGovernanceData returns the records this store holds and every budget and rate limit with
-	// its live usage (see GovernanceSnapshot).
+	// GetGovernanceData returns the records of the owners this store holds (see GovernanceSnapshot).
 	GetGovernanceData(ctx context.Context) *GovernanceSnapshot
 	GetVirtualKey(ctx context.Context, vkValue string) (*registry.VirtualKey, bool)
 	GetVirtualKeyByID(ctx context.Context, vkID string) (*registry.VirtualKey, bool)
@@ -248,15 +213,9 @@ type GovernanceStore interface {
 	// about virtual keys looks at what the presented key funds; a store that funds candidates from
 	// something else answers for that too, and load balancing does not need to know the difference.
 	CheckProviderCandidateExclusion(ctx *schemas.BifrostContext, access schemas.Access, candidate schemas.ProviderCandidate, model string) (Decision, error)
-	// Budgets and rate limits come from the live store's records, with usage kept in the store's
-	// state; LoadBudget and LoadRateLimit return a copy of one as the store holds it.
-	LoadBudget(ctx context.Context, budgetID string) *configstoreTables.TableBudget
-	BumpBudgetUsage(ctx context.Context, budgetID string, cost float64) error
-	LoadRateLimit(ctx context.Context, rateLimitID string) *configstoreTables.TableRateLimit
-	BumpRateLimitUsage(ctx context.Context, rateLimitID string, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error
-	// OverlayLiveUsage gives the budgets and rate limits a response shows, rows read from the
-	// database, the figures enforcement reads for them, changing them in place: a budget's usage, last
-	// reset and reset epoch, with its override cycles re-derived from the result, and a rate limit's
+	// OverlayLiveUsage gives the budgets and rate limits a response shows, which show limits to callers that
+	// know limits as those, the figures enforcement reads for them, changing them in place: a budget's usage,
+	// last reset and reset epoch, with its override cycles re-derived from the result, and a rate limit's
 	// token and request usage, last resets and reset epochs. Every response that shows a limit's usage
 	// goes through it, so each shows the same figure; the database trails memory by a dump cycle,
 	// which is why a row's own usage is not that figure. Each of budgets is the budget slice of one
@@ -264,29 +223,8 @@ type GovernanceStore interface {
 	// figures. A store that also counts usage outside itself, such as on other nodes sharing the
 	// limits, adds that usage. It writes nothing.
 	OverlayLiveUsage(ctx context.Context, budgets [][]configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit)
-	// In-memory usage updates (for VK-level)
-	// In-memory usage updates for scoped model configs (mirror the global model updates).
-	// scope/scopeID identify the owning entity; an empty scope or scopeID is a no-op.
-	// In-memory reset checks (return items that need DB sync)
-	ResetExpiredRateLimitsInMemory(ctx context.Context, refreshReferences bool, rateLimitIDs ...string) []*RateLimitReset
-	ResetExpiredBudgetsInMemory(ctx context.Context, refreshReferences bool, budgetIDs ...string) []*configstoreTables.TableBudget
-	// ResetBudgetUsageInMemory clears one budget's usage on operator request,
-	// leaving its reset boundary untouched.
-	ResetBudgetUsageInMemory(ctx context.Context, budgetID string) (*configstoreTables.TableBudget, bool)
-	// AdoptCalendarAlignmentInMemory re-anchors a budget onto the calendar boundary
-	// it has just been told to follow, preserving its usage. Reports whether the
-	// boundary moved.
-	AdoptCalendarAlignmentInMemory(ctx context.Context, budgetID string, now time.Time) bool
-	// AdoptRateLimitCalendarAlignmentInMemory is the rate-limit counterpart,
-	// applying the rule to the token and request counters independently.
-	AdoptRateLimitCalendarAlignmentInMemory(ctx context.Context, rateLimitID string, now time.Time) bool
-	// DB sync for expired items
-	ResetExpiredRateLimits(ctx context.Context, resetRateLimits []*RateLimitReset) error
-	ResetExpiredBudgets(ctx context.Context, resetBudgets []*configstoreTables.TableBudget) error
-	// Provider and model-level usage updates (combined)
-	// Dump operations capture counters and return a writer to invoke after releasing accounting locks.
-	GetRateLimitDumper(ctx context.Context, tokenBaselines map[string]int64, requestBaselines map[string]int64) func(context.Context) error
-	GetBudgetDumper(ctx context.Context, baselines map[string]float64) func(context.Context) error
+	// GetLimitCounterDumper captures the counters, with what remote returns for each and those remoteKeys names added,
+	// and returns the writer that saves them, to invoke after releasing accounting locks.
 	GetLimitCounterDumper(ctx context.Context, remote RemoteUsage, remoteKeys iter.Seq[CounterKey]) func(context.Context) error
 	// CleanUpLimitCounters drops the counters of removed windows, and their rows when saved is set.
 	CleanUpLimitCounters(ctx context.Context, saved bool) error
@@ -308,17 +246,14 @@ type GovernanceStore interface {
 const (
 	limitIndexTable     = "governance_limit_index"
 	limitKeyOfTable     = "governance_limit_index_of"
-	budgetUsageTable    = "governance_budget_usage"
-	rateLimitUsageTable = "governance_rate_limit_usage"
 	limitCountersTable  = "governance_limit_counters"
 	removedWindowsTable = "governance_removed_limit_windows"
 	permitViewsTable    = "governance_permit_views"
 )
 
 // NewLocalGovernanceStore creates a governance store over live, whose collections must already be
-// loaded. It seeds budget and rate limit usage from the limits live holds, loads the saved counters of
-// the limits with windows, and follows every later change to them, and through it to the keys lookups
-// use. Close stops that.
+// loaded. It loads the saved counters of the limits' windows, and follows every later change to the limits,
+// and through it to the keys lookups use. Close stops that.
 //
 // The modelCatalog parameter is optional (can be nil) and enables cross-provider model matching
 // for governance lookups (e.g., "openai/gpt-4o" matching config for "gpt-4o"). configStore, when
@@ -355,12 +290,6 @@ func (gs *LocalGovernanceStore) createTables(ctx context.Context) error {
 	if gs.limitKeyOf, err = gs.live.NewTable[string, limitIndexKey](ctx, limitKeyOfTable); err != nil {
 		return err
 	}
-	if gs.budgetUsage, err = gs.live.NewTable[string, *LimitState](ctx, budgetUsageTable, livestore.KeyedBy(livestore.KindBudget)); err != nil {
-		return err
-	}
-	if gs.rateLimitUsage, err = gs.live.NewTable[string, *LimitState](ctx, rateLimitUsageTable, livestore.KeyedBy(livestore.KindRateLimit)); err != nil {
-		return err
-	}
 	if gs.limitCounters, err = gs.live.NewTable[CounterKey, *CounterState](ctx, limitCountersTable); err != nil {
 		return err
 	}
@@ -381,12 +310,6 @@ func (gs *LocalGovernanceStore) dropTables() {
 	if gs.limitKeyOf != nil {
 		_ = gs.live.DropTable(context.Background(), gs.limitKeyOf.Name())
 	}
-	if gs.budgetUsage != nil {
-		_ = gs.live.DropTable(context.Background(), gs.budgetUsage.Name())
-	}
-	if gs.rateLimitUsage != nil {
-		_ = gs.live.DropTable(context.Background(), gs.rateLimitUsage.Name())
-	}
 	if gs.limitCounters != nil {
 		_ = gs.live.DropTable(context.Background(), gs.limitCounters.Name())
 	}
@@ -398,62 +321,10 @@ func (gs *LocalGovernanceStore) dropTables() {
 	}
 }
 
-// follow subscribes to the limit collections and then seeds usage for what they
-// hold, so no change falls between the two. A limit's settings are read from its record, so only a
-// limit with no usage yet is seeded, from the usage its row carries; a limit already held keeps
-// its usage through every settings change. Each change set of limits is applied under the limit
-// hooks' lock, and its removals reported to them.
-//
-// The live store stamps each limit's record with its holder's calendar flag as it reads the row,
-// so a record whose holder is unchanged, with the flag off before and on now, is the holder
-// switching alignment on (see budgetSwitchedToCalendar), a holder a build adds as much as one the
-// registry knows, and the limit's open windows are moved onto the calendar grid of the new record,
-// a duration the same edit changed included. A limit
-// first seen, one a holder takes over, or one whose holder was already aligned adopts nothing and
-// keeps a reset that is really due. A holder's reload moves the windows before the refresh brings
-// the new record in, since a sweep or charge between the record and this call would read an open
-// window as overdue. A window whose duration changed with the flag was moved then on the previous
-// duration's grid, and is moved here again when the new duration's boundary is later; a window
-// never moves back, so its next reset is the new duration's next boundary either way.
+// follow subscribes to the limits and then indexes those held, so no change falls between the two, and to what
+// a permit view reads besides its grant set.
 func (gs *LocalGovernanceStore) follow() {
 	gs.unsubscribe = append(gs.unsubscribe,
-		gs.live.Collections.Budgets.Subscribe(func(ctx context.Context, changes []livestore.Change[registry.Budget]) {
-			unlock := gs.lockLimits()
-			defer unlock()
-			var removed []string
-			for _, c := range changes {
-				if c.New == nil {
-					// The live store dropped the budget's state with its record.
-					removed = append(removed, c.ID)
-					continue
-				}
-				gs.applyBudgetRecord(c.ID, &c.New.TableBudget)
-				if budgetSwitchedToCalendar(c.Old, c.New) {
-					gs.AdoptCalendarAlignmentInMemory(ctx, c.ID, time.Now())
-				}
-			}
-			gs.limitsRemoved(ctx, removed, nil)
-		}),
-		gs.live.Collections.RateLimits.Subscribe(func(ctx context.Context, changes []livestore.Change[registry.RateLimit]) {
-			unlock := gs.lockLimits()
-			defer unlock()
-			var removed []string
-			for _, c := range changes {
-				if c.New == nil {
-					// The live store dropped the rate limit's state with its record. A dump capture
-					// taken before cannot tell a later replacement from it, so the drop invalidates
-					// every capture.
-					gs.rateLimitDeletions.Add(1)
-					removed = append(removed, c.ID)
-					continue
-				}
-				gs.seedRateLimitState(c.ID, &c.New.TableRateLimit)
-				if rateLimitSwitchedToCalendar(c.Old, c.New) {
-					gs.AdoptRateLimitCalendarAlignmentInMemory(ctx, c.ID, time.Now())
-				}
-			}
-			gs.limitsRemoved(ctx, nil, removed)
-		}),
 		gs.live.Collections.Limits.Subscribe(func(_ context.Context, changes []livestore.Change[registry.Limit]) {
 			for _, c := range changes {
 				gs.indexLimit(c.ID, c.New)
@@ -474,14 +345,6 @@ func (gs *LocalGovernanceStore) follow() {
 			gs.permitGen.Add(1)
 		}),
 	)
-	gs.live.Collections.Budgets.Range(func(b *registry.Budget) bool {
-		gs.applyBudgetRecord(b.ID, &b.TableBudget)
-		return true
-	})
-	gs.live.Collections.RateLimits.Range(func(r *registry.RateLimit) bool {
-		gs.seedRateLimitState(r.ID, &r.TableRateLimit)
-		return true
-	})
 	var limits []*registry.Limit
 	gs.live.Collections.Limits.Range(func(l *registry.Limit) bool {
 		limits = append(limits, l)
@@ -494,22 +357,8 @@ func (gs *LocalGovernanceStore) follow() {
 	}
 }
 
-// budgetSwitchedToCalendar reports whether a budget record's change is its holder switching
-// calendar alignment on: the same holder held it before and holds it now (registry.SameBudgetHolder,
-// a build's own holders included), with the flag off before and on now. A holder taking over a
-// budget it did not hold, as a write handing an owner an existing budget does, is not a switch:
-// like a holder first seen, it adopts nothing and keeps a reset that is really due.
-func budgetSwitchedToCalendar(old, cur *registry.Budget) bool {
-	return old != nil && cur != nil && !old.IsCalendarAligned && cur.IsCalendarAligned && registry.SameBudgetHolder(old, cur)
-}
-
-// rateLimitSwitchedToCalendar is budgetSwitchedToCalendar for rate limits.
-func rateLimitSwitchedToCalendar(old, cur *registry.RateLimit) bool {
-	return old != nil && cur != nil && !old.IsCalendarAligned && cur.IsCalendarAligned && registry.SameRateLimitHolder(old, cur)
-}
-
-// Close stops following the live store and drops the store's tables (the model config index and
-// the usage states), so a plugin reload leaves nothing of the old store behind. Calling it again does nothing.
+// Close stops following the live store and drops the store's tables (the limit index and
+// the counters), so a plugin reload leaves nothing of the old store behind. Calling it again does nothing.
 func (gs *LocalGovernanceStore) Close() {
 	gs.closeOnce.Do(func() {
 		for _, cancel := range gs.unsubscribe {
@@ -519,217 +368,10 @@ func (gs *LocalGovernanceStore) Close() {
 	})
 }
 
-// LimitHooks let whoever owns a store keep its own bookkeeping atomic with the budget and rate-limit
-// changes the store applies from the live store.
-type LimitHooks struct {
-	// Lock is held while the store installs or removes the budgets, or the rate limits, of one
-	// change set from the live store. It must not be held by whoever refreshes the live store.
-	Lock sync.Locker
-	// Removed is called with Lock held, after the store dropped them, with the IDs of the budgets
-	// and rate limits one change set removed.
-	Removed func(ctx context.Context, budgetIDs, rateLimitIDs []string)
-}
-
-// SetLimitHooks sets the hooks the store runs around the limit changes it applies from the live
-// store. Set them before the live store is refreshed.
-func (gs *LocalGovernanceStore) SetLimitHooks(hooks LimitHooks) {
-	gs.limitHooks.Store(&hooks)
-}
-
-// lockLimits takes the limit hooks' lock, when there is one, and returns what releases it.
-func (gs *LocalGovernanceStore) lockLimits() func() {
-	hooks := gs.limitHooks.Load()
-	if hooks == nil || hooks.Lock == nil {
-		return func() {}
-	}
-	hooks.Lock.Lock()
-	return hooks.Lock.Unlock
-}
-
-// limitsRemoved tells the limit hooks which budgets and rate limits one change set removed.
-func (gs *LocalGovernanceStore) limitsRemoved(ctx context.Context, budgetIDs, rateLimitIDs []string) {
-	hooks := gs.limitHooks.Load()
-	if hooks == nil || hooks.Removed == nil || len(budgetIDs)+len(rateLimitIDs) == 0 {
-		return
-	}
-	hooks.Removed(ctx, budgetIDs, rateLimitIDs)
-}
-
-// SetResetHooks configures callbacks that run after successful local resets.
-func (gs *LocalGovernanceStore) SetResetHooks(onBudgetsReset func([]*configstoreTables.TableBudget), onRateLimitsReset func([]*configstoreTables.TableRateLimit)) {
-	gs.resetHooksMu.Lock()
-	defer gs.resetHooksMu.Unlock()
-	gs.onBudgetsReset = onBudgetsReset
-	gs.onRateLimitsReset = onRateLimitsReset
-}
-
-func (gs *LocalGovernanceStore) getBudgetsResetHook() func([]*configstoreTables.TableBudget) {
-	gs.resetHooksMu.RLock()
-	defer gs.resetHooksMu.RUnlock()
-	return gs.onBudgetsReset
-}
-
-func (gs *LocalGovernanceStore) getRateLimitsResetHook() func([]*configstoreTables.TableRateLimit) {
-	gs.resetHooksMu.RLock()
-	defer gs.resetHooksMu.RUnlock()
-	return gs.onRateLimitsReset
-}
-
-// LoadBudget returns a copy of a budget as this store holds it: its settings with its live usage
-// and last reset, and its override count derived for that last reset. Nil when the budget is not
-// held. Changing the copy changes nothing in the store.
-func (gs *LocalGovernanceStore) LoadBudget(ctx context.Context, budgetID string) *configstoreTables.TableBudget {
-	settings, st, ok := gs.budgetAt(budgetID)
-	if !ok {
-		return nil
-	}
-	view := budgetView(settings, st)
-	return &view
-}
-
-// keepUnresetRows returns the rows of a dump batch whose budget has not been reset since snapshot
-// was taken. A row that has been reset carries the usage the reset cleared, so writing it would put
-// that number straight back; a budget with no state was deleted, and writing it would resurrect it.
-//
-// Dropping is safe and self-correcting: the post-reset usage is already in memory, so the next dump
-// cycle persists it a few seconds later. Re-checked per batch rather than once per dump because
-// batches are separated by database round trips, which is time enough for a reset to land between
-// them.
-func (gs *LocalGovernanceStore) keepUnresetRows(batch []budgetDumpRow, snapshot map[string]uint64) []budgetDumpRow {
-	var kept []budgetDumpRow
-	for i, row := range batch {
-		st, ok := gs.budgetUsage.Get(row.ID)
-		if ok && st.ResetGen == snapshot[row.ID] {
-			if kept != nil {
-				kept = append(kept, row)
-			}
-			continue
-		}
-		if kept == nil {
-			kept = make([]budgetDumpRow, i, len(batch)-1)
-			copy(kept, batch[:i])
-		}
-	}
-	if kept == nil {
-		return batch
-	}
-	return kept
-}
-
-// LoadRateLimit returns a copy of a rate limit as this store holds it: its settings with its live
-// token and request usage and last resets. Nil when the rate limit is not held. Changing the copy
-// changes nothing in the store.
-func (gs *LocalGovernanceStore) LoadRateLimit(ctx context.Context, rateLimitID string) *configstoreTables.TableRateLimit {
-	settings, st, ok := gs.rateLimitAt(rateLimitID)
-	if !ok {
-		return nil
-	}
-	view := rateLimitView(settings, st)
-	return &view
-}
-
 // OverlayLiveUsage gives the budgets and rate limits a response shows the figures this store holds
 // for them, as GovernanceStore.OverlayLiveUsage sets out; this store counts every use itself.
-func (gs *LocalGovernanceStore) OverlayLiveUsage(ctx context.Context, budgets [][]configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit) {
-	for _, group := range budgets {
-		for i := range group {
-			budget := &group[i]
-			if live := gs.LoadBudget(ctx, budget.ID); live != nil {
-				budget.CurrentUsage = live.CurrentUsage
-				budget.LastReset = live.LastReset
-				budget.UsageResetEpoch = live.UsageResetEpoch
-			}
-			budget.RefreshOverrideCyclesRemaining()
-		}
-	}
-	for _, rateLimit := range rateLimits {
-		if rateLimit == nil {
-			continue
-		}
-		live := gs.LoadRateLimit(ctx, rateLimit.ID)
-		if live == nil {
-			continue
-		}
-		rateLimit.TokenCurrentUsage = live.TokenCurrentUsage
-		rateLimit.RequestCurrentUsage = live.RequestCurrentUsage
-		rateLimit.TokenLastReset = live.TokenLastReset
-		rateLimit.RequestLastReset = live.RequestLastReset
-		rateLimit.TokenUsageResetEpoch = live.TokenUsageResetEpoch
-		rateLimit.RequestUsageResetEpoch = live.RequestUsageResetEpoch
-	}
+func (gs *LocalGovernanceStore) OverlayLiveUsage(_ context.Context, budgets [][]configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit) {
 	gs.OverlayLimitUsage(budgets, rateLimits, nil)
-}
-
-// maxRequestTimeResetAttempts bounds how many times a Bump* usage loop defers
-// to the shared reset path before falling back to an inline reset. A converging
-// target needs exactly one attempt; the bound exists so a non-converging target
-// (issue #4851 class) can never spin a request-path goroutine at 100% CPU.
-const maxRequestTimeResetAttempts = 3
-
-// BumpBudgetUsage atomically adds cost to the usage of the budget identified by
-// budgetID and, as a side effect, zeros the usage / advances LastReset when the
-// budget's window has closed. Every change is a compare-and-swap of the budget's
-// state, so concurrent callers on the same budget never drop increments: a lost
-// swap retries against the winner's state. No-op when the budget is absent, which
-// includes a budget whose record is published but whose usage state the store has
-// not seeded yet: it applies to charges and checks alike once seeded.
-//
-// This is the serialisation point for every usage increment of a budget. The budget is read on the stack, so a charge allocates only
-// the state it stores.
-func (gs *LocalGovernanceStore) BumpBudgetUsage(ctx context.Context, budgetID string, cost float64) error {
-	requestStartedAt := gs.usageLogTimestamp(ctx)
-	resetAttempts := 0
-	for {
-		settings, cur, ok := gs.budgetAt(budgetID)
-		if !ok {
-			return nil
-		}
-		view := budgetView(settings, cur)
-		target := gs.budgetResetTarget(&view, time.Now())
-		if target != nil && resetAttempts < maxRequestTimeResetAttempts {
-			resetAttempts++
-			gs.ResetExpiredBudgetsInMemory(ctx, false, budgetID)
-			continue
-		}
-		next := *cur
-		if target != nil {
-			// The reset target is still due after maxRequestTimeResetAttempts
-			// shared-path resets, so it is not converging (issue #4851 class:
-			// a target function bug or bad duration slipped past validation).
-			// Reset inline in the same swap so this loop always terminates,
-			// zeroing the baseline and moving the reset generation exactly like
-			// ResetBudgetAt so DB delta folding stays consistent. Only the reset
-			// hook (DB persistence of LastReset) is skipped on the request path.
-			//
-			// budgetResetTarget returns a window boundary, so applying it makes
-			// the next evaluation return nil and this branch is unreachable for
-			// any valid duration. It survives purely as a termination guard.
-			//
-			// Skipping the hook is safe for the override lifecycle: the remaining
-			// count is derived from the grant and LastReset, so nothing needs
-			// persisting here beyond LastReset itself, which the next dump writes.
-			gs.logger.Error("budget %s reset target not converging after %d resets; applying inline reset to avoid request-path spin", budgetID, resetAttempts)
-			next.Usage[BudgetSlot] = Count{}
-			next.setLastReset(BudgetSlot, *target)
-			next.LastDBUsage[BudgetSlot] = Count{}
-			next.ResetEpoch[BudgetSlot] = max(next.ResetEpoch[BudgetSlot], unixNanos(*target))
-			next.ResetGen++
-		}
-		if countsAfterUsageReset(requestStartedAt, next.ResetEpoch[BudgetSlot]) {
-			next.Usage[BudgetSlot] = DollarCount(next.Usage[BudgetSlot].Dollars() + cost)
-		} else if target == nil {
-			return nil
-		}
-		if livestore.CompareAndSwap(gs.budgetUsage, budgetID, cur, &next) {
-			return nil
-		}
-	}
-}
-
-// usageLogTimestamp applies the log backend's timestamp precision before comparing
-// a request's attribution time against the exact reset epoch.
-func (gs *LocalGovernanceStore) usageLogTimestamp(ctx context.Context) time.Time {
-	return usageSettlementOf(ctx).startedAt().Truncate(gs.logTimestampPrecision)
 }
 
 // SetLogTimestampPrecision sets the precision the log store keeps request timestamps at, so a charge
@@ -745,79 +387,6 @@ func countsAfterUsageReset(startedAt time.Time, resetEpoch int64) bool {
 	return resetEpoch == 0 || startedAt.IsZero() || startedAt.UnixNano() >= resetEpoch
 }
 
-// BumpRateLimitUsage atomically increments the token and/or request counters on
-// the rate limit identified by rateLimitID and, as a side effect, zeros the
-// relevant counter / advances its LastReset when the rolling
-// TokenResetDuration / RequestResetDuration has elapsed. Same compare-and-swap
-// contract as BumpBudgetUsage: no increment is ever dropped under concurrent
-// callers. Eligibility is checked independently for each dimension against the
-// reset evidence in the same state as the write. No-op when the rate limit is
-// absent, including one whose usage state the store has not seeded yet.
-//
-// A limit whose settings leave cached reads out is charged tokensUsed minus the
-// cached read count ctx carries (see netOfCachedReads), recomputed from
-// tokensUsed on every retry; any other limit is charged tokensUsed. O(1) per
-// attempt; the only allocation is the state the swap stores.
-func (gs *LocalGovernanceStore) BumpRateLimitUsage(ctx context.Context, rateLimitID string, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error {
-	settlement := usageSettlementOf(ctx)
-	requestStartedAt := settlement.startedAt().Truncate(gs.logTimestampPrecision)
-	resetAttempts := 0
-	for {
-		settings, cur, ok := gs.rateLimitAt(rateLimitID)
-		if !ok {
-			return nil
-		}
-		view := rateLimitView(settings, cur)
-		tokenNewLastReset, requestNewLastReset := gs.rateLimitResetTargets(&view, time.Now())
-		if (tokenNewLastReset != nil || requestNewLastReset != nil) && resetAttempts < maxRequestTimeResetAttempts {
-			resetAttempts++
-			gs.ResetExpiredRateLimitsInMemory(ctx, false, rateLimitID)
-			continue
-		}
-		next := *cur
-		if tokenNewLastReset != nil || requestNewLastReset != nil {
-			// The reset target is still due after maxRequestTimeResetAttempts
-			// shared-path resets, so it is not converging (issue #4851 class:
-			// a target function bug or bad duration slipped past validation).
-			// Reset inline in the same swap so this loop always terminates,
-			// zeroing the baselines exactly like ResetRateLimitAt so DB delta
-			// folding stays consistent. Only the reset hook (DB persistence of
-			// LastReset) is skipped on the request path.
-			gs.logger.Error("rate limit %s reset target not converging after %d resets; applying inline reset to avoid request-path spin", rateLimitID, resetAttempts)
-			if tokenNewLastReset != nil {
-				next.Usage[TokenSlot] = Count{}
-				next.setLastReset(TokenSlot, *tokenNewLastReset)
-				next.LastDBUsage[TokenSlot] = Count{}
-				next.ResetEpoch[TokenSlot] = max(next.ResetEpoch[TokenSlot], unixNanos(*tokenNewLastReset))
-			}
-			if requestNewLastReset != nil {
-				next.Usage[RequestSlot] = Count{}
-				next.setLastReset(RequestSlot, *requestNewLastReset)
-				next.LastDBUsage[RequestSlot] = Count{}
-				next.ResetEpoch[RequestSlot] = max(next.ResetEpoch[RequestSlot], unixNanos(*requestNewLastReset))
-			}
-		}
-		countTokens := shouldUpdateTokens && countsAfterUsageReset(requestStartedAt, next.ResetEpoch[TokenSlot])
-		countRequests := shouldUpdateRequests && countsAfterUsageReset(requestStartedAt, next.ResetEpoch[RequestSlot])
-		if !countTokens && !countRequests && tokenNewLastReset == nil && requestNewLastReset == nil {
-			return nil
-		}
-		if countTokens {
-			charged := tokensUsed
-			if settings.ExcludeCachedReadTokens {
-				charged = netOfCachedReads(tokensUsed, settlement.cachedReadTokens)
-			}
-			next.Usage[TokenSlot] = WholeCount(next.Usage[TokenSlot].Whole() + charged)
-		}
-		if countRequests {
-			next.Usage[RequestSlot] = WholeCount(next.Usage[RequestSlot].Whole() + 1)
-		}
-		if livestore.CompareAndSwap(gs.rateLimitUsage, rateLimitID, cur, &next) {
-			return nil
-		}
-	}
-}
-
 // netOfCachedReads returns gross minus the cached reads it includes, with the read
 // count bounded to [0, gross]: a negative count leaves the gross and a count above
 // the gross charges nothing.
@@ -831,316 +400,10 @@ func netOfCachedReads(gross, cachedReads int64) int64 {
 	return gross - cachedReads
 }
 
-// BumpBudgetUsageBy atomically adds an arbitrary delta without applying a
-// window reset, never taking usage below zero. The compare-and-swap retry
-// preserves concurrent request increments.
-func (gs *LocalGovernanceStore) BumpBudgetUsageBy(_ context.Context, budgetID string, delta float64) error {
-	if delta == 0 {
-		return nil
-	}
-	gs.changeBudget(budgetID, func(_ *configstoreTables.TableBudget, s LimitState) (LimitState, bool) {
-		s.Usage[BudgetSlot] = DollarCount(max(s.Usage[BudgetSlot].Dollars()+delta, 0))
-		return s, true
-	})
-	return nil
-}
-
-// BumpRateLimitUsageBy atomically adds arbitrary token and request deltas to the
-// rate limit identified by rateLimitID. Unlike BumpRateLimitUsage (which adds a
-// token count and a single request), this adds caller-supplied counts on both
-// dimensions — used to fold accumulated usage carried from another rate limit.
-// Same compare-and-swap contract: no increment is dropped under concurrent
-// callers. No window-reset side effect, since carried deltas are not request
-// traffic. The deltas are already counted, so a limit that leaves cached reads
-// out takes them as given. No-op when the rate limit is absent or both deltas
-// are zero.
-func (gs *LocalGovernanceStore) BumpRateLimitUsageBy(ctx context.Context, rateLimitID string, tokenDelta, requestDelta int64) error {
-	if tokenDelta == 0 && requestDelta == 0 {
-		return nil
-	}
-	gs.changeRateLimit(rateLimitID, func(_ *configstoreTables.TableRateLimit, s LimitState) (LimitState, bool) {
-		s.Usage[TokenSlot] = WholeCount(s.Usage[TokenSlot].Whole() + tokenDelta)
-		s.Usage[RequestSlot] = WholeCount(s.Usage[RequestSlot].Whole() + requestDelta)
-		return s, true
-	})
-	return nil
-}
-
-// ChargeBudgetInWindow adds cost to the budget only while its window still starts at windowStart, and
-// reports whether it did. It is for usage that belongs to one known window, such as a log row found after
-// its counter was set: the window check and the increment are one compare-and-swap, so a reset that moves
-// the window first makes the charge a no-op instead of billing the new window. It never resets the budget
-// itself: a window that is due but not reset yet still holds the charge, and its reset clears it with the
-// rest of that window's usage. No-op when the budget is absent.
-func (gs *LocalGovernanceStore) ChargeBudgetInWindow(budgetID string, cost float64, windowStart time.Time) bool {
-	_, _, ok := gs.changeBudget(budgetID, func(_ *configstoreTables.TableBudget, s LimitState) (LimitState, bool) {
-		if !s.lastResetAt(BudgetSlot).Equal(windowStart) {
-			return s, false
-		}
-		s.Usage[BudgetSlot] = DollarCount(s.Usage[BudgetSlot].Dollars() + cost)
-		return s, true
-	})
-	return ok
-}
-
-// ChargeRateLimitInWindow is ChargeBudgetInWindow for rate limits. A non-zero tokens is checked against the
-// token window and a non-zero requests against the request window, and the charge lands only if every
-// window it touches still starts at windowStart. Requests are added in one step, so a row that counts
-// several requests is never split across two windows.
-func (gs *LocalGovernanceStore) ChargeRateLimitInWindow(rateLimitID string, tokens, requests int64, windowStart time.Time) bool {
-	_, _, ok := gs.changeRateLimit(rateLimitID, func(_ *configstoreTables.TableRateLimit, s LimitState) (LimitState, bool) {
-		if tokens != 0 && !s.lastResetAt(TokenSlot).Equal(windowStart) {
-			return s, false
-		}
-		if requests != 0 && !s.lastResetAt(RequestSlot).Equal(windowStart) {
-			return s, false
-		}
-		s.Usage[TokenSlot] = WholeCount(s.Usage[TokenSlot].Whole() + tokens)
-		s.Usage[RequestSlot] = WholeCount(s.Usage[RequestSlot].Whole() + requests)
-		return s, true
-	})
-	return ok
-}
-
-// baselineClearsUsage reports whether a baseline from a later window replaces local
-// usage instead of rebasing it. A known epoch no newer than the local one means the
-// sender moved its boundary without resetting, as calendar adoption does, so local
-// charges it has not folded still count. A zero epoch is unknown and keeps the replacement.
-func baselineClearsUsage(localReset, boundary time.Time, localEpoch, incomingEpoch int64) bool {
-	return localReset.Before(boundary) && (incomingEpoch == 0 || incomingEpoch > localEpoch)
-}
-
-// ApplyBudgetBaselineWithResetEpoch installs a baseline only in its matching window: a newer
-// window rejects it, an older one is moved to the baseline's window, and usage is replaced by the
-// baseline when the window was cleared (see baselineClearsUsage), otherwise shifted by how far the
-// baseline moved. A window that accepts it also takes the received reset evidence, which only
-// moves forward. The usage, the window, the recorded baseline and the evidence change in one swap,
-// so concurrent charges and local resets are never lost or half-applied.
-func (gs *LocalGovernanceStore) ApplyBudgetBaselineWithResetEpoch(ctx context.Context, budgetID string, baseline float64, boundary time.Time, usageResetEpoch int64) bool {
-	_, _, ok := gs.changeBudget(budgetID, func(_ *configstoreTables.TableBudget, s LimitState) (LimitState, bool) {
-		lastReset := s.lastResetAt(BudgetSlot)
-		if lastReset.After(boundary) {
-			return s, false
-		}
-		if baselineClearsUsage(lastReset, boundary, s.ResetEpoch[BudgetSlot], usageResetEpoch) {
-			s.Usage[BudgetSlot] = DollarCount(baseline)
-		} else {
-			s.Usage[BudgetSlot] = DollarCount(max(0, s.Usage[BudgetSlot].Dollars()+baseline-s.LastDBUsage[BudgetSlot].Dollars()))
-		}
-		if lastReset.Before(boundary) {
-			s.setLastReset(BudgetSlot, boundary)
-		}
-		s.ResetEpoch[BudgetSlot] = max(s.ResetEpoch[BudgetSlot], usageResetEpoch)
-		s.LastDBUsage[BudgetSlot] = DollarCount(baseline)
-		return s, true
-	})
-	return ok
-}
-
-// ApplyRateLimitBaselinesWithResetEpochs installs each baseline only in its matching window, with
-// that counter's received reset evidence. Independent acceptance flags let a newer local window
-// reject just that counter, leaving the other counter's usage and evidence as they are.
-func (gs *LocalGovernanceStore) ApplyRateLimitBaselinesWithResetEpochs(ctx context.Context, rateLimitID string, tokens, requests int64, tokenBoundary, requestBoundary time.Time, tokenUsageResetEpoch, requestUsageResetEpoch int64) (bool, bool) {
-	var acceptTokens, acceptRequests bool
-	_, _, ok := gs.changeRateLimit(rateLimitID, func(_ *configstoreTables.TableRateLimit, s LimitState) (LimitState, bool) {
-		acceptTokens = applyCounterBaseline(&s, TokenSlot, tokens, tokenBoundary, tokenUsageResetEpoch)
-		acceptRequests = applyCounterBaseline(&s, RequestSlot, requests, requestBoundary, requestUsageResetEpoch)
-		return s, acceptTokens || acceptRequests
-	})
-	if !ok {
-		return false, false
-	}
-	return acceptTokens, acceptRequests
-}
-
-// applyCounterBaseline applies one rate-limit counter's baseline and reset evidence to s the way
-// ApplyBudgetBaselineWithResetEpoch applies a budget's, and reports whether the counter's window
-// accepted it.
-func applyCounterBaseline(s *LimitState, slot int, baseline int64, boundary time.Time, usageResetEpoch int64) bool {
-	lastReset := s.lastResetAt(slot)
-	if lastReset.After(boundary) {
-		return false
-	}
-	if baselineClearsUsage(lastReset, boundary, s.ResetEpoch[slot], usageResetEpoch) {
-		s.Usage[slot] = WholeCount(baseline)
-	} else {
-		s.Usage[slot] = WholeCount(max(0, s.Usage[slot].Whole()+baseline-s.LastDBUsage[slot].Whole()))
-	}
-	if lastReset.Before(boundary) {
-		s.setLastReset(slot, boundary)
-	}
-	s.ResetEpoch[slot] = max(s.ResetEpoch[slot], usageResetEpoch)
-	s.LastDBUsage[slot] = WholeCount(baseline)
-	return true
-}
-
-// ResetBudgetAt atomically zeros the budget's usage and advances its LastReset
-// to newLastReset, provided the currently-stored state has an older LastReset.
-// Returns the reset budget and true when the swap lands; (nil, false) if the
-// budget is absent or another writer has already advanced LastReset to at least
-// newLastReset. Callers (e.g. ResetExpiredBudgetsInMemory) use the false return
-// to skip the DB-persistence and reference-refresh work that would otherwise be
-// redundant. The same swap clears the budget's baseline and moves its reset
-// generation, so neither a concurrent RebaseBudget nor an in-flight dump can observe
-// a half-applied reset.
-func (gs *LocalGovernanceStore) ResetBudgetAt(ctx context.Context, budgetID string, newLastReset time.Time) (*configstoreTables.TableBudget, bool) {
-	settings, st, ok := gs.changeBudget(budgetID, func(_ *configstoreTables.TableBudget, s LimitState) (LimitState, bool) {
-		if !s.lastResetAt(BudgetSlot).Before(newLastReset) {
-			// Someone else already advanced LastReset past ours, or the reset
-			// window hasn't actually opened relative to the stored state.
-			return s, false
-		}
-		s.Usage[BudgetSlot] = Count{}
-		s.setLastReset(BudgetSlot, newLastReset)
-		s.LastDBUsage[BudgetSlot] = Count{}
-		s.ResetEpoch[BudgetSlot] = max(s.ResetEpoch[BudgetSlot], unixNanos(newLastReset))
-		s.ResetGen++
-		return s, true
-	})
-	if !ok {
-		return nil, false
-	}
-	view := budgetView(settings, st)
-	return &view, true
-}
-
-// RateLimitReset carries the snapshot and the dimensions reset by the same swap.
-type RateLimitReset struct {
-	*configstoreTables.TableRateLimit
-	tokenReset   bool
-	requestReset bool
-}
-
-// TokenReset reports whether the token counter was reset.
-func (r *RateLimitReset) TokenReset() bool { return r.tokenReset }
-
-// RequestReset reports whether the request counter was reset.
-func (r *RateLimitReset) RequestReset() bool { return r.requestReset }
-
-// ResetRateLimitAt atomically resets one or both rate-limit counters on the
-// rate limit identified by rateLimitID. A non-nil tokenNewLastReset resets the
-// token counter and advances TokenLastReset; similarly for
-// requestNewLastReset. Each reset is conditional on the corresponding
-// LastReset currently being strictly older than the supplied target, so
-// concurrent resetters targeting the same boundary collapse into a single
-// successful write. Returns the snapshot and accepted dimensions with true
-// after a reset, or (nil, false) otherwise. Accepted counters clear their
-// baselines in the same swap, so a concurrent rebase cannot observe a
-// half-applied reset.
-func (gs *LocalGovernanceStore) ResetRateLimitAt(ctx context.Context, rateLimitID string, tokenNewLastReset, requestNewLastReset *time.Time) (*RateLimitReset, bool) {
-	if tokenNewLastReset == nil && requestNewLastReset == nil {
-		return nil, false
-	}
-	// fn may run more than once; the dimensions kept are those of the run whose state was stored.
-	var tokenReset, requestReset bool
-	settings, st, ok := gs.changeRateLimit(rateLimitID, func(_ *configstoreTables.TableRateLimit, s LimitState) (LimitState, bool) {
-		tokenReset = resetCounter(&s, TokenSlot, tokenNewLastReset)
-		requestReset = resetCounter(&s, RequestSlot, requestNewLastReset)
-		return s, tokenReset || requestReset
-	})
-	if !ok {
-		return nil, false
-	}
-	view := rateLimitView(settings, st)
-	return &RateLimitReset{TableRateLimit: &view, tokenReset: tokenReset, requestReset: requestReset}, true
-}
-
-// resetCounter zeros one rate-limit counter of s and its baseline, moves its LastReset to
-// newLastReset and records the clear as its reset evidence, when newLastReset is set and newer
-// than the counter's. It reports whether it did.
-func resetCounter(s *LimitState, slot int, newLastReset *time.Time) bool {
-	if newLastReset == nil || !s.lastResetAt(slot).Before(*newLastReset) {
-		return false
-	}
-	s.Usage[slot] = Count{}
-	s.setLastReset(slot, *newLastReset)
-	s.LastDBUsage[slot] = Count{}
-	s.ResetEpoch[slot] = max(s.ResetEpoch[slot], unixNanos(*newLastReset))
-	return true
-}
-
-// RebaseBudget atomically installs a cluster-authoritative usage value and, when
-// newLastReset is non-nil, raises LastReset toward it. Returns the rebased
-// snapshot and true when the swap landed; (nil, false) when the budget is absent.
-//
-// LastReset is never moved backward. A leader state sync that arrives after this
-// node already crossed a boundary must not reopen the window it closed: with
-// boundaries deterministic, the leader is publishing a value this node already
-// holds, so a backward move could only ever un-spend an override cycle. The
-// override count is derived from the same LastReset on every read, so remaining
-// and LastReset can never be observed out of step.
-//
-// Use ApplyBudgetBaseline when installing a baseline while preserving local
-// charges; this method installs an already-computed absolute usage value.
-func (gs *LocalGovernanceStore) RebaseBudget(ctx context.Context, budgetID string, newUsage float64, newLastReset *time.Time) (*configstoreTables.TableBudget, bool) {
-	settings, st, ok := gs.changeBudget(budgetID, func(_ *configstoreTables.TableBudget, s LimitState) (LimitState, bool) {
-		s.Usage[BudgetSlot] = DollarCount(newUsage)
-		raiseLastReset(&s, BudgetSlot, newLastReset)
-		return s, true
-	})
-	if !ok {
-		return nil, false
-	}
-	view := budgetView(settings, st)
-	return &view, true
-}
-
-// RebaseRateLimit atomically installs cluster-authoritative token and request
-// usage values and raises each dimension's LastReset toward the supplied target
-// when it is non-nil and strictly newer. Each dimension is rebased independently,
-// and neither boundary is ever moved backward. Same contract and rationale as
-// RebaseBudget. Returns the rebased snapshot and true when the swap landed.
-func (gs *LocalGovernanceStore) RebaseRateLimit(ctx context.Context, rateLimitID string, newTokens, newRequests int64, tokenLastReset, requestLastReset *time.Time) (*configstoreTables.TableRateLimit, bool) {
-	settings, st, ok := gs.changeRateLimit(rateLimitID, func(_ *configstoreTables.TableRateLimit, s LimitState) (LimitState, bool) {
-		s.Usage[TokenSlot] = WholeCount(newTokens)
-		s.Usage[RequestSlot] = WholeCount(newRequests)
-		raiseLastReset(&s, TokenSlot, tokenLastReset)
-		raiseLastReset(&s, RequestSlot, requestLastReset)
-		return s, true
-	})
-	if !ok {
-		return nil, false
-	}
-	view := rateLimitView(settings, st)
-	return &view, true
-}
-
-// raiseLastReset moves one counter's LastReset in s forward to target, when target is set and
-// newer; it never moves it back.
-func raiseLastReset(s *LimitState, slot int, target *time.Time) {
-	if target != nil && s.lastResetAt(slot).Before(*target) {
-		s.setLastReset(slot, *target)
-	}
-}
-
-// GetGovernanceUsageData returns every budget and rate limit this store holds, by ID, each a copy of
-// its settings with its live usage. Use this when callers need usage and nothing else.
-func (gs *LocalGovernanceStore) GetGovernanceUsageData(_ context.Context) (map[string]*configstoreTables.TableBudget, map[string]*configstoreTables.TableRateLimit) {
-	budgets := make(map[string]*configstoreTables.TableBudget)
-	gs.budgetUsage.Range(func(id string, st *LimitState) bool {
-		if settings, ok := gs.budgetSettings(id); ok {
-			view := budgetView(settings, st)
-			budgets[id] = &view
-		}
-		return true
-	})
-
-	rateLimits := make(map[string]*configstoreTables.TableRateLimit)
-	gs.rateLimitUsage.Range(func(id string, st *LimitState) bool {
-		if settings, ok := gs.rateLimitSettings(id); ok {
-			view := rateLimitView(settings, st)
-			rateLimits[id] = &view
-		}
-		return true
-	})
-
-	return budgets, rateLimits
-}
-
-// GetGovernanceData returns a snapshot of what this store holds: the records of every key, team,
-// customer and model config, in ID order, and every budget and rate limit with its live usage.
+// GetGovernanceData returns a snapshot of what this store holds: the records of every key, team and
+// customer, in ID order.
 // The records are the collections' own, so a reader needing a row column reads the row.
-func (gs *LocalGovernanceStore) GetGovernanceData(ctx context.Context) *GovernanceSnapshot {
+func (gs *LocalGovernanceStore) GetGovernanceData(_ context.Context) *GovernanceSnapshot {
 	snapshot := &GovernanceSnapshot{}
 	gs.live.Collections.VirtualKeys.Range(func(k *registry.VirtualKey) bool {
 		snapshot.VirtualKeys = append(snapshot.VirtualKeys, k)
@@ -1154,26 +417,20 @@ func (gs *LocalGovernanceStore) GetGovernanceData(ctx context.Context) *Governan
 		snapshot.Customers = append(snapshot.Customers, c)
 		return true
 	})
-	gs.live.Collections.ModelConfigs.Range(func(m *registry.ModelConfig) bool {
-		snapshot.ModelConfigs = append(snapshot.ModelConfigs, m)
-		return true
-	})
 	sort.Slice(snapshot.VirtualKeys, func(i, j int) bool { return snapshot.VirtualKeys[i].ID < snapshot.VirtualKeys[j].ID })
 	sort.Slice(snapshot.Teams, func(i, j int) bool { return snapshot.Teams[i].ID < snapshot.Teams[j].ID })
 	sort.Slice(snapshot.Customers, func(i, j int) bool { return snapshot.Customers[i].ID < snapshot.Customers[j].ID })
-	sort.Slice(snapshot.ModelConfigs, func(i, j int) bool { return snapshot.ModelConfigs[i].ID < snapshot.ModelConfigs[j].ID })
-	snapshot.Budgets, snapshot.RateLimits = gs.GetGovernanceUsageData(ctx)
 	return snapshot
 }
 
 // GovernanceDataFromRows assembles GovernanceData from the configuration rows: every key, team,
-// customer and model config as the config store loads them, with their budgets and rate limits
-// replaced by the live ones in liveBudgets and liveRateLimits. The from_memory admin reads serve it,
-// so their responses carry every column of the rows and list each key once, under its ID, as the
-// database listing does, a key whose value no longer resolves included. A team, a customer, and a
-// model config stored as a limit, is read with its budgets and rate limit, and overlay, a store's OverlayLiveUsage, gives those their live usage.
-func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigStore, liveBudgets map[string]*configstoreTables.TableBudget, liveRateLimits map[string]*configstoreTables.TableRateLimit, overlay func(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit)) (*GovernanceData, error) {
-	src, err := loadSnapshotSources(ctx, configStore, liveBudgets, liveRateLimits, overlay)
+// customer and model config as the config store loads them. The from_memory admin reads serve it, so
+// their responses carry every column of the rows and list each key once, under its ID, as the
+// database listing does, a key whose value no longer resolves included. A team, a customer and a model
+// config is read with its budgets and rate limit, which show its limits, and overlay, a store's
+// OverlayLiveUsage, gives those their live usage.
+func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigStore, overlay func(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit)) (*GovernanceData, error) {
+	src, err := loadSnapshotSources(ctx, configStore, overlay)
 	if err != nil {
 		return nil, err
 	}
@@ -1290,26 +547,7 @@ func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigS
 		if !ok || mc == nil {
 			return true // continue
 		}
-		// Cross-reference live budgets/rate limit from standalone maps.
 		clone := *mc
-		if len(clone.Budgets) > 0 {
-			liveBudgets := make([]configstoreTables.TableBudget, 0, len(clone.Budgets))
-			for _, b := range clone.Budgets {
-				if lb, exists := src.budgets.Load(b.ID); exists && lb != nil {
-					if budget, ok := lb.(*configstoreTables.TableBudget); ok {
-						liveBudgets = append(liveBudgets, *budget)
-					}
-				}
-			}
-			clone.Budgets = liveBudgets
-		}
-		if clone.RateLimitID != nil {
-			if liveRL, exists := src.rateLimits.Load(*clone.RateLimitID); exists && liveRL != nil {
-				if rl, ok := liveRL.(*configstoreTables.TableRateLimit); ok {
-					clone.RateLimit = rl
-				}
-			}
-		}
 		modelConfigsList = append(modelConfigsList, &clone)
 		return true // continue iteration
 	})
@@ -1352,10 +590,9 @@ type snapshotSources struct {
 	virtualKeys, teams, customers, budgets, rateLimits, modelConfigs snapshotSource
 }
 
-// loadSnapshotSources reads the configuration rows from configStore with the loaders the store
-// once loaded itself from, and takes budgets and rate limits, with their live usage, from budgets
-// and rateLimits, and those of teams, customers and model configs stored as limits from the rows, by overlay.
-func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStore, budgets map[string]*configstoreTables.TableBudget, rateLimits map[string]*configstoreTables.TableRateLimit, overlay func(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit)) (*snapshotSources, error) {
+// loadSnapshotSources reads the configuration rows from configStore, and takes budgets and rate limits from
+// the teams, customers and model configs among them, with the live usage overlay gives those.
+func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStore, overlay func(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit)) (*snapshotSources, error) {
 	src := &snapshotSources{
 		virtualKeys: snapshotSource{}, teams: snapshotSource{}, customers: snapshotSource{}, budgets: snapshotSource{},
 		rateLimits: snapshotSource{}, modelConfigs: snapshotSource{},
@@ -1388,12 +625,6 @@ func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStor
 	for i := range modelConfigs {
 		src.modelConfigs[modelConfigs[i].ID] = &modelConfigs[i]
 	}
-	for id, b := range budgets {
-		src.budgets[id] = b
-	}
-	for id, rl := range rateLimits {
-		src.rateLimits[id] = rl
-	}
 	var ofLimits [][]configstoreTables.TableBudget
 	var ratesOfLimits []*configstoreTables.TableRateLimit
 	add := func(budgets []configstoreTables.TableBudget, rateLimit *configstoreTables.TableRateLimit) {
@@ -1406,9 +637,7 @@ func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStor
 		}
 	}
 	for i := range modelConfigs {
-		if mc := &modelConfigs[i]; configstore.ModelConfigsAreLimits(mc.Scope) {
-			add(mc.Budgets, mc.RateLimit)
-		}
+		add(modelConfigs[i].Budgets, modelConfigs[i].RateLimit)
 	}
 	for i := range teams {
 		add(teams[i].Budgets, teams[i].RateLimit)
@@ -2413,298 +1642,6 @@ func (gs *LocalGovernanceStore) GetCustomerName(ctx context.Context, customerID 
 	return ""
 }
 
-// budgetResetTarget returns the LastReset value to write when budget is expired,
-// or nil when the current window is still open.
-//
-// The returned value is always a window boundary from TableBudget.WindowStart,
-// never the caller's wall clock. That distinction is the whole point: a boundary
-// is a pure function of the persisted row, so every node in a cluster writes the
-// identical value and the LastReset guards in ResetBudgetAt and in the reset SQL
-// collapse duplicate work instead of each node advancing to its own timestamp.
-// Stamping now() instead makes LastReset a function of ticker phase, which then
-// becomes the origin of that node's next window, so the phase error compounds
-// every cycle. LastReset is only ever read here to decide whether to write; it
-// never influences what gets written.
-//
-// A gap of many windows collapses to a single reset at the current boundary
-// rather than replaying one reset per elapsed window, and applying the returned
-// target makes an immediate re-evaluation return nil, so a target can never be
-// perpetually due (issue #4851 class).
-// The usage sync reads a budget's window start from LastReset, so keep it equal to the window start.
-func (gs *LocalGovernanceStore) budgetResetTarget(budget *configstoreTables.TableBudget, now time.Time) *time.Time {
-	if budget == nil || budget.ResetDuration == "" || configstoreTables.IsNeverResetDuration(budget.ResetDuration) {
-		return nil
-	}
-	// Sub-day durations have no calendar boundary; see rateLimitResetTarget.
-	// WindowStart applies the same guard, so validation here exists purely to
-	// surface a misconfigured duration in the logs.
-	if !budget.IsCalendarAligned || !configstoreTables.IsCalendarAlignableDuration(budget.ResetDuration) {
-		duration, err := configstoreTables.ParseDuration(budget.ResetDuration)
-		if err != nil {
-			gs.logger.Error("invalid budget reset duration %s: %v", budget.ResetDuration, err)
-			return nil
-		}
-		if duration <= 0 {
-			gs.logger.Error("non-positive budget reset duration %s: budget will not auto-reset", budget.ResetDuration)
-			return nil
-		}
-		// WindowStart anchors a rolling window at CreatedAt, or LastReset when it is unset.
-		anchor := budget.CreatedAt
-		if anchor.IsZero() {
-			anchor = budget.LastReset
-		}
-		target := budget.WindowStart(now)
-		if configstoreTables.RollingResetDue(anchor, budget.LastReset, target, duration) {
-			return &target
-		}
-		return nil
-	}
-	target := budget.WindowStart(now)
-	if target.After(budget.LastReset) {
-		return &target
-	}
-	return nil
-}
-
-// resetExpiredBudgetFromSnapshot applies the local side effects for an expired budget snapshot.
-// Owner reference refresh is NOT done here; ResetExpiredBudgetsInMemory batches it
-// once per sweep so a sweep costs O(owners + resets) instead of O(owners x resets).
-func (gs *LocalGovernanceStore) resetExpiredBudgetFromSnapshot(ctx context.Context, budget *configstoreTables.TableBudget, now time.Time) *configstoreTables.TableBudget {
-	newLastReset := gs.budgetResetTarget(budget, now)
-	if newLastReset == nil {
-		return nil
-	}
-	resetBudget, ok := gs.ResetBudgetAt(ctx, budget.ID, *newLastReset)
-	if !ok {
-		return nil
-	}
-	oldUsage := budget.CurrentUsage
-	gs.logger.Debug(fmt.Sprintf("Reset budget %s (was %.2f, reset to 0)", resetBudget.ID, oldUsage))
-	return resetBudget
-}
-
-// ResetBudgetUsageInMemory clears one budget's usage on operator request, without
-// moving its reset boundary.
-//
-// This is the deliberate counterpart to resetExpiredBudgetFromSnapshot above. That
-// one is driven by a window closing, so it advances LastReset; this one is driven
-// by a person choosing "reset usage", where the window has not closed and the
-// boundary must stay exactly where it is. Every persistence path guards LastReset
-// forward-only, so a boundary move here would be refused anyway.
-//
-// Clearing the baseline is not optional. The dump path writes the difference
-// between in-memory usage and that baseline, and each gateway instance sharing
-// the database contributes CurrentUsage - LastDBUsage to the shared total. Leaving the old
-// baseline behind would re-add the spend that was just cleared, or drive the
-// contribution negative. Usage, baseline and reset generation change in one swap.
-//
-// Returns the reset snapshot and true, or (nil, false) when the budget is unknown.
-func (gs *LocalGovernanceStore) ResetBudgetUsageInMemory(ctx context.Context, budgetID string) (*configstoreTables.TableBudget, bool) {
-	settings, st, ok := gs.changeBudget(budgetID, func(_ *configstoreTables.TableBudget, s LimitState) (LimitState, bool) {
-		s.Usage[BudgetSlot] = Count{}
-		s.LastDBUsage[BudgetSlot] = Count{}
-		s.ResetGen++
-		return s, true
-	})
-	if !ok {
-		return nil, false
-	}
-	reset := budgetView(settings, st)
-	gs.logger.Debug(fmt.Sprintf("Reset budget %s usage on operator request (boundary unchanged at %s)", budgetID, reset.LastReset))
-	return &reset, true
-}
-
-// SetBudgetUsageInMemory installs usage as both the budget's current usage and
-// its database baseline, so this node contributes a delta of zero to the
-// cluster total. It is the "set" counterpart of ResetBudgetUsageInMemory and
-// leaves the reset boundary alone. The reset generation moves too, so a dump
-// that snapshotted the old value cannot write it back.
-//
-// Returns false when the budget is unknown.
-func (gs *LocalGovernanceStore) SetBudgetUsageInMemory(ctx context.Context, budgetID string, usage float64) bool {
-	_, _, ok := gs.changeBudget(budgetID, func(_ *configstoreTables.TableBudget, s LimitState) (LimitState, bool) {
-		s.Usage[BudgetSlot] = DollarCount(usage)
-		s.LastDBUsage[BudgetSlot] = DollarCount(usage)
-		s.ResetGen++
-		return s, true
-	})
-	return ok
-}
-
-// SetRateLimitUsageInMemory installs token and request usage as both the rate
-// limit's current counters and their database baselines, leaving the window
-// boundaries alone. A negative argument leaves that counter untouched, which
-// lets a caller rebuild one dimension of a limit that only configures one.
-//
-// Returns false when the rate limit is unknown.
-func (gs *LocalGovernanceStore) SetRateLimitUsageInMemory(ctx context.Context, rateLimitID string, tokens, requests int64) bool {
-	_, _, ok := gs.changeRateLimit(rateLimitID, func(_ *configstoreTables.TableRateLimit, s LimitState) (LimitState, bool) {
-		if tokens >= 0 {
-			s.Usage[TokenSlot] = WholeCount(tokens)
-			s.LastDBUsage[TokenSlot] = WholeCount(tokens)
-		}
-		if requests >= 0 {
-			s.Usage[RequestSlot] = WholeCount(requests)
-			s.LastDBUsage[RequestSlot] = WholeCount(requests)
-		}
-		return s, true
-	})
-	return ok
-}
-
-// AdoptCalendarAlignmentInMemory re-anchors a budget onto the calendar grid when
-// its owner has just switched alignment on, and reports whether it moved.
-//
-// Called on the false-to-true transition only. Without it the switch is
-// destructive: budgetResetTarget resets whenever WindowStart(now) is after
-// LastReset, so a window that opened before the current boundary is instantly due
-// and the next sweep clears its usage. See TableBudget.AdoptCalendarAlignment.
-//
-// The usage carried into the swap is the one observed inside the compare-and-swap
-// loop, not a value read beforehand: a request bumping this budget between a read
-// and the write would otherwise have its spend dropped. No reset generation is
-// moved here - nothing was reset, so an in-flight dump's rows are still accurate.
-func (gs *LocalGovernanceStore) AdoptCalendarAlignmentInMemory(ctx context.Context, budgetID string, now time.Time) bool {
-	_, st, ok := gs.changeBudget(budgetID, func(settings *configstoreTables.TableBudget, s LimitState) (LimitState, bool) {
-		view := budgetView(settings, &s)
-		// The owner's flag has already been applied upstream; it is stamped on the
-		// view as well so adoption never declines its own work.
-		view.IsCalendarAligned = true
-		if !view.AdoptCalendarAlignment(now) {
-			return s, false
-		}
-		s.setLastReset(BudgetSlot, view.LastReset)
-		return s, true
-	})
-	if !ok {
-		return false
-	}
-	gs.logger.Debug(fmt.Sprintf("Adopted budget %s onto its calendar boundary %s (usage %.2f preserved)",
-		budgetID, st.lastResetAt(BudgetSlot), st.Usage[BudgetSlot].Dollars()))
-	return true
-}
-
-// AdoptRateLimitCalendarAlignmentInMemory is the rate-limit counterpart, applying
-// the same switch-over rule to the token and request counters independently.
-func (gs *LocalGovernanceStore) AdoptRateLimitCalendarAlignmentInMemory(ctx context.Context, rateLimitID string, now time.Time) bool {
-	_, st, ok := gs.changeRateLimit(rateLimitID, func(settings *configstoreTables.TableRateLimit, s LimitState) (LimitState, bool) {
-		view := rateLimitView(settings, &s)
-		view.IsCalendarAligned = true
-		if !view.AdoptCalendarAlignment(now) {
-			return s, false
-		}
-		s.setLastReset(TokenSlot, view.TokenLastReset)
-		s.setLastReset(RequestSlot, view.RequestLastReset)
-		return s, true
-	})
-	if !ok {
-		return false
-	}
-	gs.logger.Debug(fmt.Sprintf("Adopted rate limit %s onto its calendar boundaries (token %s, request %s)",
-		rateLimitID, st.lastResetAt(TokenSlot), st.lastResetAt(RequestSlot)))
-	return true
-}
-
-// ResetExpiredBudgetsInMemory checks and resets budgets that have exceeded their reset duration.
-// With no budgetIDs it scans every budget; with IDs it only checks those budgets.
-func (gs *LocalGovernanceStore) ResetExpiredBudgetsInMemory(ctx context.Context, refreshReferences bool, budgetIDs ...string) []*configstoreTables.TableBudget {
-	_ = refreshReferences
-	now := time.Now()
-	var resetBudgets []*configstoreTables.TableBudget
-	resetOne := func(id string, st *LimitState) {
-		settings, ok := gs.budgetSettings(id)
-		if !ok {
-			return
-		}
-		budget := budgetView(settings, st)
-		if resetBudget := gs.resetExpiredBudgetFromSnapshot(ctx, &budget, now); resetBudget != nil {
-			resetBudgets = append(resetBudgets, resetBudget)
-		}
-	}
-	if len(budgetIDs) == 0 {
-		gs.budgetUsage.Range(func(id string, st *LimitState) bool {
-			resetOne(id, st)
-			return true
-		})
-	} else {
-		for _, budgetID := range budgetIDs {
-			if st, ok := gs.budgetUsage.Get(budgetID); ok {
-				resetOne(budgetID, st)
-			}
-		}
-	}
-	if len(resetBudgets) > 0 {
-		if onBudgetsReset := gs.getBudgetsResetHook(); onBudgetsReset != nil {
-			onBudgetsReset(resetBudgets)
-		}
-	}
-	return resetBudgets
-}
-
-// rateLimitResetTarget returns the LastReset value to write when a rate-limit counter is expired.
-// Calendar alignment only applies to durations with a calendar boundary (d/w/M/Q/Y);
-// sub-day durations fall back to rolling-window semantics even when the owner is
-// calendar-aligned, mirroring the handler-side snap logic. Without this guard
-// GetCalendarPeriodStart returns now for sub-day durations, making the reset
-// target perpetually due and spinning BumpRateLimitUsage forever (issue #4851).
-//
-// Rate limits carry no quarter definition - quarters are configured per budget -
-// so the quarter start is not applicable here and plain calendar quarters apply.
-// The returned value is a window boundary anchored on the rate limit's
-// CreatedAt, never the caller's wall clock, so every cluster node computes the
-// same instant from the same persisted row. See budgetResetTarget for why that
-// matters; the two must stay in step because a rate limit and a budget on the
-// same owner are expected to roll over together.
-// The usage sync reads each window start from TokenLastReset and RequestLastReset, so keep them exact.
-func (gs *LocalGovernanceStore) rateLimitResetTarget(resetDuration *string, calendarAligned bool, anchor, lastReset time.Time, now time.Time) *time.Time {
-	target, due := gs.rateLimitResetDue(resetDuration, calendarAligned, anchor, lastReset, now, true)
-	if !due {
-		return nil
-	}
-	return &target
-}
-
-// rateLimitResetDue is rateLimitResetTarget returning the target by value, so
-// checkRateLimit can ask whether a window has closed on every request without
-// a heap allocation for the pointer. logInvalid reports an invalid or
-// non-positive duration; checkRateLimit passes false so a misconfigured limit
-// is not logged on every request it checks.
-func (gs *LocalGovernanceStore) rateLimitResetDue(resetDuration *string, calendarAligned bool, anchor, lastReset time.Time, now time.Time, logInvalid bool) (time.Time, bool) {
-	if resetDuration == nil || configstoreTables.IsNeverResetDuration(*resetDuration) {
-		return time.Time{}, false
-	}
-	if calendarAligned && configstoreTables.IsCalendarAlignableDuration(*resetDuration) {
-		period := configstoreTables.GetCalendarPeriodStart(*resetDuration, now, configstoreTables.QuarterStartNotApplicable)
-		if period.After(lastReset) {
-			return period, true
-		}
-		return time.Time{}, false
-	}
-	duration, err := configstoreTables.ParseDuration(*resetDuration)
-	if err != nil {
-		if logInvalid {
-			gs.logger.Error("invalid rate limit reset duration %s: %v", *resetDuration, err)
-		}
-		return time.Time{}, false
-	}
-	// A non-positive duration would be perpetually due, spinning BumpRateLimitUsage
-	// forever (issue #4851 class); treat it as invalid, same as unparseable.
-	if duration <= 0 {
-		if logInvalid {
-			gs.logger.Error("non-positive rate limit reset duration %s: counter will not auto-reset", *resetDuration)
-		}
-		return time.Time{}, false
-	}
-	if anchor.IsZero() {
-		anchor = lastReset
-	}
-	target := configstoreTables.RollingWindowStart(anchor, duration, now)
-	if configstoreTables.RollingResetDue(anchor, lastReset, target, duration) {
-		return target, true
-	}
-	return time.Time{}, false
-}
-
 // rateLimitResetCadence describes when a rate-limit counter resets, for violation messages.
 func rateLimitResetCadence(duration *string) string {
 	if duration == nil {
@@ -2716,201 +1653,9 @@ func rateLimitResetCadence(duration *string) string {
 	return "resets every " + *duration
 }
 
-// rateLimitResetTargets returns reset targets for the token and request counters.
-// Both dimensions share the rate limit's CreatedAt as their lattice anchor, so
-// they stay phase-locked to each other as well as across nodes.
-func (gs *LocalGovernanceStore) rateLimitResetTargets(rateLimit *configstoreTables.TableRateLimit, now time.Time) (*time.Time, *time.Time) {
-	if rateLimit == nil {
-		return nil, nil
-	}
-	calendarAligned := rateLimit.IsCalendarAligned
-	anchor := rateLimit.CreatedAt
-	return gs.rateLimitResetTarget(rateLimit.TokenResetDuration, calendarAligned, anchor, rateLimit.TokenLastReset, now),
-		gs.rateLimitResetTarget(rateLimit.RequestResetDuration, calendarAligned, anchor, rateLimit.RequestLastReset, now)
-}
-
-// resetExpiredRateLimitFromSnapshot applies the local side effects for an expired rate-limit snapshot.
-// Owner reference refresh is NOT done here; ResetExpiredRateLimitsInMemory batches it
-// once per sweep so a sweep costs O(owners + resets) instead of O(owners x resets).
-func (gs *LocalGovernanceStore) resetExpiredRateLimitFromSnapshot(ctx context.Context, rateLimit *configstoreTables.TableRateLimit, now time.Time) *RateLimitReset {
-	tokenNewLastReset, requestNewLastReset := gs.rateLimitResetTargets(rateLimit, now)
-	if tokenNewLastReset == nil && requestNewLastReset == nil {
-		return nil
-	}
-	resetRateLimit, ok := gs.ResetRateLimitAt(ctx, rateLimit.ID, tokenNewLastReset, requestNewLastReset)
-	if !ok {
-		return nil
-	}
-	return resetRateLimit
-}
-
-// ResetExpiredRateLimitsInMemory performs reset of expired rate limits for both provider-level and VK-level.
-// With no rateLimitIDs it scans every rate limit; with IDs it only checks those rate limits.
-func (gs *LocalGovernanceStore) ResetExpiredRateLimitsInMemory(ctx context.Context, refreshReferences bool, rateLimitIDs ...string) []*RateLimitReset {
-	_ = refreshReferences
-	now := time.Now()
-	var resetRateLimits []*RateLimitReset
-	resetOne := func(id string, st *LimitState) {
-		settings, ok := gs.rateLimitSettings(id)
-		if !ok {
-			return
-		}
-		rateLimit := rateLimitView(settings, st)
-		if resetRateLimit := gs.resetExpiredRateLimitFromSnapshot(ctx, &rateLimit, now); resetRateLimit != nil {
-			resetRateLimits = append(resetRateLimits, resetRateLimit)
-		}
-	}
-	if len(rateLimitIDs) == 0 {
-		gs.rateLimitUsage.Range(func(id string, st *LimitState) bool {
-			resetOne(id, st)
-			return true
-		})
-	} else {
-		for _, rateLimitID := range rateLimitIDs {
-			if st, ok := gs.rateLimitUsage.Get(rateLimitID); ok {
-				resetOne(rateLimitID, st)
-			}
-		}
-	}
-	if len(resetRateLimits) > 0 {
-		if onRateLimitsReset := gs.getRateLimitsResetHook(); onRateLimitsReset != nil {
-			snapshots := make([]*configstoreTables.TableRateLimit, 0, len(resetRateLimits))
-			for _, reset := range resetRateLimits {
-				snapshots = append(snapshots, reset.TableRateLimit)
-			}
-			onRateLimitsReset(snapshots)
-		}
-	}
-	return resetRateLimits
-}
-
-// ResetExpiredBudgets checks and resets budgets that have exceeded their reset duration in database
-func (gs *LocalGovernanceStore) ResetExpiredBudgets(ctx context.Context, resetBudgets []*configstoreTables.TableBudget) error {
-	// Persist to database if any resets occurred using direct UPDATE to avoid
-	// overwriting config fields. Both statements share the strict "<" guard so a
-	// snapshot that lost the override race cannot advance last_reset on its own.
-	if gs.configStore == nil {
-		return nil
-	}
-	rows := make([]budgetDumpRow, 0, len(resetBudgets))
-	for _, budget := range resetBudgets {
-		if budget == nil {
-			continue
-		}
-		rows = append(rows, budgetDumpRow{
-			ID:                      budget.ID,
-			CurrentUsage:            budget.CurrentUsage,
-			LastReset:               budget.LastReset,
-			UsageResetEpoch:         budget.UsageResetEpoch,
-			OverrideAmount:          budget.OverrideAmount,
-			OverrideMode:            budget.OverrideMode,
-			OverrideCyclesRemaining: budget.OverrideCyclesRemaining,
-			OverrideCyclesTotal:     budget.OverrideCyclesTotal,
-			OverrideAnchorReset:     budget.OverrideAnchorReset,
-		})
-	}
-	// Stable ID order keeps concurrent writers taking row locks in the same
-	// sequence, which is what keeps them deadlock-free rather than merely lucky.
-	sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
-
-	// Chunked so row locks are released between batches instead of being held
-	// for every reset row at once, and so each batch costs one round trip
-	// rather than two per row. A batch that fails leaves earlier batches
-	// committed, which is safe: every write is guarded and monotonic, so the
-	// next sweep re-applies whatever did not land.
-	for start := 0; start < len(rows); start += dumpBatchSize {
-		end := min(start+dumpBatchSize, len(rows))
-		if err := gs.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-			return gs.writeBudgetBatch(ctx, tx, rows[start:end], "<")
-		}); err != nil {
-			return fmt.Errorf("failed to persist budget resets to database: %w", err)
-		}
-	}
-
-	return nil
-}
-
-// ResetExpiredRateLimits performs background reset of expired rate limits for both provider-level and VK-level in database
-func (gs *LocalGovernanceStore) ResetExpiredRateLimits(ctx context.Context, resetRateLimits []*RateLimitReset) error {
-	if gs.configStore == nil {
-		return nil
-	}
-	// Calendar adoption can advance a boundary without clearing usage.
-	// Only persist dimensions the in-memory reset actually cleared.
-	var tokenRows, requestRows []rateLimitBoundaryRow
-	for _, rateLimit := range resetRateLimits {
-		if rateLimit == nil {
-			continue
-		}
-		if rateLimit.tokenReset {
-			tokenRows = append(tokenRows, rateLimitBoundaryRow{ID: rateLimit.ID, Boundary: rateLimit.TokenLastReset, UsageResetEpoch: rateLimit.TokenUsageResetEpoch})
-		}
-		if rateLimit.requestReset {
-			requestRows = append(requestRows, rateLimitBoundaryRow{ID: rateLimit.ID, Boundary: rateLimit.RequestLastReset, UsageResetEpoch: rateLimit.RequestUsageResetEpoch})
-		}
-	}
-	// Stable ID order within each dimension, and a fixed dimension order, so
-	// concurrent writers acquire row locks in the same sequence.
-	sort.Slice(tokenRows, func(i, j int) bool { return tokenRows[i].ID < tokenRows[j].ID })
-	sort.Slice(requestRows, func(i, j int) bool { return requestRows[i].ID < requestRows[j].ID })
-
-	dimensions := []struct {
-		usageColumn    string
-		boundaryColumn string
-		rows           []rateLimitBoundaryRow
-	}{
-		{"token_current_usage", "token_last_reset", tokenRows},
-		{"request_current_usage", "request_last_reset", requestRows},
-	}
-	for _, dimension := range dimensions {
-		for start := 0; start < len(dimension.rows); start += dumpBatchSize {
-			end := min(start+dumpBatchSize, len(dimension.rows))
-			batch := dimension.rows[start:end]
-			if err := gs.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-				return gs.resetRateLimitDimensionBatch(ctx, tx, dimension.usageColumn, dimension.boundaryColumn, batch)
-			}); err != nil {
-				return fmt.Errorf("failed to persist rate limit resets to database: %w", err)
-			}
-		}
-	}
-	return nil
-}
-
-// dumpBatchSize bounds both how many rows one batched UPDATE folds together and
-// how many rows a single dump transaction covers.
-//
-// The dump used to issue one statement per row inside one transaction spanning
-// the whole table. That cost a network round trip per row, which is invisible
-// against a local database and ruinous when the leader and the database sit in
-// different regions, and it held every row lock until the sweep committed, so an
-// interactive virtual key save could block for the length of the entire sweep.
-// Batching collapses the round trips; chunking bounds how long any row stays
-// locked.
+// dumpBatchSize bounds how many counters one statement and transaction of a save covers: a statement for each
+// would cost a round trip per counter, and one for all would keep every row locked until the whole save is done.
 const dumpBatchSize = 500
-
-// rateLimitDumpRow is one rate limit's persisted counter state for a dump write.
-type rateLimitDumpRow struct {
-	TokenUsageResetEpoch   int64
-	RequestUsageResetEpoch int64
-	ID                     string
-	TokenCurrentUsage      int64
-	TokenLastReset         time.Time
-	RequestCurrentUsage    int64
-	RequestLastReset       time.Time
-}
-
-// budgetDumpRow is one budget's persisted usage and override state for a dump write.
-type budgetDumpRow struct {
-	UsageResetEpoch         int64
-	ID                      string
-	CurrentUsage            float64
-	LastReset               time.Time
-	OverrideAmount          float64
-	OverrideMode            configstoreTables.BudgetOverrideMode
-	OverrideCyclesRemaining int
-	OverrideCyclesTotal     int
-	OverrideAnchorReset     *time.Time
-}
 
 // isDumpDeadlock reports whether a dump error is a Postgres deadlock (40P01). In a
 // multi-node setup that simply means another node wrote the same rows first;
@@ -2930,361 +1675,10 @@ func isDumpDeadlock(err error) bool {
 	return strings.Contains(msg, "SQLSTATE 40P01") || strings.Contains(msg, "deadlock detected")
 }
 
-// supportsBatchedDump reports whether the dialect supports the
-// UPDATE ... FROM (VALUES ...) form the batched writes use. Only PostgreSQL
-// does here; every other dialect takes the per-row fallback.
+// supportsBatchedDump reports whether the dialect can look the counters of a batch up from arrays of their keys.
+// Only PostgreSQL does here; every other dialect names the keys column by column.
 func supportsBatchedDump(tx *gorm.DB) bool {
 	return tx.Dialector.Name() == "postgres"
-}
-
-// dumpValues renders rows as the body of a VALUES list, one tuple per row, with its args.
-func dumpValues[T any](rows []T, tuple string, args func(T) []any) (string, []any) {
-	var sb strings.Builder
-	out := make([]any, 0, len(rows)*strings.Count(tuple, "?"))
-	for i, row := range rows {
-		if i > 0 {
-			sb.WriteString(",")
-		}
-		sb.WriteString(tuple)
-		out = append(out, args(row)...)
-	}
-	return sb.String(), out
-}
-
-// lockChangedDumpRows locks, in byte order of id and FOR NO KEY UPDATE, the rows of a batch that
-// currently match changed, the batch UPDATE's condition over t (the row) and v (the batch values, with
-// the given columns). The startup config sync locks in the same order, so the common case cannot deadlock
-// with it, idle rows stay unlocked and FK checks on them are not blocked. Callers still run their UPDATE
-// over the whole batch with its own filter, so a row that changed after the lock is written as before
-// (the final dump at shutdown must not leave stale usage); only that row is locked out of id order, and a
-// deadlock there is retryable: the dump retries next tick and the sync retries.
-func lockChangedDumpRows[T any](ctx context.Context, tx *gorm.DB, table string, batch []T, id func(T) string, tuple, columns string, args func(T) []any, changed string) error {
-	if tx.DryRun {
-		// A dry run executes nothing, so there is nothing to lock.
-		return nil
-	}
-	byID := make(map[string]T, len(batch))
-	ids := make([]string, 0, len(batch))
-	for _, row := range batch {
-		byID[id(row)] = row
-		ids = append(ids, id(row))
-	}
-	_, err := configstore.LockRowsInIDOrder(ctx, tx, table, ids, configstore.LockForNoKeyUpdate, func(chunk []string) (string, []any) {
-		rows := make([]T, 0, len(chunk))
-		for _, rowID := range chunk {
-			rows = append(rows, byID[rowID])
-		}
-		values, valueArgs := dumpValues(rows, tuple, args)
-		return "EXISTS (SELECT 1 FROM (VALUES " + values + ") AS v(" + columns + ") WHERE v.id = t.id AND (" + changed + "))", valueArgs
-	})
-	return err
-}
-
-// rateLimitDumpChanged matches a rate limit when some counter the dump may write would change: an UPDATE
-// that matches writes a new row version even when nothing changes, and every dump sends every row. The
-// last_reset and epoch bounds keep a counter captured in an older window, or before newer reset
-// evidence, here or on another node, from rolling a persisted reset back.
-const rateLimitDumpChanged = "(t.token_last_reset <= v.tlr AND t.token_usage_reset_epoch <= v.tue" +
-	" AND (t.token_current_usage, t.token_last_reset, t.token_usage_reset_epoch) IS DISTINCT FROM (v.tcu, v.tlr, v.tue))" +
-	" OR (t.request_last_reset <= v.rlr AND t.request_usage_reset_epoch <= v.rue" +
-	" AND (t.request_current_usage, t.request_last_reset, t.request_usage_reset_epoch) IS DISTINCT FROM (v.rcu, v.rlr, v.rue))"
-
-const (
-	rateLimitDumpTuple   = "(?::varchar,?::bigint,?::timestamptz,?::bigint,?::timestamptz,?::bigint,?::bigint)"
-	rateLimitDumpColumns = "id, tcu, tlr, rcu, rlr, tue, rue"
-)
-
-// rateLimitDumpArgs is the VALUES row of one rate limit, in rateLimitDumpColumns order.
-func rateLimitDumpArgs(row rateLimitDumpRow) []any {
-	return []any{row.ID, row.TokenCurrentUsage, row.TokenLastReset, row.RequestCurrentUsage, row.RequestLastReset,
-		row.TokenUsageResetEpoch, row.RequestUsageResetEpoch}
-}
-
-// dumpRateLimitBatch persists one batch of rate-limit counters, as a single
-// multi-row statement on PostgreSQL and as per-row updates elsewhere.
-func (gs *LocalGovernanceStore) dumpRateLimitBatch(ctx context.Context, tx *gorm.DB, batch []rateLimitDumpRow) error {
-	if !supportsBatchedDump(tx) {
-		for _, row := range batch {
-			updates := make(map[string]interface{}, 6)
-			var guards [2]clause.Expression
-			for i, dimension := range []struct {
-				prefix   string
-				usage    int64
-				boundary time.Time
-				epoch    int64
-			}{
-				{"token", row.TokenCurrentUsage, row.TokenLastReset, row.TokenUsageResetEpoch},
-				{"request", row.RequestCurrentUsage, row.RequestLastReset, row.RequestUsageResetEpoch},
-			} {
-				// SQLite stores time values with their original offsets. Compare instants.
-				guard := "julianday(" + dimension.prefix + "_last_reset) <= julianday(?) AND " + dimension.prefix + "_usage_reset_epoch <= ?"
-				guards[i] = gorm.Expr(guard, dimension.boundary, dimension.epoch)
-				for column, value := range map[string]interface{}{
-					dimension.prefix + "_current_usage":     dimension.usage,
-					dimension.prefix + "_last_reset":        dimension.boundary,
-					dimension.prefix + "_usage_reset_epoch": dimension.epoch,
-				} {
-					updates[column] = gorm.Expr("CASE WHEN "+guard+" THEN ? ELSE "+column+" END", dimension.boundary, dimension.epoch, value)
-				}
-			}
-			if err := tx.WithContext(ctx).Session(&gorm.Session{SkipHooks: true}).Model(&configstoreTables.TableRateLimit{}).
-				Where("id = ?", row.ID).Where(clause.Or(guards[:]...)).Updates(updates).Error; err != nil {
-				return fmt.Errorf("failed to dump rate limit %s: %w", row.ID, err)
-			}
-		}
-		return nil
-	}
-	table := configstoreTables.TableRateLimit{}.TableName()
-	if err := lockChangedDumpRows(ctx, tx, table, batch, func(row rateLimitDumpRow) string { return row.ID },
-		rateLimitDumpTuple, rateLimitDumpColumns, rateLimitDumpArgs, rateLimitDumpChanged); err != nil {
-		return err
-	}
-	values, args := dumpValues(batch, rateLimitDumpTuple, rateLimitDumpArgs)
-	var statement strings.Builder
-	statement.WriteString("UPDATE " + table + " AS t SET ")
-	for index, dimension := range []struct{ prefix, usage, boundary, epoch string }{
-		{"token", "tcu", "tlr", "tue"}, {"request", "rcu", "rlr", "rue"},
-	} {
-		if index > 0 {
-			statement.WriteString(", ")
-		}
-		guard := "t." + dimension.prefix + "_last_reset <= v." + dimension.boundary + " AND t." + dimension.prefix + "_usage_reset_epoch <= v." + dimension.epoch
-		for columnIndex, column := range []struct{ suffix, value string }{
-			{"current_usage", dimension.usage}, {"last_reset", dimension.boundary}, {"usage_reset_epoch", dimension.epoch},
-		} {
-			if columnIndex > 0 {
-				statement.WriteString(", ")
-			}
-			name := dimension.prefix + "_" + column.suffix
-			statement.WriteString(name + " = CASE WHEN " + guard + " THEN v." + column.value + " ELSE t." + name + " END")
-		}
-	}
-	statement.WriteString(" FROM (VALUES " + values + ") AS v(" + rateLimitDumpColumns + ") WHERE t.id = v.id AND (" + rateLimitDumpChanged + ")")
-	if err := tx.WithContext(ctx).Exec(statement.String(), args...).Error; err != nil {
-		return fmt.Errorf("failed to dump %d rate limits: %w", len(batch), err)
-	}
-	return nil
-}
-
-// writeBudgetBatch persists one batch of budget override state and usage counters.
-//
-// The override write runs first and is guarded on a strictly older last_reset,
-// exactly as the per-row path was: it must only fire when this node performed a
-// reset the database has not seen. The usage write advances last_reset and so
-// would close that guard if it ran first.
-//
-// usageGuard is the comparison the usage write comes under and differs by
-// caller. The dump passes "<=" because in steady state the persisted boundary
-// equals the in-memory one, and "<" would match zero rows so usage would never
-// persist at all. The reset path passes "<" so that its two statements share one
-// guard: a snapshot that lost the override race must not advance last_reset on
-// its own, which is exactly the split that lets a window's override cycle go
-// unspent.
-func (gs *LocalGovernanceStore) writeBudgetBatch(ctx context.Context, tx *gorm.DB, batch []budgetDumpRow, usageGuard string) error {
-	if !supportsBatchedDump(tx) {
-		for _, row := range batch {
-			if err := tx.WithContext(ctx).
-				Session(&gorm.Session{SkipHooks: true}).
-				Model(&configstoreTables.TableBudget{}).
-				Where("id = ? AND julianday(last_reset) < julianday(?) AND usage_reset_epoch <= ?", row.ID, row.LastReset, row.UsageResetEpoch).
-				Updates(map[string]interface{}{
-					"override_amount":           row.OverrideAmount,
-					"override_mode":             row.OverrideMode,
-					"override_cycles_remaining": row.OverrideCyclesRemaining,
-					"override_cycles_total":     row.OverrideCyclesTotal,
-					"override_anchor_reset":     row.OverrideAnchorReset,
-				}).Error; err != nil {
-				return fmt.Errorf("failed to update budget override lifecycle %s: %w", row.ID, err)
-			}
-			if err := tx.WithContext(ctx).
-				Session(&gorm.Session{SkipHooks: true}).
-				Model(&configstoreTables.TableBudget{}).
-				Where("id = ? AND julianday(last_reset) "+usageGuard+" julianday(?) AND usage_reset_epoch <= ?", row.ID, row.LastReset, row.UsageResetEpoch).
-				Updates(map[string]interface{}{
-					"current_usage":     row.CurrentUsage,
-					"last_reset":        row.LastReset,
-					"usage_reset_epoch": row.UsageResetEpoch,
-				}).Error; err != nil {
-				return fmt.Errorf("failed to update budget %s: %w", row.ID, err)
-			}
-		}
-		return nil
-	}
-
-	table := configstoreTables.TableBudget{}.TableName()
-	// The override write needs a strictly older last_reset; IS DISTINCT FROM keeps an unchanged row from
-	// getting a new row version. Both writes also need reset evidence no newer than the row's.
-	overrideChanged := "t.last_reset < v.lr AND t.usage_reset_epoch <= v.ure AND (t.override_amount, t.override_mode," +
-		" t.override_cycles_remaining, t.override_cycles_total, t.override_anchor_reset) IS DISTINCT FROM (v.oa, v.om, v.ocr, v.oct, v.oar)"
-	usageChanged := "t.last_reset " + usageGuard + " v.lr AND t.usage_reset_epoch <= v.ure" +
-		" AND (t.current_usage, t.last_reset, t.usage_reset_epoch) IS DISTINCT FROM (v.cu, v.lr, v.ure)"
-	const tuple = "(?::varchar,?::double precision,?::timestamptz,?::bigint,?::double precision,?::varchar,?::integer,?::integer,?::timestamptz)"
-	const columns = "id, cu, lr, ure, oa, om, ocr, oct, oar"
-	args := func(row budgetDumpRow) []any {
-		return []any{row.ID, row.CurrentUsage, row.LastReset, row.UsageResetEpoch, row.OverrideAmount, string(row.OverrideMode),
-			row.OverrideCyclesRemaining, row.OverrideCyclesTotal, row.OverrideAnchorReset}
-	}
-	if err := lockChangedDumpRows(ctx, tx, table, batch, func(row budgetDumpRow) string { return row.ID },
-		tuple, columns, args, "("+overrideChanged+") OR ("+usageChanged+")"); err != nil {
-		return err
-	}
-	values, valueArgs := dumpValues(batch, tuple, args)
-
-	if err := tx.WithContext(ctx).Exec("UPDATE "+table+" AS t SET "+
-		"override_amount = v.oa, override_mode = v.om, override_cycles_remaining = v.ocr, "+
-		"override_cycles_total = v.oct, override_anchor_reset = v.oar "+
-		"FROM (VALUES "+values+") AS v("+columns+") WHERE t.id = v.id AND "+overrideChanged, valueArgs...).Error; err != nil {
-		return fmt.Errorf("failed to update budget override lifecycle for %d budgets: %w", len(batch), err)
-	}
-	if err := tx.WithContext(ctx).Exec("UPDATE "+table+" AS t SET current_usage = v.cu, last_reset = v.lr, usage_reset_epoch = v.ure "+
-		"FROM (VALUES "+values+") AS v("+columns+") WHERE t.id = v.id AND "+usageChanged, valueArgs...).Error; err != nil {
-		return fmt.Errorf("failed to update %d budgets: %w", len(batch), err)
-	}
-	return nil
-}
-
-// rateLimitBoundaryRow is one rate limit's new boundary for a single counter
-// dimension. Token and request counters expire independently, so a reset batch
-// is built per dimension rather than per row.
-type rateLimitBoundaryRow struct {
-	UsageResetEpoch int64
-	ID              string
-	Boundary        time.Time
-}
-
-// resetRateLimitDimensionBatch zeroes one counter dimension for a batch of rate
-// limits and advances its boundary column.
-//
-// A strict boundary guard protects usage already dumped for this window or a
-// newer window. The epoch guard protects newer reset evidence. Current usage
-// cannot identify a reset because traffic may already have bumped the counter.
-func (gs *LocalGovernanceStore) resetRateLimitDimensionBatch(ctx context.Context, tx *gorm.DB, usageColumn, boundaryColumn string, batch []rateLimitBoundaryRow) error {
-	epochColumn := strings.TrimSuffix(usageColumn, "current_usage") + "usage_reset_epoch"
-	if len(batch) == 0 {
-		return nil
-	}
-	if !supportsBatchedDump(tx) {
-		for _, row := range batch {
-			if err := tx.WithContext(ctx).
-				Session(&gorm.Session{SkipHooks: true}).
-				Model(&configstoreTables.TableRateLimit{}).
-				Where("id = ? AND julianday("+boundaryColumn+") < julianday(?) AND "+epochColumn+" <= ?", row.ID, row.Boundary, row.UsageResetEpoch).
-				Updates(map[string]interface{}{
-					usageColumn:    0,
-					boundaryColumn: row.Boundary,
-					epochColumn:    row.UsageResetEpoch,
-				}).Error; err != nil {
-				return fmt.Errorf("failed to reset rate limit %s %s: %w", row.ID, boundaryColumn, err)
-			}
-		}
-		return nil
-	}
-
-	table := configstoreTables.TableRateLimit{}.TableName()
-	const tuple = "(?::varchar,?::timestamptz,?::bigint)"
-	changed := "t." + boundaryColumn + " < v.b AND t." + epochColumn + " <= v.e"
-	args := func(row rateLimitBoundaryRow) []any { return []any{row.ID, row.Boundary, row.UsageResetEpoch} }
-	if err := lockChangedDumpRows(ctx, tx, table, batch, func(row rateLimitBoundaryRow) string { return row.ID },
-		tuple, "id, b, e", args, changed); err != nil {
-		return err
-	}
-	values, valueArgs := dumpValues(batch, tuple, args)
-	if err := tx.WithContext(ctx).Exec("UPDATE "+table+" AS t SET "+usageColumn+" = 0, "+boundaryColumn+" = v.b, "+epochColumn+" = v.e "+
-		"FROM (VALUES "+values+") AS v(id, b, e) WHERE t.id = v.id AND "+changed, valueArgs...).Error; err != nil {
-		return fmt.Errorf("failed to reset %s for %d rate limits: %w", boundaryColumn, len(batch), err)
-	}
-	return nil
-}
-
-// GetRateLimitDumper captures rate-limit counters plus the supplied baselines and returns
-// their database writer. Callers can release accounting locks before invoking
-// the writer; capture itself does not perform database I/O.
-func (gs *LocalGovernanceStore) GetRateLimitDumper(ctx context.Context, tokenBaselines map[string]int64, requestBaselines map[string]int64) func(context.Context) error {
-	if gs.configStore == nil {
-		return func(context.Context) error { return nil }
-	}
-	// This is to prevent nil pointer dereference
-	if tokenBaselines == nil {
-		tokenBaselines = map[string]int64{}
-	}
-	if requestBaselines == nil {
-		requestBaselines = map[string]int64{}
-	}
-	// Range over ALL rate limits in memory (mirrors GetBudgetDumper pattern).
-	// This covers rate limits from every source: virtual keys, model configs,
-	// providers, teams, customers, AND access profiles — whose IDs were
-	// previously missing, causing AP rate-limit usage to never reach the DB.
-	var rateLimitUpdates []rateLimitDumpRow
-	gs.rateLimitUsage.Range(func(id string, st *LimitState) bool {
-		settings, ok := gs.rateLimitSettings(id)
-		if !ok {
-			return true
-		}
-		rateLimit := rateLimitView(settings, st)
-		update := rateLimitDumpRow{
-			ID:                     rateLimit.ID,
-			TokenCurrentUsage:      rateLimit.TokenCurrentUsage,
-			TokenLastReset:         rateLimit.TokenLastReset,
-			TokenUsageResetEpoch:   rateLimit.TokenUsageResetEpoch,
-			RequestUsageResetEpoch: rateLimit.RequestUsageResetEpoch,
-			RequestCurrentUsage:    rateLimit.RequestCurrentUsage,
-			RequestLastReset:       rateLimit.RequestLastReset,
-		}
-		if tokenBaseline, exists := tokenBaselines[rateLimit.ID]; exists {
-			update.TokenCurrentUsage += tokenBaseline
-		}
-		if requestBaseline, exists := requestBaselines[rateLimit.ID]; exists {
-			update.RequestCurrentUsage += requestBaseline
-		}
-		rateLimitUpdates = append(rateLimitUpdates, update)
-		return true
-	})
-	sort.Slice(rateLimitUpdates, func(i, j int) bool {
-		return rateLimitUpdates[i].ID < rateLimitUpdates[j].ID
-	})
-	return func(ctx context.Context) error {
-		return gs.writeRateLimitRows(ctx, rateLimitUpdates)
-	}
-}
-
-// writeRateLimitRows persists the captured rate-limit counters.
-func (gs *LocalGovernanceStore) writeRateLimitRows(ctx context.Context, rateLimitUpdates []rateLimitDumpRow) error {
-	// Save all updated rate limits to database using direct UPDATE to avoid overwriting config fields.
-	// Written in batches so row locks are released between chunks rather than
-	// held for the whole sweep, and so each chunk costs one round trip instead
-	// of one per row.
-	for start := 0; start < len(rateLimitUpdates); start += dumpBatchSize {
-		end := min(start+dumpBatchSize, len(rateLimitUpdates))
-		batch := rateLimitUpdates[start:end]
-		if err := gs.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-			return gs.dumpRateLimitBatch(ctx, tx, batch)
-		}); err != nil {
-			if isDumpDeadlock(err) {
-				// Another node wrote these rows first. Our usage is still in
-				// memory and in the gossip baselines, so skip this chunk and let
-				// the next cycle persist it.
-				gs.logger.Debug("Rate limit dump chunk encountered deadlock (another node is updating) - will retry next cycle")
-				continue
-			}
-			return fmt.Errorf("failed to dump rate limits to database: %w", err)
-		}
-	}
-	return nil
-}
-
-// dumpBudgetGeneration includes operator resets, which preserve LastReset.
-type dumpBudgetGeneration struct {
-	reset    uint64
-	boundary time.Time
-	epoch    int64
-}
-
-// dumpRateGeneration tracks independently advancing token and request windows.
-type dumpRateGeneration struct {
-	tokens       time.Time
-	requests     time.Time
-	tokenEpoch   int64
-	requestEpoch int64
 }
 
 // PermitGeneration counts changes to the providers, MCP clients and virtual MCPs a permit view reads.
@@ -3292,158 +1686,6 @@ type dumpRateGeneration struct {
 // key its own views to this count instead of following the records itself.
 func (gs *LocalGovernanceStore) PermitGeneration() uint64 {
 	return gs.permitGen.Load()
-}
-
-// CaptureDumpResetGeneration returns a check for resets or calendar adoption
-// since capture. Call it before reading remote baselines and check it after
-// capturing local dump rows. Each limit's state is one immutable value, so one
-// read of it gives a consistent reset view without any lock, and no read spans a
-// scan, sort, or database operation. Ordinary charges do not invalidate the
-// capture. Reset and adoption boundaries advance monotonically.
-func (gs *LocalGovernanceStore) CaptureDumpResetGeneration() func() bool {
-	budgets := make(map[string]dumpBudgetGeneration)
-	gs.budgetUsage.Range(func(id string, _ *LimitState) bool {
-		if generation, ok := gs.dumpBudgetGeneration(id); ok {
-			budgets[id] = generation
-		}
-		return true
-	})
-	rateLimitDeletions := gs.rateLimitDeletions.Load()
-	rates := make(map[string]dumpRateGeneration)
-	gs.rateLimitUsage.Range(func(id string, _ *LimitState) bool {
-		if generation, ok := gs.dumpRateGeneration(id); ok {
-			rates[id] = generation
-		}
-		return true
-	})
-	return func() bool {
-		for id, before := range budgets {
-			if after, ok := gs.dumpBudgetGeneration(id); !ok || before != after {
-				return false
-			}
-		}
-		for id, before := range rates {
-			if after, ok := gs.dumpRateGeneration(id); !ok || before != after {
-				return false
-			}
-		}
-		return rateLimitDeletions == gs.rateLimitDeletions.Load()
-	}
-}
-
-// dumpBudgetGeneration reads a held budget's reset generation and boundary from one state, so
-// both belong to the same moment.
-func (gs *LocalGovernanceStore) dumpBudgetGeneration(id string) (dumpBudgetGeneration, bool) {
-	_, st, ok := gs.budgetAt(id)
-	if !ok {
-		return dumpBudgetGeneration{}, false
-	}
-	return dumpBudgetGeneration{reset: st.ResetGen, boundary: st.lastResetAt(BudgetSlot), epoch: st.ResetEpoch[BudgetSlot]}, true
-}
-
-// dumpRateGeneration reads a held rate limit's token and request boundaries from one state.
-func (gs *LocalGovernanceStore) dumpRateGeneration(id string) (dumpRateGeneration, bool) {
-	_, st, ok := gs.rateLimitAt(id)
-	if !ok {
-		return dumpRateGeneration{}, false
-	}
-	return dumpRateGeneration{
-		tokens:       st.lastResetAt(TokenSlot),
-		requests:     st.lastResetAt(RequestSlot),
-		tokenEpoch:   st.ResetEpoch[TokenSlot],
-		requestEpoch: st.ResetEpoch[RequestSlot],
-	}, true
-}
-
-// GetBudgetDumper captures usage, baselines, and reset generations, then returns
-// their database writer. Callers can release accounting locks before invoking
-// the writer; capture itself does not perform database I/O.
-func (gs *LocalGovernanceStore) GetBudgetDumper(ctx context.Context, baselines map[string]float64) func(context.Context) error {
-	if gs.configStore == nil {
-		return func(context.Context) error { return nil }
-	}
-	rows, gens := gs.snapshotBudgetRows(baselines)
-	return func(ctx context.Context) error { return gs.writeBudgetRows(ctx, rows, gens) }
-}
-
-// snapshotBudgetRows captures every budget's current usage as dump rows, together
-// with the reset generation each row was read at, which writeBudgetRows compares
-// before writing.
-func (gs *LocalGovernanceStore) snapshotBudgetRows(baselines map[string]float64) ([]budgetDumpRow, map[string]uint64) {
-	// This is to prevent nil pointer dereference
-	if baselines == nil {
-		baselines = map[string]float64{}
-	}
-	// Each row's usage and reset generation come from the same state, so a reset
-	// racing this snapshot is either fully visible in the row or shows up as a moved
-	// generation when the row is written; it can never look unchanged while the
-	// usage read was stale.
-	budgets := make(map[string]*configstoreTables.TableBudget)
-	gens := make(map[string]uint64)
-	gs.budgetUsage.Range(func(id string, st *LimitState) bool {
-		settings, ok := gs.budgetSettings(id)
-		if !ok {
-			return true
-		}
-		budget := budgetView(settings, st)
-		budgets[id] = &budget
-		gens[budget.ID] = st.ResetGen
-		return true
-	})
-	rows := make([]budgetDumpRow, 0, len(budgets))
-	for _, budget := range budgets {
-		// Fold this node's view of remote usage in before writing so every node
-		// persists the same cluster-wide total.
-		newUsage := budget.CurrentUsage
-		if baseline, exists := baselines[budget.ID]; exists {
-			newUsage += baseline
-		}
-		rows = append(rows, budgetDumpRow{
-			ID:                      budget.ID,
-			CurrentUsage:            newUsage,
-			LastReset:               budget.LastReset,
-			UsageResetEpoch:         budget.UsageResetEpoch,
-			OverrideAmount:          budget.OverrideAmount,
-			OverrideMode:            budget.OverrideMode,
-			OverrideCyclesRemaining: budget.OverrideCyclesRemaining,
-			OverrideCyclesTotal:     budget.OverrideCyclesTotal,
-			OverrideAnchorReset:     budget.OverrideAnchorReset,
-		})
-	}
-	// Stable ID order keeps concurrent dumpers taking row locks in the same
-	// sequence, which is what keeps them deadlock-free rather than merely lucky.
-	sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
-	return rows, gens
-}
-
-// writeBudgetRows persists a snapshot taken by snapshotBudgetRows.
-func (gs *LocalGovernanceStore) writeBudgetRows(ctx context.Context, rows []budgetDumpRow, gens map[string]uint64) error {
-	if gs.configStore == nil {
-		return nil
-	}
-	// Written in batches so row locks are released between chunks rather than
-	// held for the whole sweep, and so each chunk costs one round trip instead
-	// of two per row.
-	for start := 0; start < len(rows); start += dumpBatchSize {
-		end := min(start+dumpBatchSize, len(rows))
-		batch := gs.keepUnresetRows(rows[start:end], gens)
-		if len(batch) == 0 {
-			continue
-		}
-		if err := gs.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-			return gs.writeBudgetBatch(ctx, tx, batch, "<=")
-		}); err != nil {
-			if isDumpDeadlock(err) {
-				// Another node wrote these rows first. Our usage is still in
-				// memory and in the gossip baselines, so skip this chunk and let
-				// the next cycle persist it.
-				gs.logger.Debug("Budget dump chunk encountered deadlock (another node is updating) - will retry next cycle")
-				continue
-			}
-			return fmt.Errorf("failed to dump budgets to database: %w", err)
-		}
-	}
-	return nil
 }
 
 // counterPageSize is how many saved counters one read at startup returns.
@@ -3596,7 +1838,7 @@ func savedInstant(nanos int64) *time.Time {
 	if nanos == 0 {
 		return nil
 	}
-	t := timeOfNanos(nanos, time.UTC)
+	t := timeOfNanos(nanos)
 	return &t
 }
 

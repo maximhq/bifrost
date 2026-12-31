@@ -48,15 +48,8 @@ type GovernanceManager interface {
 	// ReloadVirtualKey, ReloadTeam, ReloadCustomer and ReloadModelConfig bring a written owner into
 	// memory and return only an error; a handler that answers with the owner reads its row itself
 	// after the reload and its follow-ups, and a response that shows the row's limits gives them
-	// live usage through OverlayLiveUsage. A write that switches calendar alignment on,
-	// for the owner or for one of a key's tiers, has the open windows of its limits moved onto the
-	// calendar grid before the refresh brings them in aligned. A failure means memory did not follow
-	// the saved write.
+	// live usage through OverlayLiveUsage. A failure means memory did not follow the saved write.
 	ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) error
-	// ResetBudgetUsageInMemory clears usage for the given budgets in the store that
-	// enforces spend, leaving each reset boundary untouched. Enterprise also
-	// propagates the reset to cluster peers, which is what owner addresses.
-	ResetBudgetUsageInMemory(ctx context.Context, owner BudgetUsageResetOwner, budgetIDs []string) error
 	// RemoveVirtualKey, RemoveTeam, RemoveCustomer, RemoveModelConfig and RemoveVirtualMCP make memory
 	// follow a delete the handler committed: the deleted record is dropped without reading its row,
 	// and the live store follows its links in the same refresh, removing the records it owns and
@@ -92,24 +85,6 @@ type GovernanceManager interface {
 	// back to ReloadVirtualKey per key.
 	ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error
 }
-
-// BudgetUsageResetOwner identifies the entity whose budgets had their usage reset.
-//
-// Enterprise needs this to address the cluster broadcast: a peer has to reload the
-// right entity and then apply the reset, because a plain reload deliberately
-// preserves that peer's cached usage. Kind deliberately uses the same strings as
-// the enterprise cluster entity types ("virtual_key", "team", "customer",
-// "model_config", "provider") so the mapping is a direct conversion rather than a
-// lookup table that can drift.
-type BudgetUsageResetOwner struct {
-	Kind string
-	ID   string
-}
-
-// Budget owner kinds, matching the enterprise cluster entity type values.
-const (
-	BudgetOwnerModelConfig = "model_config"
-)
 
 // GovernanceHandler manages HTTP requests for governance operations
 // ScopeNameResolver returns the human-readable name for a non-global model
@@ -919,25 +894,18 @@ func excludeCachedReadTokensOrDefault(exclude *bool) bool {
 	return exclude != nil && *exclude
 }
 
-// budgetUsageReset carries an operator's explicit "reset usage" choice through
-// budget reconciliation and collects the budgets it was applied to.
+// budgetUsageReset carries an operator's explicit "reset usage" choice through budget reconciliation.
 //
-// Two things make this necessary rather than a plain bool. UpdateBudget cannot
-// clear usage - it copies CurrentUsage and LastReset back from the stored row on
-// every config write, deliberately, so a config.json sync cannot replay stale
-// values over live accounting - so the reset has to go through UpdateBudgetUsage,
-// the store method that owns that column. And the in-memory governance store is
-// what actually enforces spend, so the caller needs the list of budgets to clear
-// there once the transaction has committed.
+// UpdateBudget cannot clear usage - it copies CurrentUsage and LastReset back from the stored row on
+// every config write, deliberately, so a config.json sync cannot replay stale values over live
+// accounting - so the reset has to go through UpdateBudgetUsage, the store method that owns that column.
 //
 // A nil pointer means the caller is not resetting anything.
 type budgetUsageReset struct {
 	requested bool
-	budgetIDs []string
 }
 
-// apply zeroes one budget's persisted usage and records it for the in-memory
-// pass. No-op when the operator did not ask for a reset.
+// apply zeroes one budget's persisted usage. No-op when the operator did not ask for a reset.
 func (r *budgetUsageReset) apply(ctx context.Context, store configstore.ConfigStore, budgetID string, tx *gorm.DB) error {
 	if r == nil || !r.requested {
 		return nil
@@ -945,7 +913,6 @@ func (r *budgetUsageReset) apply(ctx context.Context, store configstore.ConfigSt
 	if err := store.UpdateBudgetUsage(ctx, budgetID, 0, tx); err != nil {
 		return fmt.Errorf("failed to reset usage for budget %s: %w", budgetID, err)
 	}
-	r.budgetIDs = append(r.budgetIDs, budgetID)
 	return nil
 }
 
@@ -4698,9 +4665,7 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 	}
 	// Reload model config in memory.
 	//
-	// Not swallowed on this path: the usage reset below is ordered after the reload
-	// and depends on it, so continuing would clear usage against stale in-memory
-	// config and still answer 200 with the pre-update model config.
+	// Not swallowed: continuing would answer 200 while requests are still judged by the config as it was.
 	rec := lib.RecordAuditChange(ctx, "model_config.updated", "model_config", mc.ID, mc.ModelName, before, mc)
 	if emptied {
 		if err := h.manager.RemoveModelConfig(ctx, mc.ID); err != nil {
@@ -4719,17 +4684,7 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 		SendReloadFailure(ctx, "Model config updated")
 		return
 	}
-	// Clear usage in the store that enforces spend. This runs after the reload,
-	// which deliberately carries each budget's cached usage forward and would
-	// otherwise undo the reset. Enterprise propagates it to cluster peers.
-	if len(usageReset.budgetIDs) > 0 {
-		if err := h.manager.ResetBudgetUsageInMemory(ctx, BudgetUsageResetOwner{Kind: BudgetOwnerModelConfig, ID: mc.ID}, usageReset.budgetIDs); err != nil {
-			logger.Error("failed to reset in-memory budget usage for Model config: %v", err)
-			SendReloadFailure(ctx, "Model config updated")
-			return
-		}
-	}
-	// The row the response shows, read back once the reload and the usage reset ran, with the retries a
+	// The row the response shows, read back once the reload ran, with the retries a
 	// reload gives its re-read; a read that still fails is answered as a failed read-back, not with the
 	// row as written.
 	updatedMC, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TableModelConfig, error) {

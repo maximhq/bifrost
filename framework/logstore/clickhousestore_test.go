@@ -2849,7 +2849,7 @@ VALUES ('legacy', now64(3) - INTERVAL 2 HOUR, 't', 's', 'success', 2, '["b1"]', 
 	require.NoError(t, ch.db.Raw("SELECT id FROM mcp_tool_logs WHERE ifNull(inc_number, -1) = -1").Scan(&nulls).Error)
 	require.ElementsMatch(t, []string{"legacy", "legacy-b", "legacy-c"}, nulls, "only the rows from before the column are unnumbered")
 
-	totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(ch, usageTestCounters(now.Add(-48*time.Hour)))
 	progress, err := totals.CatchUp(ctx)
 	require.NoError(t, err)
 	requireTotals(t, totals, 14, 50, 9, "five numbered logs and the numbered tool call in chunks of two, plus each legacy row once")
@@ -2913,13 +2913,13 @@ func TestClickHouseSweepLateFindsRowsThatAppearBelowACut(t *testing.T) {
 	require.NoError(t, ch.CreateIfNotExists(ctx, &Log{ID: "on-time", Timestamp: now.Add(-time.Minute), Object: "chat.completion", Provider: "openai", Model: "m",
 		Status: "success", Cost: &cost, TotalTokens: 10, BudgetIDsParsed: []string{"b1"}, RateLimitIDsParsed: []string{"r1"}}))
 
-	totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(ch, usageTestCounters(now.Add(-48*time.Hour)))
 	progress, err := totals.CatchUp(ctx)
 	require.NoError(t, err)
 	requireTotals(t, totals, 1, 10, 1, "the on-time row")
 	require.True(t, totals.Pending())
 	// The budget's batch is committed; the rate limit's is not yet.
-	totals.Retire(UsageBudget, "b1")
+	retire(totals, countsCost, "b1")
 
 	// A row numbered just below the cut, inserted before it on another replica, that only now becomes readable.
 	cut := progress.Cut["logs"]
@@ -2929,21 +2929,21 @@ VALUES ('late', now64(3) - INTERVAL 30 SECOND, 'chat.completion', 'openai', 'm',
 	late, err := totals.SweepLate(ctx, true)
 	require.NoError(t, err)
 	require.False(t, totals.Pending())
-	require.Len(t, late, 1)
-	require.Equal(t, UsageBudget, late[0].Kind)
-	require.Equal(t, "b1", late[0].ID)
-	require.Equal(t, 5.0, late[0].Value)
-	got, _, _ := totals.Value(UsageRateLimitTokens, "r1")
+	require.Len(t, lateOf(late), 1)
+	require.Equal(t, countsCost, lateOf(late)[0].Kind)
+	require.Equal(t, "b1", lateOf(late)[0].ID)
+	require.Equal(t, 5.0, lateOf(late)[0].Value)
+	got, _, _ := valueOf(totals, countsTokens, "r1")
 	require.Equal(t, 17.0, got, "the followed rate limit gets the late row's tokens")
-	got, _, _ = totals.Value(UsageRateLimitRequests, "r1")
+	got, _, _ = valueOf(totals, countsRequests, "r1")
 	require.Equal(t, 2.0, got)
 
 	_, err = totals.CatchUp(ctx)
 	require.NoError(t, err)
 	late, err = totals.SweepLate(ctx, true)
 	require.NoError(t, err)
-	require.Empty(t, late, "a row found once is not found again")
-	got, _, _ = totals.Value(UsageRateLimitTokens, "r1")
+	require.Empty(t, lateOf(late), "a row found once is not found again")
+	got, _, _ = valueOf(totals, countsTokens, "r1")
 	require.Equal(t, 17.0, got)
 }
 
@@ -2962,7 +2962,7 @@ func TestClickHouseSweepLateReachesBackByTheClockSkew(t *testing.T) {
 	require.NoError(t, ch.CreateIfNotExists(ctx, &Log{ID: "on-time", Timestamp: now.Add(-time.Minute), Object: "chat.completion", Provider: "openai", Model: "m",
 		Status: "success", Cost: &cost, TotalTokens: 10, BudgetIDsParsed: []string{"b1"}, RateLimitIDsParsed: []string{"r1"}}))
 
-	totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(ch, usageTestCounters(now.Add(-48*time.Hour)))
 	progress, err := totals.CatchUp(ctx)
 	require.NoError(t, err)
 	requireTotals(t, totals, 1, 10, 1, "the on-time row")
@@ -2997,7 +2997,7 @@ func TestClickHouseUsageReadsTheMarkers(t *testing.T) {
 	write("settlement", true, false, map[string]any{MetadataSkipRequests: false})
 	write("stored run read", false, true, nil)
 	write("labelled", false, false, map[string]any{MetadataSkipRequests: true, MetadataSkipTokens: "true"})
-	totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(ch, usageTestCounters(now.Add(-48*time.Hour)))
 	_, err := totals.CatchUp(ctx)
 	require.NoError(t, err)
 	requireTotals(t, totals, 3, 20, 2, "the settlement counts no request, the stored run read no tokens")
@@ -3028,15 +3028,15 @@ func TestClickHouseUsageReadsTheCachedReads(t *testing.T) {
 	row.RateLimitIDsParsed = []string{"r1", "r2"}
 	require.NoError(t, ch.CreateIfNotExists(ctx, row))
 	since := now.Add(-48 * time.Hour)
-	totals := NewUsageTotals(ch, []UsageCounter{
-		{Kind: UsageRateLimitTokens, ID: "r1", Since: since},
-		{Kind: UsageRateLimitTokens, ID: "r2", Since: since, ExcludeCachedReads: true},
+	totals := totalsOf(ch, []testCounter{
+		{Kind: countsTokens, ID: "r1", Since: since},
+		{Kind: countsTokens, ID: "r2", Since: since, ExcludeCachedReads: true},
 	})
 	_, err := totals.CatchUp(ctx)
 	require.NoError(t, err)
-	gross, _, _ := totals.Value(UsageRateLimitTokens, "r1")
+	gross, _, _ := valueOf(totals, countsTokens, "r1")
 	require.EqualValues(t, 100, gross)
-	net, _, _ := totals.Value(UsageRateLimitTokens, "r2")
+	net, _, _ := valueOf(totals, countsTokens, "r2")
 	require.EqualValues(t, 40, net)
 	rows, err := ch.ReadUsageRowsByID(ctx, "logs", []string{"cached"})
 	require.NoError(t, err)
@@ -3056,7 +3056,7 @@ func TestClickHouseUsageReadsTheLimitRefs(t *testing.T) {
 	require.NoError(t, ch.CreateIfNotExists(ctx, row))
 	ana, bo := consumerWindow("day", "ana", now.Add(-24*time.Hour)), consumerWindow("day", "bo", now.Add(-24*time.Hour))
 	bo.ExcludeCachedReads = true
-	totals := NewUsageTotals(ch, nil)
+	totals := totalsOf(ch, nil)
 	totals.Follow(ana, bo)
 	rows, _, err := totals.ExpectedRows(ctx)
 	require.NoError(t, err)
@@ -3113,10 +3113,10 @@ func TestClickHouseSweepLateReturnsPartialChargesOnce(t *testing.T) {
 VALUES ('on-time', now64(3) - INTERVAL 1 MINUTE, 'chat.completion', 'openai', 'm', 'success', 1, 10, '["b1"]', '["r1"]', ?)`, current-(time.Minute.Milliseconds()<<22)).Error)
 
 	reader := &failingSweepReader{UsageCutReader: ch, failAt: 2}
-	totals := NewUsageTotals(reader, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(reader, usageTestCounters(now.Add(-48*time.Hour)))
 	progress, err := totals.CatchUp(ctx)
 	require.NoError(t, err)
-	totals.Retire(UsageBudget, "b1")
+	retire(totals, countsCost, "b1")
 
 	// Two rows inserted before the cut that only now become readable, 3s and 1s below it. The sweep reads them in separate
 	// chunks, and the second chunk's read fails the first time.
@@ -3132,16 +3132,16 @@ VALUES (?, now64(3) - INTERVAL 30 SECOND, 'chat.completion', 'openai', 'm', 'suc
 	reader.armed = true
 	late, err := totals.SweepLate(ctx, true)
 	require.Error(t, err)
-	require.Len(t, late, 1, "the charge found before the error comes back with it")
-	require.Equal(t, 5.0, late[0].Value)
+	require.Len(t, lateOf(late), 1, "the charge found before the error comes back with it")
+	require.Equal(t, 5.0, lateOf(late)[0].Value)
 	require.True(t, totals.Pending(), "the window the error stopped stays queued")
 	failed := reader.afters[reader.failAt-1]
 
 	late, err = totals.SweepLate(ctx, true)
 	require.NoError(t, err)
 	require.Equal(t, failed, reader.afters[reader.failAt], "the retry starts at the chunk that failed")
-	require.Len(t, late, 1, "the retry returns only the charge not returned yet")
-	require.Equal(t, 7.0, late[0].Value)
+	require.Len(t, lateOf(late), 1, "the retry returns only the charge not returned yet")
+	require.Equal(t, 7.0, lateOf(late)[0].Value)
 	require.False(t, totals.Pending())
 }
 
@@ -3160,11 +3160,11 @@ func TestClickHouseSweepLateSetsProcessingRowsAside(t *testing.T) {
 	require.NoError(t, ch.CreateIfNotExists(ctx, &Log{ID: "on-time", Timestamp: now.Add(-time.Minute), Object: "chat.completion", Provider: "openai", Model: "m",
 		Status: "success", Cost: &cost, TotalTokens: 10, BudgetIDsParsed: []string{"b1"}, RateLimitIDsParsed: []string{"r1"}}))
 
-	totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(ch, usageTestCounters(now.Add(-48*time.Hour)))
 	progress, err := totals.CatchUp(ctx)
 	require.NoError(t, err)
 	requireTotals(t, totals, 1, 10, 1, "the on-time row")
-	totals.Retire(UsageBudget, "b1")
+	retire(totals, countsCost, "b1")
 
 	// A row numbered just below the cut that becomes readable late, while its request is still running. The
 	// request started 30s before the cut and its final version records that it ended a second after it.
@@ -3177,22 +3177,22 @@ VALUES ('late', fromUnixTimestamp64Milli(?), 'chat.completion', 'openai', 'm', ?
 	late("processing", 0, 0, nil)
 	found, err := totals.SweepLate(ctx, true)
 	require.NoError(t, err)
-	require.Empty(t, found, "a processing row charges no retired counter")
+	require.Empty(t, lateOf(found), "a processing row charges no retired counter")
 
 	// The request finishes; the next CatchUp settles the row into the counter still followed.
 	latency := 31000.0
 	late("success", 5, 7, &latency)
 	_, err = totals.CatchUp(ctx)
 	require.NoError(t, err)
-	got, _, _ := totals.Value(UsageRateLimitTokens, "r1")
+	got, _, _ := valueOf(totals, countsTokens, "r1")
 	require.Equal(t, 17.0, got)
-	got, _, _ = totals.Value(UsageRateLimitRequests, "r1")
+	got, _, _ = valueOf(totals, countsRequests, "r1")
 	require.Equal(t, 2.0, got)
-	_, _, ok := totals.Value(UsageBudget, "b1")
+	_, _, ok := valueOf(totals, countsCost, "b1")
 	require.False(t, ok, "the retired budget is not followed")
 	found, err = totals.SweepLate(ctx, true)
 	require.NoError(t, err)
-	require.Empty(t, found, "the settled row is not found again as late")
+	require.Empty(t, lateOf(found), "the settled row is not found again as late")
 }
 
 // TestClickHouseLaggedProcessingRowChargesRetiredCounter checks a read replica that lags: a request completes
@@ -3219,11 +3219,11 @@ func TestClickHouseLaggedProcessingRowChargesRetiredCounter(t *testing.T) {
 			require.NoError(t, ch.db.Exec(`INSERT INTO logs (id, timestamp, object_type, provider, model, status, cost, total_tokens, budget_ids, rate_limit_ids, inc_number, ver)
 VALUES ('lagged', fromUnixTimestamp64Milli(?), 'chat.completion', 'openai', 'm', 'processing', 0, 0, '["b1"]', '["r1"]', ?, fromUnixTimestamp64Milli(?))`, stamp, number, now.Add(-10*time.Second).UnixMilli()).Error)
 
-			totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+			totals := totalsOf(ch, usageTestCounters(now.Add(-48*time.Hour)))
 			progress, err := totals.CatchUp(ctx)
 			require.NoError(t, err)
 			requireTotals(t, totals, 0, 0, 0, "the read sees the row processing")
-			totals.Retire(UsageBudget, "b1")
+			retire(totals, countsCost, "b1")
 
 			// The final version, inserted just before the cut, becomes readable only now.
 			cut := progress.Cut["logs"]
@@ -3237,19 +3237,19 @@ VALUES ('lagged', fromUnixTimestamp64Milli(?), 'chat.completion', 'openai', 'm',
 			}
 			late, err := totals.SweepLate(ctx, true)
 			require.NoError(t, err)
-			require.Len(t, late, 1)
-			require.Equal(t, UsageBudget, late[0].Kind)
-			require.Equal(t, "b1", late[0].ID)
-			require.Equal(t, 5.0, late[0].Value)
-			got, _, _ := totals.Value(UsageRateLimitTokens, "r1")
+			require.Len(t, lateOf(late), 1)
+			require.Equal(t, countsCost, lateOf(late)[0].Kind)
+			require.Equal(t, "b1", lateOf(late)[0].ID)
+			require.Equal(t, 5.0, lateOf(late)[0].Value)
+			got, _, _ := valueOf(totals, countsTokens, "r1")
 			require.Equal(t, 7.0, got, "the rate limit still followed gets the final row's tokens")
 
 			_, err = totals.CatchUp(ctx)
 			require.NoError(t, err)
 			late, err = totals.SweepLate(ctx, true)
 			require.NoError(t, err)
-			require.Empty(t, late, "the row is charged once")
-			got, _, _ = totals.Value(UsageRateLimitTokens, "r1")
+			require.Empty(t, lateOf(late), "the row is charged once")
+			got, _, _ = valueOf(totals, countsTokens, "r1")
 			require.Equal(t, 7.0, got)
 		})
 	}
@@ -3271,10 +3271,10 @@ func TestClickHouseSweepLateSkipsRowsChargedAfterTheCut(t *testing.T) {
 	require.NoError(t, ch.CreateIfNotExists(ctx, &Log{ID: "on-time", Timestamp: now.Add(-time.Minute), Object: "chat.completion", Provider: "openai", Model: "m",
 		Status: "success", Cost: &cost, TotalTokens: 10, BudgetIDsParsed: []string{"b1"}, RateLimitIDsParsed: []string{"r1"}}))
 
-	totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(ch, usageTestCounters(now.Add(-48*time.Hour)))
 	progress, err := totals.CatchUp(ctx)
 	require.NoError(t, err)
-	totals.Retire(UsageBudget, "b1")
+	retire(totals, countsCost, "b1")
 
 	// The request's processing row, numbered below the cut and inserted before it on a replica the read
 	// missed, and its final row, inserted after the thaw with the same number.
@@ -3296,8 +3296,8 @@ VALUES ('charged-live', fromUnixTimestamp64Milli(?), 'chat.completion', 'openai'
 
 	late, err := totals.SweepLate(ctx, true)
 	require.NoError(t, err)
-	require.Empty(t, late, "the request charged the retired budget itself")
-	got, _, _ := totals.Value(UsageRateLimitTokens, "r1")
+	require.Empty(t, lateOf(late), "the request charged the retired budget itself")
+	got, _, _ := valueOf(totals, countsTokens, "r1")
 	require.Equal(t, 17.0, got, "the rate limit still followed gets the final row's tokens")
 }
 
@@ -3356,10 +3356,10 @@ func TestClickHouseSweepLateDecidesByTheRequestEnd(t *testing.T) {
 	require.NoError(t, ch.CreateIfNotExists(ctx, &Log{ID: "on-time", Timestamp: now.Add(-time.Minute), Object: "chat.completion", Provider: "openai", Model: "m",
 		Status: "success", Cost: &cost, TotalTokens: 10, BudgetIDsParsed: []string{"b1"}, RateLimitIDsParsed: []string{"r1"}}))
 
-	totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(ch, usageTestCounters(now.Add(-48*time.Hour)))
 	progress, err := totals.CatchUp(ctx)
 	require.NoError(t, err)
-	totals.Retire(UsageBudget, "b1")
+	retire(totals, countsCost, "b1")
 
 	cut := progress.Cut["logs"]
 	start := chVerMillis(t, ch, cut, -30*time.Second)
@@ -3382,8 +3382,8 @@ VALUES ('settled-job', fromUnixTimestamp64Milli(?), 'batch', 'openai', 'm', 'suc
 	late, err := totals.SweepLate(ctx, true)
 	require.NoError(t, err)
 	var values []float64
-	for _, usage := range late {
-		require.Equal(t, UsageBudget, usage.Kind)
+	for _, usage := range lateOf(late) {
+		require.Equal(t, countsCost, usage.Kind)
 		require.Equal(t, "b1", usage.ID)
 		values = append(values, usage.Value)
 	}
@@ -3478,19 +3478,19 @@ func TestClickHouseLegacyRowCorrectsOnlyCountersThatMissedIt(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	reader := &legacySettleReader{ClickHouseLogStore: ch, t: t, hide: true, hideByID: true}
-	totals := NewUsageTotals(reader, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(reader, usageTestCounters(now.Add(-48*time.Hour)))
 	_, err := totals.CatchUp(ctx)
 	require.NoError(t, err)
 	requireTotals(t, totals, 0, 0, 0, "the legacy row is still pending")
 	// The token window's batch is installed without the row, which had already ended.
-	totals.Retire(UsageRateLimitTokens, "r1")
+	retire(totals, countsTokens, "r1")
 
 	reader.hideByID = false
 	_, err = totals.CatchUp(ctx)
 	require.NoError(t, err)
-	cost, _, _ := totals.Value(UsageBudget, "b1")
+	cost, _, _ := valueOf(totals, countsCost, "b1")
 	require.Equal(t, 5.0, cost, "the budget still followed counts the row when it settles")
-	totals.Retire(UsageBudget, "b1")
+	retire(totals, countsCost, "b1")
 
 	reader.hide = false
 	late, err := totals.SweepLate(ctx, true)
@@ -3498,10 +3498,10 @@ func TestClickHouseLegacyRowCorrectsOnlyCountersThatMissedIt(t *testing.T) {
 	// Each CatchUp queued a window and the windows overlap, so the row can be read more than once; a read
 	// after the first finds it seen and skips it.
 	require.Contains(t, reader.swept, "legacy", "the sweep reads the settled row again")
-	require.Len(t, late, 1, "only the counter retired before the row settled is corrected")
-	require.Equal(t, UsageRateLimitTokens, late[0].Kind)
-	require.Equal(t, "r1", late[0].ID)
-	require.Equal(t, 7.0, late[0].Value)
+	require.Len(t, lateOf(late), 1, "only the counter retired before the row settled is corrected")
+	require.Equal(t, countsTokens, lateOf(late)[0].Kind)
+	require.Equal(t, "r1", lateOf(late)[0].ID)
+	require.Equal(t, 7.0, lateOf(late)[0].Value)
 }
 
 // TestClickHouseSweepLateSkipsASettledLegacyRow checks that a legacy row read processing and unnumbered, settled
@@ -3516,18 +3516,18 @@ func TestClickHouseSweepLateSkipsASettledLegacyRow(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	reader := &legacySettleReader{ClickHouseLogStore: ch, t: t, hide: true}
-	totals := NewUsageTotals(reader, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(reader, usageTestCounters(now.Add(-48*time.Hour)))
 	_, err := totals.CatchUp(ctx)
 	require.NoError(t, err)
 	requireTotals(t, totals, 5, 7, 1, "settling counts the completed legacy row")
-	totals.Retire(UsageBudget, "b1")
+	retire(totals, countsCost, "b1")
 
 	reader.hide = false
 	late, err := totals.SweepLate(ctx, true)
 	require.NoError(t, err)
 	require.Equal(t, []string{"legacy"}, reader.swept, "the sweep reads the settled row again")
-	require.Empty(t, late, "the retired budget already holds the row")
-	got, _, _ := totals.Value(UsageRateLimitTokens, "r1")
+	require.Empty(t, lateOf(late), "the retired budget already holds the row")
+	got, _, _ := valueOf(totals, countsTokens, "r1")
 	require.Equal(t, 7.0, got, "the followed rate limit does not count it again")
 }
 
@@ -3546,10 +3546,10 @@ func TestClickHouseSweepLateSkipsRowsChargedAfterAnEarlierBatch(t *testing.T) {
 	require.NoError(t, ch.CreateIfNotExists(ctx, &Log{ID: "on-time", Timestamp: now.Add(-time.Minute), Object: "chat.completion", Provider: "openai", Model: "m",
 		Status: "success", Cost: &cost, TotalTokens: 10, BudgetIDsParsed: []string{"b1"}, RateLimitIDsParsed: []string{"r1"}}))
 
-	totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(ch, usageTestCounters(now.Add(-48*time.Hour)))
 	first, err := totals.CatchUp(ctx)
 	require.NoError(t, err)
-	totals.Retire(UsageBudget, "b1")
+	retire(totals, countsCost, "b1")
 	_, err = totals.SweepLate(ctx, true)
 	require.NoError(t, err)
 
@@ -3565,8 +3565,8 @@ VALUES ('charged-live', fromUnixTimestamp64Milli(?), 'chat.completion', 'openai'
 
 	late, err := totals.SweepLate(ctx, true)
 	require.NoError(t, err)
-	require.Empty(t, late, "the budget retired at the first cut was charged live")
-	got, _, _ := totals.Value(UsageRateLimitTokens, "r1")
+	require.Empty(t, lateOf(late), "the budget retired at the first cut was charged live")
+	got, _, _ := valueOf(totals, countsTokens, "r1")
 	require.Equal(t, 17.0, got, "the rate limit still followed gets the row")
 }
 
@@ -3586,7 +3586,7 @@ func TestClickHouseUsageReadKeepsRowsThatShareANumber(t *testing.T) {
 		require.NoError(t, ch.db.Exec(`INSERT INTO logs (id, timestamp, object_type, provider, model, status, cost, total_tokens, budget_ids, rate_limit_ids, inc_number)
 VALUES (?, now64(3) - INTERVAL 1 MINUTE, 'chat.completion', 'openai', 'm', 'success', 1, 10, '["b1"]', '["r1"]', ?)`, fmt.Sprintf("tie-%d", i), number).Error)
 	}
-	totals := NewUsageTotals(ch, usageTestCounters(time.Now().Add(-48*time.Hour)))
+	totals := totalsOf(ch, usageTestCounters(time.Now().Add(-48*time.Hour)))
 	_, err := totals.CatchUp(ctx)
 	require.NoError(t, err)
 	requireTotals(t, totals, 3, 30, 3, "all three rows, including the two that share a number")
@@ -3782,7 +3782,7 @@ func TestClickHouseUpdateKeepsTheRowNumber(t *testing.T) {
 	}
 	created := number()
 
-	totals := NewUsageTotals(ch, usageTestCounters(now.Add(-48*time.Hour)))
+	totals := totalsOf(ch, usageTestCounters(now.Add(-48*time.Hour)))
 	_, err := totals.CatchUp(ctx)
 	require.NoError(t, err)
 	requireTotals(t, totals, 0, 0, 0, "the processing row is set aside")

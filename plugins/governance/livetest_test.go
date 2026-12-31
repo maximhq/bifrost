@@ -153,15 +153,7 @@ func openLiveHarness(t testing.TB, configStore configstore.ConfigStore, cfg *con
 	if err := h.writeGovernance(cfg); err != nil {
 		return nil, fmt.Errorf("write governance config: %w", err)
 	}
-	for _, table := range []string{harnessBudgetFlags, harnessRateLimitFlags} {
-		if err := h.db.Exec("CREATE TABLE IF NOT EXISTS " + table + " (limit_id VARCHAR(255) PRIMARY KEY, calendar_aligned BOOLEAN NOT NULL)").Error; err != nil {
-			return nil, fmt.Errorf("create %s: %w", table, err)
-		}
-	}
-	live, err := livestore.New(livestore.LimitOwners(
-		[]registry.LimitOwner{{From: harnessBudgetFlags + " o", Column: "o.limit_id", Calendar: "o.calendar_aligned"}},
-		[]registry.LimitOwner{{From: harnessRateLimitFlags + " o", Column: "o.limit_id", Calendar: "o.calendar_aligned"}},
-	))
+	live, err := livestore.New()
 	if err != nil {
 		return nil, err
 	}
@@ -175,46 +167,18 @@ func openLiveHarness(t testing.TB, configStore configstore.ConfigStore, cfg *con
 	return h, nil
 }
 
-// harnessBudgetFlags and harnessRateLimitFlags hold the limits the harness's tests write on their
-// own, with the calendar flag a holder would give them: a test sets IsCalendarAligned on such a
-// limit, which the limit row does not store. The harness registers them as limit owners, so the
-// live store reads them as a build reads its own holders.
-const (
-	harnessBudgetFlags    = "harness_budget_flags"
-	harnessRateLimitFlags = "harness_rate_limit_flags"
-)
-
-// recordCalendarFlag records whether the limit id of kind that a test writes on its own is calendar
-// aligned, for the live store's next read of it.
-func recordCalendarFlag(tb testing.TB, store *LocalGovernanceStore, kind livestore.Kind, id string, aligned bool) {
-	tb.Helper()
-	value, ok := harnessDBs.Load(store.live)
-	if !ok {
-		tb.Errorf("the store's live store was not built by a live harness")
-		return
-	}
-	db := value.(configstore.ConfigStore).DB()
-	table := harnessRateLimitFlags
-	if kind == livestore.KindBudget {
-		table = harnessBudgetFlags
-	}
-	err := db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec("DELETE FROM "+table+" WHERE limit_id = ?", id).Error; err != nil {
-			return err
-		}
-		return tx.Exec("INSERT INTO "+table+" (limit_id, calendar_aligned) VALUES (?, ?)", id, aligned).Error
-	})
-	if err != nil {
-		tb.Errorf("record the calendar flag of %s %s: %v", kind, id, err)
-	}
+// shownLimits is budgets and rate limits by ID.
+type shownLimits struct {
+	Budgets    map[string]*configstoreTables.TableBudget
+	RateLimits map[string]*configstoreTables.TableRateLimit
 }
 
-// limitsShown is what store holds of every budget and rate limit, a limit with windows of the deployment's own shown
-// as the ones a harness made it from, under their IDs.
-func limitsShown(tb testing.TB, from GovernanceStore) *GovernanceSnapshot {
+// limitsShown is what store holds of every limit, shown as the budgets and rate limits a harness made it from, under
+// their IDs.
+func limitsShown(tb testing.TB, from GovernanceStore) shownLimits {
 	tb.Helper()
 	store := from.(*LocalGovernanceStore)
-	data := store.GetGovernanceData(context.Background())
+	data := shownLimits{Budgets: make(map[string]*configstoreTables.TableBudget), RateLimits: make(map[string]*configstoreTables.TableRateLimit)}
 	var rows []configstoreTables.TableLimitV2Row
 	require.NoError(tb, harnessDB(tb, store).Find(&rows).Error)
 	store.live.Collections.Limits.Range(func(limit *registry.Limit) bool {
@@ -240,22 +204,15 @@ func limitsShown(tb testing.TB, from GovernanceStore) *GovernanceSnapshot {
 	return data
 }
 
-// loadBudget is what store holds of budget id, on its own or as the cost cap of a limit, nil for none.
+// loadBudget is what store holds of the limit made from budget id, nil for none.
 func loadBudget(tb testing.TB, store GovernanceStore, id string) *configstoreTables.TableBudget {
 	tb.Helper()
-	if budget := store.LoadBudget(context.Background(), id); budget != nil {
-		return budget
-	}
 	return limitsShown(tb, store).Budgets[id]
 }
 
-// loadRateLimit is what store holds of rate limit id, on its own or as the token and request caps of a limit, nil for
-// none.
+// loadRateLimit is what store holds of the limit made from rate limit id, nil for none.
 func loadRateLimit(tb testing.TB, store GovernanceStore, id string) *configstoreTables.TableRateLimit {
 	tb.Helper()
-	if rateLimit := store.LoadRateLimit(context.Background(), id); rateLimit != nil {
-		return rateLimit
-	}
 	return limitsShown(tb, store).RateLimits[id]
 }
 
@@ -592,20 +549,6 @@ func withKeyIDs(keys map[schemas.ModelProvider][]schemas.Key) map[schemas.ModelP
 		out[name] = providerKeys
 	}
 	return out
-}
-
-// putBudget writes a budget's row and refreshes it. The budget keeps the holder its columns name.
-func (h *liveHarness) putBudget(b *configstoreTables.TableBudget) {
-	h.t.Helper()
-	h.must(h.saveBudget(*b), "write budget "+b.ID)
-	h.refresh(livestore.Ref{Kind: livestore.KindBudget, ID: b.ID})
-}
-
-// putRateLimit writes a rate limit's row and refreshes it.
-func (h *liveHarness) putRateLimit(rl *configstoreTables.TableRateLimit) {
-	h.t.Helper()
-	h.must(h.saveRateLimit(*rl), "write rate limit "+rl.ID)
-	h.refresh(livestore.Ref{Kind: livestore.KindRateLimit, ID: rl.ID})
 }
 
 // putVirtualMCP creates a virtual MCP definition (under its ID when it names one) or updates the

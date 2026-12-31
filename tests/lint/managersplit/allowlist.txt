@@ -44,7 +44,6 @@ managerverb	handlers	ComplexitySuggestionManager.StartComplexityImpactCheck	acti
 managerverb	handlers	ComplexitySuggestionManager.StartComplexitySuggestionRun	action: starts a suggestion run
 managerverb	handlers	ConfigManager.ForceReloadPricing	action: syncs pricing from its source
 managerverb	handlers	GovernanceManager.ModelConfigIndexKey	read: the key a model config is indexed under
-managerverb	handlers	GovernanceManager.ResetBudgetUsageInMemory	usage: clears budget usage after the owner's reload
 managerverb	handlers	MCPManager.CloseAndMarkNeedsReauth	action: ends a client's session until it signs in again
 managerverb	handlers	MCPManager.ReconnectMCPClient	action: reconnects a client on request
 managerverb	handlers	MCPManager.RefreshMCPClientTools	action: lists a client's tools again on request

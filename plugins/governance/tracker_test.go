@@ -23,7 +23,7 @@ func TestGovernancePlugin_StartResetWorkers(t *testing.T) {
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	pluginCtx, cancel := context.WithCancel(context.Background())
 	plugin := &GovernancePlugin{
 		ctx:        pluginCtx,
@@ -37,11 +37,11 @@ func TestGovernancePlugin_StartResetWorkers(t *testing.T) {
 
 	require.Nil(t, tracker.resetTicker, "reset worker must remain dormant during hydration")
 
-	plugin.StartResetWorkers(context.Background())
+	plugin.StartResetWorkers()
 	firstTicker := tracker.resetTicker
 	require.NotNil(t, firstTicker, "reset worker must start after hydration")
 
-	plugin.StartResetWorkers(context.Background())
+	plugin.StartResetWorkers()
 	require.Same(t, firstTicker, tracker.resetTicker, "reset worker activation must be idempotent")
 }
 
@@ -62,7 +62,7 @@ func TestUsageTracker_FailedRequestWithUsage_IsBilled(t *testing.T) {
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	defer tracker.Cleanup()
 
 	update := &UsageUpdate{
@@ -104,7 +104,7 @@ func TestUsageTracker_FailedRequestNoUsage_IsSkipped(t *testing.T) {
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	defer tracker.Cleanup()
 
 	update := &UsageUpdate{
@@ -136,7 +136,7 @@ func TestUsageTracker_UpdateUsage_VirtualKeyNotFound(t *testing.T) {
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	defer tracker.Cleanup()
 
 	update := &UsageUpdate{
@@ -167,7 +167,7 @@ func TestUsageTracker_UpdateUsage_StreamingOptimization(t *testing.T) {
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	defer tracker.Cleanup()
 
 	// First streaming chunk (not final, has usage data)
@@ -234,7 +234,7 @@ func TestUsageTracker_Idempotency_SameAttemptBilledOnce(t *testing.T) {
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	defer tracker.Cleanup()
 
 	mk := func() *UsageUpdate {
@@ -277,7 +277,7 @@ func TestUsageTracker_Idempotency_DifferentAttemptsBothBilled(t *testing.T) {
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	defer tracker.Cleanup()
 
 	mk := func(attempt int, success bool, cost float64) *UsageUpdate {
@@ -320,7 +320,7 @@ func TestUsageTracker_Idempotency_ForgedRequestIDsBothBilled(t *testing.T) {
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	defer tracker.Cleanup()
 
 	mk := func(nonce string) *UsageUpdate {
@@ -368,7 +368,7 @@ func TestUsageTracker_Idempotency_ForgedRequestIDsCrossVKBothBilled(t *testing.T
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	defer tracker.Cleanup()
 
 	mk := func(nonce string) *UsageUpdate {
@@ -413,7 +413,7 @@ func TestUsageTracker_Idempotency_SameNonceSameAttemptBilledOnce(t *testing.T) {
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	defer tracker.Cleanup()
 
 	mk := func(success bool) *UsageUpdate {
@@ -457,7 +457,7 @@ func TestUsageTracker_Idempotency_NestedCallsUnderOneNonceEachBilled(t *testing.
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	defer tracker.Cleanup()
 
 	mk := func(requestID string) *UsageUpdate {
@@ -499,7 +499,7 @@ func TestUsageTracker_Idempotency_ConcurrentForgedRequestIDsAllBilled(t *testing
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 	defer tracker.Cleanup()
 
 	const calls = 10
@@ -537,7 +537,7 @@ func TestUsageTracker_Cleanup(t *testing.T) {
 	require.NoError(t, err)
 
 	resolver := budgetResolverForTest(t, store, nil, logger)
-	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, resolver, logger)
 
 	// Should cleanup without error
 	err = tracker.Cleanup()
@@ -552,42 +552,14 @@ type cleanupOrderingStore struct {
 	finalBeforeWorkerExit atomic.Bool
 }
 
-// ResetExpiredRateLimitsInMemory resets nothing, so the cleanup ordering is all the test observes.
-func (s *cleanupOrderingStore) ResetExpiredRateLimitsInMemory(context.Context, bool, ...string) []*RateLimitReset {
-	return nil
-}
-
-// ResetExpiredBudgetsInMemory resets nothing, so the cleanup ordering is all the test observes.
-func (s *cleanupOrderingStore) ResetExpiredBudgetsInMemory(context.Context, bool, ...string) []*configstoreTables.TableBudget {
-	return nil
-}
-
 // ResetExpiredCounters resets nothing, so the cleanup ordering is all the test observes.
 func (s *cleanupOrderingStore) ResetExpiredCounters() []CounterKey { return nil }
-
-// GetLimitCounterDumper returns a writer that saves nothing, so the cleanup ordering is all the test observes.
-func (s *cleanupOrderingStore) GetLimitCounterDumper(context.Context, RemoteUsage, iter.Seq[CounterKey]) func(context.Context) error {
-	return func(context.Context) error { return nil }
-}
 
 // CleanUpLimitCounters cleans up nothing, so the cleanup ordering is all the test observes.
 func (s *cleanupOrderingStore) CleanUpLimitCounters(context.Context, bool) error { return nil }
 
-func (s *cleanupOrderingStore) ResetExpiredRateLimits(context.Context, []*RateLimitReset) error {
-	return nil
-}
-
-func (s *cleanupOrderingStore) ResetExpiredBudgets(context.Context, []*configstoreTables.TableBudget) error {
-	return nil
-}
-
-// GetBudgetDumper returns the final-flush writer without issuing database work.
-func (s *cleanupOrderingStore) GetBudgetDumper(context.Context, map[string]float64) func(context.Context) error {
-	return func(context.Context) error { return nil }
-}
-
-// GetRateLimitDumper simulates a database write that must exit before the final flush.
-func (s *cleanupOrderingStore) GetRateLimitDumper(ctx context.Context, _ map[string]int64, _ map[string]int64) func(context.Context) error {
+// GetLimitCounterDumper simulates a database write that must exit before the final flush.
+func (s *cleanupOrderingStore) GetLimitCounterDumper(context.Context, RemoteUsage, iter.Seq[CounterKey]) func(context.Context) error {
 	return func(ctx context.Context) error {
 		if ctx.Done() == nil {
 			select {
@@ -602,7 +574,7 @@ func (s *cleanupOrderingStore) GetRateLimitDumper(ctx context.Context, _ map[str
 		close(s.periodicEntered)
 		<-ctx.Done()
 		close(s.periodicExited)
-		return fmt.Errorf("failed to dump rate limits to database: failed to dump 4 rate limits: %w", ctx.Err())
+		return fmt.Errorf("failed to dump limit counters to database: %w", ctx.Err())
 	}
 }
 
@@ -616,7 +588,7 @@ func TestUsageTracker_CleanupWaitsForPeriodicDumpBeforeFinalFlush(t *testing.T) 
 		finalDumped:     make(chan struct{}),
 	}
 	logger := NewMockLogger()
-	tracker := NewUsageTracker(context.Background(), store, nil, nil, logger)
+	tracker := NewUsageTracker(context.Background(), store, nil, logger)
 
 	// Enter the same reset cycle as resetWorker without waiting for the
 	// production ten-second ticker, and account for it in the worker wait group.
@@ -637,11 +609,11 @@ func TestUsageTracker_CleanupWaitsForPeriodicDumpBeforeFinalFlush(t *testing.T) 
 	select {
 	case <-store.finalDumped:
 	default:
-		t.Fatal("final rate-limit dump was not called")
+		t.Fatal("final dump was not called")
 	}
 
 	logger.mu.Lock()
 	defer logger.mu.Unlock()
-	assert.NotContains(t, logger.errors, "failed to dump rate limits to database: %v",
+	assert.NotContains(t, logger.errors, "failed to dump limit counters to database: %v",
 		"shutdown cancellation must not be logged as a database failure")
 }

@@ -279,7 +279,7 @@ func TestTheTrackerSavesCountersEveryCycleAndOnShutdown(t *testing.T) {
 			require.NoError(t, db.Where("window_id = ?", "w").Take(&row).Error)
 			return row.Cost
 		}
-		tracker := NewUsageTracker(t.Context(), store, nil, nil, NewMockLogger())
+		tracker := NewUsageTracker(t.Context(), store, nil, NewMockLogger())
 		store.ChargeLimits(t.Context(), []schemas.Limit{{ID: "l"}}, CounterUsage{Cost: 1})
 		tracker.resetExpiredCounters(t.Context())
 		require.Equal(t, 1.0, saved())
@@ -305,7 +305,7 @@ func TestTheTrackerCleansUpRemovedWindowsOnly(t *testing.T) {
 
 		saveCounters(t, store, nil)
 		putLimit(t, store, configstoreTables.TableLimit{ID: "l"})
-		NewUsageTracker(t.Context(), store, nil, nil, NewMockLogger()).resetExpiredCounters(t.Context())
+		NewUsageTracker(t.Context(), store, nil, NewMockLogger()).resetExpiredCounters(t.Context())
 		var rows int64
 		require.NoError(t, db.Model(&configstoreTables.TableLimitCounter{}).Count(&rows).Error)
 		require.Zero(t, rows)
@@ -357,13 +357,13 @@ func TestAConsumerKeepsTheScheduleItBrought(t *testing.T) {
 			store.ChargeLimits(t.Context(), limitsFor(moved), CounterUsage{Cost: 1})
 			st := counterOf(t, store, "w", moved)
 			require.Equal(t, cost, st.TotalUsage.Cost, step)
-			require.Equal(t, start, timeOfNanos(st.Start, time.UTC), step)
+			require.Equal(t, start, timeOfNanos(st.Start), step)
 			_, windows := store.LimitUse(moved, nil)
 			require.Equal(t, from, windows[0].Anchor, step)
 		}
 		use("the open period goes on", 5, opened)
 		store.ChargeLimits(t.Context(), limitsFor(other), CounterUsage{Cost: 1})
-		require.Equal(t, now.Add(-3*time.Hour), timeOfNanos(counterOf(t, store, "w", other).Start, time.UTC))
+		require.Equal(t, now.Add(-3*time.Hour), timeOfNanos(counterOf(t, store, "w", other).Start))
 
 		st := counterOf(t, store, "w", moved)
 		st.Start, st.ResetAt = unixNanos(opened.Add(-day)), unixNanos(opened.Add(-day))

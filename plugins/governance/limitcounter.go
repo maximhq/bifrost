@@ -60,7 +60,7 @@ type CounterState struct {
 // anchor is the instant the rolling periods st counts of w are counted from. A changed reset period keeps it.
 func (st *CounterState) anchor(w *registry.LimitWindow) time.Time {
 	if st.PeriodsFrom != 0 {
-		return timeOfNanos(st.PeriodsFrom, time.UTC)
+		return timeOfNanos(st.PeriodsFrom)
 	}
 	return w.CreatedAt
 }
@@ -290,7 +290,7 @@ func (gs *LocalGovernanceStore) moveUsageOf(ref schemas.LimitRef, held, next *re
 			if reset := c.to.UsageResetAt; c.was == nil && reset != nil && moved.ResetAt < unixNanos(*reset) {
 				return CounterState{}, false
 			}
-			if !next.PeriodGoesOn(timeOfNanos(moved.Start, time.UTC), c.to.ResetPeriod, c.to.ResetConfig, held.CalendarAligned != next.CalendarAligned, now) {
+			if !next.PeriodGoesOn(timeOfNanos(moved.Start), c.to.ResetPeriod, c.to.ResetConfig, held.CalendarAligned != next.CalendarAligned, now) {
 				return CounterState{}, false
 			}
 			before := st
@@ -300,7 +300,7 @@ func (gs *LocalGovernanceStore) moveUsageOf(ref schemas.LimitRef, held, next *re
 			}
 			cur := inPeriod(next, c.to, begins, before, now)
 			if before == nil { // it counts since the usage it takes over did, as the save writes for the owner
-				cur.ResetAt = unixNanos(c.from.CountsSince(timeOfNanos(moved.Start, time.UTC), timeOfNanos(moved.ResetAt, time.UTC)))
+				cur.ResetAt = unixNanos(c.from.CountsSince(timeOfNanos(moved.Start), timeOfNanos(moved.ResetAt)))
 			}
 			own, movedOwn := cur.OwnUsage(), moved.OwnUsage()
 			*c.of(&own) = max(*c.of(&own), *c.of(&movedOwn))
@@ -538,7 +538,7 @@ func periodOver(limit *registry.Limit, w *registry.LimitWindow, st *CounterState
 		return 0, false
 	}
 	anchor := st.anchor(w)
-	began, target := timeOfNanos(st.Start, time.UTC), periodStart(limit, w, anchor, now)
+	began, target := timeOfNanos(st.Start), periodStart(limit, w, anchor, now)
 	if limit.CalendarAligned && configstoreTables.IsCalendarAlignableDuration(w.ResetPeriod) {
 		return unixNanos(target), target.After(began)
 	}
@@ -557,7 +557,7 @@ func counterAt(limit *registry.Limit, w *registry.LimitWindow, began time.Time, 
 	var cur CounterState
 	if st != nil {
 		cur = *st
-		anchor, start := cur.anchor(w), timeOfNanos(cur.Start, time.UTC)
+		anchor, start := cur.anchor(w), timeOfNanos(cur.Start)
 		if opened, boundary, ok := w.CarriedPeriod(anchor); ok && start.Before(boundary) {
 			if d := configstoreTables.ResetLength(*w.AlignedFromPeriod); d > 0 && configstoreTables.RollingResetDue(anchor, start, opened, d) {
 				cur.begin(unixNanos(opened))
@@ -599,7 +599,7 @@ func (gs *LocalGovernanceStore) costCap(limit *registry.Limit, w *registry.Limit
 	if o == nil {
 		return limitTo, true
 	}
-	return limitTo + overrideAmount(limit, w, o, timeOfNanos(start, time.UTC)), true
+	return limitTo + overrideAmount(limit, w, o, timeOfNanos(start)), true
 }
 
 // overrideAmount is what o adds to w's cost cap in the period that began at start, 0 when it is not
@@ -765,7 +765,7 @@ func (gs *LocalGovernanceStore) LimitUse(ref schemas.LimitRef, remote RemoteUsag
 		}
 		st, _ := gs.limitCounters.Get(key)
 		cur := counterAt(limit, w, began, st, now)
-		use := WindowUse{LimitWindow: w, CounterUsage: cur.TotalUsage, Anchor: cur.anchor(w), Start: timeOfNanos(cur.Start, time.UTC), ClearedAt: cur.ResetAt, Override: gs.overrideOf(w, key)}
+		use := WindowUse{LimitWindow: w, CounterUsage: cur.TotalUsage, Anchor: cur.anchor(w), Start: timeOfNanos(cur.Start), ClearedAt: cur.ResetAt, Override: gs.overrideOf(w, key)}
 		if remote != nil {
 			use.add(remote(key, cur.ResetAt))
 		}
@@ -901,4 +901,21 @@ func (gs *LocalGovernanceStore) changeCounter(key CounterKey, fn func(st *Counte
 			return true
 		}
 	}
+}
+
+// unixNanos encodes an instant of a counter. The zero time is 0: time.Time{}.UnixNano() is outside int64 and
+// would read back as a different instant.
+func unixNanos(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixNano()
+}
+
+// timeOfNanos decodes an instant of a counter: 0 is the zero time, anything else that instant in UTC.
+func timeOfNanos(n int64) time.Time {
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n).UTC()
 }
