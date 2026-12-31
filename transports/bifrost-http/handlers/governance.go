@@ -6159,7 +6159,7 @@ func normalizeOptionalString(value *string) *string {
 type quotaModelUsage struct {
 	ModelName string                            `json:"model_name"`
 	Provider  *string                           `json:"provider,omitempty"` // nil means all providers
-	Budgets   []configstoreTables.TableBudget   `json:"budgets,omitempty"`
+	Budgets   []quotaBudgetLimit                `json:"budgets,omitempty"`
 	RateLimit *configstoreTables.TableRateLimit `json:"rate_limit,omitempty"`
 }
 
@@ -6193,7 +6193,7 @@ func (h *GovernanceHandler) collectVKModelUsage(ctx context.Context, vk *configs
 		models = append(models, quotaModelUsage{
 			ModelName: mc.ModelName,
 			Provider:  mc.Provider,
-			Budgets:   mc.Budgets,
+			Budgets:   quotaBudgetLimits(mc.Budgets),
 			RateLimit: mc.RateLimit,
 		})
 	}
@@ -6225,7 +6225,104 @@ type quotaBudget struct {
 	// Identifies what governs this budget (e.g. an access profile), when the caller
 	// supplied one. Empty for a VK's own budget rows.
 	configstoreTables.SourceRef
-	Models []quotaModelSpend `json:"per_model_usage"`
+	// The limit the gateway enforces for this budget: max_limit plus an active override.
+	// A self-service caller would otherwise have to repeat the gateway's override rule
+	// (override_mode and override_cycles_remaining) to get this value.
+	EffectiveMaxLimit float64           `json:"effective_max_limit"`
+	Models            []quotaModelSpend `json:"per_model_usage"`
+}
+
+// refreshToEnforced brings the budget copy b to the state enforcement sees and returns the limit
+// the gateway enforces for it. Enforcement refreshes a cycles override before reading the limit
+// (it clears once every granted window has closed), while the stored row may still carry the old
+// remaining count. Reporting the refreshed copy keeps its override fields and its limit in
+// agreement. Pass a copy: the refresh writes to b.
+func refreshToEnforced(b *configstoreTables.TableBudget) float64 {
+	b.RefreshOverrideCyclesRemaining()
+	return b.EffectiveMaxLimit()
+}
+
+// quotaBudgetLimit is a budget nested under a provider config or a model config in the quota
+// response: the row as enforcement sees it plus the limit the gateway enforces for it. Nested
+// budgets take overrides the same way the key's own budgets do, so they report the same field.
+type quotaBudgetLimit struct {
+	configstoreTables.TableBudget
+	EffectiveMaxLimit float64 `json:"effective_max_limit"`
+}
+
+// quotaBudgetLimits copies each stored budget and adds its enforced limit. A nil input stays nil
+// so an omitempty budgets field is still omitted.
+func quotaBudgetLimits(budgets []configstoreTables.TableBudget) []quotaBudgetLimit {
+	if budgets == nil {
+		return nil
+	}
+	out := make([]quotaBudgetLimit, len(budgets))
+	for i := range budgets {
+		out[i].TableBudget = budgets[i]
+		out[i].EffectiveMaxLimit = refreshToEnforced(&out[i].TableBudget)
+	}
+	return out
+}
+
+// quotaModelBudgetGroup is a provider config's per-model budget group with the enforced limit on
+// each budget. Budgets shadows the embedded field of the same JSON name.
+type quotaModelBudgetGroup struct {
+	configstoreTables.VKProviderModelBudget
+	Budgets []quotaBudgetLimit `json:"budgets,omitempty"`
+}
+
+// quotaProviderConfig is a provider config as the quota endpoint reports it: the fields of
+// TableVirtualKeyProviderConfig, with every budget under budgets and model_budgets[].budgets also
+// carrying effective_max_limit.
+type quotaProviderConfig configstoreTables.TableVirtualKeyProviderConfig
+
+// MarshalJSON encodes the config in one pass. The alias has the table's fields without a
+// MarshalJSON, and the named fields shadow the embedded ones of the same JSON name.
+func (pc quotaProviderConfig) MarshalJSON() ([]byte, error) {
+	type alias configstoreTables.TableVirtualKeyProviderConfig
+
+	// Never null, as in the table's own MarshalJSON.
+	allowedModels := pc.AllowedModels
+	if allowedModels == nil {
+		allowedModels = schemas.WhiteList{}
+	}
+	blacklistedModels := pc.BlacklistedModels
+	if blacklistedModels == nil {
+		blacklistedModels = schemas.BlackList{}
+	}
+	var modelBudgets []quotaModelBudgetGroup
+	if len(pc.ModelBudgets) > 0 {
+		modelBudgets = make([]quotaModelBudgetGroup, len(pc.ModelBudgets))
+		for i, group := range pc.ModelBudgets {
+			modelBudgets[i] = quotaModelBudgetGroup{VKProviderModelBudget: group, Budgets: quotaBudgetLimits(group.Budgets)}
+		}
+	}
+
+	return json.Marshal(&struct {
+		alias
+		AllowedModels     schemas.WhiteList       `json:"allowed_models"`
+		BlacklistedModels schemas.BlackList       `json:"blacklisted_models"`
+		Budgets           []quotaBudgetLimit      `json:"budgets,omitempty"`
+		ModelBudgets      []quotaModelBudgetGroup `json:"model_budgets,omitempty"`
+	}{
+		alias:             alias(pc),
+		AllowedModels:     allowedModels,
+		BlacklistedModels: blacklistedModels,
+		Budgets:           quotaBudgetLimits(pc.Budgets),
+		ModelBudgets:      modelBudgets,
+	})
+}
+
+// quotaProviderConfigs converts a VK's provider configs for the quota response.
+func quotaProviderConfigs(pcs []configstoreTables.TableVirtualKeyProviderConfig) []quotaProviderConfig {
+	if pcs == nil {
+		return nil
+	}
+	out := make([]quotaProviderConfig, len(pcs))
+	for i := range pcs {
+		out[i] = quotaProviderConfig(pcs[i])
+	}
+	return out
 }
 
 // buildBudgetsWithUsage wraps each budget with its per-model actual usage, queried from
@@ -6235,6 +6332,7 @@ func (h *GovernanceHandler) buildBudgetsWithUsage(ctx context.Context, vkID, usa
 	for i := range budgets {
 		b := &budgets[i].TableBudget
 		entry := quotaBudget{TableBudget: *b, SourceRef: budgets[i].SourceRef, Models: []quotaModelSpend{}}
+		entry.EffectiveMaxLimit = refreshToEnforced(&entry.TableBudget)
 		if h.logManager != nil {
 			start := b.LastReset
 			if b.CreatedAt.After(start) {
@@ -6337,7 +6435,7 @@ func (h *GovernanceHandler) getVirtualKeyQuota(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		if ext != nil {
-			// AP-managed VK: surface the AP's governance verbatim in place of the VK's own
+			// AP-managed VK: surface the AP's governance in place of the VK's own
 			// untracked mirror rows. Empty budgets / nil rate limit mean the AP has none.
 			budgetRows = ext.Budgets
 			rateLimit = ext.RateLimit
@@ -6363,7 +6461,7 @@ func (h *GovernanceHandler) getVirtualKeyQuota(ctx *fasthttp.RequestCtx) {
 		"budgets":          budgets,
 		"rate_limit":       rateLimit,
 		"rate_limits":      rateLimits,
-		"provider_configs": vk.ProviderConfigs,
+		"provider_configs": quotaProviderConfigs(vk.ProviderConfigs),
 		"model_configs":    models,
 	})
 }
