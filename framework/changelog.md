@@ -35,3 +35,4 @@
 - fix: openapimcp - every tool argument gets a name clients accept
 - chore: upgraded Go to 1.27.4 and core to v1.16.0
 - fix: Responses traces keep reasoning_text thinking from Anthropic, Gemini and Bedrock, with several blocks joined by newlines
+- feat: configstore - budgets and rate limits compute when their window next resets (`NextReset`, `NextResets`), and a model config stamps its `calendar_aligned` flag on its rate limit as well as its budgets
