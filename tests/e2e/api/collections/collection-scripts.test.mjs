@@ -1210,16 +1210,16 @@ test("routing-wiring: a trail check resolves run variables in the lines it expec
   assert.throws(() => new Function("pm", probe)(pm), /should not contain/, "an absent line naming {{run_id}} was not resolved before the check");
 });
 
-// routeCheck runs the test script of one base-provider-routing-info request against a canned answer and
-// returns its failure message, or "" when it passes.
-function routeCheck(label, { base, body }) {
-  const item = requestsIn("routing_info names the built-in provider").find((i) => i.name.includes(label));
+// routeCheck runs the test script of one base-provider-routing-info request, or of another scenario's,
+// against a canned answer and returns its failure message, or "" when it passes.
+function routeCheck(label, { base, body, code = 200, scenario = "routing_info names the built-in provider", provider = label.startsWith("built-in") ? "anthropic" : ROUTED }) {
+  const item = requestsIn(scenario).find((i) => i.name.includes(label));
   assert.ok(item, `no request labelled ${label}`);
-  const headers = { "x-bifrost-routing-info-provider": label.startsWith("built-in") ? "anthropic" : ROUTED, "x-bifrost-routing-info-base-provider": base };
+  const headers = { "x-bifrost-routing-info-provider": provider, "x-bifrost-routing-info-base-provider": base };
   let failure = "";
   new Function("pm", listenScript(item, "test"))({
-    response: { code: 200, text: () => body, json: () => JSON.parse(body), headers: { get: (name) => headers[name] } },
-    variables: { get: () => "run" },
+    response: { code, text: () => body, json: () => JSON.parse(body), headers: { get: (name) => headers[name] } },
+    variables: { get: () => "run", replaceIn: (v) => v },
     execution: { setNextRequest: () => {} },
     test: (_, fn) => { try { fn(); } catch (e) { failure = e.message; } },
   });
@@ -1248,6 +1248,20 @@ test("routing-wiring: a built-in provider sends no base provider, not an empty o
   const streamed = (routing_info) => routeCheck("built-in provider, streamed", { body: streamOf({ routing_info }) });
   assert.strictEqual(streamed(info), "");
   assert.match(streamed({ ...info, base_provider: "" }), /of a chunk disagrees with the headers/);
+});
+
+test("routing-wiring: a refused realtime call names its base provider in the body and the header", () => {
+  const custom = "catwiring-rt-realtime-base-provider-routing-info-run";
+  const refused = (label, provider, bodyBase, base) => routeCheck(label, {
+    base, provider, code: 404, scenario: "A refused realtime WebRTC call",
+    body: JSON.stringify({ error: { message: "not found" }, extra_fields: { routing_info: { provider, base_provider: bodyBase } } }),
+  });
+  assert.strictEqual(refused("custom provider's refusal", custom, "openai", "openai"), "");
+  assert.match(refused("custom provider's refusal", custom, undefined, "openai"), /disagrees with the headers/);
+  assert.match(refused("custom provider's refusal", custom, "openai", undefined), /base-provider=null expected openai/);
+  assert.strictEqual(refused("built-in provider's refusal", "openai", undefined, undefined), "");
+  assert.match(refused("built-in provider's refusal", "openai", "openai", undefined), /disagrees with the headers/);
+  assert.match(refused("built-in provider's refusal", "openai", undefined, "openai"), /base-provider=openai expected null/);
 });
 
 // ── Model catalog wiring / list-models-timeout aggregate assertion ────────────

@@ -2,8 +2,8 @@
 // directly: `node clean-bifrost.test.mjs`. A fake bifrost-http stands in for the server: it records
 // the setup token it was started with, says it started, and waits to be stopped.
 import assert from "node:assert";
-import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -146,12 +146,14 @@ test("a wiring runner resolves a relative --binary from the directory it was sta
   chmodSync(join(caller, "fake-bifrost"), 0o755);
   writeFileSync(join(bin, "newman"), "#!/bin/sh\nexit 0\n");
   chmodSync(join(bin, "newman"), 0o755);
-  for (const runner of ["run-newman-routing-wiring-tests.sh", "run-newman-model-catalog-wiring-tests.sh"]) {
+  // The routing runner also starts the error fixture, whose default port a parallel run would share.
+  const fixturePort = String(30000 + Math.floor(Math.random() * 10000));
+  for (const [runner, ...args] of [["run-newman-routing-wiring-tests.sh", "--fixture-port", fixturePort], ["run-newman-model-catalog-wiring-tests.sh"]]) {
     const script = join(dirname(SCRIPT), "..", "individual", runner);
-    const port = String(20000 + Math.floor(Math.random() * 20000));
+    const port = String(20000 + Math.floor(Math.random() * 10000));
     let out;
     try {
-      out = execFileSync("bash", [script, "--binary", "./fake-bifrost", "--port", port], {
+      out = execFileSync("bash", [script, "--binary", "./fake-bifrost", "--port", port, ...args], {
         cwd: caller,
         env: { ...process.env, PATH: `${bin}:${dirname(process.execPath)}:${process.env.PATH}` },
         encoding: "utf8",
@@ -162,6 +164,55 @@ test("a wiring runner resolves a relative --binary from the directory it was sta
     }
     assert.match(out, /Bifrost ready on/, `${runner} never booted the server`);
   }
+});
+
+// Runs the routing runner with a newman stub that records its arguments, one per line, and returns the
+// folders newman was given and the runner's stderr. Without --binary the server is an address nothing
+// listens on. The runner starts the real error fixture, on a port of its own.
+function runRouting(...args) {
+  const bin = join(WORK, "routing-bin");
+  const record = join(WORK, "newman-args");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "newman"), `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(record)}\n`);
+  chmodSync(join(bin, "newman"), 0o755);
+  rmSync(record, { force: true });
+  // Two ranges, so the server's port is never the fixture's.
+  const port = (from) => String(from + Math.floor(Math.random() * 10000));
+  const script = join(dirname(SCRIPT), "..", "individual", "run-newman-routing-wiring-tests.sh");
+  const { status, stdout, stderr } = spawnSync("bash", [script, "--port", port(20000), "--fixture-port", port(30000), ...args], {
+    env: { ...process.env, BIFROST_BASE_URL: "http://127.0.0.1:1", PATH: `${bin}:${dirname(process.execPath)}:${process.env.PATH}` },
+    encoding: "utf8",
+    timeout: 60000,
+  });
+  assert.equal(status, 0, `the runner failed: ${stdout}${stderr}`);
+  const passedArgs = readFileSync(record, "utf8").split("\n");
+  return { folders: passedArgs.filter((_, i) => passedArgs[i - 1] === "--folder"), stderr };
+}
+
+const CLEAR = "Setup: clear providers";
+const NOTICE = /Notice: --folder without --binary .*--folder "Setup: clear providers" .*deletes ALL providers on that server/;
+
+test("a filtered routing run on an external server prints the notice and does not clear its providers", () => {
+  const { folders, stderr } = runRouting("--folder", "Scenario");
+  assert.deepEqual(folders, ["Scenario"]);
+  assert.match(stderr, NOTICE);
+});
+
+test("a filtered routing run that names the clear folder prints no notice", () => {
+  const { folders, stderr } = runRouting("--folder", "Scenario", "--folder", CLEAR);
+  assert.deepEqual(folders, ["Scenario", CLEAR]);
+  assert.doesNotMatch(stderr, /Notice/);
+});
+
+test("a filtered routing run with --binary clears the booted server and prints no notice", () => {
+  const { folders, stderr } = runRouting("--folder", "Scenario", "--binary", FAKE);
+  assert.deepEqual(folders, ["Scenario", CLEAR]);
+  assert.doesNotMatch(stderr, /Notice/);
+});
+
+test("each --folder title with spaces reaches newman as one argument", () => {
+  const titles = ["A refused realtime call", "Fallbacks are tried in order, on /v1 and /openai", "VK  with two spaces"];
+  assert.deepEqual(runRouting(...titles.flatMap((title) => ["--folder", title])).folders, titles);
 });
 
 console.log(`\n${passed} passed`);
