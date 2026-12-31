@@ -14,36 +14,53 @@ import (
 )
 
 // TestGovernanceScopeSpans checks the split of a window into the raw first hour, the view's whole hours and
-// the raw tail, at the edges: a start inside an hour, on an hour, no start, and a view that covers no whole
-// hour of the window, which reads the whole window raw.
+// the raw tail up to the cutoff, at the edges: a start inside an hour, on an hour, no start, a view that covers no
+// whole hour of the window, which reads the whole window raw, and a view that covers hours past the cutoff.
 func TestGovernanceScopeSpans(t *testing.T) {
 	at := func(hour, minute int) time.Time { return time.Date(2026, 5, 4, hour, minute, 0, 0, time.UTC) }
 	logs, view := governanceScopeSourceLogs, governanceScopeSourceMatView
+	until := at(16, 40)
 
-	parts := governanceScopeSpans(at(10, 17), at(15, 0))
+	parts := governanceScopeSpans(at(10, 17), at(15, 0), until)
 	require.Equal(t, []GovernanceScopePart{
 		{Source: logs, From: at(10, 17), To: at(11, 0)},
 		{Source: view, From: at(11, 0), To: at(15, 0)},
-		{Source: logs, From: at(15, 0)},
+		{Source: logs, From: at(15, 0), To: until},
 	}, parts)
 
 	// A start on the hour has no raw first part; one hour of view is enough.
-	parts = governanceScopeSpans(at(14, 0), at(15, 0))
-	require.Equal(t, []GovernanceScopePart{{Source: view, From: at(14, 0), To: at(15, 0)}, {Source: logs, From: at(15, 0)}}, parts)
+	parts = governanceScopeSpans(at(14, 0), at(15, 0), until)
+	require.Equal(t, []GovernanceScopePart{{Source: view, From: at(14, 0), To: at(15, 0)}, {Source: logs, From: at(15, 0), To: until}}, parts)
 
 	// No start: the view part has no lower bound.
-	parts = governanceScopeSpans(time.Time{}, at(15, 0))
-	require.Equal(t, []GovernanceScopePart{{Source: view, To: at(15, 0)}, {Source: logs, From: at(15, 0)}}, parts)
+	parts = governanceScopeSpans(time.Time{}, at(15, 0), until)
+	require.Equal(t, []GovernanceScopePart{{Source: view, To: at(15, 0)}, {Source: logs, From: at(15, 0), To: until}}, parts)
 
-	// A start in a non-UTC zone is split on UTC hours.
-	parts = governanceScopeSpans(at(10, 17).In(time.FixedZone("x", 5*3600+1800)), at(15, 0))
+	// A start and a cutoff in a non-UTC zone are split on UTC hours.
+	zone := time.FixedZone("x", 5*3600+1800)
+	parts = governanceScopeSpans(at(10, 17).In(zone), at(15, 0), until.In(zone))
 	require.Equal(t, at(10, 17), parts[0].From)
 	require.Equal(t, at(11, 0), parts[0].To)
+	require.Equal(t, until, parts[2].To)
 
 	// The first whole hour of the window starts at or after what the view covers, such as a 1h window that
 	// opened after the view's last settled hour: the whole window is read raw.
-	require.Equal(t, []GovernanceScopePart{{Source: logs, From: at(14, 30)}}, governanceScopeSpans(at(14, 30), at(15, 0)))
-	require.Equal(t, []GovernanceScopePart{{Source: logs, From: at(16, 0)}}, governanceScopeSpans(at(16, 0), at(15, 0)))
+	require.Equal(t, []GovernanceScopePart{{Source: logs, From: at(14, 30), To: until}}, governanceScopeSpans(at(14, 30), at(15, 0), until))
+	require.Equal(t, []GovernanceScopePart{{Source: logs, From: at(16, 0), To: until}}, governanceScopeSpans(at(16, 0), at(15, 0), until))
+
+	// A view that covers hours past the cutoff, refreshed after it, is read up to the hour the cutoff falls in,
+	// and the raw tail is the rest of that hour up to the cutoff.
+	parts = governanceScopeSpans(at(10, 17), at(18, 0), until)
+	require.Equal(t, []GovernanceScopePart{
+		{Source: logs, From: at(10, 17), To: at(11, 0)},
+		{Source: view, From: at(11, 0), To: at(16, 0)},
+		{Source: logs, From: at(16, 0), To: until},
+	}, parts)
+	// A cutoff on the hour leaves the tail empty.
+	parts = governanceScopeSpans(at(14, 0), at(18, 0), at(16, 0))
+	require.Equal(t, []GovernanceScopePart{{Source: view, From: at(14, 0), To: at(16, 0)}, {Source: logs, From: at(16, 0), To: at(16, 0)}}, parts)
+	// Capped at the cutoff's hour, the view covers no whole hour of the window: one raw part.
+	require.Equal(t, []GovernanceScopePart{{Source: logs, From: at(16, 10), To: until}}, governanceScopeSpans(at(16, 10), at(18, 0), until))
 }
 
 // TestGovernanceMatViewCoveredUntil checks the freshness boundary: the refresh's start (end less duration),
@@ -93,8 +110,15 @@ func TestGovernanceScopeUsage(t *testing.T) {
 				{Counter: UsageCounter{Kind: UsageBudget, ID: "bv", Since: since}, Scope: GovernanceLogScope{VirtualKeyID: "vk1", Provider: "openai"}},
 			}
 
+			// A zero cutoff fails every usage, on every store, so no total reads up to whenever it runs.
+			for _, usage := range store.GovernanceScopeUsage(ctx, byScope, time.Time{}, limits) {
+				require.Equal(t, "no cutoff to end the reads at", usage.Err)
+				require.Empty(t, usage.Parts)
+				require.Nil(t, usage.Total)
+			}
+
 			if name == "sqlite" {
-				for _, usage := range store.GovernanceScopeUsage(ctx, byScope, limits) {
+				for _, usage := range store.GovernanceScopeUsage(ctx, byScope, time.Now(), limits) {
 					require.Contains(t, usage.Err, "only on PostgreSQL")
 					require.Empty(t, usage.Parts)
 					require.Nil(t, usage.Total)
@@ -137,19 +161,20 @@ func TestGovernanceScopeUsage(t *testing.T) {
 			store.matViewsReady.Store(true)
 			// Written after the refresh, so only the raw tail can see it.
 			seed("late", time.Now().UTC().Add(-time.Minute), "success", "openai", "vk1", 4, 40)
+			until := time.Now().UTC()
 
 			raw := make([]UsageCounter, len(byScope))
 			for i, counter := range byScope {
 				raw[i] = counter.Counter
 			}
-			groups, failures := store.GovernanceCounterUsage(ctx, raw, GovernanceQueryLimits{PerQuery: 10 * time.Second})
+			groups, failures := store.GovernanceCounterUsage(ctx, raw, until, GovernanceQueryLimits{PerQuery: 10 * time.Second})
 			require.Empty(t, failures)
 			want := map[string]float64{}
 			for _, group := range groups {
 				want[group.Kind+":"+group.CounterID] += group.Cost + float64(group.Tokens) + float64(group.Requests)
 			}
 
-			usages := store.GovernanceScopeUsage(ctx, byScope, limits)
+			usages := store.GovernanceScopeUsage(ctx, byScope, until, limits)
 			require.Len(t, usages, len(byScope))
 			for _, usage := range usages {
 				key := usage.Kind + ":" + usage.CounterID
@@ -168,7 +193,7 @@ func TestGovernanceScopeUsage(t *testing.T) {
 				require.Equal(t, since.Truncate(time.Hour).Add(time.Hour), hours.From)
 				require.Equal(t, usage.MatView.CoveredUntil, hours.To)
 				require.Positive(t, hours.Rows, key)
-				require.Equal(t, GovernanceScopePart{Source: "logs", From: usage.MatView.CoveredUntil, Rows: tail.Rows, Value: tail.Value}, tail)
+				require.Equal(t, GovernanceScopePart{Source: "logs", From: usage.MatView.CoveredUntil, To: until, Rows: tail.Rows, Value: tail.Value}, tail)
 			}
 			// The values themselves, so the parity cannot pass on two equally wrong answers. bp: the head rows,
 			// every non-processing openai row of the hours, and late; before is outside the window.
@@ -185,6 +210,20 @@ func TestGovernanceScopeUsage(t *testing.T) {
 			// The late row is in the tail of every scope it belongs to.
 			require.GreaterOrEqual(t, usages[0].Parts[2].Rows, int64(1))
 
+			// A row at the cutoff or after it is not counted, however late the read runs: mistral's rows are in no
+			// other scope of this test, and a millisecond later the cutoff takes in the row at it.
+			cutoff := time.Now().UTC().Truncate(time.Millisecond)
+			governanceScopeLog(t, store, "m-before", cutoff.Add(-time.Second), "success", "mistral", "", 1, 1, nil, nil)
+			governanceScopeLog(t, store, "m-at", cutoff, "success", "mistral", "", 10, 1, nil, nil)
+			mistral := []GovernanceScopeCounter{{Counter: UsageCounter{Kind: UsageBudget, ID: "bm", Since: since}, Scope: GovernanceLogScope{Provider: "mistral"}}}
+			cut := store.GovernanceScopeUsage(ctx, mistral, cutoff, limits)[0]
+			require.NotNil(t, cut.Total)
+			require.InDelta(t, 1, *cut.Total, 1e-9)
+			require.True(t, cutoff.Equal(cut.Parts[len(cut.Parts)-1].To))
+			cut = store.GovernanceScopeUsage(ctx, mistral, cutoff.Add(time.Millisecond), limits)[0]
+			require.NotNil(t, cut.Total)
+			require.InDelta(t, 11, *cut.Total, 1e-9)
+
 			// Each distinct part is read once: a second window of the openai scope with a later start in the same
 			// hour has a head part of its own and shares the view part and the tail.
 			sqls := &governanceSQLLog{Interface: logger.Default.LogMode(logger.Silent)}
@@ -192,7 +231,7 @@ func TestGovernanceScopeUsage(t *testing.T) {
 			counted.matViewsReady.Store(true)
 			later := byScope[0]
 			later.Counter.ID, later.Counter.Since = "bq", since.Add(30*time.Minute)
-			shared := counted.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{byScope[0], later, byScope[1]}, limits)
+			shared := counted.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{byScope[0], later, byScope[1]}, time.Now(), limits)
 			require.Equal(t, shared[0].Parts[1:], []GovernanceScopePart{shared[1].Parts[1], shared[1].Parts[2]})
 			require.Equal(t, 3, sqls.count("COUNT(*) AS row_count"), "two heads and one tail: %v", sqls.sqls)
 			require.Equal(t, 1, sqls.count("SUM(count)"), "one view part: %v", sqls.sqls)
@@ -201,7 +240,7 @@ func TestGovernanceScopeUsage(t *testing.T) {
 			// 200 rows, all openai's. The tail, a few rows, is still read. There is no total with a part missing.
 			small := limits
 			small.MaxRows = 150
-			usage := store.GovernanceScopeUsage(ctx, byScope[:1], small)[0]
+			usage := store.GovernanceScopeUsage(ctx, byScope[:1], time.Now(), small)[0]
 			require.Empty(t, usage.Err)
 			require.Nil(t, usage.Total)
 			require.Len(t, usage.Parts, 3)
@@ -226,40 +265,40 @@ func TestGovernanceScopeUsage(t *testing.T) {
 			other.Scope = GovernanceLogScope{Provider: "anthropic"}
 			key := byScope[4]
 			key.Scope.VirtualKeyID = "vk2"
-			mixed := store.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{other, key}, small)
+			mixed := store.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{other, key}, time.Now(), small)
 			require.Contains(t, mixed[0].Parts[0].NotRead, "of every caller")
 			require.Empty(t, mixed[1].Parts[0].NotRead)
 			require.NotNil(t, mixed[1].Total)
 			defaultBudget := governanceScopeKeyRowBudget
 			governanceScopeKeyRowBudget = 60
 			t.Cleanup(func() { governanceScopeKeyRowBudget = defaultBudget })
-			usage = store.GovernanceScopeUsage(ctx, byScope[4:], limits)[0]
+			usage = store.GovernanceScopeUsage(ctx, byScope[4:], time.Now(), limits)[0]
 			require.Equal(t, "skipped: the part's time range holds more than 60 logs rows with this virtual_key_id, the row budget; the usage sync computes it exactly", usage.Parts[0].NotRead)
 			governanceScopeKeyRowBudget = defaultBudget
 
 			// The view part keeps the row budget: a tight one skips it.
 			tight := limits
 			tight.MaxRows = 1
-			usage = store.GovernanceScopeUsage(ctx, byScope[:1], tight)[0]
+			usage = store.GovernanceScopeUsage(ctx, byScope[:1], time.Now(), tight)[0]
 			require.Nil(t, usage.Total)
 			require.Contains(t, usage.Parts[1].NotRead, "window too large")
 			require.Nil(t, usage.ApproxTotal, "no stand-in for a view part")
 
 			// A failed last refresh leaves the view unused.
 			require.NoError(t, db.Exec("UPDATE matview_refresh_state SET last_status = 'failed' WHERE view_name = 'mv_logs_hourly'").Error)
-			usage = store.GovernanceScopeUsage(ctx, byScope[:1], limits)[0]
+			usage = store.GovernanceScopeUsage(ctx, byScope[:1], time.Now(), limits)[0]
 			require.Contains(t, usage.Err, `last_status "failed"`)
 			require.Empty(t, usage.Parts)
 
 			// So does the attempt that follows it, until one succeeds: the recorded duration is the failed one's.
 			require.NoError(t, db.Exec("UPDATE matview_refresh_state SET last_status = 'running', last_error = 'canceling statement' WHERE view_name = 'mv_logs_hourly'").Error)
-			usage = store.GovernanceScopeUsage(ctx, byScope[:1], limits)[0]
+			usage = store.GovernanceScopeUsage(ctx, byScope[:1], time.Now(), limits)[0]
 			require.Contains(t, usage.Err, "last finished refresh attempt failed")
 			require.Empty(t, usage.Parts)
 
 			// A running attempt after a successful one leaves the view usable.
 			require.NoError(t, db.Exec("UPDATE matview_refresh_state SET last_error = NULL WHERE view_name = 'mv_logs_hourly'").Error)
-			usage = store.GovernanceScopeUsage(ctx, byScope[:1], limits)[0]
+			usage = store.GovernanceScopeUsage(ctx, byScope[:1], time.Now(), limits)[0]
 			require.Empty(t, usage.Err)
 			require.Contains(t, usage.Sums, "as of that view's last refresh")
 		})
@@ -298,28 +337,40 @@ func TestGovernanceScopeUsageStandsInForTheTail(t *testing.T) {
 	seed("after", now.Add(-10*time.Second), 7)
 
 	window := GovernanceScopeCounter{Counter: UsageCounter{Kind: UsageBudget, ID: "b", Since: since}, Scope: GovernanceLogScope{Provider: "openai"}}
-	usage := store.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{window}, GovernanceQueryLimits{PerQuery: 10 * time.Second, MaxRows: 150})[0]
+	until := time.Now().UTC()
+	usage := store.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{window}, until, GovernanceQueryLimits{PerQuery: 10 * time.Second, MaxRows: 150})[0]
 	require.Empty(t, usage.Err)
 	require.Nil(t, usage.Total)
 	require.Contains(t, usage.Parts[len(usage.Parts)-1].NotRead, "skipped")
 	require.Len(t, usage.ApproxParts, 2)
 	require.Contains(t, usage.ApproxParts[0].Approx, "ended after it are not counted")
 	require.Equal(t, int64(1), usage.ApproxParts[1].Rows)
+	require.True(t, until.Equal(usage.ApproxParts[1].To), "the raw rows since the refresh end at the cutoff")
 	require.NotNil(t, usage.ApproxTotal)
 	require.InDelta(t, 1207, *usage.ApproxTotal, 1e-9)
 
-	exact := store.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{window}, GovernanceQueryLimits{PerQuery: 10 * time.Second, MaxRows: 200000})[0]
+	exact := store.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{window}, time.Now(), GovernanceQueryLimits{PerQuery: 10 * time.Second, MaxRows: 200000})[0]
 	require.NotNil(t, exact.Total)
 	require.InDelta(t, 1257, *exact.Total, 1e-9)
 	require.Empty(t, exact.ApproxParts)
 	require.Nil(t, exact.ApproxTotal)
 
+	// A cutoff before the refresh leaves no raw rows to add: the view's hours stand in alone and say they also
+	// count the rows of the cutoff's hour after it. inflight, which started before the refresh and was written
+	// after it, is in neither, as above.
+	early := store.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{window}, now.Add(-2*time.Minute), GovernanceQueryLimits{PerQuery: 10 * time.Second, MaxRows: 150})[0]
+	require.Nil(t, early.Total)
+	require.Len(t, early.ApproxParts, 1)
+	require.Contains(t, early.ApproxParts[0].Approx, "after the cutoff")
+	require.NotNil(t, early.ApproxTotal)
+	require.InDelta(t, 1200, *early.ApproxTotal, 1e-9)
+
 	late := window
 	late.Counter.Since = now.Add(-30 * time.Second)
-	usage = store.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{late}, GovernanceQueryLimits{PerQuery: 10 * time.Second, MaxRows: 1})[0]
+	usage = store.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{late}, time.Now(), GovernanceQueryLimits{PerQuery: 10 * time.Second, MaxRows: 1})[0]
 	require.NotNil(t, usage.Total, "one row is within the budget")
 	seed("after2", now.Add(-9*time.Second), 7)
-	usage = store.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{late}, GovernanceQueryLimits{PerQuery: 10 * time.Second, MaxRows: 1})[0]
+	usage = store.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{late}, time.Now(), GovernanceQueryLimits{PerQuery: 10 * time.Second, MaxRows: 1})[0]
 	require.Nil(t, usage.Total)
 	require.Empty(t, usage.ApproxParts)
 	require.Nil(t, usage.ApproxTotal)
@@ -370,7 +421,7 @@ func TestGovernanceScopeUsageBoundsTheHourGridRead(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = held.Close() }()
 
-	usages := store.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{{Counter: UsageCounter{Kind: UsageBudget, ID: "b"}}},
+	usages := store.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{{Counter: UsageCounter{Kind: UsageBudget, ID: "b"}}}, time.Now(),
 		GovernanceQueryLimits{PerQuery: 100 * time.Millisecond})
 	require.NoError(t, ctx.Err(), "the read outlived its own limit")
 	require.Contains(t, usages[0].Err, "checking that mv_logs_hourly's hours are whole UTC hours")
@@ -470,11 +521,12 @@ func TestClickHouseGovernanceScopeUsage(t *testing.T) {
 	for i, counter := range byScope {
 		raw[i] = counter.Counter
 	}
-	groups, failures := ch.GovernanceCounterUsage(ctx, raw, limits)
+	until := time.Now().UTC()
+	groups, failures := ch.GovernanceCounterUsage(ctx, raw, until, limits)
 	require.Empty(t, failures)
 	want := governanceSums(groups)
 
-	usages := ch.GovernanceScopeUsage(ctx, byScope, limits)
+	usages := ch.GovernanceScopeUsage(ctx, byScope, until, limits)
 	require.Len(t, usages, len(byScope))
 	for _, usage := range usages {
 		key := usage.Kind + ":" + usage.CounterID
@@ -485,7 +537,7 @@ func TestClickHouseGovernanceScopeUsage(t *testing.T) {
 		require.InDelta(t, want[key], *usage.Total, 1e-9, key)
 		require.Len(t, usage.Parts, 1, key)
 		part := usage.Parts[0]
-		require.Equal(t, GovernanceScopePart{Source: "logs", From: since, Rows: part.Rows, Value: part.Value}, part, key)
+		require.Equal(t, GovernanceScopePart{Source: "logs", From: since, To: until, Rows: part.Rows, Value: part.Value}, part, key)
 		require.Positive(t, part.Rows, key)
 	}
 	// The values themselves: bp is the head rows and every non-processing openai row of the hours; before is
@@ -505,10 +557,10 @@ func TestClickHouseGovernanceScopeUsage(t *testing.T) {
 	// A window that starts inside a millisecond leaves out the row at the start of it.
 	inside := byScope[0]
 	inside.Counter.Since = since.Add(500 * time.Microsecond)
-	groups, failures = ch.GovernanceCounterUsage(ctx, []UsageCounter{inside.Counter}, limits)
+	groups, failures = ch.GovernanceCounterUsage(ctx, []UsageCounter{inside.Counter}, time.Now(), limits)
 	require.Empty(t, failures)
 	require.InDelta(t, wantBP-0.01, governanceSums(groups)["budget:bp"], 1e-9)
-	require.InDelta(t, wantBP-0.01, *ch.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{inside}, limits)[0].Total, 1e-9)
+	require.InDelta(t, wantBP-0.01, *ch.GovernanceScopeUsage(ctx, []GovernanceScopeCounter{inside}, time.Now(), limits)[0].Total, 1e-9)
 
 	// Over the raw row cap the part reads its oldest rows only, with no row budget too: the window opens with 200 rows 12 s apart.
 	defaultCap := governanceScopeRawRowCap
@@ -520,7 +572,7 @@ func TestClickHouseGovernanceScopeUsage(t *testing.T) {
 	require.NoError(t, ch.BatchCreateIfNotExists(ctx, entries))
 	t.Cleanup(func() { governanceScopeRawRowCap = defaultCap })
 	for _, maxRows := range []int64{limits.MaxRows, 0} {
-		usage := ch.GovernanceScopeUsage(ctx, byScope[:1], GovernanceQueryLimits{PerQuery: limits.PerQuery, MaxRows: maxRows})[0]
+		usage := ch.GovernanceScopeUsage(ctx, byScope[:1], time.Now(), GovernanceQueryLimits{PerQuery: limits.PerQuery, MaxRows: maxRows})[0]
 		require.Empty(t, usage.Err)
 		require.Nil(t, usage.Total)
 		require.Len(t, usage.Parts, 1)
@@ -537,7 +589,7 @@ func TestClickHouseGovernanceScopeUsage(t *testing.T) {
 	// A count that fails leaves the part not read, never a zero.
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	usage := ch.GovernanceScopeUsage(cancelled, byScope[:1], limits)[0]
+	usage := ch.GovernanceScopeUsage(cancelled, byScope[:1], time.Now(), limits)[0]
 	require.Nil(t, usage.Total)
 	require.Len(t, usage.Parts, 1)
 	require.NotEmpty(t, usage.Parts[0].NotRead)

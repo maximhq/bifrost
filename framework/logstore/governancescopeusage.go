@@ -69,9 +69,9 @@ type GovernanceScopeCounter struct {
 	Scope   GovernanceLogScope
 }
 
-// GovernanceScopeUsage is what the logs rows in a counter's scope add up to over its window, in parts: the
-// raw rows of the partial first hour, the view's whole hours, and the raw rows after the hours the view
-// covers. Sums says which rows and which column each part adds, and what the view part can be missing. Total is
+// GovernanceScopeUsage is what the logs rows in a counter's scope add up to over its window up to the cutoff, in
+// parts: the raw rows of the partial first hour, the view's whole hours, and the raw rows after the hours the view
+// covers, up to the cutoff. Sums says which rows and which column each part adds, and what the view part can be missing. Total is
 // the sum of the parts' values, set only when every part was read whole; the view part is still only as fresh as
 // its last refresh. Err is why the view could not be used at all; there are no parts then.
 //
@@ -104,8 +104,8 @@ type GovernanceMatViewState struct {
 	CoveredUntil   time.Time `json:"covered_until"`
 }
 
-// GovernanceScopePart is one read of a scope total over [From, To). A zero From has no lower bound and a zero
-// To reads up to the moment of the query. Rows is how many logs rows the part counted. NotRead is set when the
+// GovernanceScopePart is one read of a scope total over [From, To). A zero From has no lower bound. Every part
+// ends at the cutoff of its call or before it. Rows is how many logs rows the part counted. NotRead is set when the
 // part was skipped on the row budget or its query failed; Rows and Value are zero then. Capped is set when, on
 // ClickHouse, a raw part read only its oldest governanceScopeRawRowCap rows: Rows and Value cover every row before
 // ReadUntil and at least one at it. Other rows at ReadUntil may not be read, and rows after it were not. Approx is set on a stand-in part, and says which
@@ -167,19 +167,23 @@ func governanceMatViewSnapshotAt(state *GovernanceMatViewState) time.Time {
 	return state.LastSuccessAt.Add(-time.Duration(state.LastDurationMs) * time.Millisecond)
 }
 
-// governanceScopeSpans splits the window starting at since into the parts a scope total reads, without their
+// governanceScopeSpans splits the window [since, until) into the parts a scope total reads, without their
 // values: the raw rows of the partial first hour when since is not on an hour, the view's whole hours from
-// the first hour at or after since up to coveredUntil, and the raw rows from coveredUntil on. A zero since has
-// no first part and the view part has no lower bound. When the view covers no whole hour of the window, such
-// as a window that opened after the view's last settled hour, the whole window is one raw part.
-func governanceScopeSpans(since, coveredUntil time.Time) []GovernanceScopePart {
-	since = since.UTC()
+// the first hour at or after since up to coveredUntil, and the raw rows from there up to until. A view that
+// covers hours past until is read only up to the hour until falls in, so no part reads past the cutoff. A zero
+// since has no first part and the view part has no lower bound. When the view covers no whole hour of the
+// window, such as a window that opened after the view's last settled hour, the whole window is one raw part.
+func governanceScopeSpans(since, coveredUntil, until time.Time) []GovernanceScopePart {
+	since, until = since.UTC(), until.UTC()
 	firstHour := since.Truncate(time.Hour)
 	if firstHour.Before(since) {
 		firstHour = firstHour.Add(time.Hour)
 	}
+	if coveredUntil.After(until) {
+		coveredUntil = until.Truncate(time.Hour)
+	}
 	if !coveredUntil.After(firstHour) {
-		return []GovernanceScopePart{{Source: governanceScopeSourceLogs, From: since}}
+		return []GovernanceScopePart{{Source: governanceScopeSourceLogs, From: since, To: until}}
 	}
 	var parts []GovernanceScopePart
 	if since.Before(firstHour) {
@@ -187,7 +191,7 @@ func governanceScopeSpans(since, coveredUntil time.Time) []GovernanceScopePart {
 	}
 	parts = append(parts,
 		GovernanceScopePart{Source: governanceScopeSourceMatView, From: firstHour, To: coveredUntil},
-		GovernanceScopePart{Source: governanceScopeSourceLogs, From: coveredUntil})
+		GovernanceScopePart{Source: governanceScopeSourceLogs, From: coveredUntil, To: until})
 	return parts
 }
 
@@ -408,22 +412,23 @@ func (s *RDBLogStore) governanceScopeRawScan(ctx context.Context, part Governanc
 
 // governanceScopeStandIn reads the view in place of a raw part that was not read, which on a busy gateway is most
 // of them: one hour of its rows is over the row budget. The view answers in whole hours, so a part that starts
-// inside an hour gets that whole hour. The part of the first hour is one view read. The part with no end is the
-// view's hours up to its last refresh and the raw rows since that refresh, which are few. A request that started
-// before the refresh and ended after it is in neither.
+// inside an hour gets that whole hour. The part of the first hour is one view read. The part that ends at until,
+// the cutoff, is the view's hours up to its last refresh and the raw rows from that refresh up to until, which
+// are few. A request that started before the refresh and ended after it is in neither. A refresh taken after until
+// has no raw rows to add, and its view hours count the rows of until's hour up to that refresh.
 //
 // A refresh that finishes between reading its record and reading the view would count the rows between the two
 // refreshes twice, so the record is read again after the view, and the pair is read once more when it moved. The
 // refresh record is written just after the refresh commits, and that gap is not covered.
 //
 // It returns nil when the view cannot help: the part starts after the last refresh, or the record is unusable.
-func (s *RDBLogStore) governanceScopeStandIn(ctx context.Context, part GovernanceScopePart, scope GovernanceLogScope, limits GovernanceQueryLimits) []governanceScopeStandInPart {
+func (s *RDBLogStore) governanceScopeStandIn(ctx context.Context, part GovernanceScopePart, until time.Time, scope GovernanceLogScope, limits GovernanceQueryLimits) []governanceScopeStandInPart {
 	view := GovernanceScopePart{Source: governanceScopeSourceMatView, From: part.From.Truncate(time.Hour), To: part.To}
 	if view.From.Before(part.From) {
 		view.Approx = fmt.Sprintf("the view answers in whole hours, so this also counts rows from %s up to %s, before the window started. ",
 			view.From.Format(time.RFC3339), part.From.Format(time.RFC3339))
 	}
-	if !part.To.IsZero() {
+	if part.To.Before(until) {
 		view.Approx = strings.TrimSpace(view.Approx)
 		record, notRead := s.governanceScopeRead(ctx, view, scope, limits)
 		return []governanceScopeStandInPart{{part: view, record: record, notRead: notRead}}
@@ -447,7 +452,20 @@ func (s *RDBLogStore) governanceScopeStandIn(ctx context.Context, part Governanc
 		}
 		view.Approx += fmt.Sprintf("the view as of its refresh at %s: requests that started before then and ended after it are not counted",
 			snapshotAt.Format(time.RFC3339Nano))
-		tail := GovernanceScopePart{Source: governanceScopeSourceLogs, From: snapshotAt}
+		if !snapshotAt.Before(until) {
+			// The view's hour that until falls in holds that hour's rows up to the refresh or the hour's end.
+			untilHour := until.Truncate(time.Hour)
+			if untilHour.Before(until) {
+				counted := untilHour.Add(time.Hour)
+				if snapshotAt.Before(counted) {
+					counted = snapshotAt
+				}
+				view.Approx += fmt.Sprintf("; the refresh was after the cutoff and the view answers in whole hours, so this also counts rows from %s up to %s, after the cutoff",
+					until.Format(time.RFC3339Nano), counted.Format(time.RFC3339Nano))
+			}
+			return []governanceScopeStandInPart{{part: view, record: record, notRead: notRead}}
+		}
+		tail := GovernanceScopePart{Source: governanceScopeSourceLogs, From: snapshotAt, To: until}
 		tailRecord, tailNotRead := s.governanceScopeRead(ctx, tail, scope, limits)
 		return []governanceScopeStandInPart{{part: view, record: record, notRead: notRead}, {part: tail, record: tailRecord, notRead: tailNotRead}}
 	}
@@ -473,18 +491,25 @@ func (r governanceScopeRecord) value(kind UsageKind) float64 {
 	}
 }
 
-// GovernanceScopeUsage implements GovernanceDiagnosticsReader. The refresh record is read once for the call. Each
+// GovernanceScopeUsage implements GovernanceDiagnosticsReader. Every part ends at until, and a zero until fails
+// every usage, so no total reads up to whenever its query happens to run. The refresh record is read once for the call. Each
 // distinct part (scope, source, from, to) is read once and gives every window kind's value: cost for a budget, tokens and requests for a rate
 // limit's windows. Windows of one scope share their view and tail parts whatever their starts, since those begin
 // at the hour the view covers up to, and share the stand-ins of those that were not read. On ClickHouse no view is read: MatView stays nil, each window is one raw
-// logs part from its start on, and Sums says so.
-func (s *RDBLogStore) GovernanceScopeUsage(ctx context.Context, counters []GovernanceScopeCounter, limits GovernanceQueryLimits) []GovernanceScopeUsage {
+// logs part from its start to until, and Sums says so.
+func (s *RDBLogStore) GovernanceScopeUsage(ctx context.Context, counters []GovernanceScopeCounter, until time.Time, limits GovernanceQueryLimits) []GovernanceScopeUsage {
 	usages := make([]GovernanceScopeUsage, len(counters))
 	for i, counter := range counters {
 		usages[i] = GovernanceScopeUsage{
 			Kind: GovernanceUsageKindName(counter.Counter.Kind), CounterID: counter.Counter.ID, Since: counter.Counter.Since,
 			Scope: counter.Scope, Sums: governanceScopeSums(counter.Counter.Kind),
 		}
+	}
+	if until.IsZero() {
+		for i := range usages {
+			usages[i].Err = "no cutoff to end the reads at"
+		}
+		return usages
 	}
 	var state *GovernanceMatViewState
 	if s.db.Dialector.Name() == "clickhouse" {
@@ -517,9 +542,9 @@ func (s *RDBLogStore) GovernanceScopeUsage(ctx context.Context, counters []Gover
 	standIns := make(map[readKey][]governanceScopeStandInPart)
 	for i, counter := range counters {
 		usages[i].MatView = state
-		parts := []GovernanceScopePart{{Source: governanceScopeSourceLogs, From: counter.Counter.Since.UTC()}}
+		parts := []GovernanceScopePart{{Source: governanceScopeSourceLogs, From: counter.Counter.Since.UTC(), To: until.UTC()}}
 		if state != nil {
-			parts = governanceScopeSpans(counter.Counter.Since, state.CoveredUntil)
+			parts = governanceScopeSpans(counter.Counter.Since, state.CoveredUntil, until)
 		}
 		total, complete := 0.0, true
 		// approx follows total with the stand-ins added, and approxComplete is false once a part has none.
@@ -540,7 +565,7 @@ func (s *RDBLogStore) GovernanceScopeUsage(ctx context.Context, counters []Gover
 				}
 				standIn, done := standIns[key]
 				if !done {
-					standIn = s.governanceScopeStandIn(ctx, part, counter.Scope, limits)
+					standIn = s.governanceScopeStandIn(ctx, part, until.UTC(), counter.Scope, limits)
 					standIns[key] = standIn
 				}
 				approxComplete = approxComplete && len(standIn) > 0

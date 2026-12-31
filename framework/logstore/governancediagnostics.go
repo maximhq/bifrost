@@ -33,8 +33,8 @@ import (
 // retention are skipped on PostgreSQL when the root has more than MaxRows rows, counted up to one past it. The
 // stripped rows walk the root's rows newest first (a provider or model root, every caller's) and look at no more
 // than MaxRows of them per table (on ClickHouse, from the timestamp of its MaxRows-th newest row on). A query that fails or is skipped is reported with the table and counters it was
-// for, never as a zero. A counter skipped this way can be totalled by its scope instead (GovernanceScopeUsage,
-// PostgreSQL and ClickHouse).
+// for, never as a zero. A counter window skipped this way can be totalled exactly in time slices instead
+// (GovernanceSlicedCounterUsage), or by its scope (GovernanceScopeUsage, PostgreSQL and ClickHouse).
 //
 // On PostgreSQL a totals query matches every counter of a kind at once: it joins each row's ids against the
 // counters' (id, window start) list, passed as one JSON parameter, so a root with thousands of counters costs
@@ -43,10 +43,16 @@ import (
 
 // GovernanceDiagnosticsReader is implemented by stores that can answer the governance dump's log queries.
 type GovernanceDiagnosticsReader interface {
-	// GovernanceCounterUsage totals, per counter, the rows that charged it since the counter's window start,
-	// split by table, node, day and status. A query that fails is returned as a failure naming its counters;
+	// GovernanceCounterUsage totals, per counter, the rows that charged it since the counter's window start and
+	// before until, the caller's cutoff, split by table, node, day and status. A query that fails is returned as a failure naming its counters;
 	// the other queries still run.
-	GovernanceCounterUsage(ctx context.Context, counters []UsageCounter, limits GovernanceQueryLimits) ([]GovernanceUsageGroup, []GovernanceUsageFailure)
+	GovernanceCounterUsage(ctx context.Context, counters []UsageCounter, until time.Time, limits GovernanceQueryLimits) ([]GovernanceUsageGroup, []GovernanceUsageFailure)
+	// GovernanceSlicedCounterUsage totals each pass of counters on one table the same way, exactly, over the rows
+	// before until, however many rows their windows hold, in one walk of time slices of at most limits.MaxRows rows (see governanceslices.go).
+	// It is for the windows GovernanceCounterUsage skipped, and has no time limit of its own: ctx stops it. It
+	// returns the groups of the slices it summed, per pass, and the walk, which says how far it got and why it
+	// stopped early.
+	GovernanceSlicedCounterUsage(ctx context.Context, table string, passes [][]UsageCounter, until time.Time, limits GovernanceQueryLimits) ([][]GovernanceUsageGroup, GovernanceSliceWalk)
 	// GovernanceRootUsage totals the rows of one root entity over the whole retention, per counter they name,
 	// split the same way. When counterIDs is not empty only those counters are totalled. It returns at most
 	// maxGroups groups, newest first, and whether more existed. A skipped query returns an error wrapping
@@ -60,9 +66,9 @@ type GovernanceDiagnosticsReader interface {
 	GovernanceUsageRows(ctx context.Context, root GovernanceLogRoot, budgetIDs, rateLimitIDs []string, uncharged bool, since time.Time, limit int, limits GovernanceQueryLimits, emit func(GovernanceUsageRow) error) (bool, error)
 	// GovernanceScopeUsage totals each counter window over the logs rows in its scope, from mv_logs_hourly's
 	// whole hours plus raw rows for the rest of the window, or on ClickHouse, which has no view, from raw rows
-	// only (see governancescopeusage.go). It returns one usage per counter, in order; SQLite returns each with
-	// Err set.
-	GovernanceScopeUsage(ctx context.Context, counters []GovernanceScopeCounter, limits GovernanceQueryLimits) []GovernanceScopeUsage
+	// only (see governancescopeusage.go). Every read ends at until; a zero until fails every usage. It returns one
+	// usage per counter, in order; SQLite returns each with Err set.
+	GovernanceScopeUsage(ctx context.Context, counters []GovernanceScopeCounter, until time.Time, limits GovernanceQueryLimits) []GovernanceScopeUsage
 	// GovernanceLogViewsRefreshing reports whether any gateway instance is refreshing the materialized views of
 	// the logs table now. It is false on a store without those views.
 	GovernanceLogViewsRefreshing(ctx context.Context) (bool, error)
@@ -210,29 +216,39 @@ func (s *RDBLogStore) governanceLikeCondition(column string, ids []string) (stri
 	return "(" + strings.Join(parts, " OR ") + ")", args
 }
 
-// governanceAggregate wraps an inner per-row query with the expansion of idColumn into one row per distinct
-// counter id of each row, joined by join (see governanceWindowJoin) and filtered by the outer condition filter
-// (on cid and the row's columns) when given, and sums each group with the usage rules. The rules already ran in
-// the inner select: a processing row adds no usage, a row marked skip_tokens adds no tokens, and a request is a
-// row whose request column matched and that is not marked skip_requests.
-func (s *RDBLogStore) governanceAggregate(inner, idColumn, join, filter string, limit int) string {
-	var expand, day, last string
-	newest := "MAX(timestamp)"
+// governanceExpand turns an inner per-row query into one row per distinct counter id the row names in idColumn,
+// with the id as cid (see governanceAggregate).
+func (s *RDBLogStore) governanceExpand(inner, idColumn string) string {
 	switch s.db.Dialector.Name() {
 	case "postgres":
 		// The DISTINCT runs per row, inside the lateral, so PostgreSQL never sorts the window's rows with their id
 		// columns (a DISTINCT over t.* would, on disk for a shared budget whose window matches every row). OFFSET 0
 		// keeps the expansion a subquery of its own, so a join to it hashes the joined table once; pulled up, the
 		// planner ran the join inside the per-row lateral loop, once per row of the window.
-		expand = fmt.Sprintf("SELECT t.*, j.cid FROM (%s) t CROSS JOIN LATERAL (SELECT DISTINCT e.cid FROM jsonb_array_elements_text(CASE WHEN t.%s IS JSON ARRAY THEN t.%s::jsonb ELSE '[]'::jsonb END) AS e(cid)) AS j OFFSET 0", inner, idColumn, idColumn)
+		return fmt.Sprintf("SELECT t.*, j.cid FROM (%s) t CROSS JOIN LATERAL (SELECT DISTINCT e.cid FROM jsonb_array_elements_text(CASE WHEN t.%s IS JSON ARRAY THEN t.%s::jsonb ELSE '[]'::jsonb END) AS e(cid)) AS j OFFSET 0", inner, idColumn, idColumn)
+	case "clickhouse":
+		return fmt.Sprintf("SELECT t.*, cid FROM (%s) t ARRAY JOIN arrayDistinct(JSONExtract(t.%s, 'Array(String)')) AS cid", inner, idColumn)
+	default:
+		return fmt.Sprintf("SELECT DISTINCT t.*, j.value AS cid FROM (%s) t, json_each(CASE WHEN json_valid(t.%s) AND json_type(t.%s) = 'array' THEN t.%s ELSE '[]' END) AS j", inner, idColumn, idColumn, idColumn)
+	}
+}
+
+// governanceAggregate sums the rows of expand, one row per row of the logs and counter id it names (see
+// governanceExpand), joined by join (see governanceWindowJoin) and filtered by the outer condition filter (on
+// cid and the row's columns) when given, per group of cid, node, day and status, with the usage rules. The rules
+// already ran in the inner select: a processing row adds no usage, a row marked skip_tokens adds no tokens, and a
+// request is a row whose request column matched and that is not marked skip_requests.
+func (s *RDBLogStore) governanceAggregate(expand, join, filter string, limit int) string {
+	var day, last string
+	newest := "MAX(timestamp)"
+	switch s.db.Dialector.Name() {
+	case "postgres":
 		day = "to_char(timezone('UTC', timestamp), 'YYYY-MM-DD')"
 		last = "to_char(timezone('UTC', MAX(timestamp)), 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')"
 	case "clickhouse":
-		expand = fmt.Sprintf("SELECT t.*, cid FROM (%s) t ARRAY JOIN arrayDistinct(JSONExtract(t.%s, 'Array(String)')) AS cid", inner, idColumn)
 		day = "toString(toDate(timestamp, 'UTC'))"
 		last = "formatDateTime(MAX(timestamp), '%Y-%m-%dT%H:%i:%S.%fZ', 'UTC')"
 	default:
-		expand = fmt.Sprintf("SELECT DISTINCT t.*, j.value AS cid FROM (%s) t, json_each(CASE WHEN json_valid(t.%s) AND json_type(t.%s) = 'array' THEN t.%s ELSE '[]' END) AS j", inner, idColumn, idColumn, idColumn)
 		day = "strftime('%Y-%m-%d', timestamp)"
 		// SQLite stores a timestamp as text with its UTC offset, which does not order by time.
 		newest = "MAX(julianday(timestamp))"
@@ -514,17 +530,38 @@ func (s *RDBLogStore) governanceTimeAtLeast(since time.Time) (string, any) {
 	return "timestamp >= " + placeholder, arg
 }
 
+// governanceTimeCompare is a per-row "timestamp < t" (op "<") or "timestamp > t" (op ">") in each dialect's terms.
+// SQLite compares julianday values, like governanceTimeAtLeast. ClickHouse stores milliseconds, so t is rounded to
+// the millisecond the comparison keeps exact: up for "<", down for ">".
+func (s *RDBLogStore) governanceTimeCompare(op string, t time.Time) (string, any) {
+	dialect := s.db.Dialector.Name()
+	if dialect == "sqlite" {
+		return "julianday(timestamp) " + op + " julianday(?)", t.UTC().Format("2006-01-02 15:04:05.000000000Z07:00")
+	}
+	side := lowerTimeBound
+	if op == ">" {
+		side = upperTimeBound
+	}
+	placeholder, arg := timestampBound(dialect, t, side)
+	return "timestamp " + op + " " + placeholder, arg
+}
+
 // governanceCounterQuery is the totals query of chunk's counters on source, its args, and the earliest window
 // start it scans from; a counter with no start reads everything. The rows are matched by text first when the
 // chunk is small enough for it (GovernanceDiagnosticsMaxLikeIDs), which keeps a small root's scan from parsing
 // every row's ids. Each counter then keeps only its own rows by (id, start): on PostgreSQL through
-// governanceWindowJoin, elsewhere through one condition per counter.
-func (s *RDBLogStore) governanceCounterQuery(source usageSource, column string, chunk []string, sinces map[string]time.Time) (string, []any, time.Time, error) {
+// governanceWindowJoin, elsewhere through one condition per counter. A non-zero from or before bounds the scan
+// to the time slice [from, before) as well (see GovernanceSlicedCounterUsage); zero leaves that side unbounded.
+func (s *RDBLogStore) governanceCounterQuery(source usageSource, column string, chunk []string, sinces map[string]time.Time, from, before time.Time) (string, []any, time.Time, error) {
 	earliest := sinces[chunk[0]]
 	for _, id := range chunk {
 		if sinces[id].Before(earliest) {
 			earliest = sinces[id]
 		}
+	}
+	scanFrom := earliest
+	if from.After(scanFrom) {
+		scanFrom = from
 	}
 	conditions := []string{"1 = 1"}
 	var args []any
@@ -533,20 +570,25 @@ func (s *RDBLogStore) governanceCounterQuery(source usageSource, column string, 
 		conditions = []string{like}
 		args = likeArgs
 	}
-	if !earliest.IsZero() && s.db.Dialector.Name() == "sqlite" {
+	if !scanFrom.IsZero() && s.db.Dialector.Name() == "sqlite" {
 		// A plain text bound the timestamp index can use, a day early so no stored offset can put a row in the
 		// window on the wrong side of it; julianday below is the exact bound.
 		conditions = append(conditions, "timestamp >= ?")
-		args = append(args, earliest.UTC().Add(-24*time.Hour).Format("2006-01-02"))
+		args = append(args, scanFrom.UTC().Add(-24*time.Hour).Format("2006-01-02"))
+	}
+	if !before.IsZero() {
+		condition, arg := s.governanceTimeCompare("<", before)
+		conditions = append(conditions, condition)
+		args = append(args, arg)
 	}
 	inner := fmt.Sprintf("SELECT %s FROM %s WHERE %s", s.governanceInnerSelect(source), source.table, strings.Join(conditions, " AND "))
-	inner, args = s.governanceSinceCondition(inner, args, earliest)
+	inner, args = s.governanceSinceCondition(inner, args, scanFrom)
 	if s.db.Dialector.Name() == "postgres" {
 		join, joinArg, err := governanceWindowJoin(chunk, sinces)
 		if err != nil {
 			return "", nil, earliest, err
 		}
-		return s.governanceAggregate(inner, column, join, "", 0), append(args, joinArg), earliest, nil
+		return s.governanceAggregate(s.governanceExpand(inner, column), join, "", 0), append(args, joinArg), earliest, nil
 	}
 	var perCounter []string
 	for _, id := range chunk {
@@ -560,22 +602,27 @@ func (s *RDBLogStore) governanceCounterQuery(source usageSource, column string, 
 		perCounter = append(perCounter, "(cid = ? AND "+condition+")")
 		args = append(args, id, arg)
 	}
-	return s.governanceAggregate(inner, column, "", strings.Join(perCounter, " OR "), 0), args, earliest, nil
+	return s.governanceAggregate(s.governanceExpand(inner, column), "", strings.Join(perCounter, " OR "), 0), args, earliest, nil
 }
 
 // GovernanceCounterUsage implements GovernanceDiagnosticsReader. It reads each table once per window kind and
 // chunk of ids (on PostgreSQL the chunk is every id of the kind): the scan is bounded by the earliest window
-// start in the chunk, and each counter keeps only its own rows by its (id, start). A counter whose window is over
+// start in the chunk and by until, and each counter keeps only its own rows by its (id, start). A zero until is
+// one failure for every table and kind, so no caller reads up to whenever its query happens to run. A counter whose window is over
 // the budget (see governanceWindowSkips) is skipped on that table and reported, so the scan starts at the
 // earliest window kept and reads at most about the budget; a failed query, floor read or count is reported.
 // Either way the rest still run.
-func (s *RDBLogStore) GovernanceCounterUsage(ctx context.Context, counters []UsageCounter, limits GovernanceQueryLimits) ([]GovernanceUsageGroup, []GovernanceUsageFailure) {
+func (s *RDBLogStore) GovernanceCounterUsage(ctx context.Context, counters []UsageCounter, until time.Time, limits GovernanceQueryLimits) ([]GovernanceUsageGroup, []GovernanceUsageFailure) {
 	byKind := make(map[UsageKind]map[string]time.Time)
 	for _, counter := range counters {
 		if byKind[counter.Kind] == nil {
 			byKind[counter.Kind] = make(map[string]time.Time)
 		}
 		byKind[counter.Kind][counter.ID] = counter.Since
+	}
+	if until.IsZero() {
+		cause := errors.New("totals: no cutoff to end the reads at")
+		return nil, []GovernanceUsageFailure{{Table: "*", Kind: "*", Err: cause.Error(), Cause: cause}}
 	}
 
 	postgres := s.db.Dialector.Name() == "postgres"
@@ -633,7 +680,7 @@ func (s *RDBLogStore) GovernanceCounterUsage(ctx context.Context, counters []Usa
 					}
 					chunk = kept
 				}
-				query, args, earliest, err := s.governanceCounterQuery(source, column, chunk, sinces)
+				query, args, earliest, err := s.governanceCounterQuery(source, column, chunk, sinces, time.Time{}, until)
 				var records []governanceGroupRecord
 				if err == nil {
 					records, err = s.runGovernanceAggregate(ctx, query, args, limits)
@@ -758,7 +805,7 @@ func (s *RDBLogStore) GovernanceRootUsage(ctx context.Context, root GovernanceLo
 					}
 				}
 				inner := fmt.Sprintf("SELECT %s FROM %s WHERE %s", s.governanceInnerSelect(source), source.table, chunkWhere)
-				query := s.governanceAggregate(inner, column, join, filter, maxGroups+1)
+				query := s.governanceAggregate(s.governanceExpand(inner, column), join, filter, maxGroups+1)
 				chunkRecords, err := s.runGovernanceAggregate(ctx, query, args, limits)
 				if err != nil {
 					return groups, truncated, fmt.Errorf("%s %s totals over the root's rows: %w", source.table, kind, err)
