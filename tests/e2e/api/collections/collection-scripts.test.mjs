@@ -1169,6 +1169,39 @@ function listenScript(item, listen) {
   return event ? event.script.exec.join("\n") : "";
 }
 
+test("routing-wiring: subscription requests cover every Anthropic route and stream mode and check the error envelope", () => {
+  const sent = requestsIn("A Claude Code subscription request").filter((item) => item.request.url.raw.includes("/anthropic/v1/"));
+  const each = [
+    ["messages", false, "model,messages,max_tokens"],
+    ["messages", true, "model,messages,max_tokens,stream"],
+    ["messages/count_tokens", false, "model,messages"],
+    ["complete", false, "model,prompt,max_tokens_to_sample"],
+    ["complete", true, "model,prompt,max_tokens_to_sample,stream"],
+  ];
+  assert.deepStrictEqual(sent.map((item) => {
+    const body = JSON.parse(item.request.body.raw);
+    return [item.request.url.raw.split("/anthropic/v1/")[1], body.stream ?? false, Object.keys(body).join(",")];
+  }), [...each, ...each, ...each], "each route is refused for the provider, refused for the model, then let through");
+  const message = "Provider 'anthropic' is not allowed for virtual key 'catwiring-rtvk-anthropic-subscription-vk-refusal-run7'";
+  function accepts(type, errorType, item, responseCode = 403, text = message) {
+    const { pm, state } = sandbox({ responseCode, responseBody: JSON.stringify({ type, error: { type: errorType, message: text } }) });
+    pm.response.headers = { get: (name) => (name === "x-bifrost-routing-info-provider" ? "anthropic" : undefined) };
+    pm.variables.replaceIn = (v) => v.replace("{{run_id}}", "run7");
+    pm.execution.setNextRequest = () => {};
+    new Function("pm", listenScript(item, "test"))(pm);
+    return state.tests[0].passed;
+  }
+  for (const refused of sent.slice(0, each.length)) {
+    assert.ok(accepts("error", "permission_error", refused), refused.name);
+    assert.ok(!accepts("error", "authentication_error", refused), `accepted the wrong error.type: ${refused.name}`);
+    assert.ok(!accepts("message", "permission_error", refused), `accepted the wrong envelope type: ${refused.name}`);
+  }
+  for (const restored of sent.slice(-each.length)) {
+    assert.ok(accepts("error", "authentication_error", restored, 401, "OAuth access token is invalid."), restored.name);
+    assert.ok(!accepts("error", "permission_error", restored, 403), `accepted the VK's refusal after the VK allowed the model again: ${restored.name}`);
+  }
+});
+
 // A virtual key update's provider configs are written as object literals inside the one
 // JSON.stringify that builds the body, never built up and changed field by field, so the payload's
 // field order is fixed (the repository's rule for E2E payloads).

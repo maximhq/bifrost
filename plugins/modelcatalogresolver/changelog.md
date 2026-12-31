@@ -1,2 +1,3 @@
+- fix: a Claude Code subscription request for a model its virtual key does not permit is refused with a 403 that names the virtual key, instead of a 400 saying no provider could be resolved [@kasyap1234](https://github.com/kasyap1234)
 - fix: fallback access for direct key and OAuth requests under a wildcard virtual key
 - chore: upgraded core to v1.22.0 and framework to v1.19.0

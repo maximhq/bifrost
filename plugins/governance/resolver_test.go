@@ -1599,6 +1599,76 @@ func TestAllowedModelsMatchKeyAliasesThroughTheHookChain(t *testing.T) {
 	}
 }
 
+// A subscription request (key selection skipped) for a model its virtual key permits on no provider
+// publishes an empty routing allowlist, so no routing layer picks a provider for it. The model-catalog
+// resolver still pins it to the route's provider, and governance must then refuse it with a 403 that
+// names the virtual key, on a provider that has no keys at all. Without that refusal the pinned request
+// would run; without the pin the caller would only see a provider-resolution error.
+func TestSubscriptionRequestForAModelItsKeyDoesNotPermitIsRefusedByName(t *testing.T) {
+	store := &liveFixture{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Anthropic: {}}}
+	const (
+		noConfigValue = "sk-bf-no-provider-config"
+		namedValue    = "sk-bf-named-sonnet"
+	)
+	noConfig := buildVirtualKeyWithProviders("vk-no-config", noConfigValue, "no-config-vk", nil)
+	named := buildVirtualKeyWithProviders("vk-named", namedValue, "named-vk", []configstoreTables.TableVirtualKeyProviderConfig{
+		withAllKeys(buildProviderConfig("anthropic", []string{"claude-sonnet-5-5"})),
+	})
+	logger := NewMockLogger()
+	local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys: []configstoreTables.TableVirtualKey{*noConfig, *named},
+	}, nil, store)
+	require.NoError(t, err)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, catalogForTest(t, nil), nil, local.live)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+
+	for _, tc := range []struct {
+		name     string
+		vkValue  string
+		vkName   string
+		model    string
+		admitted bool
+	}{
+		{name: "a key with no provider config", vkValue: noConfigValue, vkName: "no-config-vk", model: "claude-sonnet-5-5"},
+		{name: "a key that names another model", vkValue: namedValue, vkName: "named-vk", model: "claude-haiku-5-5"},
+		{name: "a key that names the model", vkValue: namedValue, vkName: "named-vk", model: "claude-sonnet-5-5", admitted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := presentCtx(tc.vkValue)
+			ctx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
+			ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+			// The request reaches governance's routing step with no provider, as Claude Code sends it.
+			req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{Model: tc.model}}
+			require.NoError(t, plugin.PreRequestHook(ctx, req))
+			plugin.PublishRoutingAllowlist(ctx, tc.model)
+			allowed, ok := ctx.Value(schemas.BifrostContextKeyRoutingAllowedProviders).([]schemas.ModelProvider)
+			require.True(t, ok, "the routing allowlist is published")
+			if tc.admitted {
+				require.Equal(t, []schemas.ModelProvider{schemas.Anthropic}, allowed)
+			} else {
+				require.Empty(t, allowed, "no provider permits %q for %s", tc.model, tc.vkName)
+			}
+
+			// The model-catalog resolver pins the request to the route's provider.
+			req.ChatRequest.Provider = schemas.Anthropic
+			_, shortCircuit, err := plugin.PreLLMHook(ctx, req)
+			require.NoError(t, err)
+			if tc.admitted {
+				require.Nil(t, shortCircuit, "%q is named on %s", tc.model, tc.vkName)
+				return
+			}
+			require.NotNil(t, shortCircuit, "%q must not run on a provider %s does not permit it on", tc.model, tc.vkName)
+			require.NotNil(t, shortCircuit.Error)
+			require.NotNil(t, shortCircuit.Error.StatusCode)
+			assert.Equal(t, 403, *shortCircuit.Error.StatusCode)
+			require.NotNil(t, shortCircuit.Error.Error)
+			assert.Contains(t, shortCircuit.Error.Error.Message, fmt.Sprintf("for virtual key '%s'", tc.vkName))
+			assert.NotContains(t, shortCircuit.Error.Error.Message, schemas.ProviderAutoResolveErrorMessage)
+		})
+	}
+}
+
 // withAllKeys lets a test virtual key's provider config use every key of the provider, as a key
 // alias can only be resolved on a key the virtual key may use.
 func withAllKeys(pc configstoreTables.TableVirtualKeyProviderConfig) configstoreTables.TableVirtualKeyProviderConfig {

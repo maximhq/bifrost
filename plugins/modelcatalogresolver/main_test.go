@@ -292,7 +292,9 @@ func TestPreRequestHook(t *testing.T) {
 // OAuth passthrough) or brings its own direct key. Such a request is pinned to the provider of the route it came in
 // on only when the catalog cannot resolve the model, because a zero-key passthrough provider never
 // appears in the catalog. Whenever the catalog does resolve, its pick, candidates and fallbacks are
-// unchanged, and a routing allowlist that excludes the route's provider prevents the pin.
+// unchanged. A routing allowlist that excludes the route's provider prevents a direct key's pin but not
+// that of a request that skips key selection: that one is still bound for the provider, so governance
+// refuses it with the reason rather than the request failing provider validation with no reason at all.
 func TestKeySelectionBypass(t *testing.T) {
 	everyCandidate := []schemas.ModelProvider{schemas.Anthropic, schemas.Azure, schemas.OpenAI}
 	for _, tc := range []struct {
@@ -347,11 +349,26 @@ func TestKeySelectionBypass(t *testing.T) {
 			wantSelected: schemas.Anthropic,
 		},
 		{
-			name:        "an allowlist that excludes the route's provider prevents the pin",
+			name:         "an allowlist that excludes the route's provider still pins to it, so governance refuses it by name",
+			model:        "claude-sonnet-4-6",
+			skip:         true,
+			integration:  "anthropic",
+			allowed:      []schemas.ModelProvider{schemas.Bedrock},
+			wantSelected: schemas.Anthropic,
+		},
+		{
+			name:         "an empty allowlist, a virtual key that permits the model nowhere, still pins to the route's provider",
+			model:        "claude-sonnet-4-6",
+			skip:         true,
+			integration:  "anthropic",
+			allowed:      []schemas.ModelProvider{},
+			wantSelected: schemas.Anthropic,
+		},
+		{
+			name:        "without the flag an empty allowlist still resolves to nothing",
 			model:       "claude-sonnet-4-6",
-			skip:        true,
 			integration: "anthropic",
-			allowed:     []schemas.ModelProvider{schemas.Bedrock},
+			allowed:     []schemas.ModelProvider{},
 		},
 		{
 			name:        "without the flag a model the catalog does not serve still resolves to nothing",
@@ -479,6 +496,29 @@ func TestKeySelectionBypass(t *testing.T) {
 		}
 	})
 
+	t.Run("the hook pins the provider when governance's allowlist excludes it, leaving the refusal to governance", func(t *testing.T) {
+		plugin, err := Init(testCatalog(t), nil)
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		ctx := newTestContext()
+		ctx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
+		ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+		ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, []schemas.ModelProvider{})
+		req := &schemas.BifrostRequest{
+			RequestType: schemas.ChatCompletionRequest,
+			ChatRequest: &schemas.BifrostChatRequest{Model: "claude-sonnet-4-6"},
+		}
+		if err := plugin.PreRequestHook(ctx, req); err != nil {
+			t.Fatalf("PreRequestHook: %v", err)
+		}
+		provider, _, fallbacks := req.GetRequestFields()
+		if provider != schemas.Anthropic || len(fallbacks) != 0 {
+			t.Fatalf("got provider %q with fallbacks %v, want anthropic with none", provider, fallbacks)
+		}
+		requireLog(t, ctx, "key selection is bypassed, so pinned to the integration's provider anthropic")
+	})
+
 	t.Run("with the flag set a model the catalog serves keeps its catalog fallbacks and is not logged as a pin", func(t *testing.T) {
 		ctx, req := runHook(t, "shared-model")
 		provider, _, fallbacks := req.GetRequestFields()
@@ -499,6 +539,35 @@ func TestKeySelectionBypass(t *testing.T) {
 			}
 		}
 	})
+}
+
+// BenchmarkKeySelectionBypass is the cost of deciding whether to pin a request the catalog left
+// unresolved to its route's provider: for a request with the caller's own credential, and for one
+// that uses a configured key, which is never pinned.
+func BenchmarkKeySelectionBypass(b *testing.B) {
+	for _, bc := range []struct {
+		name    string
+		set     func(ctx *schemas.BifrostContext)
+		allowed []schemas.ModelProvider
+	}{
+		{name: "subscription/allowed", set: func(ctx *schemas.BifrostContext) { ctx.SetValue(schemas.BifrostContextKeySkipKeySelection, true) }, allowed: []schemas.ModelProvider{schemas.Anthropic}},
+		{name: "subscription/excluded", set: func(ctx *schemas.BifrostContext) { ctx.SetValue(schemas.BifrostContextKeySkipKeySelection, true) }, allowed: []schemas.ModelProvider{}},
+		{name: "direct key/allowed", set: func(ctx *schemas.BifrostContext) {
+			ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct"})
+		}, allowed: []schemas.ModelProvider{schemas.Anthropic}},
+		{name: "configured key", set: func(*schemas.BifrostContext) {}, allowed: []schemas.ModelProvider{schemas.Anthropic}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			ctx := newTestContext()
+			ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+			ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, bc.allowed)
+			bc.set(ctx)
+			b.ReportAllocs()
+			for b.Loop() {
+				keySelectionBypassProvider(ctx)
+			}
+		})
+	}
 }
 
 // catalogForTest returns a test model catalog that is cleaned up when the test
