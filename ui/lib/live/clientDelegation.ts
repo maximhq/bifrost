@@ -95,6 +95,14 @@ function commentaryChunks(text: string) {
 	return chunks;
 }
 
+// A manual task carries the exact snapshot already sent to the backend. An
+// automatic task takes its snapshot after the existing transcript settling delay.
+// 手动任务持有已发送给后端的字幕快照；自动任务按原有延迟等待字幕后再取快照。
+interface DelegationTask {
+	id: string | null;
+	context?: TranscriptFragment[];
+}
+
 /**
  * One instance per Live session, only in client mode. The media controller owns
  * the channel; this module owns transcript context, backend requests and their
@@ -107,6 +115,7 @@ export class ClientDelegation {
 	private transcript: TranscriptFragment[] = [];
 	private readonly seen = new Set<string>();
 	private pending = 0;
+	private manual?: DelegationTask;
 
 	constructor(
 		private backend: ClientBackend,
@@ -127,11 +136,33 @@ export class ClientDelegation {
 		const delegation = asObject(event.delegation);
 		if (delegation?.target !== "client" || typeof delegation.id !== "string" || !delegation.id || this.seen.has(delegation.id)) return;
 		this.seen.add(delegation.id);
-		void this.run(sessionId, delegation.id, typeof event.offset_ms === "number" ? event.offset_ms : undefined);
+		const offsetMs = typeof event.offset_ms === "number" ? event.offset_ms : undefined;
+		const manual = this.manual;
+		const manualContext = manual?.context;
+		if (manual?.id === null && manualContext) {
+			const context = this.contextAt(offsetMs);
+			// Only adopt an in-flight manual request with the same transcript snapshot.
+			// Fragment identity also distinguishes a later utterance with identical words.
+			// 只复用字幕快照完全相同、尚未完成的手动请求；即使后来重复说了同一句话也不合并。
+			if (context.length === manualContext.length && context.every((fragment, index) => fragment === manualContext[index])) {
+				// Return the result once, under the real Live delegation ID rather than null.
+				// 用官方委托 ID 返回同一请求的结果，不再额外返回一份手动调用结果。
+				manual.id = delegation.id;
+				return;
+			}
+		}
+		void this.run(sessionId, { id: delegation.id }, offsetMs);
 	}
 
 	request(sessionId: string) {
-		if (!this.pending && !this.abort.signal.aborted) void this.run(sessionId, null);
+		if (this.pending || this.abort.signal.aborted) return;
+		const task: DelegationTask = { id: null, context: this.transcript };
+		this.manual = task;
+		void this.run(sessionId, task);
+	}
+
+	private contextAt(offsetMs?: number) {
+		return offsetMs === undefined ? this.transcript : this.transcript.filter((fragment) => fragment.startMs <= offsetMs);
 	}
 
 	private commentary(delegationId: string | null, content: string) {
@@ -140,7 +171,7 @@ export class ClientDelegation {
 		}
 	}
 
-	private async run(sessionId: string, delegationId: string | null, offsetMs?: number) {
+	private async run(sessionId: string, task: DelegationTask, offsetMs?: number) {
 		const signal = this.abort.signal;
 		this.pending++;
 		this.onBusy(true);
@@ -148,17 +179,17 @@ export class ClientDelegation {
 			// The delegation event contains an ID, not a question. Use relevant
 			// transcript fragments up to its offset rather than subsequent speech.
 			// 委托事件仅含 ID，不含问题正文；以时间戳截取当时的对话，而非后续发言。
-			if (delegationId !== null) await new Promise((resolve) => setTimeout(resolve, TRANSCRIPT_SETTLE_MS));
+			if (task.context === undefined) await new Promise((resolve) => setTimeout(resolve, TRANSCRIPT_SETTLE_MS));
 			if (signal.aborted) return;
-			const context = this.transcript.filter((fragment) => offsetMs === undefined || fragment.startMs <= offsetMs);
+			const context = task.context ?? this.contextAt(offsetMs);
 			if (!context.some((fragment) => fragment.role === "user" && fragment.text.trim())) {
 				// A camera-only delegation may have no words to pass to the backend.
 				// 仅由画面触发的委托可能无文字上下文，不能虚构任务或白白调用后端。
-				this.commentary(delegationId, "No caller transcript is available for the text backend. Ask the caller to describe what they need.");
+				this.commentary(task.id, "No caller transcript is available for the text backend. Ask the caller to describe what they need.");
 				return;
 			}
 			const answer = await callBackend(this.backend, this.virtualKey, sessionId, context, signal);
-			if (!signal.aborted) this.commentary(delegationId, answer);
+			if (!signal.aborted) this.commentary(task.id, answer);
 		} catch (error) {
 			if (signal.aborted) return;
 			this.onError(error);
@@ -166,7 +197,7 @@ export class ClientDelegation {
 			// 页面展示原始 HTTP 错误；不要把原始报错或诊断细节注入语音模型。
 			try {
 				this.commentary(
-					delegationId,
+					task.id,
 					"The text backend could not complete the request. Tell the caller it failed, without inventing a result.",
 				);
 			} catch {
@@ -174,6 +205,7 @@ export class ClientDelegation {
 				// 事件通道可能已关闭，保留页面上原始报错。
 			}
 		} finally {
+			if (this.manual === task) this.manual = undefined;
 			this.pending--;
 			if (!signal.aborted) this.onBusy(this.pending > 0);
 		}
@@ -183,6 +215,7 @@ export class ClientDelegation {
 		if (this.abort.signal.aborted) return;
 		this.abort.abort();
 		this.transcript = [];
+		this.manual = undefined;
 		this.seen.clear();
 		this.onBusy(false);
 	}

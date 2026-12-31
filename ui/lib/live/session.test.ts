@@ -277,6 +277,7 @@ describe("Live WebRTC playground", () => {
 		const delegation = '{"type":"session.delegation.created","offset_ms":250,"delegation":{"id":"task_1","target":"client"}}';
 		peer.channel.receive(delegation);
 		peer.channel.receive(delegation);
+		view.controller.requestBackend();
 		peer.channel.receive('{"type":"session.delegation.created","delegation":{"id":"ignored","target":"responses"}}');
 		peer.channel.receive('{"type":"session.input_transcript.delta","delta":"later","start_ms":400,"end_ms":500}');
 		http.mockResolvedValueOnce(backendResponse("A concise result."));
@@ -323,6 +324,80 @@ describe("Live WebRTC playground", () => {
 		});
 	});
 
+	it("reuses an in-flight manual backend request for an automatic delegation with the same transcript", async () => {
+		vi.useFakeTimers();
+		const view = setup();
+		await view.controller.start({ ...config, clientBackend: { provider: "gemini", model: "gemini-test" } });
+		peer.channel.receive('{"type":"session.started"}');
+		peer.channel.receive('{"type":"session.input_transcript.delta","delta":"Explain this","start_ms":1,"end_ms":2}');
+		let resolve!: (response: Response) => void;
+		http.mockImplementationOnce(
+			() =>
+				new Promise<Response>((done) => {
+					resolve = done;
+				}),
+		);
+		view.controller.requestBackend();
+		const delegation = '{"type":"session.delegation.created","offset_ms":3,"delegation":{"id":"task_1","target":"client"}}';
+		peer.channel.receive(delegation);
+		peer.channel.receive(delegation);
+		expect(view.state()?.backendBusy).toBe(true);
+		expect(http).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(300);
+		expect(http).toHaveBeenCalledTimes(2);
+		resolve(backendResponse("The shared answer."));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(view.state()?.backendBusy).toBe(false);
+		expect(peer.channel.send).toHaveBeenCalledTimes(1);
+		expect(JSON.parse(peer.channel.send.mock.calls[0][0])).toMatchObject({
+			type: "session.commentary.append",
+			delegation_id: "task_1",
+			content: "The shared answer.",
+		});
+	});
+
+	it.each([
+		{ nextTranscript: false, secondId: "distinct_task" },
+		{ nextTranscript: true, secondId: "new_question" },
+	])("preserves separate automatic tasks ($secondId) while a manual request is pending", async ({ nextTranscript, secondId }) => {
+		vi.useFakeTimers();
+		const view = setup();
+		await view.controller.start({ ...config, clientBackend: { provider: "gemini", model: "gemini-test" } });
+		peer.channel.receive('{"type":"session.started"}');
+		peer.channel.receive('{"type":"session.input_transcript.delta","delta":"Explain this","start_ms":1,"end_ms":2}');
+		let resolve!: (response: Response) => void;
+		http.mockImplementationOnce(
+			() =>
+				new Promise<Response>((done) => {
+					resolve = done;
+				}),
+		);
+		view.controller.requestBackend();
+		if (nextTranscript) {
+			// The same words spoken again are a new input, not the old transcript snapshot.
+			// 同一句话再次说出也属于新的输入，不能与旧字幕快照合并。
+			peer.channel.receive('{"type":"session.input_transcript.delta","delta":"Explain this","start_ms":2000,"end_ms":2001}');
+		} else {
+			peer.channel.receive('{"type":"session.delegation.created","offset_ms":3,"delegation":{"id":"task_1","target":"client"}}');
+		}
+		peer.channel.receive(
+			JSON.stringify({ type: "session.delegation.created", offset_ms: 2002, delegation: { id: secondId, target: "client" } }),
+		);
+		http.mockResolvedValueOnce(backendResponse("Separate answer."));
+		await vi.advanceTimersByTimeAsync(300);
+		expect(http).toHaveBeenCalledTimes(3);
+		expect(view.state()?.backendBusy).toBe(true);
+		expect(JSON.parse(peer.channel.send.mock.calls[0][0])).toMatchObject({ delegation_id: secondId, content: "Separate answer." });
+		resolve(backendResponse("Original answer."));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(view.state()?.backendBusy).toBe(false);
+		expect(peer.channel.send).toHaveBeenCalledTimes(2);
+		expect(JSON.parse(peer.channel.send.mock.calls[1][0])).toMatchObject({
+			delegation_id: nextTranscript ? null : "task_1",
+			content: "Original answer.",
+		});
+	});
+
 	it("collects transcript deltas arriving shortly after delegation and skips a camera-only request without text", async () => {
 		vi.useFakeTimers();
 		const view = setup();
@@ -349,9 +424,13 @@ describe("Live WebRTC playground", () => {
 		const raw = '{ "error": { "message": "Forbidden", "future": 42 } }\n';
 		http.mockResolvedValueOnce(new Response(raw, { status: 403 }));
 		view.controller.requestBackend();
+		peer.channel.receive('{"type":"session.delegation.created","delegation":{"id":"failed_task","target":"client"}}');
 		await vi.waitFor(() => expect(view.state()?.backendBusy).toBe(false));
 		expect(view.state()).toMatchObject({ status: "connected", issue: { code: "backend", detail: "HTTP 403\n" + raw } });
 		expect(view.events).toContainEqual(expect.objectContaining({ direction: "in", raw, type: "Backend HTTP 403" }));
+		expect(http).toHaveBeenCalledTimes(2);
+		expect(peer.channel.send).toHaveBeenCalledTimes(1);
+		expect(JSON.parse(peer.channel.send.mock.calls[0][0])).toMatchObject({ delegation_id: "failed_task" });
 		expect(JSON.parse(peer.channel.send.mock.calls[0][0]).content).not.toContain("Forbidden");
 	});
 
@@ -385,6 +464,7 @@ describe("Live WebRTC playground", () => {
 				}),
 		);
 		view.controller.requestBackend();
+		peer.channel.receive('{"type":"session.delegation.created","delegation":{"id":"cancelled_task","target":"client"}}');
 		const signal = http.mock.calls[1][1].signal as AbortSignal;
 		expect(signal.aborted).toBe(false);
 		view.controller.end();
