@@ -132,7 +132,7 @@ ctx := context.Background()
 ctx = context.WithValue(ctx, schemas.BifrostContextKeyAPIKeyName, "openai-key-1")
 ```
 
-Note: Both mechanisms reference a stored key (not the raw secret). The gateway resolves the key against configured provider keys and applies model allowlists, denylists, and deployment mapping. When an explicit key ID or name is supplied, weighted selection is bypassed and the referenced key is used directly. The pin applies only to the first provider of the chain, its retries included, a key pinned by a routing rule takes its place, and a [direct key](#direct-keys) takes precedence over both; see [API key selection](/providers/request-options#api-key-selection).
+Note: Both mechanisms reference a stored key (not the raw secret). The gateway resolves the key against configured provider keys and applies model allowlists, denylists, and deployment mapping. When an explicit key ID or name is supplied, weighted selection is bypassed and the referenced key is used directly. The pin applies only to the first provider of the chain, its retries included, a key pinned by a [router target](/features/routers#targets) takes its place, and a [direct key](#direct-keys) takes precedence over both; see [API key selection](/providers/request-options#api-key-selection).
 
 ```bash
 # Example: request referencing a stored key name that doesn't exist

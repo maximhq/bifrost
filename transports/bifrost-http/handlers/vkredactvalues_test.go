@@ -61,7 +61,7 @@ func decodeVKGetValue(t *testing.T, ctx *fasthttp.RequestCtx) string {
 func TestVirtualKeyRedactValues_Database(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{}}
 	active := true
 	if err := store.CreateVirtualKey(context.Background(), &configstoreTables.TableVirtualKey{
 		ID: "vk-redact", Name: "redact", Value: *schemas.NewSecretVar(redactTestValue), IsActive: &active,

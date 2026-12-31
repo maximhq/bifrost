@@ -41,48 +41,6 @@ func SetImagesHeader(headers map[string]string, request *schemas.BifrostDecision
 	}
 }
 
-// typesafeModel is one entry of the static model catalog.
-type typesafeModel struct {
-	ID          string
-	Name        string
-	Description string
-	ReleaseDate string
-}
-
-// typesafeModels is the pinned jev catalog: merged into the live listing
-// (which carries the aliases only) and served alone when the live call fails
-// against the default endpoint. Mirrored in the hosted datasheet. Aliases
-// resolve upstream, so the version each serves moves without a code change.
-var typesafeModels = []typesafeModel{
-	{
-		ID:          "jev-1.13.0",
-		Name:        "Jev 1.13.0",
-		Description: "TypeSafe's System One Model: Jev, version 1.13.0",
-		// The SDKs validate release_date on every listed model; 1.13.0 shipped
-		// at the same instant its aliases were minted.
-		ReleaseDate: "2026-09-10T18:38:01.391457+00:00",
-	},
-	{
-		ID:          "jev-1.14.0",
-		Name:        "Jev 1.14.0",
-		Description: "TypeSafe's System One Model: Jev, version 1.14.0, which also answers box questions",
-		// First served as jev-preview, so it carries that alias's instant.
-		ReleaseDate: "2026-09-10T18:39:06.057655+00:00",
-	},
-	{
-		ID:          "jev-latest",
-		Name:        "Jev (latest)",
-		Description: "The latest iteration of TypeSafe's System One Model: Jev",
-		ReleaseDate: "2026-09-10T18:38:01.391457+00:00",
-	},
-	{
-		ID:          "jev-preview",
-		Name:        "Jev (preview)",
-		Description: "A preview version of `jev-latest`: should be better in most ways",
-		ReleaseDate: "2026-09-10T18:39:06.057655+00:00",
-	},
-}
-
 // TypesafeNativeModel is one entry of the native model-listing shape.
 type TypesafeNativeModel struct {
 	Name        string `json:"name"`
@@ -99,15 +57,11 @@ type TypesafeNativeListModelsResponse struct {
 // ToTypesafeNativeListModelsResponse converts a Bifrost model listing into the
 // native shape, restoring bare upstream model names. Description and
 // release_date come from the upstream entry the provider carried on
-// ProviderExtra, falling back to the pinned catalog.
+// ProviderExtra; a model the endpoint did not list carries neither.
 func ToTypesafeNativeListModelsResponse(resp *schemas.BifrostListModelsResponse) *TypesafeNativeListModelsResponse {
 	native := &TypesafeNativeListModelsResponse{Models: []TypesafeNativeModel{}}
 	if resp == nil {
 		return native
-	}
-	catalog := make(map[string]typesafeModel, len(typesafeModels))
-	for _, model := range typesafeModels {
-		catalog[model.ID] = model
 	}
 	for _, model := range resp.Data {
 		// IDs are "<provider>/<name>", where provider is "typesafe" or the
@@ -121,9 +75,6 @@ func ToTypesafeNativeListModelsResponse(resp *schemas.BifrostListModelsResponse)
 		if len(model.ProviderExtra) > 0 && sonic.Unmarshal(model.ProviderExtra, &upstream) == nil {
 			entry.Description = upstream.Description
 			entry.ReleaseDate = upstream.ReleaseDate
-		} else if known, ok := catalog[name]; ok {
-			entry.Description = known.Description
-			entry.ReleaseDate = known.ReleaseDate
 		}
 		native.Models = append(native.Models, entry)
 	}

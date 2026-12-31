@@ -14,7 +14,7 @@ import (
 
 // authQuery returns the query parameter the credential is sent in, or "" for other auth types.
 func (e *endpoint) authQuery() string {
-	if e.cfg.Auth.Type == schemas.RelayAuthQuery {
+	if e.cfg.AuthType() == schemas.RelayAuthQuery {
 		return e.cfg.Auth.QueryParam
 	}
 	return ""
@@ -22,7 +22,7 @@ func (e *endpoint) authQuery() string {
 
 // authHeader returns the header the credential is sent in, or "" for other auth types.
 func (e *endpoint) authHeader() string {
-	switch e.cfg.Auth.Type {
+	switch e.cfg.AuthType() {
 	case schemas.RelayAuthHeader:
 		return e.cfg.Auth.HeaderName
 	case schemas.RelayAuthBearer, schemas.RelayAuthBasic, schemas.RelayAuthAWSSigV4:
@@ -95,7 +95,7 @@ func (e *endpoint) secret() string {
 // applyAuth injects the credential into the upstream request per the configured auth type.
 func (e *endpoint) applyAuth(ctx *schemas.BifrostContext, httpReq *http.Request) *schemas.BifrostError {
 	value := e.secret()
-	switch e.cfg.Auth.Type {
+	switch e.cfg.AuthType() {
 	case schemas.RelayAuthBearer:
 		if value != "" {
 			httpReq.Header.Set("Authorization", "Bearer "+value)

@@ -1,5 +1,5 @@
 // Unified async team selector — the single way to pick a governance team
-// (routing rules, model limits, pricing overrides).
+// (model routers, model limits, pricing overrides).
 //
 // Lives in OSS because the governance teams endpoint (/governance/teams) is
 // OSS. It reads the same teams table as the enterprise /teams list — the ids

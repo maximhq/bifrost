@@ -425,6 +425,80 @@ An invalid entry stops Bifrost at startup.
 
 ---
 
+## Returning to your own page after sign-in
+
+When an OAuth sign-in ends, Bifrost shows the browser one of its own result pages. If you start sign-ins from your own application, or want the user back on a particular dashboard page, send a `return_url` in the request that starts the sign-in. Bifrost redirects the browser there once the provider responds.
+
+`return_url` takes one of two forms:
+
+- **A dashboard page**: a path under `/workspace/`, such as `/workspace/home?tab=access`. It needs no setup. If Bifrost is served under a URL prefix, write the path without the prefix; Bifrost adds it.
+- **Your own page**: an absolute URL, such as `https://app.example.com/mcp/connected`. Its origin must be on the OAuth return URL allowlist described below.
+
+Bifrost adds these query parameters to the page, keeping any you sent:
+
+| Parameter | Value |
+| --------- | ----- |
+| `status`  | `success` or `failed` |
+| `error`   | A message to show the user, on `failed` only |
+| `tools`, `client` | `tools=pending` and the MCP server's name, on a user's own sign-in that succeeded but whose tools could not be loaded yet. Connecting again retries |
+
+```bash
+curl -X POST http://localhost:8080/api/mcp/client/mcp_client_abc123/reauthorize \
+  -H "Content-Type: application/json" \
+  -d '{"return_url": "https://app.example.com/mcp/connected"}'
+```
+
+Every request that starts a sign-in accepts it: creating an OAuth server, verifying one declared in `config.json`, reauthorizing, reauthorizing with a new client, and a user's own [sign-in or re-authentication](../sessions#start-a-sign-in). A `return_url` that is neither form is refused with `400` and no sign-in starts.
+
+<Note>
+Treat `status` as a hint for what to show, not as proof. Anyone can open your page with `status=success` in the address, so check the server's or the session's state before acting on it.
+</Note>
+
+### OAuth return URL allowlist
+
+An absolute `return_url` is accepted only when its origin is listed. The list is empty by default, so until you add an origin only dashboard pages can be returned to.
+
+- Entries are origins: scheme, host and optional port, with no path or query (`https://app.example.com`, `http://localhost:3000`).
+- Entries must use `https`, except for `localhost`. Wildcards are not accepted.
+- Any page on a listed origin can be returned to, so list only origins you control.
+- Changing the list over the API or in the UI requires dashboard authentication.
+- If an origin is removed while a sign-in is in progress, that sign-in ends on Bifrost's own result page.
+
+<Tabs>
+<Tab title="Web UI">
+
+Open **MCP Settings** and add each origin under **OAuth Return URL Allowlist** (press Enter or comma after each one), then save.
+
+</Tab>
+<Tab title="API">
+
+`PUT /api/config` takes the whole `client_config`, so read the current one, set `mcp_oauth_return_url_allowlist`, and send it back. Both calls need the admin credentials:
+
+```bash
+curl -s -u "$BIFROST_ADMIN_USER:$BIFROST_ADMIN_PASSWORD" http://localhost:8080/api/config \
+  | jq '{client_config: (.client_config + {mcp_oauth_return_url_allowlist: ["https://app.example.com"]})}' \
+  | curl -X PUT -u "$BIFROST_ADMIN_USER:$BIFROST_ADMIN_PASSWORD" http://localhost:8080/api/config \
+      -H "Content-Type: application/json" -d @-
+```
+
+A `client_config` without `mcp_oauth_return_url_allowlist` keeps the current list; `"mcp_oauth_return_url_allowlist": []` clears it. Changing it while dashboard authentication is off returns `403`.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "client": {
+    "mcp_oauth_return_url_allowlist": ["https://app.example.com"]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+---
+
 ## Token management
 
 ### Status

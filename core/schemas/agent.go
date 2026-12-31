@@ -1,7 +1,9 @@
 package schemas
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 )
@@ -26,12 +28,68 @@ type AgentGatewayAuthPolicy struct {
 	EnforceAuthentication func() bool
 }
 
+// AgentsConfig has Init build the agent runtime over the agent registrations the account serves
+// (GetConfiguredAgents, GetConfigForAgent), reached through the Bifrost agent methods
+// (ReloadAgentRegistration, RemoveAgentRegistration, AgentProtocolHandler, ...). The runtime traces
+// with the client's tracer (BifrostConfig.Tracer) and runs the A2A hooks of the client's plugin
+// pipeline.
+//
+// Push notifications need both PushStore and ExternalURL: without either they are neither
+// supported nor advertised. ExternalURL, RawCapture and PrivateAllowlist are read on every use, so a
+// change applies without a restart. GRPCBaseDomain and GRPCPort advertise a per-agent gRPC interface
+// on served cards (<agent-name>.<GRPCBaseDomain>:<GRPCPort>); the caller owns the gRPC listener.
+type AgentsConfig struct {
+	PushStore                 AgentPushStore         // push configurations and their deliveries; nil leaves push unsupported
+	AuthPolicy                AgentGatewayAuthPolicy // whether served cards require the virtual-key scheme
+	ExternalURL               func() string          // public base URL for served cards and push callbacks; nil or "" disables push
+	RawCapture                func() bool            // whether raw request and response bodies are kept
+	PrivateAllowlist          func() []string        // operator-approved private destinations
+	GRPCBaseDomain            string                 // domain of the advertised gRPC interface; "" advertises none
+	GRPCPort                  int                    // port of the advertised gRPC interface
+	AllowPrivatePushCallbacks bool                   // lets push deliveries reach private addresses; test environments only
+}
+
+// AgentPushStore is the durable persistence contract for the agent push relay: push
+// configurations and their deliveries are state the agent runtime owns, not configuration, so they
+// are read and written here rather than served by the account. The getters report a missing row as
+// (nil, nil), so implementations need no shared error sentinel.
+type AgentPushStore interface {
+	// PrepareAgentPushConfig seals a registration's callback secrets and returns the
+	// save to run later; an error means they cannot be stored here. Explicit
+	// registration calls it before any upstream change.
+	PrepareAgentPushConfig(config *AgentPushConfig) (func(ctx context.Context) error, error)
+	SaveAgentPushConfig(ctx context.Context, config *AgentPushConfig) error
+	// BindAgentPushConfigTask attaches a task id to a pending embedded push
+	// config identified by its ingress token hash and exact internal pending
+	// task id. It must not touch rows that have already been bound.
+	BindAgentPushConfigTask(ctx context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error
+	// GetAgentPushConfig is the delivery read: it returns the callback secrets.
+	GetAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (*AgentPushConfig, error)
+	// GetAgentPushConfigMetadata is the protocol read: the same row without
+	// its callback secrets, which protocol responses never return.
+	GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*AgentPushConfig, error)
+	// The ingress lookup and both lists need only metadata; a store may leave
+	// the callback secrets out of their results.
+	GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentName, hash string) (*AgentPushConfig, error)
+	ListAgentPushConfigs(ctx context.Context, agentName, taskID string) ([]AgentPushConfig, error)
+	ListAgentPushConfigsPaginated(ctx context.Context, query AgentPushConfigQuery) ([]AgentPushConfig, int64, error)
+	ListAgentPushConfigAgentNames(ctx context.Context) ([]string, error)
+	DeleteAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (bool, error)
+	DeletePendingAgentPushConfig(ctx context.Context, agentName, ingressTokenHash, pendingTaskID string) (bool, error)
+	CreateAgentPushDeliveryIfNotExists(ctx context.Context, delivery *AgentPushDelivery) (bool, error)
+	ListDueAgentPushDeliveries(ctx context.Context, now time.Time, limit int) ([]AgentPushDelivery, error)
+	ClaimAgentPushDelivery(ctx context.Context, id, runnerID string, leaseUntil time.Time) (*AgentPushDelivery, error)
+	UpdateAgentPushDeliveryOutcome(ctx context.Context, delivery *AgentPushDelivery, runnerID string, leaseUntil time.Time) error
+	PruneAgentPushDeliveries(ctx context.Context, before time.Time) error
+}
+
 // UpstreamAuth configures authentication and TLS for one upstream endpoint.
 // Agent Gateway supports only shared, noninteractive credentials.
 type UpstreamAuth struct {
 	Type            MCPAuthType          `json:"type"`
 	Headers         map[string]SecretVar `json:"headers,omitempty"`
 	OAuth           *UpstreamOAuthConfig `json:"oauth,omitempty"`
+	AWSSigV4        *AWSSigV4Config      `json:"aws_sigv4,omitempty"` // required when Type is aws_sigv4
 	SecuritySchemes []string             `json:"security_schemes,omitempty"`
 	Advanced        bool                 `json:"advanced,omitempty"`
 	TLS             *UpstreamTLSConfig   `json:"tls,omitempty"`
@@ -56,6 +114,12 @@ type UpstreamTLSConfig struct {
 	ClientKeyPEM       *SecretVar `json:"client_key_pem,omitempty"`
 }
 
+// UsesAWSSigV4 reports whether requests are signed with Bifrost's AWS identity.
+func (a *UpstreamAuth) UsesAWSSigV4() bool {
+	return a != nil && a.Type == MCPAuthTypeAWSSigV4
+}
+
+// Redacted returns a copy of a with every credential masked, for management reads.
 func (a *UpstreamAuth) Redacted() *UpstreamAuth {
 	if a == nil {
 		return nil
@@ -73,6 +137,7 @@ func (a *UpstreamAuth) Redacted() *UpstreamAuth {
 		oauth.Scopes = slices.Clone(a.OAuth.Scopes)
 		copy.OAuth = &oauth
 	}
+	copy.AWSSigV4 = a.AWSSigV4.Redacted()
 	if a.TLS != nil {
 		tlsConfig := *a.TLS
 		tlsConfig.CACertPEM = a.TLS.CACertPEM.FullyRedacted()
@@ -81,6 +146,80 @@ func (a *UpstreamAuth) Redacted() *UpstreamAuth {
 		copy.TLS = &tlsConfig
 	}
 	return &copy
+}
+
+// MergeRedacted puts stored's credentials back, in place, wherever a carries their masked
+// placeholders: the management API returns credentials masked, so a form that sends a saved
+// upstream auth back carries placeholders. Only a masked placeholder keeps the stored value; an
+// env. or vault reference is a new value and stays as sent. A placeholder with no stored value to
+// stand for is an error. A nil a has nothing to merge.
+func (a *UpstreamAuth) MergeRedacted(stored *UpstreamAuth) error {
+	if a == nil {
+		return nil
+	}
+	for name, value := range a.Headers {
+		if !value.IsMaskedPlaceholder() {
+			continue
+		}
+		if stored == nil {
+			return fmt.Errorf("cannot preserve missing upstream auth header %q", name)
+		}
+		storedValue, ok := stored.Headers[name]
+		if !ok {
+			return fmt.Errorf("cannot preserve missing upstream auth header %q", name)
+		}
+		a.Headers[name] = storedValue
+	}
+	if a.OAuth != nil {
+		if stored == nil || stored.OAuth == nil {
+			if a.OAuth.ClientID.IsMaskedPlaceholder() || a.OAuth.ClientSecret.IsMaskedPlaceholder() {
+				return errors.New("cannot preserve missing upstream OAuth credentials")
+			}
+		} else {
+			if a.OAuth.ClientID.IsMaskedPlaceholder() {
+				a.OAuth.ClientID = stored.OAuth.ClientID
+			}
+			if a.OAuth.ClientSecret.IsMaskedPlaceholder() {
+				a.OAuth.ClientSecret = stored.OAuth.ClientSecret
+			}
+		}
+	}
+	if block := a.AWSSigV4; block != nil {
+		var kept AWSSigV4Config
+		if stored != nil && stored.AWSSigV4 != nil {
+			kept = *stored.AWSSigV4
+		}
+		if block.Region.IsMaskedPlaceholder() && kept.Region == nil || block.RoleARN.IsMaskedPlaceholder() && kept.RoleARN == nil ||
+			block.ExternalID.IsMaskedPlaceholder() && kept.ExternalID == nil || block.SessionName.IsMaskedPlaceholder() && kept.SessionName == nil {
+			return errors.New("cannot preserve missing upstream aws_sigv4 settings")
+		}
+		block.KeepMaskedFrom(&kept)
+	}
+	if a.TLS != nil {
+		var storedTLS UpstreamTLSConfig
+		if stored != nil && stored.TLS != nil {
+			storedTLS = *stored.TLS
+		}
+		if a.TLS.CACertPEM.IsMaskedPlaceholder() {
+			if storedTLS.CACertPEM == nil {
+				return errors.New("cannot preserve missing upstream TLS CA certificate")
+			}
+			a.TLS.CACertPEM = storedTLS.CACertPEM
+		}
+		if a.TLS.ClientCertPEM.IsMaskedPlaceholder() {
+			if storedTLS.ClientCertPEM == nil {
+				return errors.New("cannot preserve missing upstream TLS client certificate")
+			}
+			a.TLS.ClientCertPEM = storedTLS.ClientCertPEM
+		}
+		if a.TLS.ClientKeyPEM.IsMaskedPlaceholder() {
+			if storedTLS.ClientKeyPEM == nil {
+				return errors.New("cannot preserve missing upstream TLS client key")
+			}
+			a.TLS.ClientKeyPEM = storedTLS.ClientKeyPEM
+		}
+	}
+	return nil
 }
 
 // AgentRegistration is the durable Agent Gateway registration model. It is the
@@ -153,6 +292,21 @@ func (r AgentRegistration) Redacted() AgentRegistrationView {
 		CreatedAt:                              r.CreatedAt,
 		UpdatedAt:                              r.UpdatedAt,
 	}
+}
+
+// MergeRedacted puts stored's credentials back, in place, wherever r's discovery or runtime auth
+// carries their masked placeholders (UpstreamAuth.MergeRedacted), so an update that sends a saved
+// registration back keeps its secrets. stored is the registration as the database holds it; with
+// none, a masked placeholder is an error.
+func (r *AgentRegistration) MergeRedacted(stored *AgentRegistration) error {
+	var discovery, runtime *UpstreamAuth
+	if stored != nil {
+		discovery, runtime = stored.DiscoveryAuth, stored.RuntimeAuth
+	}
+	if err := r.DiscoveryAuth.MergeRedacted(discovery); err != nil {
+		return err
+	}
+	return r.RuntimeAuth.MergeRedacted(runtime)
 }
 
 // AgentPushConfig is the durable record of one downstream push callback

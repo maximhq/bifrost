@@ -52,7 +52,7 @@ Each block lists what the cases must prove and the sections they go in. For ever
 **A new or changed connection type or transport** (CONN, FAIL, NET, SYNC):
 - Every auth type that applies; create, update, delete, reconnect.
 - Protocol version negotiation, streamed responses, notifications, long calls and `tool_execution_timeout`.
-- The upstream down at create (the client stays unstable with its `last_failure`), dropped mid-call, recovering on its own.
+- The upstream down at create or enable: an HTTP or SSE client answers 422 with the server's refusal, writes no row and leaves its name free (sticky and per call); a stdio client whose command is not on Bifrost's PATH answers 400 and writes no row; one whose command is found but whose process does not start (an unset variable it lists, a server that exits) is saved and stays unstable with its `last_failure` (its 500 `saved_not_applied` is pinned in Go tests, not here). Then down after the create (the client turns unstable with its `last_failure`), dropped mid-call, recovering on its own.
 - Tool sync on the interval, on `tools/list_changed` and on refresh-tools.
 - Through a proxy, with `no_proxy`, and with idle cuts.
 

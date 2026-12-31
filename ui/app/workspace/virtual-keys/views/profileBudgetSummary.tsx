@@ -6,16 +6,9 @@ import { formatCurrency } from "@/lib/utils/governance";
 import { useTranslation } from "react-i18next";
 import { profileBudgetBarClass, profileBudgetBarPercent, type ProfileBudgetSummary as Summary } from "../hooks/useVirtualKeyUsage.utils";
 
-// One bar for a key several access profiles pay for: red only when none of them can pay.
-export function ProfileBudgetSummary({
-	summary,
-	calendarAligned,
-	sharedNote,
-}: {
-	summary: Summary;
-	calendarAligned?: boolean;
-	sharedNote?: string;
-}) {
+// One bar for a key several access profiles pay for: red only when none of them can pay. Reset labels
+// use each profile's own mode, since the profiles can differ.
+export function ProfileBudgetSummary({ summary, sharedNote }: { summary: Summary; sharedNote?: string }) {
 	const { t } = useTranslation("models");
 	const { t: tc } = useTranslation("common");
 	const pct = profileBudgetBarPercent(summary);
@@ -35,7 +28,7 @@ export function ProfileBudgetSummary({
 								{t("virtualKeys.profileCount", { count: summary.lines.length })}
 							</span>
 						</span>
-						<span className="text-muted-foreground text-xs">{formatResetDuration(tc, summary.resetDuration, calendarAligned)}</span>
+						<span className="text-muted-foreground text-xs">{formatResetDuration(tc, summary.resetDuration, summary.calendarAligned)}</span>
 					</div>
 					<Progress aria-label={tc("budgetDisplay.usageAria")} value={pct} className={cn("h-1.5", profileBudgetBarClass(summary))} />
 				</div>
@@ -48,7 +41,7 @@ export function ProfileBudgetSummary({
 							<span className="shrink-0">
 								{l.limit === undefined
 									? t("virtualKeys.profileNoBudget")
-									: `${formatCurrency(l.used)} / ${formatCurrency(l.limit)}${l.resetDuration ? ` · ${formatResetDuration(tc, l.resetDuration, calendarAligned)}` : ""}`}
+									: `${formatCurrency(l.used)} / ${formatCurrency(l.limit)}${l.resetDuration ? ` · ${formatResetDuration(tc, l.resetDuration, l.calendarAligned)}` : ""}`}
 							</span>
 						</li>
 					))}

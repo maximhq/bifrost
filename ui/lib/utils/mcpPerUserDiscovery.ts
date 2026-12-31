@@ -3,7 +3,7 @@
 // pickers that list a server's tools.
 
 import i18n from "@/lib/i18n";
-import type { MCPAuthType, MCPClient, MCPClientConfig, MCPConnectionType } from "@/lib/types/mcp";
+import type { MCPAuthType, MCPClient, MCPClientConfig, MCPConnectionType, MCPLastUserCredentialInUse } from "@/lib/types/mcp";
 import type { MCPSessionRow } from "@/lib/types/mcpSessions";
 import { formatRelativePast } from "@/lib/utils/mcpCredential";
 
@@ -16,6 +16,35 @@ const PER_USER_AUTH_TYPES: ReadonlySet<MCPAuthType> = new Set(["per_user_oauth",
  */
 export function supportsPerUserDiscovery(authType?: MCPAuthType, connectionType?: MCPConnectionType): boolean {
 	return !!authType && PER_USER_AUTH_TYPES.has(authType) && connectionType !== "openapi";
+}
+
+/**
+ * supportsLastUserCredential reports whether a server of this auth type can
+ * refresh its tool list with a user's sign-in when its admin sign-in has expired.
+ */
+export function supportsLastUserCredential(authType?: MCPAuthType): boolean {
+	return authType === "per_user_oauth";
+}
+
+/** lastUserCredentialOn is the effective setting: the server's own value, or the global one while it inherits. */
+export function lastUserCredentialOn(config: Pick<MCPClientConfig, "last_user_credential"> | undefined, globalValue: boolean): boolean {
+	const own = config?.last_user_credential ?? "inherit";
+	return own === "inherit" ? globalValue : own === "enabled";
+}
+
+/** lastUserCredentialUser names whose sign-in is refreshing the tool list in place of the admin's. */
+export function lastUserCredentialUser(inUse: MCPLastUserCredentialInUse): string {
+	switch (inUse.auth_mode) {
+		case "vk":
+			return i18n.t("registry.view.lastUserCredentialInUseVirtualKey", {
+				ns: "mcp",
+				name: inUse.virtual_key?.name || inUse.virtual_key?.id || "-",
+			});
+		case "session":
+			return i18n.t("registry.view.lastUserCredentialInUseSession", { ns: "mcp" });
+		default:
+			return i18n.t("registry.view.lastUserCredentialInUseUser", { ns: "mcp", name: inUse.user?.name || inUse.user_id || "-" });
+	}
 }
 
 /** perUserDiscoveryOn reports whether config has per-caller discovery. */

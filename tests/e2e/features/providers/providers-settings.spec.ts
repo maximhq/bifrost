@@ -1,7 +1,6 @@
 import { expect, test } from "../../core/fixtures/base.fixture";
 import type { Page } from "@playwright/test";
 import { createHTTPClientData } from "../mcp-registry/mcp-registry.data";
-import { providersApi } from "../../core/actions/api";
 
 // All describes below mutate config fields on the same shared singleton
 // "openai" provider row (concurrency, buffer size, timeouts, proxy/network
@@ -912,92 +911,109 @@ test.describe("Provider Settings", () => {
     });
   });
 
-  // Azure honours openai_config.disable_store on its Responses requests, so its config sheet carries
-  // the OpenAI Config tab. The shared e2e config has no azure provider: the test adds one when it is
-  // missing and removes what it added. An existing azure provider is put back as it was found.
+  // disable_store is honoured by openai, fireworks, azure, bedrock, bedrock_mantle and vertex. The shared e2e
+  // config ships only openai, so the azure, bedrock and vertex cases add the provider and delete it afterwards.
   test.describe("OpenAI Config Tab", () => {
-    // Cleanup runs in afterEach so a cleanup failure cannot replace the test's own failure.
-    let created = false;
-    let original: Record<string, unknown> | undefined;
-
-    test.afterEach(async ({ providersPage, request }) => {
-      if (created) {
-        try {
+    for (const provider of ["openai", "azure", "bedrock", "vertex"]) {
+      test(`should enable disable_store on ${provider} and keep it after a reload`, async ({
+        providersPage,
+        providerSettingsPage,
+      }) => {
+        const page = providerSettingsPage.page;
+        const storeSwitch = providerSettingsPage.getDisableStoreSwitch();
+        const openTab = async () => {
           await providersPage.goto();
-          await providersPage.deleteProvider("azure", { skipToastWait: true });
-        } catch (error) {
-          console.error("[CLEANUP] failed to delete the azure provider this test added:", error);
+          await providersPage.selectProvider(provider);
+          await providerSettingsPage.selectConfigTab("openai-config");
+        };
+        await providersPage.goto();
+        let created = false;
+        if (!(await providersPage.providerExists(provider))) {
+          await providersPage.addKnownProviderFromDropdown(provider);
+          created = true;
         }
-      } else if (original) {
-        try {
-          // The PUT keeps a field it does not carry, so send openai_config even when it was unset.
-          await providersApi.update(request, "azure", {
-            ...original,
-            openai_config: original.openai_config ?? null,
-          });
-        } catch (error) {
-          console.error("[CLEANUP] failed to restore the azure provider's original config:", error);
-        }
-      }
-      created = false;
-      original = undefined;
-    });
+        await openTab();
+        await expect(page.getByTestId("provider-config-openai-content")).toBeVisible();
+        const original = (await storeSwitch.getAttribute("data-state")) === "checked";
 
-    test("should keep Azure's Disable Store setting after a reload, turned on and then off", async ({
+        try {
+          // Start from off so the test always exercises turning it on.
+          if (original) {
+            await storeSwitch.click();
+            await providerSettingsPage.saveOpenAIConfig(provider);
+          }
+          await expect(storeSwitch).toHaveAttribute("data-state", "unchecked");
+          await storeSwitch.click();
+          const body = await providerSettingsPage.saveOpenAIConfig(provider);
+          expect(body.openai_config).toEqual({ disable_store: true });
+
+          await page.reload();
+          await openTab();
+          await expect(storeSwitch).toHaveAttribute("data-state", "checked");
+          if (provider !== "openai") {
+            await expect(providerSettingsPage.getExcludeChatGPTPassthroughSwitch()).toBeHidden();
+          }
+        } finally {
+          if (created) {
+            await providersPage.goto();
+            await providersPage.deleteProvider(provider, { skipToastWait: true });
+          } else {
+            // Restore the seeded provider, also when an assertion above failed.
+            await openTab();
+            const checked = (await storeSwitch.getAttribute("data-state")) === "checked";
+            if (checked !== original) {
+              await storeSwitch.click();
+              await providerSettingsPage.saveOpenAIConfig(provider);
+            }
+          }
+        }
+      });
+    }
+
+    test("should enable exclude_chatgpt_passthrough_from_limits on openai and keep it after a reload", async ({
       providersPage,
       providerSettingsPage,
-      request,
     }) => {
       const page = providerSettingsPage.page;
-      const toggle = page.getByTestId("provider-openai-disable-store-switch");
+      const excludeSwitch = providerSettingsPage.getExcludeChatGPTPassthroughSwitch();
       const openTab = async () => {
         await providersPage.goto();
-        await providersPage.selectProvider("azure");
+        await providersPage.selectProvider("openai");
         await providerSettingsPage.selectConfigTab("openai-config");
       };
-      // save submits the tab and returns the openai_config its PUT carried.
-      const save = async () => {
-        const saved = page.waitForResponse(
-          (response) =>
-            response.url().includes("/api/providers/azure") &&
-            response.request().method() === "PUT",
-        );
-        await page
-          .getByTestId("provider-config-openai-content")
-          .getByRole("button", { name: "Save OpenAI Configuration" })
-          .click();
-        const response = await saved;
-        expect(response.status(), await response.text()).toBe(200);
-        return response.request().postDataJSON().openai_config;
-      };
-      await providersPage.goto();
-      if (!(await providersPage.providerExists("azure"))) {
-        await providersPage.addKnownProviderFromDropdown("azure");
-        created = true;
-      } else {
-        original = (await providersApi.get(request, "azure")) as Record<string, unknown>;
-      }
+
       await openTab();
-      // An existing azure provider may already have Disable Store on: start from off.
-      if (await toggle.isChecked()) {
-        await toggle.click();
-        expect(await save()).toEqual({ disable_store: false });
+      await expect(page.getByTestId("provider-config-openai-content")).toBeVisible();
+      await expect(excludeSwitch).toBeVisible();
+      const original = (await excludeSwitch.getAttribute("data-state")) === "checked";
+
+      try {
+        // Start from off so the test always exercises turning it on.
+        if (original) {
+          await excludeSwitch.click();
+          await providerSettingsPage.saveOpenAIConfig("openai");
+        }
+        await expect(excludeSwitch).toHaveAttribute("data-state", "unchecked");
+        await excludeSwitch.click();
+        const body = await providerSettingsPage.saveOpenAIConfig("openai");
+        expect(body.openai_config?.exclude_chatgpt_passthrough_from_limits).toBe(true);
+
         await page.reload();
         await openTab();
+        await expect(excludeSwitch).toHaveAttribute("data-state", "checked");
+      } finally {
+        // A failed restore is logged, not thrown, so it never hides the test's own failure.
+        try {
+          await openTab();
+          const checked = (await excludeSwitch.getAttribute("data-state")) === "checked";
+          if (checked !== original) {
+            await excludeSwitch.click();
+            await providerSettingsPage.saveOpenAIConfig("openai");
+          }
+        } catch (error) {
+          console.error("[CLEANUP] failed to restore exclude_chatgpt_passthrough_from_limits on openai:", error);
+        }
       }
-      await expect(toggle).not.toBeChecked();
-      await toggle.click();
-      expect(await save()).toEqual({ disable_store: true });
-
-      await page.reload();
-      await openTab();
-      await expect(toggle).toBeChecked();
-      await toggle.click();
-      expect(await save()).toEqual({ disable_store: false });
-
-      await page.reload();
-      await openTab();
-      await expect(toggle).not.toBeChecked();
     });
   });
 });

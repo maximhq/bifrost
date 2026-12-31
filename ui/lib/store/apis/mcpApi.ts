@@ -209,6 +209,7 @@ export const mcpApi = baseApi.injectEndpoints({
 									if (data.name !== undefined) draft.clients[index].config.name = data.name;
 									if (data.is_code_mode_client !== undefined) draft.clients[index].config.is_code_mode_client = data.is_code_mode_client;
 									if (data.server_type_on_slug !== undefined) draft.clients[index].config.server_type_on_slug = data.server_type_on_slug;
+									if (data.last_user_credential !== undefined) draft.clients[index].config.last_user_credential = data.last_user_credential;
 									if (data.headers !== undefined) draft.clients[index].config.headers = data.headers;
 									if (data.per_user_header_keys !== undefined) draft.clients[index].config.per_user_header_keys = data.per_user_header_keys;
 									if (data.tools_to_execute !== undefined) draft.clients[index].config.tools_to_execute = data.tools_to_execute;

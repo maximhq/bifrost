@@ -6,9 +6,8 @@ import (
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
-	"github.com/maximhq/bifrost/core/agent"
-	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/mcp_headers"
@@ -54,26 +53,31 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 	withLiveStore := &lib.Config{LiveStore: &livestore.Store{}}
 	withProviders := &lib.Config{OAuthProvider: &oauth2.OAuth2Provider{}, MCPHeadersProvider: &mcp_headers.Provider{}}
 	withDiscovery := &lib.Config{MCPPerUserDiscoveryStore: &mcpdiscovery.PerUserStore{}}
+	withConfigStore := &lib.Config{ConfigStore: struct{ configstore.ConfigStore }{}}
+	withStores := &lib.Config{ConfigStore: struct{ configstore.ConfigStore }{}, LiveStore: liveStoreForTest(t)}
 	pool := &bfws.Pool{}
 	ctx := context.Background()
 	var noContext context.Context
+	noAccess := func(*schemas.BifrostContext) (schemas.Access, error) { return nil, nil }
 	configManager := struct{ ConfigManager }{}
 	mcpManager := struct{ MCPManager }{}
 	providerManager := struct{ ProviderManager }{}
 	governanceManager := struct{ GovernanceManager }{}
+	agentManager := struct{ AgentManager }{}
 	resolver := struct{ RedactedKeysResolver }{}
 	logManager := struct{ logging.LogManager }{}
 	toolExecutor := struct{ MCPToolExecutor }{}
+	relayManager := struct{ RelayManager }{}
 
 	for _, tc := range []struct {
 		handler, param string
 		err            error
 	}{
-		{"agent gateway", "runtime", constructorErr(NewAgentGatewayHandler(nil, nil, config, nil))},
-		{"agent gateway", "config", constructorErr(NewAgentGatewayHandler(&agent.Manager{}, nil, nil, nil))},
-		{"agent gateway", "config.LiveStore", constructorErr(NewAgentGatewayHandler(&agent.Manager{}, nil, config, nil))},
-		{"agent gateway", "governanceManager", constructorErr(NewAgentGatewayHandler(&agent.Manager{}, nil, withLiveStore, nil))},
-		{"agent gateway", "manager", constructorErr(NewAgentGatewayHandler(&agent.Manager{}, nil, withLiveStore, governanceManager))},
+		{"agent gateway", "manager", constructorErr(NewAgentGatewayHandler(nil, config, nil))},
+		{"agent gateway", "config", constructorErr(NewAgentGatewayHandler(agentManager, nil, nil))},
+		{"agent gateway", "config.ConfigStore", constructorErr(NewAgentGatewayHandler(agentManager, config, nil))},
+		{"agent gateway", "config.LiveStore", constructorErr(NewAgentGatewayHandler(agentManager, withConfigStore, nil))},
+		{"agent gateway", "governanceManager", constructorErr(NewAgentGatewayHandler(agentManager, withStores, nil))},
 		{"async", "client", constructorErr(NewAsyncHandler(nil, config))},
 		{"async", "config", constructorErr(NewAsyncHandler(client, nil))},
 		{"bifrost mcp", "m", constructorErr(NewBifrostMCPHandler(nil))},
@@ -83,7 +87,8 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 		{"config", "manager", constructorErr(NewConfigHandler(nil, config))},
 		{"config", "store", constructorErr(NewConfigHandler(configManager, nil))},
 		{"config", "store.LiveStore", constructorErr(NewConfigHandler(configManager, config))},
-		{"feature flags", "store", constructorErr(NewFeatureFlagsHandler(nil, nil))},
+		{"feature flags", "manager", constructorErr(NewFeatureFlagsHandler(nil, nil, nil))},
+		{"feature flags", "store", constructorErr(NewFeatureFlagsHandler(struct{ FeatureFlagManager }{}, nil, nil))},
 		{"governance", "manager", constructorErr(NewGovernanceHandler(nil, nil, nil, nil, nil, nil, nil))},
 		{"governance", "live", constructorErr(NewGovernanceHandler(governanceManager, nil, nil, nil, nil, nil, nil))},
 		{"health", "config", constructorErr(NewHealthHandler(nil))},
@@ -135,15 +140,15 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 		{"provider", "client", constructorErr(NewProviderHandler(providerManager, withLiveStore, nil))},
 		{"realtime client secrets", "client", constructorErr(NewRealtimeClientSecretsHandler(nil, config))},
 		{"realtime client secrets", "config", constructorErr(NewRealtimeClientSecretsHandler(client, nil))},
-		{"relay gateway", "runtime", constructorErr(NewRelayGatewayHandler(nil, config, nil))},
-		{"relay gateway", "handlerStore", constructorErr(NewRelayGatewayHandler(&relay.Manager{}, nil, nil))},
+		{"relay gateway", "manager", constructorErr(NewRelayGatewayHandler(nil, config, nil))},
+		{"relay gateway", "handlerStore", constructorErr(NewRelayGatewayHandler(relayManager, nil, nil))},
 		{"routing", "manager", constructorErr(NewRoutingHandler(nil, nil))},
 		{"rss feeds", "runtime", constructorErr(NewRSSFeedsHandler(nil, nil))},
 		{"session", "live", constructorErr(NewSessionHandler(nil, nil, nil))},
-		{"relays", "runtime", constructorErr(NewRelaysHandler(nil, nil, config, nil))},
-		{"relays", "config", constructorErr(NewRelaysHandler(&relay.Manager{}, nil, nil, nil))},
-		{"relays", "governanceManager", constructorErr(NewRelaysHandler(&relay.Manager{}, nil, config, nil))},
-		{"relays", "manager", constructorErr(NewRelaysHandler(&relay.Manager{}, nil, config, governanceManager))},
+		{"relays", "manager", constructorErr(NewRelaysHandler(nil, config))},
+		{"relays", "config", constructorErr(NewRelaysHandler(relayManager, nil))},
+		{"relays", "config.ConfigStore", constructorErr(NewRelaysHandler(relayManager, config))},
+		{"relays", "live store", constructorErr(NewRelaysHandler(relayManager, &lib.Config{ConfigStore: struct{ configstore.ConfigStore }{}}))},
 		{"user limits", "reader", constructorErr(NewUserLimitsHandler(nil))},
 		{"virtual mcp", "store", constructorErr(NewVirtualMCPHandler(nil, client, governanceManager, &mockLogger{}))},
 		{"virtual mcp", "client", constructorErr(NewVirtualMCPHandler(config, nil, governanceManager, &mockLogger{}))},
@@ -171,11 +176,12 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 		{"ws live", "config", constructorErr(NewWSLiveHandler(client, nil, pool))},
 		{"ws live", "pool", constructorErr(NewWSLiveHandler(client, config, nil))},
 		{"ws live", "config.WebSocketConfig", constructorErr(NewWSLiveHandler(client, config, pool))},
-		{"ws responses", "client", constructorErr(NewWSResponsesHandler(nil, config, pool))},
-		{"ws responses", "config", constructorErr(NewWSResponsesHandler(client, nil, pool))},
-		{"ws responses", "pool", constructorErr(NewWSResponsesHandler(client, config, nil))},
-		{"ws responses", "config.WebSocketConfig", constructorErr(NewWSResponsesHandler(client, config, pool))},
-		{"ws responses", "config.LiveStore", constructorErr(NewWSResponsesHandler(client, &lib.Config{WebSocketConfig: &schemas.WebSocketConfig{}}, pool))},
+		{"ws responses", "client", constructorErr(NewWSResponsesHandler(nil, config, pool, noAccess))},
+		{"ws responses", "config", constructorErr(NewWSResponsesHandler(client, nil, pool, noAccess))},
+		{"ws responses", "pool", constructorErr(NewWSResponsesHandler(client, config, nil, noAccess))},
+		{"ws responses", "config.WebSocketConfig", constructorErr(NewWSResponsesHandler(client, config, pool, noAccess))},
+		{"ws responses", "config.LiveStore", constructorErr(NewWSResponsesHandler(client, &lib.Config{WebSocketConfig: &schemas.WebSocketConfig{}}, pool, noAccess))},
+		{"ws responses", "resolveAccess", constructorErr(NewWSResponsesHandler(client, &lib.Config{WebSocketConfig: &schemas.WebSocketConfig{}, LiveStore: &livestore.Store{}}, pool, nil))},
 	} {
 		t.Run(tc.handler+"/"+tc.param, func(t *testing.T) {
 			require.ErrorIs(t, tc.err, ErrMissingDependency)

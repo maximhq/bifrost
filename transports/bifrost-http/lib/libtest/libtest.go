@@ -245,11 +245,10 @@ func Providers(c *lib.Config) map[schemas.ModelProvider]configstore.ProviderConf
 // Settings is the settings a test gives a config, one value per settings kind. A kind left nil
 // has no record, so its accessor (lib.Config.ClientSettings and the rest) returns its defaults.
 type Settings struct {
-	Client     *configstore.ClientConfig
-	Framework  *configstoreTables.TableFrameworkConfig
-	Proxy      *configstoreTables.GlobalProxyConfig
-	Auth       *configstore.AuthConfig
-	Complexity *configstore.ComplexityAnalyzerConfig
+	Client    *configstore.ClientConfig
+	Framework *configstoreTables.TableFrameworkConfig
+	Proxy     *configstoreTables.GlobalProxyConfig
+	Auth      *configstore.AuthConfig
 }
 
 // WithSettings gives c the settings s sets, as settings records, and returns c; a kind s leaves
@@ -337,7 +336,7 @@ func settingsOf(c *lib.Config) Settings {
 		return Settings{}
 	}
 	v := c.LiveStore.Singletons
-	return Settings{Client: v.ClientSettings.Get(), Framework: v.FrameworkSettings.Get(), Proxy: v.ProxySettings.Get(), Auth: v.AuthSettings.Get(), Complexity: v.ComplexitySettings.Get()}
+	return Settings{Client: v.ClientSettings.Get(), Framework: v.FrameworkSettings.Get(), Proxy: v.ProxySettings.Get(), Auth: v.AuthSettings.Get()}
 }
 
 // with returns s with every kind next sets replaced by next's.
@@ -353,9 +352,6 @@ func (s Settings) with(next Settings) Settings {
 	}
 	if next.Auth != nil {
 		s.Auth = next.Auth
-	}
-	if next.Complexity != nil {
-		s.Complexity = next.Complexity
 	}
 	return s
 }
@@ -378,9 +374,6 @@ func (s Settings) records(live *livestore.Store) []livestore.Record {
 	if s.Auth != nil {
 		recs = append(recs, livestore.Rec(settings.AuthSettings.Collection, s.Auth))
 	}
-	if s.Complexity != nil {
-		recs = append(recs, livestore.Rec(settings.ComplexitySettings.Collection, s.Complexity))
-	}
 	return recs
 }
 
@@ -396,7 +389,6 @@ func (s Settings) refs() []livestore.Ref {
 	add(s.Framework != nil, livestore.KindFrameworkSettings)
 	add(s.Proxy != nil, livestore.KindProxySettings)
 	add(s.Auth != nil, livestore.KindAuthSettings)
-	add(s.Complexity != nil, livestore.KindComplexitySettings)
 	return refs
 }
 
@@ -423,9 +415,6 @@ func writeSettings(t testing.TB, store configstore.ConfigStore, s Settings) {
 	}
 	if s.Auth != nil && err == nil {
 		err = store.UpdateAuthConfig(ctx, s.Auth)
-	}
-	if s.Complexity != nil && err == nil {
-		err = store.UpdateComplexityAnalyzerConfig(ctx, s.Complexity)
 	}
 	if err != nil {
 		t.Fatalf("libtest: writing settings: %v", err)

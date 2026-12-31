@@ -317,19 +317,19 @@ func TestAgentRuntimeCredentialOriginBindings(t *testing.T) {
 			}))
 			defer server.Close()
 			m := &Manager{httpClient: server.Client(), privateAllowlistFn: func() []string { return []string{"127.0.0.1"} }}
-			config := runtimeConfig{agentCardURL: server.URL, runtimeAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"Authorization": *schemas.NewSecretVar("secret")}}}
+			config := &schemas.AgentRegistration{AgentCardURL: server.URL, RuntimeAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"Authorization": *schemas.NewSecretVar("secret")}}}
 			_, err := m.buildGeneration(context.Background(), config)
 			require.ErrorContains(t, err, "credential_origins")
-			config.credentialOrigins = []string{"https://runtime.example:9000"}
+			config.CredentialOrigins = []string{"https://runtime.example:9000"}
 			generation, err := m.buildGeneration(context.Background(), config)
 			require.NoError(t, err)
 			generation.retire()
-			config.runtimeAuth = nil
-			config.credentialOrigins = nil
+			config.RuntimeAuth = nil
+			config.CredentialOrigins = nil
 			_, err = m.buildGeneration(context.Background(), config)
 			require.ErrorContains(t, err, "credential_origins", "caller-supplied credentials must not bypass approval")
-			config.forwardAcceptedCredential = true
-			config.credentialOrigins = nil
+			config.ForwardAcceptedCredential = true
+			config.CredentialOrigins = nil
 			_, err = m.buildGeneration(context.Background(), config)
 			require.ErrorContains(t, err, "credential_origins")
 		})
@@ -358,18 +358,18 @@ func TestAgentRuntimeMTLSOriginApproval(t *testing.T) {
 	card := httptest.NewServer(a2asrv.NewStaticAgentCardHandler(&a2a.AgentCard{SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(runtime.URL, a2a.TransportProtocolJSONRPC)}}))
 	defer card.Close()
 	m := &Manager{httpClient: http.DefaultClient, privateAllowlistFn: func() []string { return []string{"127.0.0.1"} }}
-	config := runtimeConfig{agentCardURL: card.URL, runtimeAuth: auth}
+	config := &schemas.AgentRegistration{AgentCardURL: card.URL, RuntimeAuth: auth}
 	_, err = m.buildGeneration(t.Context(), config)
 	require.ErrorContains(t, err, "credential_origins")
 	require.Zero(t, runtimeCalls.Load())
-	config.credentialOrigins = []string{runtime.URL}
+	config.CredentialOrigins = []string{runtime.URL}
 	generation, err := m.buildGeneration(t.Context(), config)
 	require.NoError(t, err)
 	generation.retire()
 	client, err := m.clientFor(auth, nil, true)
 	require.NoError(t, err)
 	defer client.CloseIdleConnections()
-	client.Transport.(*credentialTransport).allowedOrigin = func(u *url.URL) bool { return permitsCredentialOrigin(card.URL, config.credentialOrigins, u) }
+	client.Transport.(*credentialTransport).allowedOrigin = func(u *url.URL) bool { return permitsCredentialOrigin(card.URL, config.CredentialOrigins, u) }
 	resp, err := client.Get(runtime.URL)
 	require.NoError(t, err)
 	resp.Body.Close()
@@ -395,7 +395,7 @@ func TestCardHandlerExplainsPrivateNetworkDenial(t *testing.T) {
 	store := &memoryStore{regs: map[string]schemas.AgentRegistration{
 		"private-agent": {Name: "private-agent", AgentCardURL: cardURL, Enabled: true, AllowByDefault: true},
 	}}
-	m, err := NewManager(context.Background(), store, nil, "http://gateway", nil)
+	m, err := NewManager(store, nil, "http://gateway", nil)
 	require.NoError(t, err)
 	defer m.Close()
 	handler, found := m.CardHandler("private-agent", "")
