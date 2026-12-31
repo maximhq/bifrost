@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
@@ -161,11 +162,15 @@ type Plugin struct {
 	config                   *Config
 	logger                   schemas.Logger
 	embeddingRequestExecutor EmbeddingRequestExecutor
-	// streamAccumulators maps request ID → its in-progress *StreamAccumulator.
+	// streamAccumulators maps per-attempt stream key (or request ID for direct
+	// unit tests) → its in-progress *StreamAccumulator.
 	streamAccumulators sync.Map
 	// cacheStates maps request ID → its *cacheState (see state.go) for the
 	// span between PreLLMHook and PostLLMHook.
 	cacheStates sync.Map
+	// nextAttemptID generates per-attempt suffixes for streamAccumulators so
+	// overlapping streams sharing a caller-supplied request ID stay isolated.
+	nextAttemptID atomic.Uint64
 	// writersWg tracks short-lived per-request goroutines (the async cache
 	// writes spawned in PostLLMHook). WaitForPendingOperations blocks on this
 	// — tests use it to flush writes before asserting on the store.
@@ -249,6 +254,7 @@ const (
 	CacheThresholdKey schemas.BifrostContextKey = "semantic_cache-threshold"  // float64. Per-request override of the semantic similarity threshold.
 	CacheTypeKey      schemas.BifrostContextKey = "semantic_cache-cache_type" // CacheType. Narrow lookup to a single path (direct or semantic).
 	CacheNoStoreKey   schemas.BifrostContextKey = "semantic_cache-no_store"   // bool. Skip writing the response to cache (still served from cache on hit).
+	CacheSkipKey      schemas.BifrostContextKey = "semantic_cache-skip"       // bool. Skip cache lookup, embedding, and write for this request (Go SDK / plugins only).
 )
 
 type CacheType string
@@ -369,6 +375,28 @@ func (plugin *Plugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.Bifro
 	return nil
 }
 
+// clearAttemptCacheContext clears stale per-request state, stream accumulators,
+// and lookup/embedding metadata left by an earlier fallback attempt. Guarding
+// ClearValue with a read avoids allocating BifrostContext's userValues map on
+// fresh contexts when caching is skipped on the first attempt.
+func (plugin *Plugin) clearAttemptCacheContext(ctx *schemas.BifrostContext, requestID string) {
+	if state := plugin.getBoundCacheState(ctx); state != nil {
+		plugin.cleanupAttemptStreamAccumulator(state, requestID)
+		plugin.clearBoundCacheState(ctx, requestID, state)
+	} else if requestID != "" {
+		if stale := plugin.getCacheState(requestID); stale != nil && stale.ownerRoot == nil {
+			plugin.clearCacheState(requestID)
+			plugin.cleanupStreamAccumulator(requestID)
+		}
+	}
+	if ctx.Value(schemas.BifrostContextKeyCacheLookup) != nil {
+		ctx.ClearValue(schemas.BifrostContextKeyCacheLookup)
+	}
+	if ctx.Value(schemas.BifrostContextKeyCacheMetadata) != nil {
+		ctx.ClearValue(schemas.BifrostContextKeyCacheMetadata)
+	}
+}
+
 // PreLLMHook performs the cache lookup before the request reaches the
 // provider. It runs the direct hash path first (cheapest), falls back to
 // semantic similarity search when configured, and short-circuits the
@@ -376,29 +404,37 @@ func (plugin *Plugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.Bifro
 // state on the plugin keyed by request ID for PostLLMHook to consume when
 // the upstream response arrives.
 func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	requestID, hasRequestID := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+	if bifrost.GetBoolFromContext(ctx, CacheSkipKey) {
+		plugin.clearAttemptCacheContext(ctx, requestID)
+		return req, nil, nil
+	}
+
 	cacheKey, ok := plugin.resolveCacheKey(ctx)
 	if !ok {
+		plugin.clearAttemptCacheContext(ctx, requestID)
 		return req, nil, nil
 	}
 
 	// Without a request ID we have nowhere to anchor per-request state. The
 	// framework always stamps this before plugin hooks run; direct callers
 	// (tests, custom integrations) must set it too.
-	requestID, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
-	if !ok || requestID == "" {
+	if !hasRequestID || requestID == "" {
 		return req, nil, nil
 	}
 
 	if !isSemanticCacheSupportedRequestType(req.RequestType) {
+		plugin.clearAttemptCacheContext(ctx, requestID)
 		return req, nil, nil
 	}
 
-	// Create state up front so a reused/retried request ID never inherits stale fields.
-	state := plugin.createCacheState(requestID)
+	// Build state locally and publish it once populated so retries or concurrent
+	// requests reusing a request ID never observe stale or half-built fields.
+	state := &cacheState{CreatedAt: time.Now()}
 
 	// A safeguard classifier verdict belongs to one tool call; a cached one would be replayed for another.
 	if plugin.isConversationHistoryThresholdExceeded(state, req) || isPrewarmRequest(req) || req.SafeguardStage() > 0 {
-		plugin.clearCacheState(requestID)
+		plugin.clearAttemptCacheContext(ctx, requestID)
 		return req, nil, nil
 	}
 
@@ -409,7 +445,7 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 	if performSemanticSearch && isAgentTurn(req) {
 		performSemanticSearch = false
 		if !performDirectSearch {
-			plugin.clearCacheState(requestID)
+			plugin.clearAttemptCacheContext(ctx, requestID)
 			plugin.logger.Debug("skipping cache: semantic-only lookup requested for a request that uses tools")
 			return req, nil, nil
 		}
@@ -435,7 +471,7 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 		req.EmbeddingRequest == nil &&
 		req.TranscriptionRequest == nil
 	if !performDirectSearch && (!performSemanticSearch || !canDoSemanticSearch) {
-		plugin.clearCacheState(requestID)
+		plugin.clearAttemptCacheContext(ctx, requestID)
 		msg := "skipping cache: no search path available for this request (cache_type narrowed to a path that the current plugin configuration cannot serve)"
 		plugin.logger.Warn(msg)
 		ctx.Log(schemas.LogLevelWarn, msg)
@@ -448,13 +484,13 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 	state.IdentityScope = plugin.resolveIdentityScope(ctx)
 	metadata, err := plugin.buildRequestMetadataForCaching(state, req)
 	if err != nil {
-		plugin.clearCacheState(requestID)
+		plugin.clearAttemptCacheContext(ctx, requestID)
 		plugin.logger.Debug("metadata build failed, caching disabled for this request: %v", err)
 		return req, nil, nil
 	}
 	paramsHash, err := hashMap(metadata)
 	if err != nil {
-		plugin.clearCacheState(requestID)
+		plugin.clearAttemptCacheContext(ctx, requestID)
 		plugin.logger.Debug("params hash failed, caching disabled for this request: %v", err)
 		return req, nil, nil
 	}
@@ -467,6 +503,7 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 			plugin.logger.Warn(msg)
 			ctx.Log(schemas.LogLevelWarn, msg)
 		} else if shortCircuit != nil {
+			plugin.bindCacheState(ctx, requestID, state)
 			return req, shortCircuit, nil
 		}
 	}
@@ -489,6 +526,7 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 				plugin.logger.Warn("%s", msg)
 				ctx.Log(schemas.LogLevelWarn, msg)
 			} else if shortCircuit != nil {
+				plugin.bindCacheState(ctx, requestID, state)
 				return req, shortCircuit, nil
 			}
 		}
@@ -501,6 +539,7 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 		plugin.setPlaceholderVectorIfRequired(state)
 	}
 
+	plugin.bindCacheState(ctx, requestID, state)
 	plugin.recordCacheLookupMiss(ctx, state, requestID)
 	return req, nil, nil
 }
@@ -674,9 +713,37 @@ func (plugin *Plugin) placeholderVector() []float32 {
 // unmodified — caching never alters the request flow.
 func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
 	if bifrostErr != nil {
-		// We rely on errors always arriving as the final chunk for streams, so
-		// we abort caching here without further bookkeeping. Any partial
-		// accumulator from a prior chunk gets reaped by the periodic cleanup.
+		if requestID, ok := ctx.Value(schemas.BifrostContextKeyRequestID).(string); ok && requestID != "" {
+			state := plugin.resolveAttemptCacheState(ctx, requestID)
+			isSkipStream := bifrostErr.StreamControl != nil &&
+				bifrostErr.StreamControl.SkipStream != nil &&
+				*bifrostErr.StreamControl.SkipStream
+			if isSkipStream {
+				// Dropped stream chunk: keep cacheState alive for non-final
+				// chunks while honoring any write-skip signal, and release
+				// attempt state plus buffered chunks if this skipped chunk is
+				// the final chunk of the stream.
+				if state != nil {
+					skipWrite := plugin.shouldSkipCacheWrite(ctx)
+					isFinal := bifrost.IsFinalChunk(ctx)
+					if skipWrite {
+						state.writeSkipped.Store(true)
+					}
+					if isFinal {
+						plugin.clearBoundCacheState(ctx, requestID, state)
+					}
+					if skipWrite || isFinal {
+						plugin.cleanupAttemptStreamAccumulator(state, requestID)
+					}
+				}
+			} else if state != nil {
+				// Terminal error: drop per-attempt state and any buffered chunks
+				// immediately, while leaving BifrostContextKeyCacheMetadata
+				// intact for downstream logging hooks on this attempt.
+				plugin.clearBoundCacheState(ctx, requestID, state)
+				plugin.cleanupAttemptStreamAccumulator(state, requestID)
+			}
+		}
 		return res, bifrostErr, nil
 	}
 
@@ -705,33 +772,30 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 	// stampCacheMetadataForHit. There's nothing further to do here — no new
 	// telemetry to stamp, no write to perform.
 	if cacheMetadata != nil && cacheMetadata.CacheHit {
-		plugin.clearCacheState(requestID)
+		plugin.clearBoundCacheState(ctx, requestID, plugin.resolveAttemptCacheState(ctx, requestID))
 		return res, nil, nil
 	}
 
-	cacheKey, ok := plugin.resolveCacheKey(ctx)
-	if !ok {
+	state := plugin.resolveAttemptCacheState(ctx, requestID)
+	if state == nil || state.ParamsHash == "" {
+		// PreLLMHook skipped or bailed before computing the params hash
+		// (CacheSkipKey, missing CacheKey, unsupported request type,
+		// conversation-history threshold, metadata error, no-search-path
+		// narrow, etc.). Without state we have no telemetry to stamp and no
+		// entry to write.
 		return res, nil, nil
 	}
+
 	provider := extraFields.Provider
 	model := extraFields.OriginalModelRequested
 	isStream := bifrost.IsStreamRequestType(requestType)
 	isFinalChunk := bifrost.IsFinalChunk(ctx)
 
-	state := plugin.getCacheState(requestID)
-	if state == nil || state.ParamsHash == "" {
-		// PreLLMHook bailed before computing the params hash (unsupported
-		// request type, conversation-history threshold, metadata error,
-		// no-search-path narrow, etc.). Without state we have no telemetry
-		// to stamp and no entry to write.
-		return res, nil, nil
-	}
-
 	// Free state once the request is fully observed. For non-streams that's
 	// after this PostLLMHook returns; for streams, only on the final chunk.
 	defer func() {
 		if !isStream || isFinalChunk {
-			plugin.clearCacheState(requestID)
+			plugin.clearBoundCacheState(ctx, requestID, state)
 		}
 	}()
 
@@ -749,15 +813,21 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 
 	// Stamp cache_debug telemetry FIRST so callers can observe that the
 	// plugin ran a lookup, regardless of whether we then choose to skip
-	// writing the entry (no-store header, large-payload modes, etc.).
-	// Observability shouldn't depend on the write decision — that was
-	// previously the case and made the cache layer invisible to callers
-	// using no-store.
+	// writing the entry (no-store header, CacheSkipKey set after PreLLMHook,
+	// large-payload modes, etc.). Observability shouldn't depend on the write
+	// decision — that was previously the case and made the cache layer
+	// invisible to callers using no-store.
 	plugin.stampCacheMetadataForMiss(state, extraFields, storageID, isStream, isFinalChunk)
 
-	// Now decide whether to actually write. Skipping the write still
-	// leaves cache_debug stamped above.
-	if plugin.shouldSkipCacheWrite(ctx) {
+	// Decide whether to skip writing. On a stream, once any chunk skips
+	// writing (via no-store, CacheSkipKey, or large-payload mode), drop any
+	// buffered chunks immediately and latch writeSkipped so later chunks
+	// cannot flush an incomplete stream if the context value is cleared.
+	if state.writeSkipped.Load() || plugin.shouldSkipCacheWrite(ctx) {
+		state.writeSkipped.Store(true)
+		if isStream {
+			plugin.cleanupAttemptStreamAccumulator(state, requestID)
+		}
 		return res, nil, nil
 	}
 
@@ -769,8 +839,17 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 	if !plugin.config.CacheToolCallResponses && responseHasToolCalls(res) {
 		if !isStream {
 			plugin.logger.Debug("Skipping cache write (namespace=%s, id=%s): response carries tool calls and cache_tool_call_responses is disabled", plugin.config.VectorStoreNamespace, storageID)
-		} else if plugin.failStreamAccumulator(requestID, storageID, isFinalChunk) {
+		} else if plugin.failStreamAccumulator(plugin.ensureAccumulatorKey(state, requestID), storageID, isFinalChunk) {
 			plugin.logger.Debug("Skipping cache write (namespace=%s, id=%s): stream carries tool calls and cache_tool_call_responses is disabled", plugin.config.VectorStoreNamespace, storageID)
+		}
+		return res, nil, nil
+	}
+
+	cacheKey, ok := plugin.resolveCacheKey(ctx)
+	if !ok {
+		state.writeSkipped.Store(true)
+		if isStream {
+			plugin.cleanupAttemptStreamAccumulator(state, requestID)
 		}
 		return res, nil, nil
 	}
@@ -827,7 +906,7 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 		switch {
 		case !isStream:
 			plugin.logger.Warn("Skipping cache write (namespace=%s, id=%s): failed to marshal response: %v", plugin.config.VectorStoreNamespace, storageID, err)
-		case plugin.failStreamAccumulator(requestID, storageID, isFinalChunk):
+		case plugin.failStreamAccumulator(plugin.ensureAccumulatorKey(state, requestID), storageID, isFinalChunk):
 			// First failure for this stream: report it once, with the error of
 			// the chunk that actually failed. Later chunks stay quiet, and the
 			// stream is never flushed — a replay missing one chunk would hand
@@ -850,6 +929,7 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 		// must never hold the caller's response pointer. Sort keys are
 		// captured here too, for the same reason. Only the final flush's
 		// store write runs async.
+		accKey := plugin.ensureAccumulatorKey(state, requestID)
 		index, chunkIndex := responseSortKey(res)
 		chunk := &StreamChunk{
 			Timestamp:  time.Now(),
@@ -857,7 +937,7 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 			Index:      index,
 			ChunkIndex: chunkIndex,
 		}
-		shouldFlush, err := plugin.addStreamingResponse(requestID, storageID, chunk, embeddingToStore, unifiedMetadata, cacheTTL, isFinalChunk)
+		shouldFlush, err := plugin.addStreamingResponse(accKey, storageID, chunk, embeddingToStore, unifiedMetadata, cacheTTL, isFinalChunk)
 		if err != nil {
 			plugin.logger.Warn("Failed to cache streaming response (namespace=%s, id=%s): %v. The cache_id stamped on the response will not resolve on subsequent lookups.", plugin.config.VectorStoreNamespace, storageID, err)
 			return res, nil, nil
@@ -866,7 +946,7 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 			return res, nil, nil
 		}
 		plugin.cacheWriter(storageID, func(cacheCtx context.Context) {
-			if err := plugin.processAccumulatedStream(cacheCtx, requestID); err != nil {
+			if err := plugin.processAccumulatedStream(cacheCtx, accKey); err != nil {
 				plugin.logger.Warn("Failed to cache streaming response (namespace=%s, id=%s): %v. The cache_id stamped on the response will not resolve on subsequent lookups.", plugin.config.VectorStoreNamespace, storageID, err)
 			}
 		})
@@ -913,6 +993,9 @@ func (plugin *Plugin) cacheWriter(storageID string, write func(ctx context.Conte
 // before stamping (cache_debug for hits is already populated by
 // stampCacheMetadataForHit during PreLLMHook).
 func (plugin *Plugin) shouldSkipCacheWrite(ctx *schemas.BifrostContext) bool {
+	if bifrost.GetBoolFromContext(ctx, CacheSkipKey) {
+		return true
+	}
 	if isLargePayload, ok := ctx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool); ok && isLargePayload {
 		return true
 	}
