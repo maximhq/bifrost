@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Generate the governance × model-catalog routing Postman collection.
 //
-// Each scenario stands up an isolated custom provider (backed by real OpenAI),
+// Each scenario stands up an isolated custom provider (backed by real OpenAI, or by
+// provider-error-fixture.mjs for realtime),
 // adds gated keys, optionally creates a virtual key (VK) with provider/model/key
 // restrictions, then drives inference and asserts the route taken. Two gates
 // compose, evaluated in order:
@@ -71,6 +72,8 @@ const s3Image = (url) => [{ type: "text", text: "describe" }, { type: "image_url
 
 const PROVIDERS = {
   openai: { base: "openai", env: "OPENAI_API_KEY", model: "gpt-4o-mini", altModel: "gpt-4o" },
+  // provider-error-fixture.mjs, which the runner starts: scenarios on it are offline and need no key.
+  fixture: { base: "openai", keyConfig: { value: "test-key" }, baseUrl: "{{fixture_url}}" },
   anthropic: { base: "anthropic", env: "ANTHROPIC_API_KEY", model: "claude-haiku-4-5", altModel: "claude-sonnet-4-5" },
   gemini: { base: "gemini", env: "GEMINI_API_KEY", model: "gemini-2.5-flash", altModel: "gemini-2.5-flash-lite" },
   // Vertex is config-heavy and standard-only (no custom_provider_config). Its key
@@ -120,6 +123,14 @@ const CLAUDE_CODE_OAUTH = { Authorization: "Bearer sk-ant-oat01-not-a-token", "U
 // Back-compat aliases for the openai-based scenarios.
 const MODEL_A = PROVIDERS.openai.altModel; // gpt-4o
 const MODEL_B = PROVIDERS.openai.model; // gpt-4o-mini
+
+// A browser's WebRTC offer, with only the lines the gateway needs to accept it.
+const SDP_OFFER = [
+  "v=0", "o=- 1 1 IN IP4 0.0.0.0", "s=-", "t=0 0",
+  `a=fingerprint:sha-256 ${Array(32).fill("AB").join(":")}`,
+  "m=audio 9 UDP/TLS/RTP/SAVPF 111", "c=IN IP4 0.0.0.0", "a=setup:actpass", "a=mid:0",
+  "a=ice-ufrag:routingwiring", "a=ice-pwd:routingwiringroutingwiring", "a=rtcp-mux", "a=rtpmap:111 opus/48000/2", "a=sendrecv", "",
+].join("\r\n");
 
 // Models of the caller-credential scenario.
 const CLAUDE_A = "claude-sonnet-5-5";
@@ -528,7 +539,7 @@ function expandScenario(sc) {
     }
     catalogPending = [];
   };
-  const inferenceSteps = new Set(["route", "storageRoute", "keyDistribution", "providerDistribution"]);
+  const inferenceSteps = new Set(["route", "storageRoute", "keyDistribution", "providerDistribution", "realtimeCall"]);
 
   for (const step of sc.steps) {
     if (inferenceSteps.has(step.type) && catalogPending.length) awaitCatalog();
@@ -544,6 +555,7 @@ function expandScenario(sc) {
         if (!isStandard) {
           body.custom_provider_config = { base_provider_type: prov.base, is_key_less: false };
         }
+        if (prov.baseUrl) body.network_config = { base_url: prov.baseUrl };
         const name = uniq("add provider" + plabel);
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
           events(null, mutationTest(name, [200, 201], cleanupTarget))));
@@ -688,6 +700,16 @@ function expandScenario(sc) {
         ];
         items.push(item(nextId("assert-fallback-row"), name, request("GET", url(["api", "logs"], query), null),
           events(pollPrerequest(step.waitSeconds), pollTest(name, lines, cleanupTarget))));
+        break;
+      }
+      case "realtimeCall": {
+        // A WebRTC call on /v1/realtime/calls that the provider refuses, checked like a refused route.
+        const name = uniq(step.label);
+        const headers = step.useVk === false ? [] : [{ key: "x-bf-vk", value: `{{vkval_${sid}}}` }];
+        const req = request("POST", url(["v1", "realtime", "calls"], [{ key: "model", value: `${nameOf(step.routeRef)}/${step.model}` }]), null,
+          [...headers, { key: "Content-Type", value: "application/sdp" }]);
+        req.body = { mode: "raw", raw: SDP_OFFER };
+        items.push(item(nextId("realtime-call"), name, req, events(null, singleTest(name, routeAssertLines(sid, step, jsNameOf, bases), cleanupTarget))));
         break;
       }
       case "deleteProvider": {
@@ -1221,6 +1243,18 @@ const SCENARIOS = [
     ],
   },
   {
+    id: "realtime-base-provider-routing-info",
+    title: "A refused realtime WebRTC call names the built-in provider behind a custom one",
+    description: "The provider answers the SDP exchange with a 404. That exchange runs outside the worker that fills routing_info, so the error of a custom provider on the OpenAI base has to name base_provider openai itself, in the body and in the x-bifrost-routing-info-base-provider header. The built-in openai provider names none. Both run on the error fixture, apart from base-provider-routing-info, so they need no provider key.",
+    steps: [
+      { type: "addProvider", ref: "self", providerType: "fixture", keys: [key({ id: "kc", models: ["gpt-realtime"] })] },
+      { type: "addProvider", ref: "std", providerType: "fixture", providerKind: "standard", keys: [key({ id: "ks", models: ["gpt-realtime"] })] },
+      { type: "realtimeCall", model: "gpt-realtime", routeRef: "self", useVk: false, expectStatus: 404, expectErrorSubstr: "not found", expectHeaderProviderRef: "self", label: "custom provider's refusal: body and header name openai" },
+      { type: "realtimeCall", model: "gpt-realtime", routeRef: "std", useVk: false, expectStatus: 404, expectErrorSubstr: "not found", expectHeaderProviderRef: "std", label: "built-in provider's refusal: no base provider in body or header" },
+      { type: "cleanup" },
+    ],
+  },
+  {
     id: "fallback-chain-first-healthy-wins",
     title: "Fallbacks are tried in order until one succeeds",
     description: "The primary and the first fallback both have invalid keys; the second fallback succeeds. routing_info reports the surviving provider and still names the original primary.",
@@ -1517,7 +1551,7 @@ const collection = buildCollection({
     "and asserts the route via extra_fields.routing_info (success), the error message (rejection), and " +
     "the stored log. Machine-generated by runners/build-routing-wiring.mjs — do not hand-edit.",
   expandedScenarios: SCENARIOS.map(expandScenario),
-  extraVariables: [{ key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" }],
+  extraVariables: [{ key: "fixture_url", value: "http://127.0.0.1:8798", type: "string" }, { key: "bedrock_s3_media_bucket", value: "bifrost-routing-listed", type: "string" }],
   // OSS locks /api behind the setup token until an admin exists; the e2e profile sets one.
   setupToken: true,
 });

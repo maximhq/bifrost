@@ -27,6 +27,11 @@
       "type": "string"
     },
     {
+      "key": "fixture_url",
+      "value": "http://127.0.0.1:8798",
+      "type": "string"
+    },
+    {
       "key": "bedrock_s3_media_bucket",
       "value": "bifrost-routing-listed",
       "type": "string"
@@ -19058,6 +19063,578 @@
                     "api",
                     "providers",
                     "anthropic"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "A refused realtime WebRTC call names the built-in provider behind a custom one",
+      "description": "The provider answers the SDP exchange with a 404. That exchange runs outside the worker that fills routing_info, so the error of a custom provider on the OpenAI base has to name base_provider openai itself, in the body and in the x-bifrost-routing-info-base-provider header. The built-in openai provider names none. Both run on the error fixture, apart from base-provider-routing-info, so they need no provider key.",
+      "item": [
+        {
+          "id": "rt-realtime-base-provider-routing-info-01-add-provider",
+          "name": "01. add provider [realtime-base-provider-routing-info]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [realtime-base-provider-routing-info]\";",
+                  "pm.test(\"01. add provider [realtime-base-provider-routing-info]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-realtime-base-provider-routing-info-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false},\"network_config\":{\"base_url\":\"{{fixture_url}}\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-base-provider-routing-info-02-add-key",
+          "name": "02. add key kc [realtime-base-provider-routing-info]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [realtime-base-provider-routing-info]\";",
+                  "pm.test(\"02. add key kc [realtime-base-provider-routing-info]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-realtime-base-provider-routing-info-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-realtime-base-provider-routing-info-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"kc-{{run_id}}\",\"name\":\"catwiring-rt-realtime-base-provider-routing-info-kc-{{run_id}}\",\"models\":[\"gpt-realtime\"],\"enabled\":true,\"value\":\"test-key\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-base-provider-routing-info-03-add-provider",
+          "name": "03. add provider (std) [realtime-base-provider-routing-info]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [realtime-base-provider-routing-info]\";",
+                  "pm.test(\"03. add provider (std) [realtime-base-provider-routing-info]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"openai\",\"network_config\":{\"base_url\":\"{{fixture_url}}\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-base-provider-routing-info-04-add-key",
+          "name": "04. add key ks (std) [realtime-base-provider-routing-info]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [realtime-base-provider-routing-info]\";",
+                  "pm.test(\"04. add key ks (std) [realtime-base-provider-routing-info]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/openai/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "openai",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"ks-{{run_id}}\",\"name\":\"catwiring-rt-realtime-base-provider-routing-info-ks-{{run_id}}\",\"models\":[\"gpt-realtime\"],\"enabled\":true,\"value\":\"test-key\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-base-provider-routing-info-05-await-catalog",
+          "name": "05. wait for the catalog to list the provider's models [realtime-base-provider-routing-info]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [realtime-base-provider-routing-info]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-rt-realtime-base-provider-routing-info-' + pm.variables.get('run_id');",
+                  "  var expected = [\"gpt-realtime\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [realtime-base-provider-routing-info]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [realtime-base-provider-routing-info]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-realtime-base-provider-routing-info-{{run_id}}&limit=1000&include_deprecated=true",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-realtime-base-provider-routing-info-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-base-provider-routing-info-06-await-catalog",
+          "name": "06. wait for the catalog to list std's models [realtime-base-provider-routing-info]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [realtime-base-provider-routing-info]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"openai\";",
+                  "  var expected = [\"gpt-realtime\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. wait for the catalog to list std's models [realtime-base-provider-routing-info]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. wait for the catalog to list std's models [realtime-base-provider-routing-info]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=openai&limit=1000&include_deprecated=true",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "openai"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                },
+                {
+                  "key": "include_deprecated",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-base-provider-routing-info-07-realtime-call",
+          "name": "07. custom provider's refusal: body and header name openai [realtime-base-provider-routing-info]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [realtime-base-provider-routing-info]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 404) { throw new Error('expected status 404 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"not found\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var headerProvider = 'catwiring-rt-realtime-base-provider-routing-info-' + pm.variables.get('run_id');",
+                  "  if (pm.response.headers.get('x-bifrost-routing-info-provider') !== headerProvider) { throw new Error('x-bifrost-routing-info-provider=' + pm.response.headers.get('x-bifrost-routing-info-provider') + ' expected ' + headerProvider); }",
+                  "  var bases = {};",
+                  "  bases['catwiring-rt-realtime-base-provider-routing-info-' + pm.variables.get('run_id')] = \"openai\";",
+                  "  bases[\"openai\"] = \"\";",
+                  "  var routed = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  if (!Object.prototype.hasOwnProperty.call(bases, routed)) { throw new Error('x-bifrost-routing-info-provider=' + routed + ' is no provider of this scenario'); }",
+                  "  var headerBase = pm.response.headers.get('x-bifrost-routing-info-base-provider') || '';",
+                  "  if (headerBase !== bases[routed]) { throw new Error('x-bifrost-routing-info-base-provider=' + headerBase + ' expected ' + bases[routed] + ' for ' + routed); }",
+                  "  var info = (body.extra_fields || {}).routing_info || {};",
+                  "  if (info.provider !== routed || (info.base_provider || '') !== headerBase) { throw new Error('routing_info ' + JSON.stringify(info) + ' disagrees with the headers: provider ' + routed + ', base provider ' + headerBase); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"07. custom provider's refusal: body and header name openai [realtime-base-provider-routing-info]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/sdp"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/realtime/calls?model=catwiring-rt-realtime-base-provider-routing-info-{{run_id}}/gpt-realtime",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "calls"
+              ],
+              "query": [
+                {
+                  "key": "model",
+                  "value": "catwiring-rt-realtime-base-provider-routing-info-{{run_id}}/gpt-realtime"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=fingerprint:sha-256 AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=setup:actpass\r\na=mid:0\r\na=ice-ufrag:routingwiring\r\na=ice-pwd:routingwiringroutingwiring\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n"
+            }
+          }
+        },
+        {
+          "id": "rt-realtime-base-provider-routing-info-08-realtime-call",
+          "name": "08. built-in provider's refusal: no base provider in body or header [realtime-base-provider-routing-info]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [realtime-base-provider-routing-info]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 404) { throw new Error('expected status 404 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"not found\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var headerProvider = \"openai\";",
+                  "  if (pm.response.headers.get('x-bifrost-routing-info-provider') !== headerProvider) { throw new Error('x-bifrost-routing-info-provider=' + pm.response.headers.get('x-bifrost-routing-info-provider') + ' expected ' + headerProvider); }",
+                  "  var bases = {};",
+                  "  bases['catwiring-rt-realtime-base-provider-routing-info-' + pm.variables.get('run_id')] = \"openai\";",
+                  "  bases[\"openai\"] = \"\";",
+                  "  var routed = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  if (!Object.prototype.hasOwnProperty.call(bases, routed)) { throw new Error('x-bifrost-routing-info-provider=' + routed + ' is no provider of this scenario'); }",
+                  "  var headerBase = pm.response.headers.get('x-bifrost-routing-info-base-provider') || '';",
+                  "  if (headerBase !== bases[routed]) { throw new Error('x-bifrost-routing-info-base-provider=' + headerBase + ' expected ' + bases[routed] + ' for ' + routed); }",
+                  "  var info = (body.extra_fields || {}).routing_info || {};",
+                  "  if (info.provider !== routed || (info.base_provider || '') !== headerBase) { throw new Error('routing_info ' + JSON.stringify(info) + ' disagrees with the headers: provider ' + routed + ', base provider ' + headerBase); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"08. built-in provider's refusal: no base provider in body or header [realtime-base-provider-routing-info]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/sdp"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/realtime/calls?model=openai/gpt-realtime",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "realtime",
+                "calls"
+              ],
+              "query": [
+                {
+                  "key": "model",
+                  "value": "openai/gpt-realtime"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=fingerprint:sha-256 AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=setup:actpass\r\na=mid:0\r\na=ice-ufrag:routingwiring\r\na=ice-pwd:routingwiringroutingwiring\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-realtime-base-provider-routing-info-cleanup-provider-self",
+              "name": "cleanup: delete provider [realtime-base-provider-routing-info]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [realtime-base-provider-routing-info]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-realtime-base-provider-routing-info-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-realtime-base-provider-routing-info-{{run_id}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-realtime-base-provider-routing-info-cleanup-provider-std",
+              "name": "cleanup: delete provider std [realtime-base-provider-routing-info]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider std [realtime-base-provider-routing-info]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/openai",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "openai"
                   ]
                 }
               }

@@ -500,7 +500,7 @@ reviews:
           teardown.
         - Everything a scenario creates is run-scoped through {{run_id}}, except a standard provider (Azure, Bedrock and Vertex
           always, or providerKind "standard"), which keeps its fixed name on the clean server the runner boots. A model a
-          rule's CEL matches is a run-scoped alias. Keys stay env.<NAME> references.
+          rule's CEL matches is a run-scoped alias. Keys stay env.<NAME> references, except the error fixture's dummy test-key.
         - Assertions are exact: status, message, error type, provider and key. Distributions assert membership, never exact
           splits. Flag a script that returns early on an error status, and a case that expects a 500.
         - A new step type comes with a test in collections/collection-scripts.test.mjs when its script logic is easy to get
