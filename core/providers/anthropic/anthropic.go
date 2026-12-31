@@ -2583,6 +2583,9 @@ func (provider *AnthropicProvider) BatchDelete(ctx *schemas.BifrostContext, keys
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.BatchDeleteRequest, provider.GetProviderKey())
 }
 
+// Preserve numeric literals in SDK downloads, including tool inputs beyond float64 precision.
+var nativeBatchJSON = sonic.Config{UseNumber: true}.Froze()
+
 // BatchResults retrieves batch results by trying each key until found.
 func (provider *AnthropicProvider) BatchResults(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostBatchResultsRequest) (*schemas.BifrostBatchResultsResponse, *schemas.BifrostError) {
 	if err := providerUtils.CheckOperationAllowed(schemas.Anthropic, provider.customProviderConfig, schemas.BatchResultsRequest); err != nil {
@@ -2656,10 +2659,15 @@ func (provider *AnthropicProvider) BatchResults(ctx *schemas.BifrostContext, key
 
 		// Parse JSONL content - each line is a separate result
 		var results []schemas.BatchResultItem
+		native := ctx.Value(schemas.BifrostContextKeyIntegrationType) == "anthropic"
+		decoder := sonic.ConfigDefault
+		if native {
+			decoder = nativeBatchJSON
+		}
 
 		parseResult := providerUtils.ParseJSONL(body, func(line []byte) error {
 			var anthropicResult AnthropicBatchResultItem
-			if err := sonic.Unmarshal(line, &anthropicResult); err != nil {
+			if err := decoder.Unmarshal(line, &anthropicResult); err != nil {
 				provider.logger.Warn("failed to parse batch result line: %v", err)
 				return err
 			}
@@ -2677,6 +2685,10 @@ func (provider *AnthropicProvider) BatchResults(ctx *schemas.BifrostContext, key
 				resultItem.Error = &schemas.BatchResultError{
 					Code:    anthropicResult.Result.Error.Type,
 					Message: anthropicResult.Result.Error.Message,
+				}
+				if native {
+					// The SDK needs the nested error, including any provider-specific details.
+					resultItem.Error.NativeErrorResponse = providerUtils.GetJSONField(line, "result.error").Raw
 				}
 			}
 

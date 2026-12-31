@@ -84,6 +84,10 @@
 
 ## 🐞 Fixed
 
+- **Anthropic Message Batch downloads (breaking)** - The Anthropic SDK now downloads results through Bifrost as JSONL (thanks [@Constantine3](https://github.com/Constantine3)!)
+  <Warning>
+  Direct HTTP clients now receive a relative `results_url` and one JSON object per line. Append the path to your configured SDK base URL, including any deployment prefix and `/anthropic`, and read the response as JSONL. For a single JSON envelope, use `GET /v1/batches/{batch_id}/results?provider=anthropic`.
+  </Warning>
 - **vLLM model discovery** - Model listings now respect each key’s configured served name on both native and OpenAI-compatible routes.
 - **vLLM model listings by key** - Both management endpoints now report only models each selected key can serve, including shared aliases.
 
