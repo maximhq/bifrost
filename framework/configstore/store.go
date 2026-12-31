@@ -578,6 +578,8 @@ type ConfigStore interface {
 	// UpdateOwnerOverride changes the raised cap the owner of a limit has on its window windowID. change gets the window's
 	// cost cap as a budget, with the usage saved for the owner, and sets or clears the override on it.
 	UpdateOwnerOverride(ctx context.Context, windowID string, change func(*tables.TableBudget) error, tx ...*gorm.DB) (*tables.TableBudget, error)
+	// WindowOfV2Budget returns the ID of the window the owner's v2 budget id became, id itself when no window did.
+	WindowOfV2Budget(ctx context.Context, id string) (string, error)
 
 	// Governance config CRUD
 	GetGovernanceConfig(ctx context.Context, tx ...*gorm.DB) (*GovernanceConfig, error)

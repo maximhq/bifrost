@@ -544,12 +544,32 @@ func TestVirtualKeyBudgetOverrideLifecycle(t *testing.T) {
 		t.Fatalf("clear override status=%d body=%s", deleteCtx.Response.StatusCode(), deleteCtx.Response.Body())
 	}
 	require.Equal(t, budget.ModelConfigID, answered(deleteCtx))
+
+	// A budget that joined this one when limits got windows is still found under its own ID.
+	require.NoError(t, store.DB().Create(&configstoreTables.TableLimitV2Row{Kind: configstoreTables.V2KindBudget, V2ID: "budget-joined", LimitID: "mc-budget-override", WindowID: new("budget-override"), Link: configstoreTables.V2LinkVirtualKey}).Error)
+	raiseCtx := newTestRequestCtx(`{"amount":15,"mode":"forever"}`)
+	raiseCtx.SetUserValue("vk_id", vk.ID)
+	raiseCtx.SetUserValue("budget_id", "budget-joined")
+	handler.updateVirtualKeyBudgetOverride(raiseCtx)
+	require.Equal(t, fasthttp.StatusOK, raiseCtx.Response.StatusCode(), string(raiseCtx.Response.Body()))
+	require.Equal(t, 15.0, keyBudget(t, store, vk.ID, "budget-override").OverrideAmount)
+	joinedCtx := newTestRequestCtx("")
+	joinedCtx.SetUserValue("vk_id", vk.ID)
+	joinedCtx.SetUserValue("budget_id", "budget-joined")
+	handler.deleteVirtualKeyBudgetOverride(joinedCtx)
+	require.Equal(t, fasthttp.StatusOK, joinedCtx.Response.StatusCode(), string(joinedCtx.Response.Body()))
+	require.Contains(t, string(joinedCtx.Response.Body()), `"id":"budget-override"`, "the answer names the budget as it is now")
+	unknownCtx := newTestRequestCtx("")
+	unknownCtx.SetUserValue("vk_id", vk.ID)
+	unknownCtx.SetUserValue("budget_id", "no-such-budget")
+	handler.deleteVirtualKeyBudgetOverride(unknownCtx)
+	require.Equal(t, fasthttp.StatusNotFound, unknownCtx.Response.StatusCode())
 	budget = keyBudget(t, store, vk.ID, "budget-override")
 	if budget.OverrideAmount != 0 || budget.OverrideMode != "" || budget.OverrideCyclesRemaining != 0 {
 		t.Fatalf("override was not cleared: %+v", budget)
 	}
-	if len(manager.reloadIDs) != 3 {
-		t.Fatalf("reload calls=%d, want 3", len(manager.reloadIDs))
+	if len(manager.reloadIDs) != 5 {
+		t.Fatalf("reload calls=%d, want 5", len(manager.reloadIDs))
 	}
 }
 
