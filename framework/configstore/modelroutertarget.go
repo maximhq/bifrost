@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
@@ -214,6 +215,7 @@ func loadModelRouterTargets(ctx context.Context, db *gorm.DB, routerIDs ...strin
 // against the stored router's mode, under its row lock, which also keeps a
 // concurrent DeleteModelRouter from leaving targets behind; targets that do
 // not pass are refused with an error matching ErrInvalidModelRouterTargets.
+// The router's updated_at moves with them, as it does on every other save.
 func (s *RDBConfigStore) SetModelRouterTargets(ctx context.Context, routerID string, targets []tables.TableModelRouterTarget, tx ...*gorm.DB) error {
 	routerID = strings.TrimSpace(routerID)
 	return s.inModelRouterTx(ctx, tx, func(txDB *gorm.DB) error {
@@ -227,7 +229,10 @@ func (s *RDBConfigStore) SetModelRouterTargets(ctx context.Context, routerID str
 		if err := ValidateModelRouterTargets(row.Mode, targets); err != nil {
 			return &modelRouterTargetsError{err: err}
 		}
-		return writeModelRouterTargets(ctx, txDB, routerID, targets)
+		if err := writeModelRouterTargets(ctx, txDB, routerID, targets); err != nil {
+			return err
+		}
+		return txDB.WithContext(ctx).Model(&tables.TableModelRouter{}).Where("id = ?", routerID).Update("updated_at", time.Now()).Error
 	})
 }
 

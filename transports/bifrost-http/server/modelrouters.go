@@ -120,12 +120,14 @@ func (s *BifrostHTTPServer) heldModelRouter(id string) *configstore.ModelRouter 
 // reports whether it did. A reload of either part reads the whole row, so an edit of the rest whose
 // own reload this node missed shows in the record from then on, and nothing later would serve it. A
 // router memory did not hold is served whole too. Targets and routing alone leave it to the caller,
-// so neither restarts a classifier's warmup, and the hashes kept beside the settings are no edit.
+// so neither restarts a classifier's warmup, and the row's times and the hashes kept beside the
+// settings are no edit.
 func serveMissedModelRouterEdit(plugin *routing.RoutingPlugin, before, after *configstore.ModelRouter) (served bool, err error) {
 	if before != nil {
 		rest := *before
 		rest.Targets, rest.Routing, rest.ConfigHash = after.Targets, after.Routing, after.ConfigHash
 		rest.ConfigHashes, rest.EmbeddingFingerprint = after.ConfigHashes, after.EmbeddingFingerprint
+		rest.CreatedAt, rest.UpdatedAt = after.CreatedAt, after.UpdatedAt
 		if reflect.DeepEqual(&rest, after) {
 			return false, nil
 		}

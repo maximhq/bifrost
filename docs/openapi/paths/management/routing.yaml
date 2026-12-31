@@ -1651,3 +1651,327 @@ model-router-phrases:
           application/json:
             schema:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+
+# Routing rules: deprecated. Routing rules became conditional model routers in v3.0.0, and these
+# routes read and write the conditional router with the rule's ID in the shape v2.9 answered. Every
+# answer carries a `Deprecation` header and a `Link` to `/api/routing/model-routers`.
+
+rules:
+  get:
+    operationId: listRoutingRules
+    x-bifrost-successor: '/api/routing/model-routers'
+    x-bifrost-removal: following-major-release
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Routers:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: List routing rules
+    description: |
+      Lists the conditional model routers that can be shown as routing rules, in the order the router list uses (lowest priority first). A router a rule cannot stand for, such as a classifier router or a conditional router whose targets have different fallbacks, is left out. Routing rules became conditional model routers in v3.0.0; manage them at `/api/routing/model-routers`.
+    tags:
+      - Routing
+    parameters:
+      - name: scope
+        in: query
+        description: Filter by scope. Returns only enabled rules in that scope and ignores limit, offset and search. A scope other than global needs scope_id.
+        schema:
+          type: string
+          enum: [global, team, customer, virtual_key, user]
+      - name: scope_id
+        in: query
+        description: Filter by scope ID. Required with a scope other than global.
+        schema:
+          type: string
+      - name: limit
+        in: query
+        description: >-
+          Page size, 0 to 100 (default 25). Values above 100 are clamped to 100 without an error, and 0 uses the default, so read `limit` back from the response. Page with `offset` until `offset >= total_count`. Sending limit, offset or
+          search returns one page; without them every rule is returned. Ignored when
+          scope is set.
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 100
+          default: 25
+      - name: offset
+        in: query
+        description: Number of rules to skip.
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+      - name: search
+        in: query
+        description: Case-insensitive match against the rule's name or CEL expression.
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/governance.yaml#/ListRoutingRulesResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
+
+  post:
+    operationId: createRoutingRule
+    x-bifrost-successor: '/api/routing/model-routers'
+    x-bifrost-removal: following-major-release
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Routers:Create` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Create routing rule
+    description: |
+      Creates a conditional model router from a routing rule body, the router the v3.0.0 upgrade makes from the same rule: it has the rule's id, name, scope, condition, priority and targets, with the rule's `fallbacks` on every target. Provider and model can be left empty to use the incoming request values. Only `name` and at least one target are required: `scope` defaults to `global`, `priority` to `0`, `enabled` to `true` and `chain_rule` to `false`, and an empty `cel_expression` matches every request. A rule's priority is shared with the model routers of its scope. A condition that reads `complexity_tier` is refused with 400: create a classifier router instead.
+    tags:
+      - Routing
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/governance.yaml#/CreateRoutingRuleRequest'
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Routing rule created successfully
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/governance.yaml#/RoutingRuleResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '409':
+        description: "Another model router in the same scope and scope_id already uses this priority, for example `model router with priority 5 already exists for scope 'global'; use a different priority`, or already has this name."
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
+
+rules-by-id:
+  get:
+    operationId: getRoutingRule
+    x-bifrost-successor: '/api/routing/model-routers/{router_id}'
+    x-bifrost-removal: following-major-release
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Routers:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Get routing rule
+    description: |
+      Returns the model router with this ID, shown as a routing rule.
+    tags:
+      - Routing
+    parameters:
+      - name: rule_id
+        in: path
+        required: true
+        description: Routing rule ID
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rule:
+                  $ref: '../../schemas/management/governance.yaml#/RoutingRule'
+      '404':
+        description: Routing rule not found
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '409':
+        description: "The router with this ID cannot be shown as a routing rule (it is a classifier router, or its targets have different fallbacks), or this version cannot read it. The message names the `/api/routing/model-routers/{router_id}` route that manages it."
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
+
+  put:
+    operationId: updateRoutingRule
+    x-bifrost-successor: '/api/routing/model-routers/{router_id}'
+    x-bifrost-removal: following-major-release
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Routers:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Update routing rule
+    description: |
+      Updates the model router with this ID as a routing rule update did: each field the body sets replaces the stored value, `targets` replace every target and keep the rule's fallbacks, and `fallbacks` go on every target.
+    tags:
+      - Routing
+    parameters:
+      - name: rule_id
+        in: path
+        required: true
+        description: Routing rule ID
+        schema:
+          type: string
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/governance.yaml#/UpdateRoutingRuleRequest'
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Routing rule updated successfully
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/governance.yaml#/RoutingRuleResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '404':
+        description: Routing rule not found
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '409':
+        description: "Another model router in the same scope and scope_id already uses this priority, for example `model router with priority 5 already exists for scope 'global'; use a different priority`, or already has this name. On an update, also when the router with this ID cannot be shown as a routing rule, or this version cannot read it."
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
+
+  delete:
+    operationId: deleteRoutingRule
+    x-bifrost-successor: '/api/routing/model-routers/{router_id}'
+    x-bifrost-removal: following-major-release
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Routers:Delete` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Delete routing rule
+    description: |
+      Deletes the model router with this ID.
+    tags:
+      - Routing
+    parameters:
+      - name: rule_id
+        in: path
+        required: true
+        description: Routing rule ID
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Routing rule deleted successfully
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/common.yaml#/MessageResponse'
+      '404':
+        description: Routing rule not found
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '409':
+        description: "The router with this ID cannot be shown as a routing rule (it is a classifier router, or its targets have different fallbacks), or this version cannot read it. The message names the `/api/routing/model-routers/{router_id}` route that manages it."
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
+      '503':
+        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
+
+rules-legacy:
+  get:
+    $ref: '#/rules/get'
+    operationId: listRoutingRulesLegacy
+    summary: List routing rules (governance path)
+    x-bifrost-successor: '/api/routing/model-routers'
+    x-bifrost-removal: following-major-release
+  post:
+    $ref: '#/rules/post'
+    operationId: createRoutingRuleLegacy
+    summary: Create routing rule (governance path)
+    x-bifrost-successor: '/api/routing/model-routers'
+    x-bifrost-removal: following-major-release
+
+rules-by-id-legacy:
+  get:
+    $ref: '#/rules-by-id/get'
+    operationId: getRoutingRuleLegacy
+    summary: Get routing rule (governance path)
+    x-bifrost-successor: '/api/routing/model-routers/{router_id}'
+    x-bifrost-removal: following-major-release
+  put:
+    $ref: '#/rules-by-id/put'
+    operationId: updateRoutingRuleLegacy
+    summary: Update routing rule (governance path)
+    x-bifrost-successor: '/api/routing/model-routers/{router_id}'
+    x-bifrost-removal: following-major-release
+  delete:
+    $ref: '#/rules-by-id/delete'
+    operationId: deleteRoutingRuleLegacy
+    summary: Delete routing rule (governance path)
+    x-bifrost-successor: '/api/routing/model-routers/{router_id}'
+    x-bifrost-removal: following-major-release

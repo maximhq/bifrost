@@ -233,7 +233,7 @@ Every event Bifrost records by name, grouped by area. Events marked "System even
 | `circuit_breaker_policy.updated`      | A circuit breaker policy changes.                                                   |
 | `circuit_breaker_policy.deleted`      | A circuit breaker policy is deleted.                                                |
 
-v3.0.0 replaced routing rules and the Complexity Router with routers, so the `routing_rule.*`, `complexity_analyzer_config.*` and `complexity_analyzer.warmup_retried` events are no longer recorded; changes to routers are recorded as the `model_router.*` events above. See [Migrating to v3.0.0](/migration-guides/v3.0.0).
+v3.0.0 replaced routing rules and the Complexity Router with routers, so the `complexity_analyzer_config.*` and `complexity_analyzer.warmup_retried` events are no longer recorded, and a change to a router is recorded as one of the `model_router.*` events above, including a change made through the deprecated routing rule endpoints. Reads and failed requests on those endpoints keep the `routing_rule.*` names. See [Migrating to v3.0.0](/migration-guides/v3.0.0).
 
 ### Teams, customers, business units and projects
 

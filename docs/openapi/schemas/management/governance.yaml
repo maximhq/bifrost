@@ -4529,6 +4529,16 @@ ModelRouterRead:
         $ref: '#/ModelRouterTarget'
     routing:
       $ref: '#/ModelRouterRouting'
+    created_at:
+      type: string
+      format: date-time
+      readOnly: true
+      description: When the router was created. A save ignores a value it is sent.
+    updated_at:
+      type: string
+      format: date-time
+      readOnly: true
+      description: When the router was last saved, its settings, targets or routing. A save ignores a value it is sent.
 
 ModelRouterList:
   type: object
@@ -5060,3 +5070,251 @@ ComplexitySuggestionImpact:
         total:
           type: integer
           description: Requests captured in the window; more than requests when a sample was replayed.
+
+# Routing rules: deprecated, see the routing rule routes in paths/management/routing.yaml.
+
+RoutingRule:
+  type: object
+  deprecated: true
+  description: A conditional model router shown as a v2.9 routing rule, by the deprecated routing rule routes. Its `fallbacks` are the ones every target of the router has. Manage routers at `/api/routing/model-routers`.
+  properties:
+    id:
+      type: string
+      description: Unique identifier for the routing rule
+    config_hash:
+      type: string
+      description: Hash of the config.json entry the router was last synced from. Empty for routers created through the API.
+    name:
+      type: string
+      description: Name of the routing rule
+    description:
+      type: string
+      description: Description of what the rule does
+    enabled:
+      type: boolean
+      description: Whether the rule is enabled and active
+    chain_rule:
+      type: boolean
+      description: "When true, a match does not end evaluation: the rule's resolved provider and model become the new context and every rule is evaluated again from the top. Each rule fires at most once per request, up to the chain's maximum depth (default 10)."
+    cel_expression:
+      type: string
+      description: CEL (Common Expression Language) expression for matching
+    targets:
+      type: array
+      description: Weighted routing targets; weights must sum to 1; target is selected probabilistically at request time
+      items:
+        $ref: '#/RoutingTarget'
+    fallbacks:
+      type: array
+      items:
+        $ref: '#/RoutingFallback'
+      description: Ordered fallback chain, tried after the selected target fails
+    scope:
+      type: string
+      enum: [global, team, customer, virtual_key, user]
+      description: Scope level for the rule. Scopes are evaluated in the order virtual_key, user, team, customer, global. The user scope can be set through the API and UI only; config.json does not support it.
+    scope_id:
+      type: [string, 'null']
+      description: ID of the team, customer, virtual key or user the rule is scoped to; null for global scope
+    priority:
+      type: integer
+      description: Priority for rule evaluation (lower number = higher priority). Unique within a scope and scope_id, among the rules and the model routers of that scope.
+    query:
+      type: [object, 'null']
+      description: Visual rule tree structure from query builder
+    created_at:
+      type: string
+      format: date-time
+    updated_at:
+      type: string
+      format: date-time
+  oneOf:
+    - type: object
+      properties:
+        scope:
+          type: string
+          enum: [global]
+      required:
+        - scope
+      description: Global scope routing rule
+    - type: object
+      properties:
+        scope:
+          type: string
+          enum: [team, customer, virtual_key, user]
+        scope_id:
+          type: string
+      required:
+        - scope
+        - scope_id
+      description: Scoped routing rule (requires scope_id)
+
+RoutingTarget:
+  type: object
+  description: A single weighted routing target within a routing rule
+  required:
+    - weight
+  dependentRequired:
+    key_id:
+      - provider
+  properties:
+    provider:
+      type: [string, 'null']
+      description: Target provider (omit or empty to use the incoming request provider)
+    model:
+      type: [string, 'null']
+      description: Target model (omit or empty to use the incoming request model)
+    key_id:
+      type: [string, 'null']
+      description: UUID of the API key to pin for this target (omit for load-balanced key selection)
+    weight:
+      type: number
+      format: double
+      exclusiveMinimum: 0
+      description: Probability weight for this target (must be > 0; all target weights in a rule must sum to 1, e.g. 0.7 + 0.3 = 1.0)
+      example: 0.5
+    ttft_timeout_ms:
+      type: [integer, 'null']
+      minimum: 0
+      maximum: 300000
+      description: Time-to-first-token (TTFT) deadline in milliseconds for streaming requests routed to this target. An attempt with no first token in time is cut off and the next fallback runs; the last attempt is never cut off. 0 or omitted disables it.
+
+RoutingRuleResponse:
+  type: object
+  description: Response containing created/updated routing rule
+  properties:
+    message:
+      type: string
+    rule:
+      $ref: '#/RoutingRule'
+
+ListRoutingRulesResponse:
+  type: object
+  description: Response containing list of routing rules
+  properties:
+    rules:
+      type: array
+      items:
+        $ref: '#/RoutingRule'
+    count:
+      type: integer
+      description: Number of routing rules returned
+    total_count:
+      type: integer
+      description: Number of rules matching the filter before limit and offset
+    limit:
+      type: integer
+      description: Page size applied (default 25, maximum 100). Without limit, offset or search, the number of rules returned.
+    offset:
+      type: integer
+      description: Offset applied; 0 without limit, offset or search
+
+CreateRoutingRuleRequest:
+  type: object
+  description: Request to create a routing rule
+  required:
+    - name
+    - targets
+  properties:
+    name:
+      type: string
+      description: Name of the routing rule
+    description:
+      type: string
+      description: Optional description
+    enabled:
+      type: boolean
+      default: true
+      description: Whether the rule is enabled
+    chain_rule:
+      type: boolean
+      default: false
+      description: "When true, a match does not end evaluation: the rule's resolved provider and model become the new context and every rule is evaluated again from the top. Each rule fires at most once per request, up to the chain's maximum depth (default 10)."
+    cel_expression:
+      type: string
+      description: CEL expression for matching. Empty or omitted matches every request.
+    targets:
+      type: array
+      minItems: 1
+      description: Weighted routing targets; weights must sum to 1; target is selected probabilistically at request time
+      items:
+        $ref: '#/RoutingTarget'
+    fallbacks:
+      type: array
+      items:
+        $ref: '#/RoutingFallback'
+      description: Ordered fallback chain, tried after the selected target fails
+    scope:
+      type: string
+      enum: [global, team, customer, virtual_key, user]
+      default: global
+      description: Scope level for the rule. The team, customer or virtual key named by scope_id must exist (400 otherwise); a user scope_id is not checked.
+    scope_id:
+      type: [string, 'null']
+      description: ID for the scope. Required when scope is not global; stored as null for global.
+    priority:
+      type: integer
+      default: 0
+      description: Priority for rule evaluation (lower number = higher priority). Must be unique within the same scope and scope_id; a duplicate returns 409.
+    query:
+      type: [object, 'null']
+      description: Visual rule tree structure
+  oneOf:
+    - type: object
+      properties:
+        scope:
+          type: string
+          enum: [global]
+      description: Global scope routing rule (scope omitted or global)
+    - type: object
+      properties:
+        scope:
+          type: string
+          enum: [team, customer, virtual_key, user]
+        scope_id:
+          type: string
+          minLength: 1
+      required:
+        - scope
+        - scope_id
+      description: Scoped routing rule (requires scope_id)
+
+UpdateRoutingRuleRequest:
+  type: object
+  description: Request to update a routing rule (all fields optional; providing `targets` replaces all existing targets)
+  properties:
+    name:
+      type: string
+      description: New name. An empty string is ignored.
+    description:
+      type: string
+    enabled:
+      type: boolean
+    chain_rule:
+      type: boolean
+      description: "When true, a match does not end evaluation: the rule's resolved provider and model become the new context and every rule is evaluated again from the top. Each rule fires at most once per request, up to the chain's maximum depth (default 10)."
+    cel_expression:
+      type: string
+    targets:
+      type: array
+      minItems: 1
+      description: Replaces all existing targets when provided; weights must sum to 1
+      items:
+        $ref: '#/RoutingTarget'
+    fallbacks:
+      type: array
+      items:
+        $ref: '#/RoutingFallback'
+      description: Replaces the fallback chain when provided; send an empty array to clear it.
+    priority:
+      type: integer
+      description: Must stay unique within the rule's scope and scope_id; a conflict returns 409.
+    scope:
+      type: string
+      enum: [global, team, customer, virtual_key, user]
+      description: Moves the rule to another scope. An empty string is ignored. A scope other than global needs a scope_id, sent here or already stored; global clears scope_id.
+    scope_id:
+      type: [string, 'null']
+      description: New scope ID, checked against the scope when scope or scope_id is sent.
+    query:
+      type: [object, 'null']

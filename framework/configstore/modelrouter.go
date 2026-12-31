@@ -56,6 +56,8 @@ type ModelRouter struct {
 	Targets    []tables.TableModelRouterTarget `json:"targets,omitempty"` // a classifier router's model per tier, or a conditional router's targets; written by SetModelRouterTargets
 	Routing    *ModelRouterRouting             `json:"routing,omitempty"` // which requests it takes; written by SetModelRouterRouting
 	ConfigHash string                          `json:"-"`                 // hash of the config.json entry's name, description, targets and routing last applied
+	CreatedAt  time.Time                       `json:"created_at"`        // read-only, read from the row; a save never takes it
+	UpdatedAt  time.Time                       `json:"updated_at"`        // read-only, read from the row; a save never takes it
 }
 
 // ModelRouterFileMigration carries the migration CLI's hints across a file
@@ -290,6 +292,8 @@ func modelRouterFromTable(row *tables.TableModelRouter) (*ModelRouter, error) {
 		Meta:        row.Meta,
 		Routing:     modelRouterRoutingFromRow(row),
 		ConfigHash:  row.ConfigHash,
+		CreatedAt:   row.CreatedAt,
+		UpdatedAt:   row.UpdatedAt,
 	}
 	r.MigratedFromRoutingRules = migratedFromRoutingRules(row.Meta)
 	cfg := &r.ComplexityAnalyzerConfig
@@ -702,11 +706,13 @@ func (s *RDBConfigStore) CreateModelRouter(ctx context.Context, router *ModelRou
 			}
 			return err
 		}
+		r.CreatedAt, r.UpdatedAt = row.CreatedAt, row.UpdatedAt
 		return nil
 	}); err != nil {
 		return err
 	}
 	router.Routing = r.Routing
+	router.CreatedAt, router.UpdatedAt = r.CreatedAt, r.UpdatedAt
 	return nil
 }
 
@@ -923,5 +929,6 @@ func (s *RDBConfigStore) saveModelRouterWithTx(ctx context.Context, txDB *gorm.D
 	if err := txDB.WithContext(ctx).Save(row).Error; err != nil {
 		return nil, err
 	}
+	r.CreatedAt, r.UpdatedAt = row.CreatedAt, row.UpdatedAt
 	return &r, nil
 }
