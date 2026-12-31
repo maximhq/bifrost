@@ -1403,8 +1403,8 @@ func (g *GenericRouter) handleNonStreamingRequest(ctx *fasthttp.RequestCtx, conf
 			return
 		} else {
 			lib.ApplyBifrostResponseHeaders(ctx, bifrostCtx, bifrostExtraFields)
-			responseFormat := ""
-			if params := bifrostReq.SpeechRequest.Params; params != nil {
+			responseFormat := speechResponse.ResponseFormat
+			if params := bifrostReq.SpeechRequest.Params; responseFormat == "" && params != nil {
 				responseFormat = params.ResponseFormat
 			}
 			ctx.Response.Header.Set("Content-Type", lib.SpeechContentType(responseFormat, speechResponse.Audio))
