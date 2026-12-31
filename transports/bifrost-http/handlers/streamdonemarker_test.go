@@ -16,10 +16,14 @@ import (
 	"testing"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -40,12 +44,12 @@ func serveStreamingResponse(t *testing.T, chunks []*schemas.BifrostStreamChunk) 
 // supplied, so a test can load transport plugins whose chunk hook runs on the stream.
 func serveStreamingResponseWithConfig(t *testing.T, config *lib.Config, chunks []*schemas.BifrostStreamChunk) string {
 	t.Helper()
-	return serveStreamingResponseWithSetup(t, config, nil, chunks)
+	return serveStreamingResponseWithSetup(t, config, false, nil, chunks)
 }
 
 // serveStreamingResponseWithSetup is serveStreamingResponseWithConfig with a hook that
 // runs on the request context before the handler, e.g. to install a trace completer.
-func serveStreamingResponseWithSetup(t *testing.T, config *lib.Config, setup func(*fasthttp.RequestCtx), chunks []*schemas.BifrostStreamChunk) string {
+func serveStreamingResponseWithSetup(t *testing.T, config *lib.Config, includeUsage bool, setup func(*fasthttp.RequestCtx), chunks []*schemas.BifrostStreamChunk) string {
 	t.Helper()
 
 	handler := func(reqCtx *fasthttp.RequestCtx) {
@@ -66,7 +70,7 @@ func serveStreamingResponseWithSetup(t *testing.T, config *lib.Config, setup fun
 			return stream, nil
 		}
 
-		h.handleStreamingResponse(reqCtx, bifrostCtx, schemas.ChatCompletionStreamRequest, getStream, cancel)
+		h.handleStreamingResponse(reqCtx, bifrostCtx, schemas.ChatCompletionStreamRequest, includeUsage, getStream, cancel)
 	}
 
 	serverConn, clientConn := net.Pipe()
@@ -214,7 +218,7 @@ func TestStreamingResponsePanicErrorFrameStripsExtraFieldsInHeadersMode(t *testi
 	plugin := &panickingChunkPlugin{fakeResponseHeadersPlugin{name: "panicking-chunk-hook"}}
 	config := responseHeadersTestConfig(t, plugin)
 
-	body := serveStreamingResponseWithSetup(t, config, func(reqCtx *fasthttp.RequestCtx) {
+	body := serveStreamingResponseWithSetup(t, config, false, func(reqCtx *fasthttp.RequestCtx) {
 		reqCtx.SetUserValue(lib.FastHTTPUserValueExtraFieldsInHeaders, true)
 	}, []*schemas.BifrostStreamChunk{contentChunk("first")})
 
@@ -231,7 +235,7 @@ func TestStreamingResponsePanicErrorFrameStripsExtraFieldsInHeadersMode(t *testi
 // catches. It must be contained: the stream still ends normally for the client.
 func TestStreamingResponseTeardownPanicIsRecovered(t *testing.T) {
 	traceRan := make(chan struct{})
-	body := serveStreamingResponseWithSetup(t, &lib.Config{}, func(reqCtx *fasthttp.RequestCtx) {
+	body := serveStreamingResponseWithSetup(t, &lib.Config{}, false, func(reqCtx *fasthttp.RequestCtx) {
 		reqCtx.SetUserValue(schemas.BifrostContextKeyTraceCompleter, func([]schemas.PluginLogEntry) {
 			close(traceRan)
 			panic("trace completer")
@@ -245,6 +249,81 @@ func TestStreamingResponseTeardownPanicIsRecovered(t *testing.T) {
 	case <-traceRan:
 	case <-time.After(5 * time.Second):
 		t.Fatal("trace completer never ran")
+	}
+}
+
+// Pin the neutral /v1/chat/completions writer independently of SDK integrations.
+func TestStreamingResponseSeparateUsageChunk(t *testing.T) {
+	usage := &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}
+	terminal := providerUtils.CreateBifrostChatCompletionChunkResponse("chatcmpl-repro", usage, schemas.Ptr("stop"), 1, "repro-model", 123)
+	body := serveStreamingResponseWithSetup(t, &lib.Config{}, true, nil, []*schemas.BifrostStreamChunk{contentChunk("hello"), {BifrostChatResponse: terminal}})
+	t.Logf("wire SSE:\n%s", body)
+	var events []string
+	for _, line := range strings.Split(body, "\n") {
+		if data, ok := strings.CutPrefix(line, "data: "); ok {
+			events = append(events, data)
+		}
+	}
+	require.Len(t, events, 4, "content, finish, usage, DONE: %s", body)
+	require.Equal(t, "stop", gjson.Get(events[1], "choices.0.finish_reason").String())
+	require.Equal(t, "null", gjson.Get(events[1], "usage").Raw)
+	require.Equal(t, "[]", gjson.Get(events[2], "choices").Raw)
+	require.Equal(t, int64(15), gjson.Get(events[2], "usage.total_tokens").Int())
+	require.Equal(t, "[DONE]", events[3])
+	require.Same(t, usage, terminal.Usage, "wire normalization must not mutate plugin/logging data")
+	require.Len(t, terminal.Choices, 1)
+}
+
+func TestNativeChatStreamClientUsageOption(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"id":"test","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}
+
+data: {"id":"test","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}
+
+data: [DONE]
+
+`)
+	}))
+	defer upstream.Close()
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{
+		Account: inferenceSetupAccount{url: upstream.URL}, Logger: bifrost.NewNoOpLogger(),
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	h, err := NewInferenceHandler(nil, client, &lib.Config{ClientConfig: &configstore.ClientConfig{}})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, options string
+		split         bool
+	}{
+		{"omitted", "", false},
+		{"false", `,"stream_options":{"include_usage":false}`, false},
+		{"true", `,"stream_options":{"include_usage":true}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI("/v1/chat/completions")
+			ctx.Request.Header.SetContentType("application/json")
+			ctx.Request.SetBodyString(`{"model":"openai/gpt-test","messages":[{"role":"user","content":"hi"}],"stream":true` + tc.options + "}")
+			h.chatCompletion(&ctx)
+			body := string(ctx.Response.Body())
+			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "%s", body)
+			frames := strings.Split(strings.TrimSpace(body), "\n\n")
+			require.GreaterOrEqual(t, len(frames), 3, "%s", body)
+			require.Equal(t, "data: [DONE]", frames[len(frames)-1])
+			terminal := strings.TrimPrefix(frames[len(frames)-2], "data: ")
+			require.Equal(t, int64(15), gjson.Get(terminal, "usage.total_tokens").Int(), "%s", body)
+			if tc.split {
+				require.Equal(t, "[]", gjson.Get(terminal, "choices").Raw)
+				finish := strings.TrimPrefix(frames[len(frames)-3], "data: ")
+				require.Equal(t, "stop", gjson.Get(finish, "choices.0.finish_reason").String())
+				require.Equal(t, "null", gjson.Get(finish, "usage").Raw, "%s", body)
+			} else {
+				require.Equal(t, "stop", gjson.Get(terminal, "choices.0.finish_reason").String())
+			}
+		})
 	}
 }
 
@@ -359,7 +438,7 @@ func TestStreamIdleHarnessFixture(t *testing.T) {
 				}
 				return result, err
 			}
-			transport.handleStreamingResponse(req, ctx, schemas.ChatCompletionStreamRequest, func() (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			transport.handleStreamingResponse(req, ctx, schemas.ChatCompletionStreamRequest, false, func() (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 				return provider.ChatCompletionStream(ctx, hook, nil, key, &schemas.BifrostChatRequest{
 					Provider: schemas.OpenAI, Model: "gpt-4o-mini", Input: payload.Messages,
 				})
@@ -390,7 +469,7 @@ func TestStreamIdleHarnessFixture(t *testing.T) {
 				}
 				return result, err
 			}
-			transport.handleStreamingResponse(req, ctx, schemas.ResponsesRetrieveStreamRequest, func() (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			transport.handleStreamingResponse(req, ctx, schemas.ResponsesRetrieveStreamRequest, false, func() (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 				return provider.ResponsesRetrieveStream(ctx, hook, nil, key, &schemas.BifrostResponsesRetrieveRequest{
 					Provider: schemas.OpenAI, ResponseID: responseID,
 				})
