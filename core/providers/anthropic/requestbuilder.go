@@ -111,7 +111,7 @@ type AnthropicProviderRequestDefaults struct {
 	// KeepUnsignedThinking replays thinking blocks with an empty signature (self-hosted servers never sign).
 	KeepUnsignedThinking bool
 
-	CachePrefixKeysLast bool // emit tools, system, messages as the last body keys (Vertex prompt cache, see moveCachePrefixKeysLast)
+	CachePrefixKeysLast bool // emit tools, system, messages, safeguards as the last body keys (Vertex prompt cache, see moveCachePrefixKeysLast)
 }
 
 // AnthropicProviderRequestDefaultsMap maps each Anthropic-family provider to
@@ -951,21 +951,25 @@ func setBedrockInvokeGuardrailOutcome(resp *schemas.BifrostResponsesResponse, ac
 	}
 }
 
-// cachePrefixKeys is the order Anthropic reads the prompt-cache prefix in.
-var cachePrefixKeys = [...]string{"tools", "system", "messages"}
+// cachePrefixKeys is the order Anthropic reads the prompt-cache prefix in,
+// followed by safeguards so its changing classifier_context stays after messages.
+var cachePrefixKeys = [...]string{"tools", "system", "messages", "safeguards"}
 
 // cachePrefixKeySpan is the [start, end) byte range of one top-level member.
 type cachePrefixKeySpan struct{ start, end int }
 
-// moveCachePrefixKeysLast re-emits the top-level tools, system and messages
-// members as the last keys of body, in that order, leaving every other member
-// where it was. Member bytes are copied verbatim, so values are not re-encoded.
+// moveCachePrefixKeysLast re-emits the top-level tools, system, messages and
+// safeguards members as the last keys of body, in that order, leaving every
+// other member where it was. Member bytes are copied verbatim, so values are
+// not re-encoded.
 //
 // Vertex's Anthropic prompt cache is sensitive to raw key order: when the growing
 // messages array precedes the stable tools/system prefix, turn-to-turn cache reads
 // miss on a per-request coin flip (#6406). Neither path controls that order on its
 // own: AnthropicMessageRequest declares Messages before System and Tools, and
-// clients such as Claude Code emit messages first in raw bodies.
+// clients such as Claude Code emit messages first in raw bodies. Safeguards
+// carries classifier_context that changes mid-session, so it must also sit
+// after messages rather than ahead of the cached prompt.
 //
 // The body is returned unchanged when it is not an object, carries a duplicate
 // cache-prefix key, or is already ordered. Otherwise the cost is one parse of the
@@ -995,6 +999,8 @@ func moveCachePrefixKeysLast(body []byte) []byte {
 			rank = 1
 		case "messages":
 			rank = 2
+		case "safeguards":
+			rank = 3
 		}
 		if rank < 0 {
 			if seenPrefix {
