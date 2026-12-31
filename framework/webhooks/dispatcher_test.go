@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,6 +63,8 @@ type fakeConfigStore struct {
 	failures       map[string]int
 	successes      map[string]int
 	createFailures int // fail this many CreateWebhookJob calls before succeeding
+	claims         map[string]int
+	claimGate      chan struct{} // when set, claims wait until it is closed
 }
 
 func newFakeConfigStore() *fakeConfigStore {
@@ -68,6 +72,7 @@ func newFakeConfigStore() *fakeConfigStore {
 		jobs:      make(map[string]*tables.TableWebhookJob),
 		failures:  make(map[string]int),
 		successes: make(map[string]int),
+		claims:    make(map[string]int),
 	}
 }
 
@@ -87,7 +92,7 @@ func (f *fakeConfigStore) CreateWebhookJob(ctx context.Context, job *tables.Tabl
 	return nil
 }
 
-func (f *fakeConfigStore) ListDueWebhookJobs(ctx context.Context, limit int) ([]tables.TableWebhookJob, error) {
+func (f *fakeConfigStore) ListDueWebhookJobs(ctx context.Context, limit int, excludeEndpointIDs ...string) ([]tables.TableWebhookJob, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	now := time.Now()
@@ -99,14 +104,25 @@ func (f *fakeConfigStore) ListDueWebhookJobs(ctx context.Context, limit int) ([]
 		if job.ClaimedUntil != nil && job.ClaimedUntil.After(now) {
 			continue
 		}
+		if slices.Contains(excludeEndpointIDs, job.EndpointID) {
+			continue
+		}
 		due = append(due, *job)
+	}
+	slices.SortFunc(due, func(a, b tables.TableWebhookJob) int { return a.NextAttemptAt.Compare(b.NextAttemptAt) })
+	if limit > 0 && len(due) > limit {
+		due = due[:limit]
 	}
 	return due, nil
 }
 
 func (f *fakeConfigStore) ClaimWebhookJob(ctx context.Context, id, runnerID string, leaseUntil time.Time) (bool, error) {
+	if f.claimGate != nil {
+		<-f.claimGate
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.claims[id]++
 	job, ok := f.jobs[id]
 	now := time.Now()
 	if !ok || job.NextAttemptAt.After(now) || (job.ClaimedUntil != nil && job.ClaimedUntil.After(now)) {
@@ -908,6 +924,121 @@ func TestPerEndpointConcurrencyLimit(t *testing.T) {
 	assert.False(t, f.dispatcher.reserveEndpointSlot("ep-1", 1), "no second slot below the cap")
 	f.dispatcher.releaseEndpointSlot("ep-1")
 	assert.True(t, f.dispatcher.reserveEndpointSlot("ep-1", 1), "released slots become available again")
+}
+
+// TestSlowEndpointBacklogDoesNotBlockOtherEndpoints queues more jobs for a
+// hanging endpoint than one scan batch holds, all due before the healthy
+// endpoint's job, and expects the healthy delivery anyway: both from the scan
+// in which the slow endpoint reaches its cap and from a later scan that starts
+// with it already there.
+func TestSlowEndpointBacklogDoesNotBlockOtherEndpoints(t *testing.T) {
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer slow.Close()
+	defer close(release)
+	var received atomic.Int64
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { received.Add(1) }))
+	defer healthy.Close()
+
+	f := newFixture(t, testEndpoint("ep-slow", slow.URL), testEndpoint("ep-healthy", healthy.URL))
+	ctx := context.Background()
+	for i := range 2 * scanBatchSize {
+		job := dueWebhookJob(fmt.Sprintf("slow-%d", i), "ep-slow", "job-slow")
+		job.NextAttemptAt = time.Now().Add(-time.Hour)
+		require.NoError(t, f.configStore.CreateWebhookJob(ctx, job))
+	}
+
+	for i, id := range []string{"healthy-same-scan", "healthy-later-scan"} {
+		require.NoError(t, f.configStore.CreateWebhookJob(ctx, dueWebhookJob(id, "ep-healthy", "job-healthy")))
+		f.dispatcher.dispatchOnce()
+		require.Eventually(t, func() bool { return f.configStore.job(id) == nil }, 5*time.Second, 10*time.Millisecond,
+			"%s must be delivered while the slow endpoint has a backlog", id)
+		assert.EqualValues(t, i+1, received.Load(), "%s must reach the receiver once", id)
+	}
+
+	f.dispatcher.mu.Lock()
+	inFlight := f.dispatcher.perEndpoint["ep-slow"]
+	f.dispatcher.mu.Unlock()
+	assert.Equal(t, defaultMaxConcurrentDeliveries, inFlight, "the slow endpoint keeps its own cap")
+}
+
+// TestHighCapEndpointBacklogDoesNotBlockOtherEndpoints covers an endpoint whose
+// cap is larger than a scan batch: it fills the batch without reaching its cap,
+// and the healthy endpoint's job must still go out in the same pass.
+func TestHighCapEndpointBacklogDoesNotBlockOtherEndpoints(t *testing.T) {
+	var received atomic.Int64
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { received.Add(1) }))
+	defer healthy.Close()
+	busy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer busy.Close()
+
+	highCap := testEndpoint("ep-busy", busy.URL)
+	highCap.MaxConcurrentDeliveries = 2 * scanBatchSize
+	f := newFixture(t, highCap, testEndpoint("ep-healthy", healthy.URL))
+	ctx := context.Background()
+	for i := range scanBatchSize + 1 {
+		job := dueWebhookJob(fmt.Sprintf("busy-%d", i), "ep-busy", "job-busy")
+		job.NextAttemptAt = time.Now().Add(-time.Hour)
+		require.NoError(t, f.configStore.CreateWebhookJob(ctx, job))
+	}
+	require.NoError(t, f.configStore.CreateWebhookJob(ctx, dueWebhookJob("healthy", "ep-healthy", "job-healthy")))
+
+	f.dispatcher.dispatchOnce()
+	f.dispatcher.wg.Wait()
+	assert.Nil(t, f.configStore.job("healthy"), "the healthy job must go out in the same pass")
+	assert.EqualValues(t, 1, received.Load())
+}
+
+// TestRescanDoesNotReserveAJobTwice holds every claim back while one pass scans
+// twice. The rescan returns the healthy jobs of the first batch again; they
+// must not take a second slot, or the healthy jobs behind them would find their
+// endpoint at its cap and wait for a later scan.
+func TestRescanDoesNotReserveAJobTwice(t *testing.T) {
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer receiver.Close()
+
+	f := newFixture(t, testEndpoint("ep-slow", receiver.URL), testEndpoint("ep-healthy", receiver.URL))
+	gate := make(chan struct{})
+	openGate := sync.OnceFunc(func() { close(gate) })
+	defer openGate()
+	f.configStore.claimGate = gate
+
+	ctx := context.Background()
+	queue := func(id, endpointID string, age time.Duration) {
+		job := dueWebhookJob(id, endpointID, "job-1")
+		job.NextAttemptAt = time.Now().Add(-age)
+		require.NoError(t, f.configStore.CreateWebhookJob(ctx, job))
+	}
+	const firstBatch, healthyJobs = 6, 8
+	for i := range healthyJobs {
+		age := time.Hour
+		if i >= firstBatch {
+			age = time.Minute
+		}
+		queue(fmt.Sprintf("healthy-%d", i), "ep-healthy", age)
+	}
+	for i := range scanBatchSize {
+		queue(fmt.Sprintf("slow-%d", i), "ep-slow", 30*time.Minute)
+	}
+
+	f.dispatcher.dispatchOnce()
+	f.dispatcher.mu.Lock()
+	reserved := f.dispatcher.perEndpoint["ep-healthy"]
+	f.dispatcher.mu.Unlock()
+	assert.Equal(t, healthyJobs, reserved, "one slot per healthy job")
+
+	openGate()
+	f.dispatcher.wg.Wait()
+	for i := range healthyJobs {
+		id := fmt.Sprintf("healthy-%d", i)
+		assert.Equal(t, 1, f.configStore.claims[id], "%s must be claimed once", id)
+		assert.Nil(t, f.configStore.job(id), "%s must be delivered in this pass", id)
+	}
 }
 
 func TestDeliverySendsCustomHeaders(t *testing.T) {

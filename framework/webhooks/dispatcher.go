@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"slices"
 	"sync"
@@ -21,7 +22,7 @@ import (
 // webhook job queue plus the endpoint operational counters.
 type ConfigStore interface {
 	CreateWebhookJob(ctx context.Context, job *tables.TableWebhookJob) error
-	ListDueWebhookJobs(ctx context.Context, limit int) ([]tables.TableWebhookJob, error)
+	ListDueWebhookJobs(ctx context.Context, limit int, excludeEndpointIDs ...string) ([]tables.TableWebhookJob, error)
 	ClaimWebhookJob(ctx context.Context, id, runnerID string, leaseUntil time.Time) (bool, error)
 	RescheduleWebhookJob(ctx context.Context, id, runnerID string, leaseUntil, nextAttemptAt time.Time) error
 	DeleteWebhookJob(ctx context.Context, id, runnerID string, leaseUntil time.Time) error
@@ -257,24 +258,79 @@ func (d *Dispatcher) run() {
 
 // dispatchOnce scans for due jobs and hands each to a delivery goroutine,
 // bounded by the per-endpoint cap. Jobs skipped by the cap stay due and are
-// picked up by a later scan.
+// picked up by a later scan. Endpoints at their cap are left out of the scan:
+// the batch is bounded and ordered oldest first, so the backlog of one slow
+// endpoint would otherwise fill every batch and keep due jobs of other
+// endpoints waiting. An endpoint that reaches its cap during the pass, or
+// fills a whole batch on its own, is left out of a rescan, so each rescan
+// leaves out at least one more endpoint. A rescan can return jobs this pass
+// already handed off but whose claim has not committed yet; those are skipped
+// so they do not take a second slot.
 func (d *Dispatcher) dispatchOnce() {
-	jobs, err := d.configStore.ListDueWebhookJobs(d.baseCtx, scanBatchSize)
-	if err != nil {
-		d.logger.Warn("webhooks: listing due jobs failed: %v", err)
-		return
-	}
-	for _, job := range jobs {
-		if !d.reserveEndpointSlot(job.EndpointID, d.concurrencyLimitFor(job.EndpointID)) {
-			continue
+	leftOut := d.endpointsAtLimit()
+	handedOff := make(map[string]struct{})
+	for {
+		jobs, err := d.configStore.ListDueWebhookJobs(d.baseCtx, scanBatchSize, leftOut...)
+		if err != nil {
+			d.logger.Warn("webhooks: listing due jobs failed: %v", err)
+			return
 		}
-		d.wg.Add(1)
-		go func(job tables.TableWebhookJob) {
-			defer d.wg.Done()
-			defer d.releaseEndpointSlot(job.EndpointID)
-			d.processDue(job)
-		}(job)
+		before := len(leftOut)
+		for _, job := range jobs {
+			if _, ok := handedOff[job.ID]; ok {
+				continue
+			}
+			if !d.reserveEndpointSlot(job.EndpointID, d.concurrencyLimitFor(job.EndpointID)) {
+				if !slices.Contains(leftOut, job.EndpointID) {
+					leftOut = append(leftOut, job.EndpointID)
+				}
+				continue
+			}
+			handedOff[job.ID] = struct{}{}
+			d.wg.Add(1)
+			go func(job tables.TableWebhookJob) {
+				defer d.wg.Done()
+				defer d.releaseEndpointSlot(job.EndpointID)
+				d.processDue(job)
+			}(job)
+		}
+		// A short batch held every due job.
+		if len(jobs) < scanBatchSize {
+			return
+		}
+		// An endpoint whose cap is at least a batch can fill one without
+		// reaching the cap.
+		if len(leftOut) == before && fromOneEndpoint(jobs) {
+			leftOut = append(leftOut, jobs[0].EndpointID)
+		}
+		// With nothing new to leave out, a rescan would return the same jobs.
+		if len(leftOut) == before {
+			return
+		}
 	}
+}
+
+// fromOneEndpoint reports whether every job in a non-empty batch belongs to
+// the same endpoint.
+func fromOneEndpoint(jobs []tables.TableWebhookJob) bool {
+	return !slices.ContainsFunc(jobs, func(job tables.TableWebhookJob) bool {
+		return job.EndpointID != jobs[0].EndpointID
+	})
+}
+
+// endpointsAtLimit returns the endpoints whose in-flight deliveries already
+// use their whole concurrency cap on this node.
+func (d *Dispatcher) endpointsAtLimit() []string {
+	d.mu.Lock()
+	inFlight := maps.Clone(d.perEndpoint)
+	d.mu.Unlock()
+	var ids []string
+	for id, count := range inFlight {
+		if count >= d.concurrencyLimitFor(id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // concurrencyLimitFor resolves an endpoint's concurrent-delivery cap; a

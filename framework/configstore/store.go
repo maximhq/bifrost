@@ -1213,7 +1213,7 @@ type ConfigStore interface {
 
 	// Webhook Jobs - in-flight webhook delivery work queue
 	CreateWebhookJob(ctx context.Context, job *tables.TableWebhookJob) error
-	ListDueWebhookJobs(ctx context.Context, limit int) ([]tables.TableWebhookJob, error)
+	ListDueWebhookJobs(ctx context.Context, limit int, excludeEndpointIDs ...string) ([]tables.TableWebhookJob, error)
 	ClaimWebhookJob(ctx context.Context, id, runnerID string, leaseUntil time.Time) (bool, error)
 	RescheduleWebhookJob(ctx context.Context, id, runnerID string, leaseUntil, nextAttemptAt time.Time) error
 	DeleteWebhookJob(ctx context.Context, id, runnerID string, leaseUntil time.Time) error
