@@ -269,7 +269,9 @@
 		"tokens": "tokens",
 		"req": "ped.",
 		"tokensUsageAria": "utilização de tokens",
-		"requestUsageAria": "Utilização de pedidos"
+		"requestUsageAria": "Utilização de pedidos",
+		"excludeCachedReadTokens": "Excluir tokens de leitura de cache",
+		"excludeCachedReadTokensHelp": "Os tokens que o fornecedor serve a partir da sua cache de prompts não contam para o limite de tokens. Os tokens de escrita de cache e de saída continuam a contar e o custo não muda."
 	},
 	"sidekiq": {
 		"sectionAria": "Tarefas em segundo plano",

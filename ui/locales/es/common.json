@@ -269,7 +269,9 @@
 		"tokens": "tokens",
 		"req": "solic.",
 		"tokensUsageAria": "uso de tokens",
-		"requestUsageAria": "Uso de solicitudes"
+		"requestUsageAria": "Uso de solicitudes",
+		"excludeCachedReadTokens": "Excluir tokens de lectura de caché",
+		"excludeCachedReadTokensHelp": "Los tokens que el proveedor sirve desde su caché de prompts no cuentan para el límite de tokens. Los tokens de escritura de caché y de salida siguen contando, y el costo no cambia."
 	},
 	"sidekiq": {
 		"sectionAria": "Trabajos en segundo plano",

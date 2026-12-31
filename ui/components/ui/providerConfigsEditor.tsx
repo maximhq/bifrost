@@ -27,6 +27,8 @@ export interface ProviderConfigsEditorProps {
 	testIdPrefix?: string;
 	/** Show the per-model budgets tree inside each card. Defaults to true. */
 	showModelBudgets?: boolean;
+	/** Show the "Exclude cache read tokens" switch under each token limit. Defaults to false. */
+	showExcludeCachedReadTokens?: boolean;
 	/** Read-only global provider cap per provider, shown on the Provider budget row. */
 	getGlobalProviderCap?: (providerName: string) => { max_limit: number; reset_duration?: string } | undefined;
 	/** When set, the "no providers left" dropdown row becomes a clickable link (e.g. route to provider management). */
@@ -67,6 +69,7 @@ export function ProviderConfigsEditor({
 	onAllowAllProvidersChange,
 	testIdPrefix = "provider",
 	showModelBudgets = true,
+	showExcludeCachedReadTokens = false,
 	getGlobalProviderCap,
 	onManageProviders,
 	error,
@@ -218,6 +221,7 @@ export function ProviderConfigsEditor({
 								iconProvider={iconProvider}
 								providerKeys={providerKeys}
 								showModelBudgets={showModelBudgets}
+								showExcludeCachedReadTokens={showExcludeCachedReadTokens}
 								globalProviderCap={getGlobalProviderCap?.(entry.providerName)}
 								onRemove={() => handleRemoveProvider(index)}
 								value={entry}

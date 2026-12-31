@@ -269,7 +269,9 @@
 		"tokens": "トークン",
 		"req": "リクエスト",
 		"tokensUsageAria": "トークン使用量",
-		"requestUsageAria": "リクエスト使用量"
+		"requestUsageAria": "リクエスト使用量",
+		"excludeCachedReadTokens": "キャッシュ読み取りトークンを除外",
+		"excludeCachedReadTokensHelp": "プロバイダーがプロンプトキャッシュから返したトークンはトークン上限にカウントされません。キャッシュ書き込みトークンと出力トークンは引き続きカウントされ、コストは変わりません。"
 	},
 	"sidekiq": {
 		"sectionAria": "バックグラウンドジョブ",

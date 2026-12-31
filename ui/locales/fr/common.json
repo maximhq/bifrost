@@ -269,7 +269,9 @@
 		"tokens": "jetons",
 		"req": "req.",
 		"tokensUsageAria": "utilisation des jetons",
-		"requestUsageAria": "Utilisation des requêtes"
+		"requestUsageAria": "Utilisation des requêtes",
+		"excludeCachedReadTokens": "Exclure les jetons de lecture du cache",
+		"excludeCachedReadTokensHelp": "Les jetons que le fournisseur sert depuis son cache de prompts ne comptent pas dans la limite de jetons. Les jetons d'écriture du cache et de sortie comptent toujours, et le coût ne change pas."
 	},
 	"sidekiq": {
 		"sectionAria": "Tâches en arrière-plan",

@@ -269,7 +269,9 @@
 		"tokens": "토큰",
 		"req": "요청",
 		"tokensUsageAria": "토큰 사용량",
-		"requestUsageAria": "요청 사용량"
+		"requestUsageAria": "요청 사용량",
+		"excludeCachedReadTokens": "캐시 읽기 토큰 제외",
+		"excludeCachedReadTokensHelp": "공급자가 프롬프트 캐시에서 제공한 토큰은 토큰 한도에 포함되지 않아요. 캐시 쓰기 토큰과 출력 토큰은 계속 포함되며 비용은 바뀌지 않아요."
 	},
 	"sidekiq": {
 		"sectionAria": "백그라운드 작업",

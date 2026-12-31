@@ -202,6 +202,23 @@ test.describe('Governance - Teams', () => {
     expect(await governancePage.getTeamContentLogging(teamData.name)).toBe('enabled')
   })
 
+  test('should keep cache read tokens out of a team token limit', async ({ governancePage }) => {
+    const teamData = createTeamData({
+      name: `E2E Cache Read Team ${Date.now()}`,
+      rateLimit: { tokenMaxLimit: 5000 },
+      excludeCachedReadTokens: true,
+    })
+    createdTeams.push(teamData.name)
+    await governancePage.createTeam(teamData)
+
+    // The flag saved on create is what the editor shows when the team is reopened.
+    expect(await governancePage.getTeamExcludeCachedReadTokens(teamData.name)).toBe(true)
+
+    // Turning it off sends false rather than leaving the flag out, so the stored value changes.
+    await governancePage.editTeam(teamData.name, { excludeCachedReadTokens: false })
+    expect(await governancePage.getTeamExcludeCachedReadTokens(teamData.name)).toBe(false)
+  })
+
   test('should create team with customer assignment', async ({ governancePage }) => {
     // 1. Create a customer (UI)
     const customerData = createCustomerData({ name: `E2E Customer For Team ${Date.now()}` })

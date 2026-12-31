@@ -487,7 +487,9 @@
 		"tokens": "tokens",
 		"req": "req",
 		"tokensUsageAria": "token 用量",
-		"requestUsageAria": "請求用量"
+		"requestUsageAria": "請求用量",
+		"excludeCachedReadTokens": "排除快取讀取 token",
+		"excludeCachedReadTokensHelp": "供應商從其提示快取中回傳的 token 不計入 token 限額。快取寫入 token 和輸出 token 仍會計入，費用不變。"
 	},
 	"sidekiq": {
 		"sectionAria": "背景作業",
