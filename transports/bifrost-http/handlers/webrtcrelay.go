@@ -62,6 +62,10 @@ type webrtcRelaySetup struct {
 	dataChannelID    *uint16 // pre-negotiated channel ID, nil for standard in-band negotiation
 	// exchangeSDP sends the relay's upstream offer to the provider and returns its SDP answer.
 	exchangeSDP func(upstreamOffer string) (string, *schemas.BifrostError)
+	// activateUpstream is set only by Instant Connect. Keep the provider answer unapplied
+	// until the downstream peer actually connects; applying it earlier activates a paid ticket.
+	// 中文：预连接阶段只保存上游 Answer，浏览器真正连接后才启动上游 ICE。
+	activateUpstream func(*webrtcRelay, string)
 	// onCreate registers the relay as soon as it exists, so shutdown can reach it mid-handshake.
 	onCreate func(relay *webrtcRelay)
 	onClose  func()
@@ -108,7 +112,7 @@ type queuedDataChannelMessage struct {
 // establishWebRTCRelay sets up the bidirectional relay between the browser and the provider and
 // returns the SDP answer for the browser.
 func establishWebRTCRelay(setup webrtcRelaySetup) (string, *schemas.BifrostError) {
-	downstreamPC, err := setup.network.downstreamAPI(setup.handshakeCtx).NewPeerConnection(webrtc.Configuration{})
+	downstreamPC, err := setup.network.downstreamAPI(setup.handshakeCtx, setup.activateUpstream != nil).NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return "", setup.fail(fasthttp.StatusInternalServerError, "server_error", "failed to create browser peer connection", err)
 	}
@@ -201,12 +205,14 @@ func establishWebRTCRelay(setup webrtcRelaySetup) (string, *schemas.BifrostError
 		return "", exchangeErr
 	}
 
-	if err := setRemoteDescription(upstreamPC, webrtc.SessionDescription{
-		Type: webrtc.SDPTypeAnswer,
-		SDP:  upstreamAnswer,
-	}); err != nil {
-		relay.close()
-		return "", setup.fail(fasthttp.StatusBadGateway, "upstream_connection_error", "invalid upstream SDP answer", err)
+	if setup.activateUpstream == nil {
+		if err := setRemoteDescription(upstreamPC, webrtc.SessionDescription{
+			Type: webrtc.SDPTypeAnswer,
+			SDP:  upstreamAnswer,
+		}); err != nil {
+			relay.close()
+			return "", setup.fail(fasthttp.StatusBadGateway, "upstream_connection_error", "invalid upstream SDP answer", err)
+		}
 	}
 
 	if relay.videoInput != nil && !videoAnswerReceives(upstreamAnswer, relay.videoInput.acceptsCodec) {
@@ -214,12 +220,15 @@ func establishWebRTCRelay(setup webrtcRelaySetup) (string, *schemas.BifrostError
 		return "", setup.fail(fasthttp.StatusBadGateway, "upstream_connection_error", "upstream did not accept the video track", nil)
 	}
 
-	waitCtx, waitCancel := context.WithTimeout(setup.handshakeCtx, webrtcHandshakeTimeout)
-	defer waitCancel()
-
-	if err := relay.waitForUpstream(waitCtx); err != nil {
-		relay.close()
-		return "", setup.fail(fasthttp.StatusBadGateway, "upstream_connection_error", "upstream WebRTC connection failed", err)
+	if setup.activateUpstream == nil {
+		waitCtx, waitCancel := context.WithTimeout(setup.handshakeCtx, webrtcHandshakeTimeout)
+		defer waitCancel()
+		if err := relay.waitForUpstream(waitCtx); err != nil {
+			relay.close()
+			return "", setup.fail(fasthttp.StatusBadGateway, "upstream_connection_error", "upstream WebRTC connection failed", err)
+		}
+	} else {
+		relay.installTicketActivation(func() { setup.activateUpstream(relay, upstreamAnswer) })
 	}
 
 	browserAnswer, err := relay.createAnswer(downstreamPC)
@@ -321,6 +330,41 @@ func (r *webrtcRelay) onDownstreamState(state webrtc.PeerConnectionState) {
 	case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
 		r.handler.browserGone(r)
 	}
+}
+
+// installTicketActivation lets a prepared browser peer wait until its ticket expiry rather than
+// Pion's ordinary initial ICE checking deadline. Once connected, preserve the ordinary
+// disconnected/failed grace period with a timer; RTP forwarding is unchanged.
+// 中文：预连接允许等待用户真正开始通话；连接后仍按原来的断线宽限时间关闭上游。
+func (r *webrtcRelay) installTicketActivation(activate func()) {
+	var once sync.Once
+	var mu sync.Mutex
+	var disconnected *time.Timer
+	var generation uint64
+	r.downstreamPC.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		mu.Lock()
+		generation++
+		if disconnected != nil {
+			disconnected.Stop()
+			disconnected = nil
+		}
+		if state == webrtc.PeerConnectionStateDisconnected {
+			current := generation
+			disconnected = time.AfterFunc(webrtcICEFailedTimeout, func() {
+				mu.Lock()
+				stillDisconnected := current == generation
+				mu.Unlock()
+				if stillDisconnected {
+					r.handler.browserGone(r)
+				}
+			})
+		}
+		mu.Unlock()
+		r.onDownstreamState(state)
+		if state == webrtc.PeerConnectionStateConnected {
+			once.Do(activate)
+		}
+	})
 }
 
 func (r *webrtcRelay) installTrackForwarders() {
@@ -746,6 +790,13 @@ const (
 // interceptors, and each peer connection copies the media engine and builds its own interceptors.
 var webrtcRelayAPI = func() *webrtc.API {
 	se := newWebRTCSettingEngine()
+	return webrtc.NewAPI(webrtc.WithSettingEngine(se))
+}()
+
+// Ticket expiry is owned by the Live handler, not the ICE initial checking timeout.
+var webrtcTicketAPI = func() *webrtc.API {
+	se := newWebRTCSettingEngine()
+	se.SetICETimeouts(webrtcICEDisconnectedTimeout, 0, webrtcICEKeepaliveInterval)
 	return webrtc.NewAPI(webrtc.WithSettingEngine(se))
 }()
 

@@ -45,6 +45,35 @@ func (provider *OpenAIProvider) LiveHeaders(ctx *schemas.BifrostContext, key sch
 // CreateLiveWebRTCSession posts a WebRTC session create to /v1/live/sessions and returns the
 // session id and SDP answer. The body is sent as given.
 func (provider *OpenAIProvider) CreateLiveWebRTCSession(ctx *schemas.BifrostContext, key schemas.Key, body []byte) (*schemas.LiveCreateResponse, *schemas.BifrostError) {
+	return provider.liveWebRTCPost(ctx, key, "/v1/live/sessions", body, false)
+}
+
+// PrepareLiveWebRTCConnection creates or refreshes a ticket without starting a billable session.
+// 中文：准备连接凭证，是否开始会话由真正的 ICE 连接决定。
+func (provider *OpenAIProvider) PrepareLiveWebRTCConnection(ctx *schemas.BifrostContext, key schemas.Key, connectionID string, body []byte) (*schemas.LiveCreateResponse, *schemas.BifrostError) {
+	path := "/v1/live/connections"
+	if connectionID != "" {
+		id, err := providerUtils.EscapeResourceID(connectionID, "connection_id")
+		if err != nil {
+			return nil, err
+		}
+		path += "/" + id
+	}
+	return provider.liveWebRTCPost(ctx, key, path, body, true)
+}
+
+// ForkLiveWebRTCSession inherits the stored model and context, using a fresh SDP offer.
+func (provider *OpenAIProvider) ForkLiveWebRTCSession(ctx *schemas.BifrostContext, key schemas.Key, sourceID string, body []byte) (*schemas.LiveCreateResponse, *schemas.BifrostError) {
+	id, err := providerUtils.EscapeResourceID(sourceID, "session_id")
+	if err != nil {
+		return nil, err
+	}
+	return provider.liveWebRTCPost(ctx, key, "/v1/live/sessions/"+id+"/fork", body, false)
+}
+
+// liveWebRTCPost shares credentials, HTTP transport and exact upstream error handling for all
+// Live signaling requests. Only the success envelope differs between sessions and tickets.
+func (provider *OpenAIProvider) liveWebRTCPost(ctx *schemas.BifrostContext, key schemas.Key, path string, body []byte, ticket bool) (*schemas.LiveCreateResponse, *schemas.BifrostError) {
 	if err := providerUtils.CheckOperationAllowed(schemas.OpenAI, provider.customProviderConfig, schemas.LiveRequest); err != nil {
 		return nil, err
 	}
@@ -62,7 +91,7 @@ func (provider *OpenAIProvider) CreateLiveWebRTCSession(ctx *schemas.BifrostCont
 	defer fasthttp.ReleaseRequest(req)
 	defer fasthttp.ReleaseResponse(resp)
 
-	req.SetRequestURI(provider.buildRequestURL(ctx, "/v1/live/sessions", schemas.LiveRequest))
+	req.SetRequestURI(provider.buildRequestURL(ctx, path, schemas.LiveRequest))
 	req.Header.SetMethod(http.MethodPost)
 	req.Header.SetContentType("application/json")
 	for k, v := range headers {
@@ -100,10 +129,15 @@ func (provider *OpenAIProvider) CreateLiveWebRTCSession(ctx *schemas.BifrostCont
 	}
 	// A 2xx with a session id is a created, billable session even without a usable answer; the
 	// caller settles it, so only the id is required here.
-	if created.Session == nil || created.Session.ID == "" {
+	if ticket {
+		if created.ID == "" || created.ExpiresAt == 0 {
+			return nil, providerUtils.NewBifrostOperationError("live connection response has no ticket id or expiry", nil)
+		}
+	} else if created.Session == nil || created.Session.ID == "" {
 		return nil, providerUtils.NewBifrostOperationError("live session create response has no session id", nil)
 	}
 	created.RawResponse = append([]byte(nil), resp.Body()...)
+	created.StatusCode = resp.StatusCode()
 	return &created, nil
 }
 

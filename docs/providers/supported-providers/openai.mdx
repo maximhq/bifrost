@@ -264,6 +264,24 @@ Use the OpenAI Live API through Bifrost at `/openai/v1/live/sessions` (WebSocket
 
 The gateway terminates each WebRTC connection separately; SDP and transport metadata are negotiated per connection, while session fields and events are passed through where possible. Duration accounting uses provider-reported active, standby and video usage when available. See the [OpenAI Live API reference](https://developers.openai.com/api/reference/resources/live/methods/create) for the request and event schema.
 
+### Instant Connect and stored conversations
+
+The following native OpenAI Live signaling routes are available at both `/v1/live` and `/openai/v1/live`. They use the same virtual-key policy, provider key selection and WebRTC media relay as a normal call.
+
+| Method | Path (relative to the Live prefix) | Purpose |
+|---|---|---|
+| POST | `/connections` | Prepare a WebRTC ticket with automatic startup (`session.model` and `transport.sdp`). |
+| POST | `/connections/{connection_id}` | Refresh a ticket. HTTP 200 retains the old peer and SDP answer; HTTP 201 returns a replacement. |
+| GET | `/sessions/{session_id}/content` | Download a finalized, stored recording. |
+| POST | `/sessions/{session_id}/fork` | Start a new WebRTC session from stored conversation state. |
+| WebSocket | `/sessions/{session_id}/fork` | Start a new primary WebSocket session from stored conversation state. |
+
+For [Instant Connect](https://developers.openai.com/api/docs/guides/voice-webrtc#use-instant-connect), create a peer connection with an audio transceiver (and optional video transceiver), gather an SDP offer, and POST it with your session configuration. Keep the peer and the returned `id`, `expires_at`, and `transport.sdp` in memory. Apply the saved answer only when the caller starts the conversation. Bifrost applies its upstream answer only after the browser connects, so an unused ticket never starts a billable voice session. A refresh resubmits the configuration. Once a ticket activates or expires, only its routing identity is retained in memory for 30 minutes to permit replacement refreshes. If the gateway restarts or the original peer is unavailable and the provider still returns 200, create a fresh ticket. Server-start tickets (without `session`) require a separate webhook/sideband admission lifecycle and are not supported by this implementation.
+
+For [stored session continuation](https://developers.openai.com/api/docs/guides/live-conversations#store-and-fork-a-session), send `store: true` on the original session and wait for `session.closed`. Save the provider session ID. For WebRTC, POST a new offer to the fork path, omitting `session` or providing only supported overrides such as `store` or `delegation`. For WebSocket, open the fork path and send `{"type":"session.start","session":{}}`. Do not supply `session.model`: the source model is inherited. A fork receives a new session ID and is billed independently. OpenAI owns the recording and history, subject to its storage policy and retention period. Bifrost records only the finalized source's model, backend model, and provider key ID in its existing provider-object ownership table; no additional audio or video storage is introduced. This requires a config store and a source finalized through the updated gateway. A source created under a custom provider can be addressed using the existing `x-model-provider` header. Earlier recordings without routing metadata can still be downloaded where the provider permits, but cannot be forked through the gateway. There is no new history-list or deletion API.
+
+The API routes do not modify the Live playground or the encoded audio/video forwarding path.
+
 ### WebRTC fixed UDP port (optional)
 
 The shared gateway WebRTC relay supports a fixed UDP listener for browser-facing GPT Live and Realtime connections, independently of the provider. By default WebRTC uses ordinary ICE gathering and dynamic UDP ports. Upstream connections always use ordinary ICE with separate local UDP endpoints to avoid routing collisions when provider sessions share the same remote address and port. Set the following environment variables on the Bifrost server to enable fixed-port mode:

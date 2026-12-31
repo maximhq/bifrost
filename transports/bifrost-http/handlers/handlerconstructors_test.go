@@ -157,6 +157,7 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 		{"skills serving", "config", constructorErr(NewSkillsServingHandler(nil, nil, nil))},
 		{"webrtc live", "client", constructorErr(NewWebRTCLiveHandler(nil, config, nil))},
 		{"webrtc live", "config", constructorErr(NewWebRTCLiveHandler(client, nil, nil))},
+		{"webrtc live", "config.LiveStore", constructorErr(NewWebRTCLiveHandler(client, config, nil))},
 		{"ui", "uiContent", constructorErr(NewUIHandler(nil, nil, ""))},
 		{"warp", "live store", constructorErr(NewWarpHandler(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, WarpResolvers{}))},
 		{"ws realtime", "client", constructorErr(NewWSRealtimeHandler(nil, config, pool))},

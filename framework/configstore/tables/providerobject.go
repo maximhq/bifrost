@@ -27,12 +27,15 @@ const (
 // deleted through the gateway. Batches and videos also have a TableProviderJob
 // row for accounting; this table is the ownership record for every kind.
 type TableProviderObject struct {
-	ID           string    `gorm:"primaryKey;type:varchar(768)" json:"id"`
-	Kind         string    `gorm:"type:varchar(50);not null;index:idx_provider_objects_kind_provider,priority:1" json:"kind"`
-	Provider     string    `gorm:"type:varchar(255);not null;index:idx_provider_objects_kind_provider,priority:2" json:"provider"`
-	ObjectID     string    `gorm:"type:varchar(512);not null" json:"object_id"`
-	VirtualKeyID string    `gorm:"type:varchar(255);not null;index:idx_provider_objects_virtual_key_id" json:"virtual_key_id"`
-	CreatedAt    time.Time `gorm:"not null" json:"created_at"`
+	ID           string `gorm:"primaryKey;type:varchar(768)" json:"id"`
+	Kind         string `gorm:"type:varchar(50);not null;index:idx_provider_objects_kind_provider,priority:1" json:"kind"`
+	Provider     string `gorm:"type:varchar(255);not null;index:idx_provider_objects_kind_provider,priority:2" json:"provider"`
+	ObjectID     string `gorm:"type:varchar(512);not null" json:"object_id"`
+	VirtualKeyID string `gorm:"type:varchar(255);not null;index:idx_provider_objects_virtual_key_id" json:"virtual_key_id"`
+	// LiveRoute stores only the routing metadata needed to admit a stored Live fork.
+	// It does not contain conversation content or provider credentials.
+	LiveRoute string    `gorm:"type:text" json:"-"`
+	CreatedAt time.Time `gorm:"not null" json:"created_at"`
 }
 
 // TableName returns the backing table name.

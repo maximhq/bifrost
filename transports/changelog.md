@@ -1,3 +1,4 @@
+- [feat]: GPT Live automatic-start Instant Connect and stored WebRTC/WebSocket fork routes reuse the existing session controller and RTP relay.
 [feat]: configure shared WebRTC UDP listener and advertised ICE endpoint, including browser-facing fixed port, ordinary upstream ICE, DNS refresh, Docker bridge port mapping, and an optional public port defaulting to the listener [@ethanalexanderxv](https://github.com/ethanalexanderxv)
 [feat]: relay GPT Live H.264 video over WebRTC without transcoding and add a Live playground [@ethanalexanderxv](https://github.com/ethanalexanderxv)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)

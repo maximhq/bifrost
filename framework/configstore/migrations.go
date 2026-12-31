@@ -649,6 +649,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_on_client_disconnect_json_column"}, run: migrationAddOnClientDisconnectJSONColumn},
 	{IDs: []string{"add_mcp_last_user_credential_columns"}, run: migrationAddMCPLastUserCredentialColumns},
 	{IDs: []string{"add_batch_jobs_target_model_column"}, run: migrationAddBatchJobsTargetModelColumn},
+	{IDs: []string{"add_live_session_route_column"}, run: migrationAddLiveSessionRouteColumn},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 	{IDs: []string{safeguardThresholdsMigrationID}, run: migrateSafeguardThresholdColumns},
 }
@@ -19664,4 +19665,17 @@ func safeguardThresholdColumnsMigration(logger schemas.Logger) *migrator.Migrati
 			return dropColumnIfExists(tx, logger, &tables.TableClientConfig{}, "safeguards_classifier_threshold")
 		},
 	}
+}
+
+// migrationAddLiveSessionRouteColumn adds routing metadata for native stored Live forks.
+func migrationAddLiveSessionRouteColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: "add_live_session_route_column",
+		Migrate: func(tx *gorm.DB) error {
+			return addColumnIfNotExists(tx.WithContext(ctx), logger, &tables.TableProviderObject{}, "live_route")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableProviderObject{}, "live_route")
+		},
+	})
 }

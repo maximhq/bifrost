@@ -161,3 +161,20 @@ make test-live TESTCASE=TestAdmission_LiveVersionMatrix
 make test-live TESTCASE=TestAdmission_LiveWebSocketHandshakeError
 (cd transports && go test ./bifrost-http/handlers -run 'TestLive(WebRTC|WebSocket|Video|Meter)' -count=1)
 ```
+
+
+### Instant Connect and stored session continuation
+
+Run the targeted fake-provider scenarios against the gateway built from this checkout:
+
+```sh
+make test-live TESTCASE=TestAdmission_LiveWebRTCInstantConnect
+make test-live TESTCASE=TestContent_ForkStoredConversation
+```
+
+The ticket scenario checks no upstream data channel before activation, 200 refresh with the
+original downstream SDP, owner isolation and 201 replacement after the original ticket was
+used. The stored-session scenario exercises the official WebRTC and WebSocket fork paths,
+inherited model and instructions, fresh session IDs, and cross-key denial. There are also
+provider HTTP envelope, database ownership and delayed-ICE unit tests. These fake scenarios
+do not prove real OpenAI storage policy, browser/NAT behavior or production billing.

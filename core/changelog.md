@@ -1,3 +1,4 @@
+- [feat]: OpenAI GPT Live native Instant Connect ticket and stored WebRTC fork requests share the existing provider HTTP transport and preserve raw responses.
 - [feat]: preserve GPT Live session metadata, provider errors and duration breakdowns [@ethanalexanderxv](https://github.com/ethanalexanderxv)
 - fix: resolve host environment references before starting STDIO MCP clients on Windows [@mat973252](https://github.com/mat973252)
 - [fix]: a chat stream converted from Responses counts withheld phase "commentary" text, and a final_answer prefix still being compared with it, as first-token output. The emptied delta no longer leaves the attempt deadline armed; the withheld text stays off the chunk until the comparison releases it

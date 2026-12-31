@@ -20,16 +20,23 @@ func (s *RDBConfigStore) UpsertProviderObject(ctx context.Context, object *table
 	if object == nil || object.ID == "" {
 		return fmt.Errorf("provider object and id are required")
 	}
-	if object.Kind == "" || object.Provider == "" || object.ObjectID == "" || object.VirtualKeyID == "" {
+	if object.Kind == "" || object.Provider == "" || object.ObjectID == "" || (object.VirtualKeyID == "" && (object.Kind != tables.ProviderObjectKindLiveSession || object.LiveRoute == "")) {
 		return fmt.Errorf("provider object kind, provider, object id and virtual key id are required")
 	}
 	if object.CreatedAt.IsZero() {
 		object.CreatedAt = time.Now().UTC()
 	}
-	return s.DB().WithContext(ctx).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "id"}},
-		DoNothing: true,
-	}).Create(object).Error
+	conflict := clause.OnConflict{Columns: []clause.Column{{Name: "id"}}, DoNothing: true}
+	// The owner stays immutable; a finalized Live recording can add its inherited routing.
+	// 中文：只补充已结束 Live 会话的路由信息，不改变最初绑定的虚拟密钥。
+	if object.Kind == tables.ProviderObjectKindLiveSession && object.LiveRoute != "" {
+		conflict.DoNothing = false
+		conflict.DoUpdates = clause.AssignmentColumns([]string{"live_route"})
+		conflict.Where = clause.Where{Exprs: []clause.Expression{
+			clause.Eq{Column: clause.Column{Table: "provider_objects", Name: "virtual_key_id"}, Value: object.VirtualKeyID},
+		}}
+	}
+	return s.DB().WithContext(ctx).Clauses(conflict).Create(object).Error
 }
 
 // providerIDListInlineMax is the longest id list bound one parameter per id.

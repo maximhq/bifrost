@@ -141,20 +141,25 @@ func newWebRTCSettingEngine() webrtc.SettingEngine {
 // restart nor modification of a live PeerConnection. Upstream connections use ordinary ICE.
 // 中文：每次新建客户端连接时重新解析域名；已建立会话的 ICE 状态不变，
 // 不必重启监听器或修改正在运行的 PeerConnection。上游保持原有的 ICE 连接方式。
-func (n *WebRTCNetwork) downstreamAPI(ctx context.Context) *webrtc.API {
+func (n *WebRTCNetwork) downstreamAPI(ctx context.Context, ticket ...bool) *webrtc.API {
+	preparing := len(ticket) > 0 && ticket[0]
+	fallback := webrtcRelayAPI
+	if preparing {
+		fallback = webrtcTicketAPI
+	}
 	if n == nil {
-		return webrtcRelayAPI
+		return fallback
 	}
 
 	addresses, err := n.resolveAddresses(ctx)
 	if err != nil {
 		n.logger.Warn("WebRTC fixed-port mode unavailable for this session: cannot resolve %s: %v; using ordinary ICE", n.publicAddress, err)
-		return webrtcRelayAPI
+		return fallback
 	}
 
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.api != nil && slices.Equal(n.addresses, addresses) {
+	if !preparing && n.api != nil && slices.Equal(n.addresses, addresses) {
 		return n.api
 	}
 
@@ -163,6 +168,9 @@ func (n *WebRTCNetwork) downstreamAPI(ctx context.Context) *webrtc.API {
 	// 中文：Pion 只改写 SDP 中对外公告的 ICE 地址和端口，不修改媒体数据，
 	// 因此宿主机的端口映射与容器内监听端口可以不同。
 	se := newWebRTCSettingEngine()
+	if preparing {
+		se.SetICETimeouts(webrtcICEDisconnectedTimeout, 0, webrtcICEKeepaliveInterval)
+	}
 	se.SetICEUDPMux(n.mux)
 	if err := se.SetICEAddressRewriteRules(webrtc.ICEAddressRewriteRule{
 		External:        addresses,
@@ -172,9 +180,13 @@ func (n *WebRTCNetwork) downstreamAPI(ctx context.Context) *webrtc.API {
 		NewPort:         n.publicPort,
 	}); err != nil {
 		n.logger.Warn("WebRTC fixed-port mode unavailable for this session: %v; using ordinary ICE", err)
-		return webrtcRelayAPI
+		return fallback
 	}
-	n.api = webrtc.NewAPI(webrtc.WithSettingEngine(se))
+	api := webrtc.NewAPI(webrtc.WithSettingEngine(se))
+	if preparing {
+		return api
+	}
+	n.api = api
 	n.addresses = addresses
 	n.logger.Info("WebRTC fixed-port ICE addresses for %s updated to %v, public UDP port %d", n.publicAddress, addresses, n.publicPort)
 	return n.api

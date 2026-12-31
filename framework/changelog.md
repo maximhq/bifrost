@@ -1,3 +1,4 @@
+- feat: configstore - retain finalized GPT Live source routing metadata on the existing provider object without changing its owner.
 - [fix]: account for GPT Live standby and video duration in catalog pricing [@ethanalexanderxv](https://github.com/ethanalexanderxv)
 - fix: configstore, jobaccounting - a batch job created through a key alias keeps the alias target in the new `batch_jobs.target_model` column and settles under it
 - fix: model catalog - keep configured vLLM names routable during partial model discovery

@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"strconv"
 	"strings"
 
@@ -9,6 +10,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/pion/webrtc/v4"
@@ -29,6 +31,7 @@ type WebRTCLiveHandler struct {
 	webrtcRelayRegistry
 	gateway *liveGateway
 	network *WebRTCNetwork
+	tickets *livestore.Table[string, *liveConnectionTicket]
 }
 
 // NewWebRTCLiveHandler creates a new GPT Live WebRTC handler. client and config are required.
@@ -39,7 +42,14 @@ func NewWebRTCLiveHandler(client *bifrost.Bifrost, config *lib.Config, network *
 	if config == nil {
 		return nil, MissingDependency("webrtc live", "config")
 	}
-	return &WebRTCLiveHandler{gateway: &liveGateway{client: client, config: config, handlerStore: config}, network: network}, nil
+	if config.LiveStore == nil {
+		return nil, MissingDependency("webrtc live", "config.LiveStore")
+	}
+	tickets, err := config.LiveStore.NewTable[string, *liveConnectionTicket](context.Background(), "live-webrtc-tickets", livestore.HoldsHandles())
+	if err != nil {
+		return nil, err
+	}
+	return &WebRTCLiveHandler{gateway: &liveGateway{client: client, config: config, handlerStore: config}, network: network, tickets: tickets}, nil
 }
 
 // RegisterRoutes registers session create at the base path and the OpenAI integration paths. The
@@ -50,6 +60,15 @@ func (h *WebRTCLiveHandler) RegisterRoutes(r *router.Router, middlewares ...sche
 	for _, path := range integrations.OpenAILivePaths("/openai") {
 		r.POST(path, handler)
 	}
+	ticket := lib.ChainMiddlewares(h.handleConnection, middlewares...)
+	for _, prefix := range []string{"/v1", "/openai/v1", "/openai"} {
+		r.POST(prefix+"/live/connections", ticket)
+		r.POST(prefix+"/live/connections/{connection_id}", ticket)
+	}
+	r.POST("/v1/live/sessions/{session_id}/fork", handler)
+	for _, path := range integrations.OpenAILiveSessionPaths("/openai", "fork") {
+		r.POST(path, handler)
+	}
 }
 
 func (h *WebRTCLiveHandler) Close() {
@@ -57,6 +76,9 @@ func (h *WebRTCLiveHandler) Close() {
 		return
 	}
 	h.closeAll()
+	if h.tickets != nil {
+		_ = h.gateway.config.LiveStore.DropTable(context.Background(), h.tickets.Name())
+	}
 }
 
 // liveCreateRequest is the WebRTC create body. It is relayed as sent, apart from model names and
@@ -67,6 +89,7 @@ type liveCreateRequest struct {
 
 func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 	path := string(ctx.Path())
+	isFork := strings.HasSuffix(path, "/fork")
 	body := append([]byte(nil), ctx.PostBody()...)
 	var create liveCreateRequest
 	if err := schemas.Unmarshal(body, &create); err != nil {
@@ -82,7 +105,7 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 		sendLiveHTTPError(ctx, newRealtimeWireBifrostError(400, "invalid_request_error", err.Error()))
 		return
 	}
-	if session == nil || strings.TrimSpace(session.Model) == "" {
+	if !isFork && (session == nil || strings.TrimSpace(session.Model) == "") {
 		sendLiveHTTPError(ctx, newRealtimeWireBifrostError(400, "invalid_request_error", "session.model is required"))
 		return
 	}
@@ -97,36 +120,36 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	setupHeaders := captureSessionHeaders(ctx)
-	preReqCtx, preReqCancel := createBifrostContextFromHeaders(h.gateway.handlerStore, setupHeaders)
-	defer preReqCancel()
-	preReqCtx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.LiveRequest)
-	if strings.HasPrefix(path, "/openai") {
-		preReqCtx.SetValue(schemas.BifrostContextKeyIntegrationType, "openai")
-	}
-	if integrations.IsAzureSDKRequest(ctx) {
-		preReqCtx.SetValue(schemas.BifrostContextKeyIsAzureUserAgent, true)
-	}
-	if authErr := h.gateway.refuseAnonymous(preReqCtx); authErr != nil {
-		sendLiveHTTPError(ctx, authErr)
+	req, ok := h.gateway.prepareRequest(ctx)
+	if !ok {
 		return
 	}
-	populateRealtimeRequestContext(ctx, preReqCtx)
-	middlewareValues := snapshotRealtimeMiddlewareValues(ctx)
-
-	target, bifrostErr := h.gateway.resolveTarget(preReqCtx, path, session)
+	defer req.cancel()
+	var target liveTarget
+	if isFork {
+		if !h.gateway.resolveSession(ctx, req) {
+			return
+		}
+		target, bifrostErr = h.gateway.resolveForkTarget(req, body, session)
+	} else {
+		target, bifrostErr = h.gateway.resolveTarget(req.preReqCtx, path, session)
+	}
 	if bifrostErr != nil {
 		sendLiveHTTPError(ctx, bifrostErr)
 		return
 	}
 	sessionID := uuid.NewString()
-	admission, bifrostErr := h.gateway.admit(setupHeaders, preReqCtx, middlewareValues, path, target, sessionID)
+	admission, bifrostErr := h.gateway.admit(req.setupHeaders, req.preReqCtx, req.middlewareValues, path, target, sessionID)
 	if bifrostErr != nil {
 		sendLiveHTTPError(ctx, bifrostErr)
 		return
 	}
 	admission.meter.setTransport("webrtc")
-	body, err = rewriteLiveModels(body, session, admission.key, target.voiceModel, target.backendModel)
+	if isFork {
+		body, err = rewriteLiveForkModels(body, session, admission)
+	} else {
+		body, err = rewriteLiveModels(body, session, admission.key, target.voiceModel, target.backendModel)
+	}
 	if err != nil {
 		bifrostErr := newRealtimeWireBifrostError(500, "server_error", "failed to prepare the session: "+err.Error())
 		admission.meter.abort(bifrostErr)
@@ -137,6 +160,7 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 
 	messages := &liveWebRTCMessages{clientEvents: clientEvents}
 	messages.liveSessionController = admission.controller(h.gateway, messages)
+	messages.storeHistory = providerUtils.GetJSONField(body, "session.store").Bool() || isFork && !providerUtils.JSONFieldExists(body, "session.store")
 	var created *schemas.LiveCreateResponse
 	browserAnswer, bifrostErr := establishWebRTCRelay(webrtcRelaySetup{
 		network:          h.network,
@@ -149,7 +173,7 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 		dataChannelID:    dcid,
 		handshakeCtx:     admission.ctx,
 		exchangeSDP: func(upstreamOffer string) (string, *schemas.BifrostError) {
-			created, messages.serverEvents, bifrostErr = createLiveWebRTCSession(admission, body, upstreamOffer)
+			created, messages.serverEvents, bifrostErr = createLiveWebRTCSession(admission, body, upstreamOffer, req.sessionID)
 			if bifrostErr != nil {
 				return "", bifrostErr
 			}
@@ -187,6 +211,9 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 // 中文：成功响应同样保留原始 JSON，除下游 SDP 和内部临时扩展过的权限外不重新组装。
 func liveWebRTCClientAnswer(created *schemas.LiveCreateResponse, filter *liveWebRTCEventFilter, answer string) ([]byte, error) {
 	if len(created.RawResponse) == 0 {
+		if created.ID != "" {
+			return schemas.Marshal(schemas.LiveCreateResponse{ID: created.ID, ExpiresAt: created.ExpiresAt, Transport: &schemas.LiveTransport{Type: "webrtc", SDP: answer}})
+		}
 		return schemas.Marshal(schemas.LiveCreateResponse{
 			Session:   &schemas.LiveSession{ID: created.Session.ID},
 			Transport: &schemas.LiveTransport{Type: "webrtc", SDP: answer},
@@ -240,20 +267,21 @@ func sendLiveHTTPError(ctx *fasthttp.RequestCtx, bifrostErr *schemas.BifrostErro
 // createLiveWebRTCSession creates the session at the provider with Bifrost's own SDP offer, since
 // Bifrost, not the browser, is the provider's WebRTC peer. The returned filter preserves the
 // browser's permissions after the controller has processed the gateway's required events.
-func createLiveWebRTCSession(admission *liveAdmission, body []byte, upstreamOffer string) (*schemas.LiveCreateResponse, *liveWebRTCEventFilter, *schemas.BifrostError) {
-	upstreamBody, filter, bifrostErr := prepareLiveWebRTCEvents(body)
+func createLiveWebRTCSession(admission *liveAdmission, body []byte, upstreamOffer string, source ...string) (*schemas.LiveCreateResponse, *liveWebRTCEventFilter, *schemas.BifrostError) {
+	upstreamBody, filter, bifrostErr := liveWebRTCUpstreamOffer(body, upstreamOffer)
 	if bifrostErr != nil {
 		return nil, nil, bifrostErr
 	}
-	offer, err := schemas.Marshal(upstreamOffer)
-	if err != nil {
-		return nil, nil, newRealtimeWireBifrostError(500, "server_error", "failed to encode the SDP offer")
+	var created *schemas.LiveCreateResponse
+	if len(source) > 0 && source[0] != "" {
+		provider, ok := admission.provider.(schemas.LiveWebRTCControlProvider)
+		if !ok {
+			return nil, nil, newRealtimeWireBifrostError(400, "invalid_request_error", "provider does not support Live session forks")
+		}
+		created, bifrostErr = provider.ForkLiveWebRTCSession(admission.ctx, admission.key, source[0], upstreamBody)
+	} else {
+		created, bifrostErr = admission.provider.CreateLiveWebRTCSession(admission.ctx, admission.key, upstreamBody)
 	}
-	upstreamBody, err = providerUtils.SetRawJSONField(upstreamBody, "transport.sdp", offer)
-	if err != nil {
-		return nil, nil, newRealtimeWireBifrostError(500, "server_error", "failed to prepare the session: "+err.Error())
-	}
-	created, bifrostErr := admission.provider.CreateLiveWebRTCSession(admission.ctx, admission.key, upstreamBody)
 	if bifrostErr != nil {
 		return nil, nil, bifrostErr
 	}
@@ -272,6 +300,23 @@ func createLiveWebRTCSession(admission *liveAdmission, body []byte, upstreamOffe
 	return created, filter, nil
 }
 
+// liveWebRTCUpstreamOffer replaces only Bifrost-owned signaling and internal event permissions.
+func liveWebRTCUpstreamOffer(body []byte, upstreamOffer string) ([]byte, *liveWebRTCEventFilter, *schemas.BifrostError) {
+	upstreamBody, filter, bifrostErr := prepareLiveWebRTCEvents(body)
+	if bifrostErr != nil {
+		return nil, nil, bifrostErr
+	}
+	offer, err := schemas.Marshal(upstreamOffer)
+	if err != nil {
+		return nil, nil, newRealtimeWireBifrostError(500, "server_error", "failed to encode the SDP offer")
+	}
+	upstreamBody, err = providerUtils.SetRawJSONField(upstreamBody, "transport.sdp", offer)
+	if err != nil {
+		return nil, nil, newRealtimeWireBifrostError(500, "server_error", "failed to prepare the session: "+err.Error())
+	}
+	return upstreamBody, filter, nil
+}
+
 // liveWebRTCMessages carries a live session's data channel through the session controller.
 // Audio and video travel on their media tracks and never reach it.
 type liveWebRTCMessages struct {
@@ -279,6 +324,7 @@ type liveWebRTCMessages struct {
 	relay        *webrtcRelay
 	serverEvents *liveWebRTCEventFilter
 	clientEvents *liveClientEventFilter
+	ticket       *liveConnectionTicket
 }
 
 func (m *liveWebRTCMessages) sendUpstream(message []byte) error {
@@ -300,6 +346,13 @@ func (m *liveWebRTCMessages) abandonUpstream() {
 }
 
 func (m *liveWebRTCMessages) fromBrowser(r *webrtcRelay, msg webrtc.DataChannelMessage) {
+	if m.ticket != nil {
+		m.ticket.mu.Lock()
+		defer m.ticket.mu.Unlock()
+		if !m.ticket.active {
+			return
+		}
+	}
 	if refusal := m.clientEvents.refusal(msg.Data); refusal != nil {
 		m.forwardToClient(refusal)
 		return
@@ -310,6 +363,13 @@ func (m *liveWebRTCMessages) fromBrowser(r *webrtcRelay, msg webrtc.DataChannelM
 }
 
 func (m *liveWebRTCMessages) fromProvider(r *webrtcRelay, msg webrtc.DataChannelMessage) {
+	if m.ticket != nil {
+		m.ticket.mu.Lock()
+		defer m.ticket.mu.Unlock()
+		if !m.ticket.active {
+			return
+		}
+	}
 	sessionClosed := m.fromUpstream(msg.Data)
 	m.forwardToClient(msg.Data)
 	if sessionClosed {
@@ -320,12 +380,28 @@ func (m *liveWebRTCMessages) fromProvider(r *webrtcRelay, msg webrtc.DataChannel
 
 // browserGone closes the session upstream and keeps the relay until session.closed, so the
 // final usage is still billed.
-func (m *liveWebRTCMessages) browserGone(_ *webrtcRelay) {
+func (m *liveWebRTCMessages) browserGone(relay *webrtcRelay) {
+	if m.ticket != nil {
+		m.ticket.mu.Lock()
+		defer m.ticket.mu.Unlock()
+		if !m.ticket.active {
+			go relay.close()
+			return
+		}
+	}
 	m.clientLeft()
 }
 
 // closed bills what OpenAI last reported when the relay ends before session.closed.
 func (m *liveWebRTCMessages) closed() {
+	if m.ticket != nil {
+		m.ticket.mu.Lock()
+		defer m.ticket.mu.Unlock()
+		m.ticket.closePending()
+		if !m.ticket.active {
+			return
+		}
+	}
 	// A relay closed during setup never ran a session: establishment then fails and the create
 	// handler aborts the meter with the failure, instead of finish billing a minimum as a success.
 	if m.relay.closedDuringSetup() {

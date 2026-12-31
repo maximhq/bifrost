@@ -355,3 +355,52 @@ func TestLiveSessionContentGzipBodyHasNoStatedLength(t *testing.T) {
 		t.Fatalf("ContentLength = %d for a gzip body, want 0 (unknown once decoded)", content.ContentLength)
 	}
 }
+
+// TestLiveWebRTCControlRequests proves the native endpoints share the raw HTTP path with
+// ordinary creation. The provider's ticket status, expiry and unknown fields are retained.
+func TestLiveWebRTCControlRequests(t *testing.T) {
+	for _, tc := range []struct {
+		path, id, reply string
+		status          int
+		fork            bool
+	}{
+		{"/v1/live/connections", "", `{"id":"connection_1","expires_at":1800000000,"transport":{"type":"webrtc","sdp":"answer"},"future":true}`, 201, false},
+		{"/v1/live/connections/connection_1", "connection_1", `{"id":"connection_1","expires_at":1800000001,"transport":{"type":"webrtc","sdp":"answer"}}`, 200, false},
+		{"/v1/live/connections/connection_1", "connection_1", `{"id":"connection_2","expires_at":1800000002,"transport":{"type":"webrtc","sdp":"new answer"}}`, 201, false},
+		{"/v1/live/sessions/live_old/fork", "live_old", `{"session":{"id":"live_new"},"transport":{"type":"webrtc","sdp":"answer"}}`, 201, true},
+		{"/v1/live/connections/connection_1", "connection_1", `{ "error": {"message":"invalid ticket","future":true} }`, 429, false},
+		{"/v1/live/sessions/live_old/fork", "live_old", `{ "error": {"message":"no stored recording","future":true} }`, 404, true},
+	} {
+		t.Run(tc.path+"/"+strconv.Itoa(tc.status), func(t *testing.T) {
+			body := []byte(`{"transport":{"type":"webrtc","sdp":"offer","future":7},"future":true}`)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got, _ := io.ReadAll(r.Body)
+				if r.URL.Path != tc.path || r.Method != "POST" || !bytes.Equal(got, body) {
+					t.Errorf("unexpected request: %s %s %s", r.Method, r.URL.Path, got)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.reply))
+			}))
+			defer srv.Close()
+			provider := &OpenAIProvider{client: &fasthttp.Client{}, networkConfig: schemas.NetworkConfig{BaseURL: srv.URL}}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			key := schemas.Key{Value: *schemas.NewSecretVar("sk-test")}
+			var created *schemas.LiveCreateResponse
+			var err *schemas.BifrostError
+			if tc.fork {
+				created, err = provider.ForkLiveWebRTCSession(ctx, key, tc.id, body)
+			} else {
+				created, err = provider.PrepareLiveWebRTCConnection(ctx, key, tc.id, body)
+			}
+			if tc.status >= 400 {
+				if err == nil || err.LiveHTTPResponse == nil || err.LiveHTTPResponse.StatusCode != tc.status || string(err.LiveHTTPResponse.Body) != tc.reply {
+					t.Fatalf("upstream failure was not retained: %+v", err)
+				}
+				return
+			}
+			if err != nil || created.StatusCode != tc.status || string(created.RawResponse) != tc.reply {
+				t.Fatalf("unexpected response: %+v, %+v", created, err)
+			}
+		})
+	}
+}

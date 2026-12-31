@@ -323,6 +323,14 @@ type LiveProvider interface {
 	LiveSessionContent(ctx *BifrostContext, key Key, sessionID string) (*LiveContentResponse, *BifrostError)
 }
 
+// LiveWebRTCControlProvider is the optional OpenAI ticket and stored-session signaling API.
+// Azure and other Live providers can keep implementing only LiveProvider.
+// 中文：预连接及历史会话接口单独扩展，不要求只支持普通通话的供应商实现。
+type LiveWebRTCControlProvider interface {
+	PrepareLiveWebRTCConnection(ctx *BifrostContext, key Key, connectionID string, body []byte) (*LiveCreateResponse, *BifrostError)
+	ForkLiveWebRTCSession(ctx *BifrostContext, key Key, sourceID string, body []byte) (*LiveCreateResponse, *BifrostError)
+}
+
 // BifrostLiveContentRequest downloads a stored session's recording.
 type BifrostLiveContentRequest struct {
 	Provider  ModelProvider `json:"provider"`
@@ -343,7 +351,10 @@ type LiveContentResponse struct {
 
 // LiveCreateResponse is the answer to POST /v1/live/sessions.
 type LiveCreateResponse struct {
-	Session     *LiveSession   `json:"session"`
+	ID          string         `json:"id,omitempty"` // Instant Connect ticket, not a session ID.
+	ExpiresAt   int64          `json:"expires_at,omitempty"`
+	StatusCode  int            `json:"-"`
+	Session     *LiveSession   `json:"session,omitempty"`
 	Transport   *LiveTransport `json:"transport"`
 	RawResponse []byte         `json:"-"` // Original provider JSON; replace only the SDP at the relay.
 }

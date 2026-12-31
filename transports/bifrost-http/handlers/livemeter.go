@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -72,9 +73,10 @@ type liveMeter struct {
 	key      schemas.Key
 	window   float64
 
-	sessionID string // Bifrost's id: every unit groups under it, from admission on
-	startedAt time.Time
-	bind      func(id string) error // called once with OpenAI's id, before any client learns it
+	sessionID     string // Bifrost's id: every unit groups under it, from admission on
+	startedAt     time.Time
+	recordHistory func(id, voiceModel, backendModel string) error
+	bind          func(id string) error // called once with OpenAI's id, before any client learns it
 
 	mu                sync.Mutex
 	providerSessionID string // OpenAI's id, known from session.started
@@ -792,4 +794,24 @@ func addResponsesUsage(total, usage *schemas.ResponsesResponseUsage) *schemas.Re
 		total.OutputTokensDetails.ReasoningTokens += usage.OutputTokensDetails.ReasoningTokens
 	}
 	return total
+}
+
+// saveHistory records only confirmed source routing, before session.closed reaches the client.
+// 中文：在结束事件发给客户端前保存路由，防止客户端立即续接时还找不到原会话。
+func (m *liveMeter) saveHistory(message []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.recordHistory == nil || m.voice == nil || m.providerSessionID == "" {
+		return
+	}
+	backend := m.activeBackend
+	if kind := providerUtils.GetJSONField(message, "session.delegation.type").Str; kind != "" && kind != string(schemas.LiveDelegationResponses) {
+		backend = ""
+	}
+	if model := providerUtils.GetJSONField(message, "session.delegation.responses.model").Str; model != "" && m.key.Aliases.Resolve(backend) != model {
+		backend = model
+	}
+	if err := m.recordHistory(m.providerSessionID, m.voice.model, backend); err != nil {
+		logger.Error("live session %s: failed to save stored-session routing: %v", m.providerSessionID, err)
+	}
 }

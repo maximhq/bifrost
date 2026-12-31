@@ -1272,3 +1272,88 @@ func TestLiveWebRTCResponsePassthrough(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, strings.Replace(string(raw), `"provider"`, `"browser"`, 1), string(answer))
 }
+
+// TestLiveWebRTCInstantConnect defers applying the provider answer until the browser starts.
+// It uses the ordinary relay tracks/data channel; no OpenAI API request is made.
+func TestLiveWebRTCInstantConnect(t *testing.T) {
+	SetLogger(&mockLogger{})
+	browser := newWebRTCTestPeer(t)
+	_, err := browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+	dc, err := browser.pc.CreateDataChannel(liveWebRTCDataChannelLabel, nil)
+	require.NoError(t, err)
+	browser.bind(dc)
+	offer, err := browser.pc.CreateOffer(nil)
+	require.NoError(t, err)
+	browserOffer := gatheredSDP(t, browser.pc, offer)
+	upstream := newWebRTCTestPeer(t)
+	upstream.pc.OnDataChannel(upstream.bind)
+
+	runner := &fakeLiveRunner{}
+	meter := newTestLiveMeter(runner)
+	require.Nil(t, meter.admit("gpt-live-1", ""))
+	messages := &liveWebRTCMessages{}
+	messages.liveSessionController = newTestLiveController(fakeLiveModels{allowed: true}, meter, messages)
+	messages.ticketMinimum = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	activated := make(chan struct{})
+	answer, bifrostErr := establishWebRTCRelay(webrtcRelaySetup{
+		handler: messages, dataChannelLabel: liveWebRTCDataChannelLabel,
+		browserOffer: browserOffer, handshakeCtx: ctx,
+		exchangeSDP: func(offer string) (string, *schemas.BifrostError) {
+			require.NoError(t, upstream.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offer}))
+			remoteAnswer, err := upstream.pc.CreateAnswer(nil)
+			require.NoError(t, err)
+			return gatheredSDP(t, upstream.pc, remoteAnswer), nil
+		},
+		onCreate: func(relay *webrtcRelay) { messages.relay = relay },
+		activateUpstream: func(relay *webrtcRelay, answer string) {
+			if err := setRemoteDescription(relay.upstreamPC, webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}); err != nil {
+				t.Error(err)
+			}
+			close(activated)
+		},
+	})
+	require.Nil(t, bifrostErr)
+	t.Cleanup(messages.relay.close)
+	assert.Nil(t, messages.relay.upstreamPC.RemoteDescription())
+	select {
+	case <-activated:
+		t.Fatal("upstream activated without browser applying the ticket")
+	case <-time.After(webrtcICEDisconnectedTimeout + webrtcICEFailedTimeout + time.Second):
+	}
+	assert.Zero(t, meter.minimumSeconds)
+	require.NoError(t, browser.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}))
+	select {
+	case <-activated:
+	case <-time.After(10 * time.Second):
+		t.Fatal("upstream not activated")
+	}
+	browser.waitOpen(t)
+	upstream.waitOpen(t)
+	started := `{"type":"session.started","session":{"id":"live_ticket"}}`
+	upstream.send(t, started)
+	assert.Equal(t, started, browser.next(t))
+	meter.mu.Lock()
+	minimum := meter.minimumSeconds
+	meter.mu.Unlock()
+	assert.Equal(t, liveWebRTCMinimumSeconds, minimum)
+	upstream.send(t, `{"type":"session.closed","usage":{"seconds":20}}`)
+	assert.Contains(t, browser.next(t), "session.closed")
+}
+
+// TestLiveWebRTCUnusedTicketNeverBillsDuration verifies that expiration settles the admission
+// without charging the ordinary WebRTC initialization minimum.
+func TestLiveWebRTCUnusedTicketNeverBillsDuration(t *testing.T) {
+	runner := &fakeLiveRunner{}
+	meter := newTestLiveMeter(runner)
+	require.Nil(t, meter.admit("gpt-live-1", ""))
+	ticket := &liveConnectionTicket{admission: &liveAdmission{meter: meter}}
+	ticket.closePending()
+	_, posts, _ := runner.snapshot()
+	require.Len(t, posts, 1)
+	assert.Nil(t, posts[0].resp, "an unused ticket never becomes a billable voice session")
+	assert.Zero(t, meter.minimumSeconds)
+	assert.Zero(t, meter.lastReportedSeconds())
+}

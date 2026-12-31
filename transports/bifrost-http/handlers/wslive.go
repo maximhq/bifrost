@@ -55,6 +55,11 @@ func (h *WSLiveHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.
 	for _, path := range integrations.OpenAILivePaths("/openai") {
 		r.GET(path, primary)
 	}
+	fork := lib.ChainMiddlewares(h.handleFork, middlewares...)
+	r.GET("/v1/live/sessions/{session_id}/fork", fork)
+	for _, path := range integrations.OpenAILiveSessionPaths("/openai", "fork") {
+		r.GET(path, fork)
+	}
 	attach := lib.ChainMiddlewares(h.handleAttach, middlewares...)
 	r.GET("/v1/live/sessions/{session_id}/attach", attach)
 	for _, path := range integrations.OpenAILiveSessionPaths("/openai", "attach") {
@@ -101,6 +106,17 @@ func (h *WSLiveHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	}
 	h.upgrade(ctx, up, func(clientConn *realtimeClientConn) {
 		h.serveSession(clientConn, up.preReqCtx, up.setupHeaders, up.path, up.middlewareValues)
+	})
+}
+
+// handleFork creates a new primary on a stored conversation, not a sideband on the old one.
+func (h *WSLiveHandler) handleFork(ctx *fasthttp.RequestCtx) {
+	up, ok := h.gateway.prepareRequest(ctx)
+	if !ok || !h.gateway.resolveSession(ctx, up) {
+		return
+	}
+	h.upgrade(ctx, up, func(clientConn *realtimeClientConn) {
+		h.serveSession(clientConn, up.preReqCtx, up.setupHeaders, up.path, up.middlewareValues, up)
 	})
 }
 
@@ -185,18 +201,25 @@ func (h *WSLiveHandler) serveSideband(relay *liveSidebandRelay, clientConn *real
 }
 
 // serveSession runs one live session: bootstrap, admission, dial, relay, close.
-func (h *WSLiveHandler) serveSession(clientConn *realtimeClientConn, preReqCtx *schemas.BifrostContext, setupHeaders *sessionHeaders, path string, middlewareValues map[any]any) {
+func (h *WSLiveHandler) serveSession(clientConn *realtimeClientConn, preReqCtx *schemas.BifrostContext, setupHeaders *sessionHeaders, path string, middlewareValues map[any]any, fork ...*liveRequest) {
 	clientConn.startHeartbeat()
 	defer clientConn.stopHeartbeat()
 
-	startFrame, start, err := readLiveSessionStart(clientConn)
+	isFork := len(fork) > 0
+	startFrame, start, err := readLiveSessionStart(clientConn, isFork)
 	if err != nil {
 		clientConn.writeRealtimeError(newRealtimeWireBifrostError(400, "invalid_request_error", err.Error()))
 		return
 	}
 	// The model arrives in-band, so the pre-request pipeline runs after the upgrade, still before
 	// a session slot or an upstream connection exists.
-	target, bifrostErr := h.gateway.resolveTarget(preReqCtx, path, start)
+	var target liveTarget
+	var bifrostErr *schemas.BifrostError
+	if isFork {
+		target, bifrostErr = h.gateway.resolveForkTarget(fork[0], startFrame, start)
+	} else {
+		target, bifrostErr = h.gateway.resolveTarget(preReqCtx, path, start)
+	}
 	if bifrostErr != nil {
 		clientConn.writeRealtimeError(bifrostErr)
 		return
@@ -221,14 +244,22 @@ func (h *WSLiveHandler) serveSession(clientConn *realtimeClientConn, preReqCtx *
 
 	// A failure before the session runs is the session's outcome: abort posts it to the plugins
 	// and makes the deferred finish a no-op, so no transport minimum is billed as a success.
-	startFrame, err = rewriteLiveModels(startFrame, start, admission.key, target.voiceModel, target.backendModel)
+	if isFork {
+		startFrame, err = rewriteLiveForkModels(startFrame, start, admission)
+	} else {
+		startFrame, err = rewriteLiveModels(startFrame, start, admission.key, target.voiceModel, target.backendModel)
+	}
 	if err != nil {
 		bifrostErr := newRealtimeWireBifrostError(500, "server_error", "failed to prepare session.start: "+err.Error())
 		admission.meter.abort(bifrostErr)
 		clientConn.writeRealtimeError(bifrostErr)
 		return
 	}
-	upstream, bifrostErr := h.dial(admission.ctx, admission.provider, admission.providerKey, admission.key, schemas.LiveConnectionPrimary, "")
+	kind, sourceID := schemas.LiveConnectionPrimary, ""
+	if isFork {
+		kind, sourceID = schemas.LiveConnectionFork, fork[0].sessionID
+	}
+	upstream, bifrostErr := h.dial(admission.ctx, admission.provider, admission.providerKey, admission.key, kind, sourceID)
 	if bifrostErr != nil {
 		admission.meter.abort(bifrostErr)
 		_ = clientConn.WriteMessage(ws.TextMessage, liveHandshakeEvent(bifrostErr))
@@ -245,6 +276,7 @@ func (h *WSLiveHandler) serveSession(clientConn *realtimeClientConn, preReqCtx *
 
 	relay := &liveWSRelay{clientConn: clientConn, upstream: upstream}
 	relay.liveSessionController = admission.controller(h.gateway, relay)
+	relay.storeHistory = providerUtils.GetJSONField(startFrame, "session.store").Bool() || isFork && !providerUtils.JSONFieldExists(startFrame, "session.store")
 	relay.run()
 }
 
@@ -331,7 +363,7 @@ func liveHandshakeEvent(err *schemas.BifrostError) []byte {
 }
 
 // readLiveSessionStart reads the bootstrap frame, which must be session.start.
-func readLiveSessionStart(clientConn *realtimeClientConn) ([]byte, *schemas.LiveSession, error) {
+func readLiveSessionStart(clientConn *realtimeClientConn, fork ...bool) ([]byte, *schemas.LiveSession, error) {
 	clientConn.conn.SetReadLimit(liveMaxFrameBytes)
 	if err := clientConn.conn.SetReadDeadline(time.Now().Add(liveBootstrapTimeout)); err != nil {
 		return nil, nil, err
@@ -351,8 +383,8 @@ func readLiveSessionStart(clientConn *realtimeClientConn) ([]byte, *schemas.Live
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to parse session.start JSON: %w", err)
 	}
-	if session == nil || strings.TrimSpace(session.Model) == "" {
-		return nil, nil, errors.New("session.start requires session.model")
+	if session == nil || (len(fork) == 0 || !fork[0]) && strings.TrimSpace(session.Model) == "" {
+		return nil, nil, errors.New("session.start requires session.model (or a session overrides object for a fork)")
 	}
 	return message, session, nil
 }

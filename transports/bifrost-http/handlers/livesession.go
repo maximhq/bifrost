@@ -43,6 +43,7 @@ type liveTarget struct {
 	providerKey  schemas.ModelProvider
 	voiceModel   string
 	backendModel string // empty for client delegation
+	keyID        string // stored fork: keep the original provider credential
 }
 
 // liveAdmission is an admitted session: its context, key and open billing.
@@ -93,7 +94,7 @@ func (g *liveGateway) prepareRequest(ctx *fasthttp.RequestCtx) (*liveRequest, bo
 	}
 	if authErr := g.refuseAnonymous(preReqCtx); authErr != nil {
 		cancel()
-		SendBifrostError(ctx, authErr)
+		sendLiveHTTPError(ctx, authErr)
 		return nil, false
 	}
 	populateRealtimeRequestContext(ctx, preReqCtx)
@@ -105,7 +106,7 @@ func (g *liveGateway) prepareRequest(ctx *fasthttp.RequestCtx) (*liveRequest, bo
 func (g *liveGateway) resolveSession(ctx *fasthttp.RequestCtx, req *liveRequest) bool {
 	refuse := func(bifrostErr *schemas.BifrostError) bool {
 		req.cancel()
-		SendBifrostError(ctx, bifrostErr)
+		sendLiveHTTPError(ctx, bifrostErr)
 		return false
 	}
 	id, _ := ctx.UserValue("session_id").(string)
@@ -299,6 +300,9 @@ func (g *liveGateway) admit(setupHeaders *sessionHeaders, preReqCtx *schemas.Bif
 		return nil, liveSessionBindError(errLiveSessionNoConfigStore)
 	}
 	ctx, cancel := g.sessionContext(setupHeaders, preReqCtx, middlewareValues, path)
+	if target.keyID != "" {
+		ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, target.keyID)
+	}
 	meter := newLiveMeter(g.client, ctx, target.providerKey, schemas.Key{}, sessionID)
 	meter.bind = func(providerSessionID string) error {
 		return g.bindLiveSession(ctx, opener, target.providerKey, providerSessionID)
@@ -314,7 +318,16 @@ func (g *liveGateway) admit(setupHeaders *sessionHeaders, preReqCtx *schemas.Bif
 		cancel()
 		return nil, bifrostErr
 	}
+	if target.keyID != "" && key.ID != target.keyID {
+		bifrostErr := newRealtimeWireBifrostError(403, "invalid_request_error", "the original provider key is not available for this Live session")
+		meter.abort(bifrostErr)
+		cancel()
+		return nil, bifrostErr
+	}
 	meter.setKey(key)
+	meter.recordHistory = func(id, voiceModel, backendModel string) error {
+		return g.recordLiveHistory(ctx, opener, target.providerKey, id, liveHistoryRoute{Model: voiceModel, Backend: backendModel, KeyID: key.ID})
+	}
 	_, isDirectKey := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
 	return &liveAdmission{liveTarget: target, ctx: ctx, cancel: cancel, key: key, meter: meter, checkKeyModels: !isDirectKey}, nil
 }
@@ -660,6 +673,8 @@ type liveSessionController struct {
 	drainTimer       *time.Timer
 	transcript       liveTranscript // guarded by upstreamMu
 	startedAt        time.Time      // guarded by upstreamMu; session timeline origin
+	storeHistory     bool           // initial setting; the finalized upstream snapshot takes precedence
+	ticketMinimum    bool           // Instant Connect bills only after the ticket starts a session
 
 	delegationMu    sync.Mutex
 	delegations     map[string]*liveDelegationRecord // a delegation's output so far, until its terminal event
@@ -814,6 +829,12 @@ func (c *liveSessionController) fromUpstream(message []byte) bool {
 	switch schemas.LiveEventTypeOf(message) {
 	case schemas.LiveEventSessionStarted:
 		c.startedAt = time.Now()
+		if field := providerUtils.GetJSONField(message, "session.store"); field.Type == gjson.True || field.Type == gjson.False {
+			c.storeHistory = field.Bool()
+		}
+		if c.ticketMinimum {
+			c.meter.setMinimumSeconds(liveWebRTCMinimumSeconds)
+		}
 		if err := c.meter.setProviderSessionID(providerUtils.GetJSONField(message, "session.id").Str); err != nil {
 			// The id is never forwarded: this frame and every later one are withheld, the client is
 			// told the session is ending, and the provider is asked to close it so what was spent is
@@ -878,6 +899,12 @@ func (c *liveSessionController) fromUpstream(message []byte) bool {
 		}
 	case schemas.LiveEventSessionClosed:
 		c.sessionClosed.Store(true)
+		if field := providerUtils.GetJSONField(message, "session.store"); field.Type == gjson.True || field.Type == gjson.False {
+			c.storeHistory = field.Bool()
+		}
+		if c.storeHistory {
+			c.meter.saveHistory(message)
+		}
 		c.meter.setEnding(c.transcript.snapshot())
 		c.meter.finishUsage(liveUsageSnapshot(message))
 		c.markUpstreamDone()
