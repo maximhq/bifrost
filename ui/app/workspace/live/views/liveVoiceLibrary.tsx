@@ -29,6 +29,7 @@ export default function LiveVoiceLibrary({
 	onSelect: (voice: SavedVoice) => void;
 }) {
 	const { t } = useTranslation("live");
+	const { t: tCommon } = useTranslation("common");
 	const [open, setOpen] = useState(false);
 	const [busy, setBusy] = useState(false);
 	const [issue, setIssue] = useState("");
@@ -129,7 +130,7 @@ export default function LiveVoiceLibrary({
 					<div className="space-y-2">
 						<p className="text-sm break-all">{created.id}</p>
 						<Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void run(() => refreshCreated(created))}>
-							{t("common:retry")}
+							{tCommon("retry")}
 						</Button>
 					</div>
 				)}
