@@ -1251,26 +1251,37 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 		sessionContinuation := isLiveSessionContinuation(ctx)
 		requestStartedAt, _ := ctx.Value(schemas.BifrostContextKeyRequestStartTime).(time.Time)
 
-		// A streamed request charges only on its final chunk, so only that chunk takes a ticket.
-		var ticket *usageticket.Ticket
-		if !bifrost.IsStreamRequestType(requestType) || isFinalChunk {
-			ticket = p.tickets.Enter(usageticket.ClaimOf(ctx), budgetIDs, rateLimitIDs)
-			usageticket.Attach(ctx, ticket)
-		}
-		p.wg.Add(1)
-		go func() {
-			defer p.wg.Done()
-			defer ticket.Charged()
-			// Recover so a billing panic (e.g. an unexpected nil deref) can never
-			// crash the process and lose in-memory counters.
+		// Snapshot response/error pricing and token usage synchronously before
+		// returning: core and subsequent hooks continue mutating result and
+		// bifrostErr (e.g. PopulateRoutingInfo, SetFallbackRoutingInfo, MCP usage
+		// merging) after PostLLMHook completes.
+		var usageUpdate *UsageUpdate
+		func() {
 			defer func() {
 				if r := recover(); r != nil {
 					p.logger.Error("recovered from panic in governance postHookWorker: %v", r)
 				}
 			}()
-			// Use the requested model for usage tracking
-			p.postHookWorker(result, err, provider, requestedModel, requestType, requestID, billingNonce, requestStartedAt, isFinalChunk, attemptNumber, fallbackIndex, sessionContinuation, pricingScopes, accountedBudgets, accountedRateLimits, routingMetadata)
+			usageUpdate = p.buildPostHookUsageUpdate(result, err, provider, requestedModel, requestType, requestID, billingNonce, requestStartedAt, isFinalChunk, attemptNumber, fallbackIndex, sessionContinuation, pricingScopes, accountedBudgets, accountedRateLimits, routingMetadata)
 		}()
+		if usageUpdate != nil {
+			// A streamed request charges only on its final chunk, so only chargeable updates take a ticket.
+			ticket := p.tickets.Enter(usageticket.ClaimOf(ctx), budgetIDs, rateLimitIDs)
+			usageticket.Attach(ctx, ticket)
+			p.wg.Add(1)
+			go func() {
+				defer p.wg.Done()
+				defer ticket.Charged()
+				// Recover so a billing panic (e.g. an unexpected nil deref) can never
+				// crash the process and lose in-memory counters.
+				defer func() {
+					if r := recover(); r != nil {
+						p.logger.Error("recovered from panic in governance postHookWorker: %v", r)
+					}
+				}()
+				p.tracker.UpdateUsage(p.ctx, usageUpdate)
+			}()
+		}
 	}
 
 	return result, err, nil
@@ -1697,81 +1708,86 @@ func responsesUsageTokens(usage *schemas.ResponsesResponseUsage) (gross, cachedR
 //   - skipRequestCount: Whether this is a session continuation that must not count as a request
 //   - pricingScopes: Prebuilt pricing lookup scopes using governance VK ID (nil if not applicable)
 func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError, provider schemas.ModelProvider, model string, requestType schemas.RequestType, requestID string, billingNonce string, requestStartedAt time.Time, isFinalChunk bool, attemptNumber int, fallbackIndex int, skipRequestCount bool, pricingScopes *modelcatalog.PricingLookupScopes, budgets, rateLimits []schemas.Limit, routingMetadata *schemas.BifrostRoutingMetadata) {
+	if usageUpdate := p.buildPostHookUsageUpdate(result, bifrostErr, provider, model, requestType, requestID, billingNonce, requestStartedAt, isFinalChunk, attemptNumber, fallbackIndex, skipRequestCount, pricingScopes, budgets, rateLimits, routingMetadata); usageUpdate != nil {
+		// Queue usage update asynchronously using tracker
+		// UpdateUsage handles empty virtual keys gracefully by only updating provider-level and model-level usage
+		p.tracker.UpdateUsage(p.ctx, usageUpdate)
+	}
+}
+
+func (p *GovernancePlugin) buildPostHookUsageUpdate(result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError, provider schemas.ModelProvider, model string, requestType schemas.RequestType, requestID string, billingNonce string, requestStartedAt time.Time, isFinalChunk bool, attemptNumber int, fallbackIndex int, skipRequestCount bool, pricingScopes *modelcatalog.PricingLookupScopes, budgets, rateLimits []schemas.Limit, routingMetadata *schemas.BifrostRoutingMetadata) *UsageUpdate {
 	success := responseSucceeded(result)
 	billedReason := "success"
 
 	// Streaming detection
 	isStreaming := bifrost.IsStreamRequestType(requestType)
+	if isStreaming && !isFinalChunk {
+		return nil
+	}
 
-	if !isStreaming || (isStreaming && isFinalChunk) {
-		var cost float64
-		if p.modelCatalog != nil && result != nil {
-			cost = p.modelCatalog.CalculateCost(result, pricingScopes)
+	var cost float64
+	if p.modelCatalog != nil && result != nil {
+		cost = p.modelCatalog.CalculateCost(result, pricingScopes)
+	}
+	tokensUsed, cachedReadTokens := 0, 0
+	// The request failed/was cancelled but the provider still
+	// processed tokens (carried on BifrostError.ExtraFields.BilledUsage).
+	// Bill those tokens — Anthropic charges us for them regardless.
+	if result == nil && bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage != nil {
+		billedUsage := bifrostErr.ExtraFields.BilledUsage
+		tokensUsed, cachedReadTokens = llmUsageTokens(billedUsage)
+		billedReason = "partial_usage_on_error"
+		if p.modelCatalog != nil {
+			routingInfo := bifrostErr.ExtraFields.RoutingInfo
+			if routingInfo.Provider == "" {
+				routingInfo.Provider = provider
+			}
+			if routingInfo.Model == "" {
+				routingInfo.Model = model
+			}
+			cost = p.modelCatalog.CalculateCostForUsage(billedUsage, routingInfo, requestType, pricingScopes)
 		}
-		tokensUsed, cachedReadTokens := 0, 0
-		// The request failed/was cancelled but the provider still
-		// processed tokens (carried on BifrostError.ExtraFields.BilledUsage).
-		// Bill those tokens — Anthropic charges us for them regardless.
-		if result == nil && bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage != nil {
-			billedUsage := bifrostErr.ExtraFields.BilledUsage
-			tokensUsed, cachedReadTokens = llmUsageTokens(billedUsage)
-			billedReason = "partial_usage_on_error"
-			if p.modelCatalog != nil {
-				routingInfo := bifrostErr.ExtraFields.RoutingInfo
-				if routingInfo.Provider == "" {
-					routingInfo.Provider = provider
-				}
-				if routingInfo.Model == "" {
-					routingInfo.Model = model
-				}
-				cost = p.modelCatalog.CalculateCostForUsage(billedUsage, routingInfo, requestType, pricingScopes)
+	}
+	if result != nil {
+		tokensUsed, cachedReadTokens = settledUsageTokens(result)
+		if readsStoredRun(requestType, result) {
+			tokensUsed, cachedReadTokens = 0, 0
+		}
+	}
+	// A successful response normally carries routing metadata and CalculateCost
+	// includes it. When no response exists (or a later plugin recovered with a
+	// fresh response after routing's post-hook), add the owned context snapshot
+	// explicitly. This also composes with provider BilledUsage rather than
+	// replacing the upstream cost. Each call's own CountTowardBudgets flag is
+	// checked independently, so a request that made both a semantic embed and
+	// an llm classification call bills whichever of the two (or both) opted in.
+	if p.modelCatalog != nil && routingMetadata != nil &&
+		(result == nil || result.GetExtraFields().RoutingMetadata == nil) {
+		for _, call := range routingMetadata.Calls {
+			if call.CountTowardBudgets {
+				cost += p.modelCatalog.CalculateRoutingCallCost(call, pricingScopes)
 			}
 		}
-		if result != nil {
-			tokensUsed, cachedReadTokens = settledUsageTokens(result)
-			if readsStoredRun(requestType, result) {
-				tokensUsed, cachedReadTokens = 0, 0
-			}
-		}
-		// A successful response normally carries routing metadata and CalculateCost
-		// includes it. When no response exists (or a later plugin recovered with a
-		// fresh response after routing's post-hook), add the owned context snapshot
-		// explicitly. This also composes with provider BilledUsage rather than
-		// replacing the upstream cost. Each call's own CountTowardBudgets flag is
-		// checked independently, so a request that made both a semantic embed and
-		// an llm classification call bills whichever of the two (or both) opted in.
-		if p.modelCatalog != nil && routingMetadata != nil &&
-			(result == nil || result.GetExtraFields().RoutingMetadata == nil) {
-			for _, call := range routingMetadata.Calls {
-				if call.CountTowardBudgets {
-					cost += p.modelCatalog.CalculateRoutingCallCost(call, pricingScopes)
-				}
-			}
-		}
+	}
 
-		// Create usage update for tracker (business logic)
-		usageUpdate := &UsageUpdate{
-			RequestStartedAt: requestStartedAt,
-			Success:          success,
-			TokensUsed:       int64(tokensUsed),
-			CachedReadTokens: int64(cachedReadTokens),
-			Cost:             cost,
-			RequestID:        requestID,
-			BillingNonce:     billingNonce,
-			SkipRequestCount: skipRequestCount,
-			IsStreaming:      isStreaming,
-			IsFinalChunk:     isFinalChunk,
-			HasUsageData:     tokensUsed > 0 || cost > 0,
-			AttemptNumber:    attemptNumber,
-			FallbackIndex:    fallbackIndex,
-			BilledReason:     billedReason,
-			Budgets:          budgets,
-			RateLimits:       rateLimits,
-		}
-
-		// Queue usage update asynchronously using tracker
-		// UpdateUsage handles empty virtual keys gracefully by only updating provider-level and model-level usage
-		p.tracker.UpdateUsage(p.ctx, usageUpdate)
+	// Create usage update for tracker (business logic)
+	return &UsageUpdate{
+		RequestStartedAt: requestStartedAt,
+		Success:          success,
+		TokensUsed:       int64(tokensUsed),
+		CachedReadTokens: int64(cachedReadTokens),
+		Cost:             cost,
+		RequestID:        requestID,
+		BillingNonce:     billingNonce,
+		SkipRequestCount: skipRequestCount,
+		IsStreaming:      isStreaming,
+		IsFinalChunk:     isFinalChunk,
+		HasUsageData:     tokensUsed > 0 || cost > 0,
+		AttemptNumber:    attemptNumber,
+		FallbackIndex:    fallbackIndex,
+		BilledReason:     billedReason,
+		Budgets:          budgets,
+		RateLimits:       rateLimits,
 	}
 }
 
