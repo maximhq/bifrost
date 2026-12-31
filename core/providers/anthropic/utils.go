@@ -4403,6 +4403,96 @@ func AnthropicStopReasonFromIncompleteDetails(details *schemas.ResponsesResponse
 	return ""
 }
 
+// anthropicStopReasonForToolUse reports tool_use for a natural stop (end_turn) on a
+// turn that called a client tool. Translated upstreams such as Gemini (finishReason
+// STOP) and OpenAI-shaped Responses providers report a plain stop on tool-call
+// turns, while Anthropic clients dispatch tools on stop_reason == "tool_use". Any
+// other reason (max_tokens, refusal, pause_turn, ...) is returned unchanged.
+func anthropicStopReasonForToolUse(reason AnthropicStopReason, hasToolUse bool) AnthropicStopReason {
+	if hasToolUse && reason == AnthropicStopReasonEndTurn {
+		return AnthropicStopReasonToolUse
+	}
+	return reason
+}
+
+// unstreamedToolUseEvents renders the client tool calls in a completed Responses
+// output that were never streamed as tool_use blocks (start, input_json deltas,
+// stop), so every call the turn made reaches the client before the message_delta
+// that reports tool_use. Calls already streamed are matched by tool_use ID and
+// skipped. If a streamed tool_use block carried no ID nothing can be matched, so
+// nothing is synthesized rather than risk sending a call twice. Nothing is
+// synthesized on the passthrough path either: the raw upstream frames already carry
+// every block there and are not recorded in the state.
+//
+// A function call whose arguments are not valid JSON was cut off by the output cap and
+// is left out, since the client could not run it; empty arguments are complete. A
+// function call already streamed is skipped before anything is built for it.
+func unstreamedToolUseEvents(state *anthropicToResponsesStreamState, output []schemas.ResponsesMessage) []*AnthropicStreamEvent {
+	if state.passthrough || state.streamedToolUseWithoutID {
+		return nil
+	}
+	var events []*AnthropicStreamEvent
+	for i := range output {
+		item := &output[i]
+		if item.Type == nil || item.ResponsesToolMessage == nil || isReasoningItem(item) {
+			continue
+		}
+		switch *item.Type {
+		case schemas.ResponsesMessageTypeFunctionCall:
+			toolMsg := item.ResponsesToolMessage
+			if toolMsg.CallID != nil && state.streamedToolUseIDs[providerUtils.SanitizeAnthropicToolUseID(*toolMsg.CallID)] {
+				continue
+			}
+			input := ""
+			if toolMsg.Arguments != nil {
+				input = *toolMsg.Arguments
+			}
+			if input != "" && !json.Valid([]byte(input)) {
+				continue
+			}
+			// Same sanitization the streamed output_item.done path applies.
+			if input != "" && toolMsg.Name != nil && *toolMsg.Name == "WebSearch" {
+				input = sanitizeWebSearchArguments(input)
+			}
+			events = appendToolUseBlockEvents(events, state, AnthropicContentBlock{
+				Type:        AnthropicContentBlockTypeToolUse,
+				ID:          providerUtils.SanitizeAnthropicToolUseIDPtr(toolMsg.CallID),
+				Name:        toolMsg.Name,
+				ToolsetName: toolMsg.ToolsetName,
+			}, input)
+		case schemas.ResponsesMessageTypeComputerCall:
+			// One block per batched action, each with its own ID.
+			for _, block := range convertBifrostComputerCallToAnthropicToolUse(computerCallWithCallID(item)) {
+				if block.ID != nil && state.streamedToolUseIDs[*block.ID] {
+					continue
+				}
+				events = appendToolUseBlockEvents(events, state, block, string(block.Input))
+			}
+		}
+	}
+	return events
+}
+
+// appendToolUseBlockEvents appends the events of one complete tool_use block at the next
+// free block index: a start with empty input, the input as input_json deltas when there
+// is any, and a stop.
+func appendToolUseBlockEvents(events []*AnthropicStreamEvent, state *anthropicToResponsesStreamState, block AnthropicContentBlock, input string) []*AnthropicStreamEvent {
+	block.Input = json.RawMessage("{}")
+	idx := state.allocBlockIndex("")
+	events = append(events, &AnthropicStreamEvent{
+		Type:         AnthropicStreamEventTypeContentBlockStart,
+		Index:        idx,
+		ContentBlock: &block,
+	})
+	if input != "" {
+		events = append(events, generateSyntheticInputJSONDeltas(input, idx)...)
+	}
+	return append(events, &AnthropicStreamEvent{
+		Type:  AnthropicStreamEventTypeContentBlockStop,
+		Index: idx,
+	})
+}
+
 // ConvertToAnthropicImageBlock converts a Bifrost image block to Anthropic format
 // Uses the same pattern as the original buildAnthropicImageSourceMap function
 func ConvertToAnthropicImageBlock(block schemas.ChatContentBlock) AnthropicContentBlock {

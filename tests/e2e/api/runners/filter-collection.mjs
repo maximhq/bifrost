@@ -377,6 +377,10 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   // model's own provider - same collision class as vertex above. Keep them out of the anthropic
   // partition; they still match their own provider's keywords through the model prefix.
   if (provider === "anthropic" && /"model"\s*:\s*"(gemini|openai|azure|baseten)\//.test(item.request?.body?.raw || "")) return false;
+  // An Azure model on that same ingress ("azure/gpt-4o-mini") also contains the OpenAI keyword
+  // "gpt-", so it would run (and be billed) in the openai partition as well. Its upstream call
+  // goes to Azure only; keep it to the azure partition.
+  if (provider === "openai" && /\/anthropic\/v1\/messages/.test(JSON.stringify(item.request?.url || "")) && /"model"\s*:\s*"azure\//.test(item.request?.body?.raw || "")) return false;
   // A row that sends an OpenAI model on an OpenAI-shaped route can name Gemini in its folder or name, as one that
   // replays Gemini's items does. It calls OpenAI, so a gemini run leaves it to the openai partition. A row on a
   // Google SDK route stays: that is the ingress under test.
