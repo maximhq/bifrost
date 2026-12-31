@@ -181,8 +181,15 @@ func (ids UserAgentIdentifiers) String() string {
 
 // DetectAppFromUserAgent returns the built-in app label for a User-Agent.
 func DetectAppFromUserAgent(userAgent string) string {
-	if strings.TrimSpace(userAgent) == "" {
+	userAgent = strings.TrimSpace(userAgent)
+	if userAgent == "" {
 		return ""
+	}
+	// Zed sends its product token first. Substring matching would also
+	// accept unrelated product names ending in "zed/".
+	const zedPrefix = "Zed/"
+	if len(userAgent) >= len(zedPrefix) && strings.EqualFold(userAgent[:len(zedPrefix)], zedPrefix) {
+		return "Zed"
 	}
 	for _, matcher := range UserAgentAppMatchers {
 		if matcher.Identifiers.Matches(userAgent) {

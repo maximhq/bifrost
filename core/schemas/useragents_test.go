@@ -38,6 +38,11 @@ func TestDetectAppFromUserAgent(t *testing.T) {
 		{name: "qwen", userAgent: "qwen-code/1.0", want: "Qwen Code"},
 		{name: "opencode", userAgent: "opencode/1.0", want: "OpenCode"},
 		{name: "windsurf", userAgent: "Windsurf/1.0", want: "Windsurf"},
+		{name: "zed editor", userAgent: "Zed/0.230.0 (macos; aarch64)", want: "Zed"},
+		{name: "zed case insensitive", userAgent: "zED/1.0 (linux; x86_64)", want: "Zed"},
+		{name: "zed suffix", userAgent: "Customized/1.0", want: "Other"},
+		{name: "zed inside another agent", userAgent: "Proxy Zed/1.0", want: "Other"},
+		{name: "unrelated zed prefix", userAgent: "ZedBot/1.0", want: "Other"},
 		{name: "kilo before cline", userAgent: "kilo-cline/1.0", want: "Kilo Code"},
 		{name: "roo before cline", userAgent: "roo-cline/1.0", want: "Roo Code"},
 		{name: "cline", userAgent: "cline/3.0.0", want: "Cline"},
@@ -129,7 +134,13 @@ func TestWarpIdentifierDoesNotClaimUnrelatedAgents(t *testing.T) {
 
 // BenchmarkDetectAppFromUserAgent measures classification cost for existing, new, and unmatched synthetic clients.
 func BenchmarkDetectAppFromUserAgent(benchmark *testing.B) {
-	for name, userAgent := range map[string]string{"existing": "claude-cli/2.1.168", "desktop": "antigravity/2.23.0", "cli": "antigravity-cli/1.0", "unmatched": "custom-client/1.0"} {
+	for name, userAgent := range map[string]string{
+		"existing":  "claude-cli/2.1.168",
+		"desktop":   "antigravity/2.23.0",
+		"cli":       "antigravity-cli/1.0",
+		"unmatched": "custom-client/1.0",
+		"zed":       "Zed/0.230.0 (macos; aarch64)",
+	} {
 		benchmark.Run(name, func(benchmark *testing.B) {
 			benchmark.ReportAllocs()
 			for benchmark.Loop() {

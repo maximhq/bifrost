@@ -128,7 +128,9 @@ Zed connects to Bifrost via a single OpenAI-compatible endpoint. Bifrost handles
 
 ## Observability
 
-All Zed requests through Bifrost are logged. Monitor them at `http://localhost:8080/logs` - filter by provider, model, or search through conversation content to track usage.
+With logging enabled, Bifrost identifies requests whose `User-Agent` starts with `Zed/` as **Zed**. Custom User-Agent mappings take precedence.
+
+Filter by **Zed** in **Observability → LLM Logs**, or open **Dashboard → App Rankings** to see Zed usage in **Top Apps**.
 
 ## Next Steps
 

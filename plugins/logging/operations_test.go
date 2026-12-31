@@ -323,6 +323,17 @@ func TestAntigravityLogClassification(t *testing.T) {
 	}
 }
 
+func TestZedLogClassification(t *testing.T) {
+	const ua = "Zed/0.230.0 (macos; aarch64)"
+	plugin := &LoggerPlugin{}
+	require.Equal(t, "Zed", plugin.detectAppFromUserAgent(ua))
+
+	plugin.userAgentMappings.Store([]compiledUserAgentMapping{{
+		Pattern: "zed/", MatchType: schemas.UserAgentMappingMatchTypeStartsWith, App: "Team Editor",
+	}})
+	require.Equal(t, "Team Editor", plugin.detectAppFromUserAgent(ua))
+}
+
 func TestPreLLMHookSetsAppContextFromDetectedApp(t *testing.T) {
 	store := newTestStore(t)
 	defer store.Close(context.Background())
