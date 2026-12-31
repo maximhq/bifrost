@@ -553,6 +553,32 @@ func (a *Accumulator) CleanupStreamAccumulator(requestID string) error {
 	return nil
 }
 
+// ReleaseUnreferencedChunks removes a finished stream's accumulator when no plugin holds a
+// reference to it. A plugin that feeds chunks without CreateStreamAccumulator has no
+// reference to give back, and outside the HTTP transport nothing force-reaps the stream.
+// An accumulator without chunks holds only gate state and is left alone.
+func (a *Accumulator) ReleaseUnreferencedChunks(requestID string) {
+	acc, exists := a.streamAccumulators.Load(requestID)
+	if !exists {
+		return
+	}
+	accumulator, ok := acc.(*StreamAccumulator)
+	if !ok || accumulator.refCount.Load() > 0 {
+		return
+	}
+	accumulator.mu.Lock()
+	defer accumulator.mu.Unlock()
+	if accumulator.hasChunksLocked() {
+		a.cleanupStreamAccumulator(requestID, false) // natural completion — defer if gate is still busy
+	}
+}
+
+// hasChunksLocked reports whether the stream accumulated any content. Caller must hold mu.
+func (sa *StreamAccumulator) hasChunksLocked() bool {
+	return len(sa.ChatStreamChunks) > 0 || len(sa.ResponsesStreamChunks) > 0 || len(sa.AudioStreamChunks) > 0 ||
+		len(sa.TranscriptionStreamChunks) > 0 || len(sa.ImageStreamChunks) > 0 || len(sa.PassthroughChunks) > 0
+}
+
 // ResetStreamAccumulator drops the chunks accumulated so far, keeping the
 // reference count, start time and pause/resume gate, so a retried attempt starts clean.
 func (a *Accumulator) ResetStreamAccumulator(requestID string) {
