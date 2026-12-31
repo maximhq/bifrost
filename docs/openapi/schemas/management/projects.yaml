@@ -868,14 +868,6 @@ ProjectUpdateResponse:
   properties:
     project:
       $ref: '#/Project'
-    redivision_job_id:
-      type: string
-      description: >-
-        Present only when the edit queued a redivision, which happens on a
-        project with `split_policy: equal` whose roster or divided caps changed.
-        A pending job for the same project is reused rather than queued behind,
-        so this may name a job an earlier request created. Progress is reported
-        on the `redivision_progress` WebSocket channel under this id.
 
 ProjectListResponse:
   type: object
@@ -932,11 +924,6 @@ AddProjectMembersResponse:
       type: string
       example: 2 member(s) added
       description: Counts the entries submitted, including any already on the roster.
-    redivision_job_id:
-      type: string
-      description: >-
-        Present only on a project with `split_policy: equal`, whose every
-        member's slice of every cap is recalculated in the background.
 
 RemoveProjectMemberResponse:
   type: object
@@ -944,11 +931,6 @@ RemoveProjectMemberResponse:
     message:
       type: string
       example: project member removed
-    redivision_job_id:
-      type: string
-      description: >-
-        Present only on a project with `split_policy: equal`, where removal
-        enlarges every remaining member's slice.
 
 DeleteProjectResponse:
   type: object

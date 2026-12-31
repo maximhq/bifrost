@@ -179,7 +179,7 @@ Calendar alignment applies to budgets on **customers**, **teams**, **virtual key
 
 The flag applies to **everything that owner resets**, not to budgets alone. That owner's [rate limits](#rate-limiting) follow the same rule, so its token and request counters align too. On a virtual key this includes its provider-config and per-model limits, also the ones the same request leaves unchanged.
 
-It sets the alignment **mode**, not a shared reset instant. An owner holds one window per budget plus one each for its token and request counters, and every one of them keeps its own `reset_duration` and its own `last_reset`. Each aligns to **its own** boundary: on an aligned owner, a `1M` budget resets on the 1st while a `1d` token limit resets at midnight. They do not reset together.
+It sets the alignment **mode**, not a shared reset instant. An owner holds one window per reset period, shared by its budget, token limit and request limit on that period, and each window resets on **its own** boundary: on an aligned owner, a `1M` budget and a `1M` token limit reset together on the 1st, while a `1d` token limit resets at midnight.
 
 <Note>
 Alignment only applies to durations that have a calendar boundary: `1d`, `1w`, `1M`, `1Q` and `1Y`. A **sub-day** window such as a `1h` request limit stays on its rolling schedule even when its owner is aligned, and the flag changes nothing for it.
@@ -235,6 +235,9 @@ budget's configuration changed, offering **Preserve Usage** or **Reset Usage**.
 ```
 
 Supported on virtual keys, teams, customers, model limits, and provider governance.
+
+A budget and a rate limit with the same period are counted together, so the reset clears the tokens and requests of that
+period too. A rate limit on another period keeps its usage.
 
 <Note>
 The reset clears **usage only**. The reset window keeps its existing start and end, because `last_reset`

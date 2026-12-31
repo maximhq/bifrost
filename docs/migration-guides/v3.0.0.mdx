@@ -3,7 +3,7 @@ title: "Migrating to v3.0.0"
 description: "Breaking changes and migration instructions for the v3.0.0 release"
 ---
 
-v3.0.0 replaces routing rules and the Complexity Router with [routers](/features/routers), and Enterprise clusters keep their incidents in the logs store. This page covers the breaking changes in this release and how to migrate.
+v3.0.0 replaces routing rules and the Complexity Router with [routers](/features/routers), Enterprise clusters keep their incidents in the logs store, and budgets and rate limits become limits that are counted per period. This page covers the breaking changes in this release and how to migrate.
 
 <Note>
 **Running Bifrost Enterprise?** Each breaking change below ends with what it means for Enterprise features.
@@ -136,11 +136,91 @@ Incidents last updated more than 90 days ago are not copied. Nothing is deleted 
 
 ---
 
+## Breaking Change 3: Limits Are Counted per Period
+
+**What changed:** a budget and a rate limit on the same thing are now one limit with one entry per period, and each period can cap cost, tokens and requests together. Existing API requests, `config.json` files and Helm values keep working: `budgets`, `rate_limit` and `calendar_aligned` are still accepted and returned everywhere. The differences below are the ones you can notice.
+
+**Who is affected:** scripts that keep IDs from API answers, deployments with two budgets on one period, and anyone who relied on the behavior in the table.
+
+**Stop every v2.x node before the first v3.0.0 node starts.** v3.0.0 converts the stored limits at its first start, and a v2.x node that still runs would go on counting on the old ones. Do not use a rolling deploy for this upgrade.
+
+The first v3.0.0 start converts every stored limit, with its usage, its reset dates and its raised caps. Budgets and model limits keep their IDs.
+
+| | Before (v2.x) | Now (v3.0.0) |
+|---|---|---|
+| Two budgets with the same reset period on one owner | Both are enforced | The smaller one is kept, with its own usage and budget override. The bigger one is removed with its usage and override. With \$40 (\$10 used) and \$100 (\$95 used) a month, \$40 with \$10 used stays. Two rate limits with the same reset period follow the same rule, for tokens and for requests |
+| A model limit on `*` next to a project's own limit | Two limits | The smaller one is kept, by the same rule. On an equal split it is divided among the members: with \$100 on the project, \$40 on `*` and two members, each member gets \$20. A stated percentage is taken of the lower cap; a stated amount stays |
+| A rate limit's ID | Its own | The ID of its limit, so it changes once at the upgrade |
+| A budget and a rate limit with the same period | Reset on their own dates | Reset together |
+| Changing the period of a budget that has an [override](/features/governance/virtual-keys#budget-overrides) | A virtual key, team, customer, model or provider kept the override when the request named the budget by ID | The override ends, permanent ones included |
+| Adding a token or request cap on a period the limit did not have | Could start with usage already counted | Starts at zero |
+| A budget or rate limit nothing uses | Stored and listed | Not stored or listed. If `config.json` declares one, the start logs a warning |
+| A model limit with no cap | Stored, does nothing | Not stored, so its ID answers `404`. This also holds for a model limit whose last cap is cleared, and one created without a cap: to set a cap later, create the limit again |
+| A model limit, or a virtual key's limit on a provider, when that provider is not configured | Stored, and enforced once the provider is added | Not kept, and the start logs a warning. Add the provider first, then create the limit. A limit in `config.json` applies from the first start with the provider configured |
+| `DELETE /api/governance/providers/{provider_name}` for a provider without a budget or rate limit | Answers `200` | Answers `404`. A cleanup script can treat it as already deleted |
+| Log answers: budget and rate limit IDs of a limit deleted since | Shown | Not shown for requests made on v3.0.0 |
+
+### config.json
+
+In split mode, a file that is not changed is not treated as edited, so limits changed in the dashboard stay as they are. With `source_of_truth` set to `config.json`, the caps the file states replace dashboard edits at every start, as before. A few files are read differently:
+
+- A budget under `governance.budgets` that gets an owner limits that owner from that start. Before, the owner could stay without a limit until the next change.
+- A budget under `governance.budgets` whose owner you change limits the new owner from that start when `source_of_truth` is `config.json`. In split mode, changing only the owner leaves the budget where it is: move it in the dashboard.
+- In split mode, a virtual key's limit on a provider that is not configured yet applies from the first start with the provider. If you edit the key in the dashboard between adding the provider and that start, change the key's entry in the file to apply it.
+- A budget or rate limit that moves to another owner starts at zero there.
+- A budget named by two owners stays with one of them and the start logs an error. A rate limit named by two owners stays with one and logs a warning. The start goes on in both cases.
+- When an owner's entry states a cap for a budget that `governance.budgets` lists too, and the cap leaves the entry, the listed cap applies again, also over an edit made in the dashboard in between.
+- A model limit that has no cap, and then gets one without a reset period, stops the start.
+
+### Custom Go plugins
+
+The budget and rate limit context keys, and `Budgets()` and `RateLimits()` of `schemas.Limits`, were removed. Read the limit and its periods instead.
+
+### Enterprise: access profiles
+
+A profile's limits now belong to the profile, and each holder is counted on them. **Saving a profile reaches every holder from their next request**, with their usage kept.
+
+- **Propagate was removed**, with `POST /api/governance/access-profiles/{profile_id}/propagate`, its CLI command, its progress messages and its audit events. Let running propagation jobs finish before you upgrade: unfinished ones are cancelled, and the log names those an admin has to redo. To give one user a profile, call `POST /api/governance/users/{user_id}/access-profiles`. To clear usage, send `"reset_usage": true` with the save.
+- **A profile that was saved but never propagated applies to all its holders after the upgrade.** Propagate or revert such edits first. A user who gets an MCP server back this way may have to sign in to it once more.
+- **`limit` is new**, on the profile, on each provider config and on each model of one, next to `budgets` and `rate_limit`. Send either form. If you send both and they were changed to different values, the request answers `400` and names the field; in `config.json` the start stops the same way.
+- **Changing the reset period of a profile's budget keeps what each holder used** when the budget is the only cap on that period. When a token or request limit resets on the same period, the budget starts at zero for every holder, as any changed period did before.
+- **A budget's ID in a holder's profile is the profile's**, the same for every holder. A holder's old budget ID still works in the override and budget request routes, for that holder.
+- **The ID of the profile attached to a team, business unit or customer changes once.** Read it again after the upgrade if a script stores it.
+- **The lists of budgets, rate limits and model limits show a profile's limits once**, not once per holder, and a model limit of a profile is changed on the profile. **Model Limits** shows how many holders are near each limit or have used it up. `GET /api/governance/model-configs?from_memory=true` leaves the limits of profiles out: call it without `from_memory` to read them.
+- **`model_configs` and `access_profile_model_configs` were removed** from the answers about a holder's profiles. The same numbers are under `limits`. `usage_unavailable` left `GET /api/users/me`.
+- **A budget with `max_limit: 0` still means no budget** when it is sent in `budgets`. To allow no spend at all, send `limit` with a cost of `0`; to remove that cap, send `limit` without it:
+
+  ```json
+  { "limit": { "windows": [{ "reset": "1M", "cost": 0 }] } }
+  ```
+
+  ```json
+  { "limit": { "windows": [] } }
+  ```
+
+- **Token and request caps moved to another period** start at zero for each holder. Before, Propagate kept the usage.
+
+### Enterprise: projects
+
+- A member's share is worked out from the project's limit, so a member change applies at once and nothing is recalculated in the background. `redivision_job_id`, `redivision_job_ids` and the `redivision_progress` message were removed.
+- A share has no budget ID of its own; its cap and usage are still shown.
+- A model limit on `*` with the scope `project` answers `400`: set it on the project itself.
+
+### Rolling back to v2.9.x
+
+Restore the config store backup from before the upgrade. **Never start v2.9.x on a database that v3.0.0 has used:** it would enforce the limits as they were at the upgrade, with old usage.
+
+---
+
 ## Migration Checklist
 
 <Steps>
 <Step title="Back up the config store before the first v3.0.0 start">
 For SQLite, stop all processes using the config store before copying `config.db` and any `-wal` and `-shm` files. For PostgreSQL, take a `pg_dump`. Keep the backup for rollback.
+</Step>
+
+<Step title="Finish propagation jobs and stop every v2.x node (Enterprise clusters)">
+Propagate or revert access profile edits that were only saved, wait for running jobs, then stop all nodes. Do not run v2.x and v3.0.0 nodes on one database.
 </Step>
 
 <Step title="Rewrite config.json and Helm values that declare routing rules">
@@ -153,6 +233,10 @@ Replace the removed endpoints using the [endpoint table](#update-api-clients), a
 
 <Step title="Update dashboards and alerts">
 Replace `routing-rule` with `model-router`, and `routing_rule_id` and `routing_rule_name` with `model_router_id` and `model_router_name`.
+</Step>
+
+<Step title="Update scripts that store limit IDs">
+Read rate limit IDs and the IDs of profiles attached to teams, business units and customers again after the upgrade, and stop calling the propagate route. See [what changed for limits](#breaking-change-3-limits-are-counted-per-period).
 </Step>
 
 <Step title="Check the routers after the upgrade">

@@ -520,10 +520,10 @@ Budgets and rate limits inside a project are declared without ids.
 ### How projects are reconciled
 
 - **Matched by name.** A name not in the database creates the project; a name already stored updates it when the declaration's hash differs from the one recorded at the last sync, and leaves it alone otherwise, so dashboard edits survive until the file changes.
-- **Edits keep spend.** Budgets are paired with their stored rows by `reset_duration` (in declared order when a duration appears twice), provider configs by `provider_name`, model budgets by `model_name`, and MCP configs by client. A paired row is updated in place, so raising a cap does not forgive what was already spent against it. A budget, provider, or client the file stops declaring is removed.
-- **Equal splits redivide in the background.** Changing a cap or the split policy of a project with `split_policy: equal` queues a recalculation of every member's share, which runs shortly after startup.
+- **Edits keep spend.** Budgets are paired with their stored rows by `reset_duration` (two on one duration are one cap, the lower), provider configs by `provider_name`, model budgets by `model_name`, and MCP configs by client. A paired row is updated in place, so raising a cap does not forgive what was already spent against it. A budget, provider, or client the file stops declaring is removed.
+- **Equal splits apply at once.** A member's share is worked out from the project's caps, so a changed cap or split policy holds from the start that applies it.
 - **Members are never touched.** The file cannot add or remove members; the schema rejects a `members` key on a project.
-- **Rate limits must divide by the stored roster.** On a project with `split_policy: equal`, a declared token or request cap smaller than the number of members it already has is refused, at whichever tier is too small, rather than stored and left to fail mid-redivision. Raise the cap or shrink the roster.
+- **Rate limits must divide by the stored roster.** On a project with `split_policy: equal`, a declared token or request cap smaller than the number of members it already has is refused, at whichever tier is too small, rather than stored. Raise the cap or shrink the roster.
 - **With `source_of_truth: "config.json"`** and `governance.projects` present, declarations always overwrite the database and projects the file does not declare are deleted, members included.
 
 ---

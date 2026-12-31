@@ -224,7 +224,7 @@ A member's slice is a **second cap, not a replacement**. The budget it slices st
 
 Budgets divide exactly. Rate-limit token and request counts divide with whole numbers, so a small remainder can be left unallocated rather than handed to an arbitrary member. A rate limit too small to give every member a whole unit is refused rather than stored, so an equal split can never leave a member with a slice of zero: if a project's token limit will not divide by its roster, raise the limit or shrink the roster before the edit is accepted.
 
-Adding or removing a member redivides every slice automatically. Under `equal` that work is queued and runs in the background, with progress reported in the dashboard; under `none` only the affected member's own caps change, and that happens immediately.
+Under `equal`, adding or removing a member changes every slice at once. Under `none`, only the affected member's own caps change.
 
 <Note>
 Redivision moves caps, never spend. Adding a seventh member to a \$5,000 project drops everyone's slice from about \$833 to about \$714, so a member who has already spent \$900 is refused until the window resets. Removing a member widens everyone else's slice the same way.
@@ -460,8 +460,6 @@ curl -X POST "$BIFROST_URL/api/governance/projects/$PROJECT_ID/members" \
   -H "Content-Type: application/json" \
   -d '{ "members": [{ "user_id": "usr_abc" }, { "user_id": "usr_def" }] }'
 ```
-
-Under an equal split the response carries a `redivision_job_id`, because every member's slice of every cap is recalculated in the background.
 
 ### Cap one member
 

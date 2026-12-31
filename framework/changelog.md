@@ -1,3 +1,7 @@
+- feat: breaking: configstore - budgets, rate limits and model configs are stored as limits with one window per reset period; a budget or rate limit nothing holds is not stored
+  <Warning>
+  Affects every deployment that has budgets, rate limits or model limits. Stop every v2.x node and back up the database before the first v3.0.0 start: v2.x cannot use the database afterwards, and the way back is the backup.
+  </Warning>
 - fix: configstore, jobaccounting - a batch job created through a key alias keeps the alias target in the new `batch_jobs.target_model` column and settles under it
 - fix: model catalog - keep configured vLLM names routable during partial model discovery
 - fix: model catalog - match vLLM names and aliases to the key that contributed each model

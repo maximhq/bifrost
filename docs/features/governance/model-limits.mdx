@@ -29,7 +29,8 @@ Every model limit has a **scope** that determines the audience it applies to.
 |-------|-------------------|----------------------|--------------|
 | `global` | All traffic through Bifrost | No | By you |
 | `virtual_key` | All requests made with a specific virtual key | Yes — the virtual key ID | By you |
-| `user` | All requests made by a specific user (Enterprise only) | Yes — the user | Created for you when a profile sets a per-model budget |
+| `user` | All requests made by a specific user (Enterprise only) | Yes, the user | Set on users before access profiles; can be edited and deleted, not created |
+| `access_profile` | Each holder of an access profile (Enterprise only) | Yes, the profile | Set on the profile, read-only here |
 
 **Scope + model name combinations:**
 
@@ -108,9 +109,9 @@ curl "http://localhost:8080/api/governance/model-configs?scope=virtual_key&provi
 | `limit` | integer | Page size |
 | `offset` | integer | Page offset |
 | `search` | string | Filter by model name (case-insensitive) |
-| `scope` | string | Filter by scope. Without `from_memory`, it accepts a comma-separated list and returns the limits in any of the listed scopes, so `user,access_profile` returns both the limits set on a user directly and those that came from their access profiles (what the dashboard's `User` filter sends). A listed value that is not a scope adds nothing. With `from_memory=true`, it takes a single scope and matches it exactly, so a comma-separated list returns no limits. |
+| `scope` | string | Filter by scope. Without `from_memory`, it accepts a comma-separated list and returns the limits in any of the listed scopes, so `user,access_profile` returns the limits set on users directly and those of access profiles. A listed value that is not a scope adds nothing. With `from_memory=true`, it takes a single scope and matches it exactly, so a comma-separated list returns no limits, and limits of access profiles are not listed. |
 | `provider` | string | Filter by provider name |
-| `from_memory` | boolean | List the saved model limits with the usage the gateway is tracking live rather than the last stored figures. Answers `500` when governance data cannot be read |
+| `from_memory` | boolean | List the saved model limits with the usage the gateway is tracking live rather than the last stored figures. Limits of access profiles are not listed with it. Answers `500` when governance data cannot be read |
 
 **Response:**
 
@@ -143,20 +144,27 @@ curl "http://localhost:8080/api/governance/model-configs?scope=virtual_key&provi
 }
 ```
 
-A limit Bifrost created from an access profile, rather than one you wrote yourself, also carries
-read-only `source_*` fields naming the profile it came from:
+A limit of an access profile (Enterprise) is listed too, once for all its holders, with `scope` `access_profile` and the
+profile's ID as `scope_id`. It shows no usage of its own. `holders` counts who is held to it: `near_limit` have used more
+than 80% of a cap, `used_up` all of one. The counts can be a few seconds old. `partial` is `true` when others hold the profile whom the caller may not see. Change
+such a limit on the profile: an update or delete here answers `400`.
 
 ```json
 {
-  "id": "mc_def456",
+  "id": "lim_def456",
   "model_name": "claude-opus-4-8",
   "provider": "anthropic",
   "scope": "access_profile",
-  "scope_id": "uap_789",
-  "scope_name": "alice@example.com",
-  "source_type": "access_profile",
-  "source_id": "12",
-  "source_name": "Engineering"
+  "scope_id": "12",
+  "scope_name": "Engineering",
+  "budgets": [{ "id": "win_789", "max_limit": 200, "reset_duration": "1M" }],
+  "holders": {
+    "counts": {
+      "user": { "total": 120, "near_limit": 7, "used_up": 2 },
+      "team": { "total": 3, "near_limit": 0, "used_up": 1 }
+    },
+    "partial": false
+  }
 }
 ```
 
@@ -186,7 +194,7 @@ curl -X POST "http://localhost:8080/api/governance/model-configs" \
 |-------|------|----------|-------------|
 | `model_name` | string | Yes | Model name, or `*` for all models |
 | `provider` | string | No | Provider name; omit to cover all providers |
-| `scope` | string | No | `global` (default) or `virtual_key`. `user` returns `403` (retired); `access_profile` is system-generated and cannot be created here. |
+| `scope` | string | No | `global` (default) or `virtual_key`. `user` returns `403` (retired); `access_profile` limits are set on the profile. |
 | `scope_id` | string | Conditional | Required when `scope` is not `global` |
 | `budgets` | array | No | One or more budget lines (each needs `max_limit` + `reset_duration`) |
 | `rate_limit` | object | No | Token and/or request rate limits |

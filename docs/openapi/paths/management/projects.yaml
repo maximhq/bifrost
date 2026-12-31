@@ -184,10 +184,7 @@ projects-by-id:
       child the body stops naming is deleted.
 
       Changing the roster or any divided cap on a project with
-      `split_policy: equal` recalculates every member's slice. That work is
-      queued and its id is returned as `redivision_job_id`; the project's own
-      write has already committed by then, so a failure to queue is reported as
-      a server error rather than rolling the edit back.
+      `split_policy: equal` changes every member's slice with the same write.
     tags:
       - Projects
     parameters:
@@ -337,8 +334,7 @@ projects-members:
       On a project with `split_policy: equal` the addition shrinks every
       member's slice of every cap, so a rate limit that cannot be divided into
       whole units for the resulting roster is refused before anything is
-      written, and the recalculation is queued and reported as
-      `redivision_job_id`.
+      written.
     tags:
       - Projects
     parameters:
@@ -454,8 +450,7 @@ projects-member-by-id:
     description: |
       Removes a member from the roster and deletes the caps derived for them. On
       a project with `split_policy: equal` this enlarges every remaining
-      member's slice, and the recalculation is queued and reported as
-      `redivision_job_id`.
+      member's slice.
     tags:
       - Projects
     parameters:

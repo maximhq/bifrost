@@ -22,7 +22,7 @@ An [Access Profile](/enterprise/access-profiles) can grant one or more Virtual M
 
 - In the profile form, use the **Virtual MCPs** selector to add them. Selected vMCPs appear as removable badges.
 - The grant is whole-vMCP: it does not narrow individual tools within the vMCP (that narrowing lives in the vMCP's own tool specs).
-- When you propagate a profile, check **Virtual MCPs** in the propagate dialog to apply the change to already-assigned users.
+- Saving a profile applies its Virtual MCPs to everyone who holds it from their next request.
 
 A vMCP granted through an access profile makes its slug reachable at `/mcp/<slug>` for that user's auto-allocated keys, the same way a direct virtual-key attachment does.
 

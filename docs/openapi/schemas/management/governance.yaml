@@ -1946,9 +1946,9 @@ ModelConfig:
       description: >-
         Scope where this limit applies. `global` covers all traffic;
         `virtual_key` scopes to a single virtual key; `project` scopes to a
-        governance project (Enterprise only); `access_profile` rows are
-        materialized from an access profile and are read-only here, editable
-        only through the profile's own override endpoints (Enterprise only);
+        governance project (Enterprise only); `access_profile` rows are the
+        limits of access profiles, read-only here and changed on the profile
+        (Enterprise only);
         `user` is a legacy per-user scope that can no longer be created
         (Enterprise only).
       enum: [global, virtual_key, project, access_profile, user]
@@ -1957,7 +1957,7 @@ ModelConfig:
       type: string
       nullable: true
       description: >
-        ID of the scope target — a virtual key ID for `virtual_key`, a user access profile ID for
+        ID of the scope target — a virtual key ID for `virtual_key`, an access profile ID for
         `access_profile`, a user ID for legacy `user` rows. Required when scope is not `global`.
     scope_name:
       type: string
@@ -1974,6 +1974,30 @@ ModelConfig:
     source_name:
       type: string
       description: Human-readable label for `source_id` (read-only).
+    holders:
+      type: object
+      readOnly: true
+      description: >-
+        How many holders of the access profile are held to this limit, on
+        `access_profile` rows only (Enterprise only).
+      properties:
+        counts:
+          type: object
+          description: Counts by kind of holder, `user`, `team`, `business_unit` or `customer`.
+          additionalProperties:
+            type: object
+            properties:
+              total:
+                type: integer
+              near_limit:
+                type: integer
+                description: Holders that used more than 80% of a cap and all of none.
+              used_up:
+                type: integer
+                description: Holders that used all of a cap.
+        partial:
+          type: boolean
+          description: True when others hold the profile whom the caller may not see. They are not counted.
     calendar_aligned:
       type: boolean
       description: When true, all budgets reset at clean calendar boundaries (midnight UTC for day, Monday for week, 1st for month, Jan 1 for year).
