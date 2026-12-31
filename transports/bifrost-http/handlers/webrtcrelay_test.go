@@ -2,11 +2,14 @@ package handlers
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/pion/ice/v4"
 	"github.com/pion/logging"
 	"github.com/pion/transport/v5/vnet"
@@ -136,6 +139,109 @@ func (f *fakeWebRTCHandler) counts() (browserGone, closed int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.goneCalls, f.closedCalls
+}
+
+// relayForwardingTestHandler forwards events without API-specific validation or billing.
+// 中文：只验证中继的连接和数据通道，不引入具体模型的事件处理与计费。
+type relayForwardingTestHandler struct {
+	*fakeWebRTCHandler
+}
+
+func (h *relayForwardingTestHandler) fromBrowser(relay *webrtcRelay, msg webrtc.DataChannelMessage) {
+	relay.sendUpstream(msg.Data, msg.IsString)
+}
+
+func (h *relayForwardingTestHandler) fromProvider(relay *webrtcRelay, msg webrtc.DataChannelMessage) {
+	relay.sendDownstream(msg.Data, msg.IsString)
+}
+
+// TestWebRTCRelayFixedPortConcurrentUpstreams connects two relays to a provider
+// sharing one UDP endpoint. Their browser legs use the gateway's fixed port; the
+// upstream legs need distinct local UDP endpoints to keep both sessions alive.
+// 中文：模拟同一公网 IP:端口承载多个上游会话，验证两个客户端共用固定入口时，
+// 两条上游连接仍能独立收发数据，避免 UDP mux 的远端地址分流冲突。
+func TestWebRTCRelayFixedPortConcurrentUpstreams(t *testing.T) {
+	if logger == nil {
+		SetLogger(&mockLogger{})
+	}
+	ip := localWebRTCIPv4(t)
+	port := freeWebRTCUDPPort(t)
+	configureWebRTCNetwork(t, ip, port, port)
+	network := NewWebRTCNetwork(&mockLogger{})
+	require.NotNil(t, network)
+	t.Cleanup(network.Close)
+
+	// Both simulated provider peers advertise exactly the same UDP endpoint.
+	// 中文：两个模拟上游 PeerConnection 公告完全相同的 UDP 地址和端口。
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(ip)})
+	require.NoError(t, err)
+	providerPort := conn.LocalAddr().(*net.UDPAddr).Port
+	mux := webrtc.NewICEUDPMux(nil, conn)
+	t.Cleanup(func() { _ = mux.Close() })
+	var se webrtc.SettingEngine
+	se.SetICEUDPMux(mux)
+	providerAPI := webrtc.NewAPI(webrtc.WithSettingEngine(se))
+
+	connect := func() (*webrtcTestPeer, *webrtcTestPeer) {
+		t.Helper()
+		browser := newWebRTCTestPeer(t)
+		_, err := browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+		require.NoError(t, err)
+		browserDC, err := browser.pc.CreateDataChannel(liveWebRTCDataChannelLabel, nil)
+		require.NoError(t, err)
+		browser.bind(browserDC)
+
+		providerPC, err := providerAPI.NewPeerConnection(webrtc.Configuration{})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = providerPC.Close() })
+		provider := &webrtcTestPeer{pc: providerPC, messages: make(chan string, 64), opened: make(chan struct{})}
+		provider.pc.OnDataChannel(provider.bind)
+
+		offer, err := browser.pc.CreateOffer(nil)
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		answer, bifrostErr := establishWebRTCRelay(webrtcRelaySetup{
+			network:          network,
+			requestType:      schemas.LiveRequest,
+			handler:          &relayForwardingTestHandler{fakeWebRTCHandler: newFakeWebRTCHandler()},
+			dataChannelLabel: liveWebRTCDataChannelLabel,
+			browserOffer:     gatheredSDP(t, browser.pc, offer),
+			handshakeCtx:     ctx,
+			exchangeSDP: func(upstreamOffer string) (string, *schemas.BifrostError) {
+				require.NotContains(t, upstreamOffer, fmt.Sprintf(" %s %d typ host", ip, port), "the upstream must not use the fixed browser port")
+				require.NoError(t, provider.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: upstreamOffer}))
+				answer, err := provider.pc.CreateAnswer(nil)
+				require.NoError(t, err)
+				sdp := gatheredSDP(t, provider.pc, answer)
+				require.Contains(t, sdp, fmt.Sprintf(" %s %d typ host", ip, providerPort))
+				return sdp, nil
+			},
+			onCreate: func(relay *webrtcRelay) { t.Cleanup(relay.close) },
+			cancel:   cancel,
+		})
+		require.Nil(t, bifrostErr)
+		require.Contains(t, answer, fmt.Sprintf(" %s %d typ host", ip, port))
+		require.NoError(t, browser.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}))
+		browser.waitOpen(t)
+		provider.waitOpen(t)
+		return browser, provider
+	}
+
+	firstBrowser, firstProvider := connect()
+	secondBrowser, secondProvider := connect()
+
+	// Exchange distinct events on both sessions after the second one is established.
+	// 中文：第二个连接建立后再双向收发不同消息，确认第一个连接没有被覆盖。
+	firstBrowser.send(t, "first browser")
+	secondBrowser.send(t, "second browser")
+	assert.Equal(t, "first browser", firstProvider.next(t))
+	assert.Equal(t, "second browser", secondProvider.next(t))
+
+	firstProvider.send(t, "first provider")
+	secondProvider.send(t, "second provider")
+	assert.Equal(t, "first provider", firstBrowser.next(t))
+	assert.Equal(t, "second provider", secondBrowser.next(t))
 }
 
 func waitSignal(t *testing.T, ch <-chan struct{}, what string) {

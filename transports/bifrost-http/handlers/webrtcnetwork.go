@@ -25,9 +25,9 @@ const (
 	webrtcDNSLookupTimeout = 3 * time.Second
 )
 
-// WebRTCNetwork owns the optional shared UDP socket for both Live and Realtime.
+// WebRTCNetwork owns the optional shared browser-facing UDP listener for Live and Realtime.
 // A nil network means ordinary ICE gathering, just as before.
-// 中文：Live 和 Realtime 共用一个 UDP 监听器；nil 表示保持原有的动态端口 ICE 模式。
+// 中文：Live 和 Realtime 的客户端连接共用一个 UDP 监听器；nil 表示保持原有的动态端口 ICE 模式。
 type WebRTCNetwork struct {
 	mux           ice.UDPMux
 	udpPort       int
@@ -136,12 +136,12 @@ func newWebRTCSettingEngine() webrtc.SettingEngine {
 	return se
 }
 
-// apiForSession resolves the advertised hostname at each new session. Both peer connections
-// use the same resolved address snapshot. Existing sessions keep their original ICE state;
-// no listener restart or modification of a live PeerConnection is needed on DNS changes.
-// 中文：每次新建会话时重新解析域名，上下游共用本次解析结果。域名更新只影响新会话，
-// 已建立会话的 ICE 状态不变，也不必重启监听器或修改正在运行的 PeerConnection。
-func (n *WebRTCNetwork) apiForSession(ctx context.Context) *webrtc.API {
+// downstreamAPI resolves the advertised hostname for each new browser-facing connection.
+// Existing sessions keep their original ICE state; DNS changes require neither a listener
+// restart nor modification of a live PeerConnection. Upstream connections use ordinary ICE.
+// 中文：每次新建客户端连接时重新解析域名；已建立会话的 ICE 状态不变，
+// 不必重启监听器或修改正在运行的 PeerConnection。上游保持原有的 ICE 连接方式。
+func (n *WebRTCNetwork) downstreamAPI(ctx context.Context) *webrtc.API {
 	if n == nil {
 		return webrtcRelayAPI
 	}
@@ -164,7 +164,6 @@ func (n *WebRTCNetwork) apiForSession(ctx context.Context) *webrtc.API {
 	// 因此宿主机的端口映射与容器内监听端口可以不同。
 	se := newWebRTCSettingEngine()
 	se.SetICEUDPMux(n.mux)
-	se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	if err := se.SetICEAddressRewriteRules(webrtc.ICEAddressRewriteRule{
 		External:        addresses,
 		AsCandidateType: webrtc.ICECandidateTypeHost,

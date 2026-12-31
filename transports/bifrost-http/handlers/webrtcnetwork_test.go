@@ -65,7 +65,7 @@ func TestWebRTCNetworkFallback(t *testing.T) {
 			network := NewWebRTCNetwork(log)
 			t.Cleanup(network.Close)
 			require.Nil(t, network)
-			require.Same(t, webrtcRelayAPI, network.apiForSession(context.Background()))
+			require.Same(t, webrtcRelayAPI, network.downstreamAPI(context.Background()))
 			if tc.warning == "" {
 				assert.Empty(t, log.warnings)
 			} else {
@@ -109,7 +109,7 @@ func TestWebRTCNetworkDefaultPublicPort(t *testing.T) {
 			t.Cleanup(network.Close)
 
 			assert.Equal(t, port, network.publicPort)
-			api := network.apiForSession(context.Background())
+			api := network.downstreamAPI(context.Background())
 			require.NotSame(t, webrtcRelayAPI, api)
 			pc := networkTestPeer(t, api)
 			assertNetworkCandidate(t, pc, "203.0.113.10", port)
@@ -142,30 +142,30 @@ func TestWebRTCNetworkDNSRefresh(t *testing.T) {
 	// Gather real SDP offers and inspect the advertised candidates on the same shared
 	// listener. The public port is deliberately different from its local port.
 	// 中文：使用真实 Pion SDP 候选验证端口映射，而不是只检查配置结构体。
-	first := network.apiForSession(ctx)
+	first := network.downstreamAPI(ctx)
 	require.NotSame(t, webrtcRelayAPI, first)
-	require.Same(t, first, network.apiForSession(ctx))
+	require.Same(t, first, network.downstreamAPI(ctx))
 	firstPC := networkTestPeer(t, first)
 	assertNetworkCandidate(t, firstPC, ip.String(), publicPort)
 
 	ip = netip.MustParseAddr("203.0.113.20")
-	second := network.apiForSession(ctx)
+	second := network.downstreamAPI(ctx)
 	require.NotSame(t, first, second)
 	secondPC := networkTestPeer(t, second)
 	assertNetworkCandidate(t, secondPC, ip.String(), publicPort)
 	assert.Contains(t, firstPC.LocalDescription().SDP, " 203.0.113.10 "+strconv.Itoa(publicPort)+" typ host")
 	assert.NotContains(t, firstPC.LocalDescription().SDP, " 203.0.113.20 ")
-	assert.Same(t, second, network.apiForSession(ctx))
+	assert.Same(t, second, network.downstreamAPI(ctx))
 	for _, addr := range network.mux.GetListenAddresses() {
 		assert.Equal(t, localPort, addr.(*net.UDPAddr).Port)
 	}
 
 	dnsErr = errors.New("DNS unavailable")
-	assert.Same(t, webrtcRelayAPI, network.apiForSession(ctx))
+	assert.Same(t, webrtcRelayAPI, network.downstreamAPI(ctx))
 	require.Len(t, log.warnings, 1)
 	assert.Contains(t, log.warnings[0], "DNS unavailable")
 	dnsErr = nil
-	assert.Same(t, second, network.apiForSession(ctx))
+	assert.Same(t, second, network.downstreamAPI(ctx))
 }
 
 func networkTestPeer(t *testing.T, api *webrtc.API) *webrtc.PeerConnection {

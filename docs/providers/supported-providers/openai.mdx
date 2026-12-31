@@ -265,7 +265,7 @@ The gateway terminates each WebRTC connection separately; SDP and transport meta
 
 ### WebRTC fixed UDP port (optional)
 
-The shared gateway WebRTC relay supports a fixed UDP listener for both GPT Live and Realtime, independently of the provider. By default WebRTC uses ordinary ICE gathering and dynamic UDP ports. Set the following environment variables on the Bifrost server to enable fixed-port mode:
+The shared gateway WebRTC relay supports a fixed UDP listener for browser-facing GPT Live and Realtime connections, independently of the provider. By default WebRTC uses ordinary ICE gathering and dynamic UDP ports. Upstream connections always use ordinary ICE with separate local UDP endpoints to avoid routing collisions when provider sessions share the same remote address and port. Set the following environment variables on the Bifrost server to enable fixed-port mode:
 
 | Variable | Required when enabled | Description |
 |---|---|---|
@@ -290,11 +290,11 @@ services:
 
 If a different public UDP port is needed, for example a Docker mapping of `20000:10000/udp`, additionally set `BIFROST_WEBRTC_PUBLIC_PORT: "20000"` and allow that external UDP port.
 
-Publish TCP 8080 only where the HTTP reverse proxy can reach it (or remove that TCP mapping if the proxy shares the Docker network). Allow UDP 10000 on the external firewall and any NAT or UDP-capable proxy; the UDP media endpoint is separate from HTTPS/WebSocket signaling. Host networking is also supported when the listening port is reachable at the advertised endpoint. A conventional HTTP reverse proxy cannot forward this UDP traffic.
+Publish TCP 8080 only where the HTTP reverse proxy can reach it (or remove that TCP mapping if the proxy shares the Docker network). Allow UDP 10000 on the external firewall and any NAT or UDP-capable proxy; the UDP media endpoint is separate from HTTPS/WebSocket signaling. Allow outgoing UDP connections to the provider and associated return traffic as usual. Host networking is also supported when the listening port is reachable at the advertised endpoint. A conventional HTTP reverse proxy cannot forward this UDP traffic.
 
-If the mode is enabled but a required variable is missing, a configured value is invalid, or the socket cannot bind, Bifrost logs a warning and uses ordinary ICE without preventing startup. Hostnames are resolved through the system DNS resolver at each new session, without restarting Bifrost. Both connections of the session use the same resolved addresses. Existing connections keep their negotiated candidates; a changed address applies to new sessions (DNS caching still follows the resolver). A temporary DNS failure is logged and falls back to ordinary ICE for that session. Configure the hostname to resolve to the actual reachable UDP endpoint, not an HTTP-only CDN or proxy.
+If the mode is enabled but a required variable is missing, a configured value is invalid, or the socket cannot bind, Bifrost logs a warning and uses ordinary ICE without preventing startup. Hostnames are resolved through the system DNS resolver at each new session, without restarting Bifrost. The resolved addresses are used for the browser-facing ICE candidates. Existing connections keep their negotiated candidates; a changed address applies to new sessions (DNS caching still follows the resolver). A temporary DNS failure is logged and falls back to ordinary ICE for the browser-facing connection. Configure the hostname to resolve to the actual reachable UDP endpoint, not an HTTP-only CDN or proxy.
 
-中文：固定端口模式适用于所有基于该共享中继的 WebRTC API，而非特定云厂商。Docker bridge 模式可独立映射容器与公网 UDP 端口；公网端口未配置时默认等于监听端口，只有内外端口不同时才需额外设置 `BIFROST_WEBRTC_PUBLIC_PORT`。HTTPS 和 WebSocket 仍走原有 HTTP 服务。域名变化后新会话自动使用新的解析结果，已建立的连接不会强制重新协商，若旧公网 IP 已失效需重新建立会话。配置错误不会导致容器启动失败，日志会说明回退原因。
+中文：固定端口模式适用于所有基于该共享中继的 WebRTC API，而非特定云厂商。Docker bridge 模式可独立映射容器与公网 UDP 端口；公网端口未配置时默认等于监听端口，只有内外端口不同时才需额外设置 `BIFROST_WEBRTC_PUBLIC_PORT`。固定端口仅用于客户端连接，上游继续由 Bifrost 使用原有动态 UDP 连接转发，并允许正常出站及应答流量。HTTPS 和 WebSocket 仍走原有 HTTP 服务。域名变化后新会话自动使用新的解析结果，已建立的连接不会强制重新协商，若旧公网 IP 已失效需重新建立会话。配置错误不会导致容器启动失败，日志会说明回退原因。
 
 ## Response Lifecycle
 
