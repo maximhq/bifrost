@@ -51,20 +51,31 @@ func resolveAPIVersion(ctx *schemas.BifrostContext, defaultVersion string) strin
 
 // resolveAzureEndpoint returns the Azure cognitive-services endpoint URL for
 // the current attempt. Uses the AzureAliasCfg.Endpoint override from the
-// resolved alias when present, otherwise the key-level endpoint. Lets one
-// Azure credential (ClientID/Secret/TenantID or API key) span deployments
-// hosted on different Azure resources (e.g. OpenAI on east-us, Anthropic on
-// west-us2).
-func resolveAzureEndpoint(ctx *schemas.BifrostContext, key schemas.Key) string {
+// resolved alias when present, otherwise the key-level endpoint, and falls
+// back to the provider's network BaseURL when neither is set. Lets one Azure
+// credential (ClientID/Secret/TenantID or API key) span deployments hosted on
+// different Azure resources (e.g. OpenAI on east-us, Anthropic on west-us2).
+func resolveAzureEndpoint(ctx *schemas.BifrostContext, key schemas.Key, baseURL string) string {
 	if ra := schemas.GetResolvedAlias(ctx); ra != nil && ra.Config != nil && ra.Config.AzureAliasCfg != nil && ra.Config.AzureAliasCfg.Endpoint != nil {
-		if v := ra.Config.AzureAliasCfg.Endpoint.GetValue(); v != "" {
+		if v := normalizeAzureEndpoint(ra.Config.AzureAliasCfg.Endpoint.GetValue()); v != "" {
 			return v
 		}
 	}
 	if key.AzureKeyConfig != nil {
-		return key.AzureKeyConfig.Endpoint.GetValue()
+		endpoint := &key.AzureKeyConfig.Endpoint
+		if v := normalizeAzureEndpoint(endpoint.GetValue()); v != "" {
+			return v
+		}
+		if endpoint.GetRawRef() != "" {
+			// A configured reference that did not resolve must not fall back to baseURL.
+			return ""
+		}
 	}
-	return ""
+	return normalizeAzureEndpoint(baseURL)
+}
+
+func normalizeAzureEndpoint(endpoint string) string {
+	return strings.TrimRight(strings.TrimSpace(endpoint), "/")
 }
 
 // azureChatCompletionURL returns the URL for an OpenAI-family chat completion. The v1 surface
