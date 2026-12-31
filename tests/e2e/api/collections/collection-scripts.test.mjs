@@ -1304,6 +1304,73 @@ function streamExpect(actual, message) {
 }
 
 const providerHarness = JSON.parse(readFileSync(join(here, "provider-harness.json"), "utf8"));
+const partialConfig = providerHarness.item.find((folder) => folder.name.includes("Partial client config")).item;
+
+test("partial client config builds three ordered bodies without replaying the GET response", () => {
+  const original = {
+    hide_deleted_virtual_keys_in_filters: false,
+    allow_per_request_content_storage_override: false,
+    allow_per_request_raw_override: true,
+  };
+  const saved = {
+    allowed_origins: ["*"],
+    allow_direct_keys: true,
+    mcp_disable_auto_tool_inject: true,
+    compat: { should_drop_params: false },
+    header_filter_config: { denylist: ["x-private"] },
+  };
+  const build = (cc) => {
+    const { pm, state, vars } = sandbox({ strictExpect: true });
+    pm.response.json = () => ({ client_config: Object.freeze(cc) });
+    new Function("pm", listenScript(partialConfig[0], "test"))(pm);
+    assert.ok(state.tests[0].passed, state.tests[0].err);
+    return vars;
+  };
+  const vars = build({ log_retention_days: 7, ...saved, ...original, required_headers: ["x-tenant"] });
+  const reordered = build({ ...original, ...saved, log_retention_days: 7 });
+  for (const key of ["partialConfigRestore", "partialConfigSeed", "partialConfigUpdate"]) {
+    assert.strictEqual(vars[key], reordered[key], key);
+  }
+  assert.deepStrictEqual(JSON.parse(vars.partialConfigRestore).client_config, {
+    ...saved,
+    ...original,
+    log_retention_days: 7,
+    logging_headers: [],
+    hidden_request_types: [],
+  });
+  assert.deepStrictEqual(JSON.parse(vars.partialConfigSeed).client_config, {
+    ...saved,
+    log_retention_days: 7,
+    logging_headers: ["x-trace-id"],
+    hidden_request_types: ["embedding"],
+    hide_deleted_virtual_keys_in_filters: true,
+    allow_per_request_content_storage_override: true,
+    allow_per_request_raw_override: true,
+  });
+  assert.deepStrictEqual(JSON.parse(vars.partialConfigUpdate).client_config, { ...saved, log_retention_days: 8 });
+});
+
+test("partial client config retries cleanup once and keeps the recovery payload until success", () => {
+  const restore = partialConfig.at(-1);
+  function attempt(responseCode, variables) {
+    const { pm, state, vars } = sandbox({ responseCode, variables, strictExpect: true });
+    pm.info = { requestName: restore.name };
+    pm.execution.setNextRequest = (next) => { state.next = next; };
+    new Function("pm", listenScript(restore, "test"))(pm);
+    assert.strictEqual(state.tests[0].passed, responseCode === 200);
+    return { vars, next: state.next };
+  }
+  const saved = { partialConfigRestore: "original" };
+  assert.deepStrictEqual(attempt(200, saved), { vars: {}, next: undefined });
+  const first = attempt(500, saved);
+  assert.strictEqual(first.next, restore.name);
+  assert.strictEqual(first.vars.partialConfigRestore, "original");
+  const failed = attempt(503, first.vars);
+  assert.strictEqual(failed.next, null);
+  assert.strictEqual(failed.vars.partialConfigRestore, "original");
+  assert.deepStrictEqual(attempt(200, first.vars).vars, {});
+});
+
 const idleFolder = providerHarness.item.find((f) => f.name.includes("Stream idle timeout excludes consumer processing"));
 assert.ok(idleFolder, "stream idle regression folder missing");
 
