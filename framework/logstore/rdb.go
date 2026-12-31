@@ -1298,7 +1298,8 @@ func (s *RDBLogStore) BulkUpdateCost(ctx context.Context, updates map[string]Cos
 // resource and dimension before aggregation; excluded rows still advance the cursor.
 // A rate limit windows.ExcludeCachedReadTokens names takes each row's total minus
 // its cached read tokens, never below zero; the cached read column is selected only
-// when that set is non-empty.
+// when that set is non-empty. A row the gateway cache answered counts a request and
+// its cost but no tokens, as in the usage sync.
 func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor, windows NodeUsageWindows) (*NodeUsageAggregate, error) {
 	type logRow struct {
 		ID           string    `gorm:"column:id"`
@@ -1326,7 +1327,8 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		Where("cluster_node_id = ?", nodeID).
 		Where("status = ?", "success")
 	orderBy := "timestamp ASC, id ASC"
-	clickhouse := s.db.Dialector.Name() == "clickhouse"
+	dialect := s.db.Dialector.Name()
+	clickhouse := dialect == "clickhouse"
 	if clickhouse {
 		// inc_number on ClickHouse is a snowflake taken when the insert block is built, so a row with a lower
 		// number can become visible after one with a higher number, on another replica most of all. Rows
@@ -1433,7 +1435,8 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 	if len(windows.ExcludeCachedReadTokens) > 0 {
 		var withReads []cachedReadLogRow
 		if err := query.
-			Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, COALESCE(cached_read_tokens, 0) as cached_read_tokens, budget_ids, rate_limit_ids").
+			Select(fmt.Sprintf("id, timestamp, inc_number, COALESCE(cost, 0) as cost, %s as total_tokens, %s as cached_read_tokens, budget_ids, rate_limit_ids",
+				tokensUnlessCacheHit(dialect, "total_tokens"), tokensUnlessCacheHit(dialect, "cached_read_tokens"))).
 			Order(orderBy).
 			Find(&withReads).Error; err != nil {
 			return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)
@@ -1447,7 +1450,8 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 	} else {
 		var rows []logRow
 		if err := query.
-			Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, budget_ids, rate_limit_ids").
+			Select(fmt.Sprintf("id, timestamp, inc_number, COALESCE(cost, 0) as cost, %s as total_tokens, budget_ids, rate_limit_ids",
+				tokensUnlessCacheHit(dialect, "total_tokens"))).
 			Order(orderBy).
 			Find(&rows).Error; err != nil {
 			return nil, fmt.Errorf("failed to get node usage aggregate: %w", err)

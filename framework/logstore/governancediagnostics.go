@@ -130,6 +130,7 @@ type GovernanceUsageRow struct {
 	IsRequest    bool      `json:"is_request"`
 	SkipRequests bool      `json:"skip_requests,omitempty"`
 	SkipTokens   bool      `json:"skip_tokens,omitempty"`
+	CacheHit     bool      `json:"cache_hit,omitempty"`
 	BudgetIDs    []string  `json:"budget_ids,omitempty"`
 	RateLimitIDs []string  `json:"rate_limit_ids,omitempty"`
 	UserID       string    `json:"user_id,omitempty"`
@@ -213,8 +214,9 @@ func (s *RDBLogStore) governanceLikeCondition(column string, ids []string) (stri
 // governanceAggregate wraps an inner per-row query with the expansion of idColumn into one row per distinct
 // counter id of each row, joined by join (see governanceWindowJoin) and filtered by the outer condition filter
 // (on cid and the row's columns) when given, and sums each group with the usage rules. The rules already ran in
-// the inner select: a processing row adds no usage, a row marked skip_tokens adds no tokens, and a request is a
-// row whose request column matched and that is not marked skip_requests.
+// the inner select: a processing row adds no usage, a row marked skip_tokens or answered by the gateway cache
+// (cache_hit) adds no tokens, and a request is a row whose request column matched and that is not marked
+// skip_requests.
 func (s *RDBLogStore) governanceAggregate(inner, idColumn, join, filter string, limit int) string {
 	var expand, day, last string
 	newest := "MAX(timestamp)"
@@ -241,7 +243,7 @@ func (s *RDBLogStore) governanceAggregate(inner, idColumn, join, filter string, 
 	notProcessing := "status <> '" + processingStatus + "'"
 	query := fmt.Sprintf(`SELECT cid AS counter_id, node_id, %s AS day, status, COUNT(*) AS row_count,
 SUM(CASE WHEN %s THEN cost ELSE 0 END) AS cost,
-SUM(CASE WHEN %s AND skip_tokens = 0 THEN total_tokens ELSE 0 END) AS tokens,
+SUM(CASE WHEN %s AND skip_tokens = 0 AND cache_hit = 0 THEN total_tokens ELSE 0 END) AS tokens,
 SUM(CASE WHEN %s AND is_request = 1 AND skip_requests = 0 THEN 1 ELSE 0 END) AS requests,
 %s AS last_at
 FROM (%s) e%s`, day, notProcessing, notProcessing, notProcessing, last, expand, join)
@@ -789,11 +791,13 @@ type governanceRowRecord struct {
 	Status       string
 	Cost         float64
 	TotalTokens  int64
+	CachedReads  int64
 	BudgetIDs    string
 	RateLimitIDs string
 	IsRequest    int64
 	SkipRequests int64
 	SkipTokens   int64
+	CacheHit     int64
 	NodeID       string
 	IncNumber    *int64
 	UserID       string
@@ -810,8 +814,8 @@ type governanceRowRecord struct {
 // UInt8 for the CASE and literal columns, PostgreSQL int4 and int8), and database/sql converts any of them into
 // an int64.
 func (r *governanceRowRecord) scan(rows *sql.Rows) error {
-	return rows.Scan(&r.SourceTable, &r.ID, &r.Timestamp, &r.Status, &r.Cost, &r.TotalTokens, &r.BudgetIDs, &r.RateLimitIDs,
-		&r.IsRequest, &r.SkipRequests, &r.SkipTokens, &r.NodeID, &r.IncNumber, &r.UserID, &r.VirtualKeyID, &r.Provider,
+	return rows.Scan(&r.SourceTable, &r.ID, &r.Timestamp, &r.Status, &r.Cost, &r.TotalTokens, &r.CachedReads, &r.BudgetIDs, &r.RateLimitIDs,
+		&r.IsRequest, &r.SkipRequests, &r.SkipTokens, &r.CacheHit, &r.NodeID, &r.IncNumber, &r.UserID, &r.VirtualKeyID, &r.Provider,
 		&r.Model, &r.ScanRank, &r.Matched)
 }
 
@@ -1016,6 +1020,7 @@ func (s *RDBLogStore) GovernanceUsageRows(ctx context.Context, root GovernanceLo
 				IsRequest:    record.IsRequest == 1,
 				SkipRequests: record.SkipRequests == 1,
 				SkipTokens:   record.SkipTokens == 1,
+				CacheHit:     record.CacheHit == 1,
 				BudgetIDs:    distinctIDs(record.BudgetIDs),
 				RateLimitIDs: distinctIDs(record.RateLimitIDs),
 				UserID:       record.UserID,

@@ -1009,6 +1009,48 @@ func (q *nodeUsageQueries) readCachedReads(t *testing.T) bool {
 	return strings.Contains(q.sql[len(q.sql)-1], "cached_read_tokens")
 }
 
+// TestNodeUsageRecoveryCountsNoTokensForCacheHits: a row the gateway cache answered counts a request but no
+// tokens and no cached reads for every rate limit on it, whether or not the limit leaves cached reads out, and
+// a row whose cache_debug is not a hit keeps its tokens.
+func TestNodeUsageRecoveryCountsNoTokensForCacheHits(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+	cursor, windows := seedCachedReadNodeUsage(t, store, "disconnected")
+	at := time.Now().Add(-30 * time.Minute).UTC()
+	for i, row := range []struct{ id, cacheDebug string }{
+		{"cache-hit", `{"cache_hit":true,"hit_type":"direct"}`},
+		{"cache-miss", `{"cache_hit":false,"hit_type":"semantic"}`},
+	} {
+		inc := int64(10 + i)
+		node := "disconnected"
+		require.NoError(t, store.Create(ctx, &Log{
+			ID: row.id, Timestamp: at.Add(time.Duration(i) * time.Second), Object: "chat.completion", Provider: "anthropic",
+			Model: "test", Status: "success", ClusterNodeID: &node, TotalTokens: 900, CachedReadTokens: 400,
+			RateLimitIDsParsed: []string{"net", "gross"},
+		}))
+		require.NoError(t, store.db.Exec("UPDATE logs SET cache_debug = ? WHERE id = ?", row.cacheDebug, row.id).Error)
+		setTestIncNumber(t, store, row.id, &inc)
+	}
+
+	for name, excluded := range map[string]map[string]bool{"cached reads counted": nil, "cached reads left out": {"net": true}} {
+		t.Run(name, func(t *testing.T) {
+			windows := windows
+			windows.ExcludeCachedReadTokens = excluded
+			usage, err := store.GetNodeUsageAfter(ctx, "disconnected", cursor, windows)
+			require.NoError(t, err)
+			wantNet, wantGross := int64(1600+900), int64(1650+900)
+			if excluded != nil {
+				wantNet = 700 + 500
+			}
+			require.Equal(t, wantNet, usage.RateLimitTokens["net"], "the hit adds no tokens, the miss adds its own")
+			require.Equal(t, wantGross, usage.RateLimitTokens["gross"])
+			require.Equal(t, int64(5), usage.RateLimitRequests["net"], "the hit and the miss each count a request")
+			require.Equal(t, int64(6), usage.RateLimitRequests["gross"])
+		})
+	}
+}
+
 // TestNodeUsageRecoveryWithNoOptedInLimitsCountsCachedReads pins a scan of a disconnected node's rows
 // where no rate limit on the rows leaves cached reads out: windows that name no limit, name an empty
 // set, or name only a limit with no rows here all count every limit's totals, on the rdb and hybrid

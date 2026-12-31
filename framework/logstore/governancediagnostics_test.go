@@ -173,6 +173,8 @@ func TestGovernanceCounterUsageMatchesUsageTotals(t *testing.T) {
 			g.log("d", since.Add(40*time.Hour), "success", "n1", "u2", "vk2", 2, 200, []string{"b1", "b1"}, []string{"r1", "r2"}, true, false)
 			g.log("e", since.Add(41*time.Hour), "success", "n3", "u1", "", 3, 300, []string{"b2"}, []string{"r1"}, false, true)
 			g.log("f", since.Add(42*time.Hour), "success", "n3", "u3", "", 7, 700, []string{"zz"}, []string{"zz"}, false, false)
+			g.log("g", since.Add(43*time.Hour), "success", "n3", "u3", "", 0, 400, nil, []string{"r1"}, false, false)
+			require.NoError(t, store.db.Exec("UPDATE logs SET cache_debug = ? WHERE id = ?", `{"cache_hit":true}`, "g").Error)
 			u.mcp("m1", since.Add(4*time.Hour), "success", 0.75)
 			u.mcp("m2", since.Add(5*time.Hour), "error", 0)
 			u.relay("rl1", since.Add(6*time.Hour), "call", "error", 0.2)
@@ -207,10 +209,10 @@ func TestGovernanceCounterUsageMatchesUsageTotals(t *testing.T) {
 			// The values themselves, so the parity check cannot pass on two equally wrong answers.
 			require.InDelta(t, 1.25+0.5+2+0.75+0.2+0.3, sums["budget:b1"], 1e-9)
 			require.InDelta(t, 3.0, sums["budget:b2"], 1e-9)
-			// e is marked skip_tokens, so it adds none.
+			// e is marked skip_tokens and g was answered by the gateway cache, so they add none.
 			require.InDelta(t, 100+40+200.0, sums["rate_limit_tokens:r1"], 1e-9)
-			// Window from lateSince: d skips requests, e counts one, and no tool or relay row is that late.
-			require.InDelta(t, 1.0, sums["rate_limit_requests:r1"], 1e-9)
+			// Window from lateSince: d skips requests, e and g count one each, and no tool or relay row is that late.
+			require.InDelta(t, 2.0, sums["rate_limit_requests:r1"], 1e-9)
 
 			// The split by node keeps each node's share apart.
 			var n2 float64
