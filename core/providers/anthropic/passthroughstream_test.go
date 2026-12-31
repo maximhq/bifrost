@@ -174,7 +174,7 @@ type ptFrame struct {
 // the last — mirroring core/providers/anthropic/anthropic.go's stream loop); then
 // the transport passthrough decision picks raw vs converter for each response.
 // When applyFix is false it models the pre-fix transport (raw whenever present,
-// except ContentPartAdded) to prove the bug reproduces.
+// except ContentPartAdded and ReasoningSummaryPartAdded) to prove the bug reproduces.
 func runAnthropicPassthrough(t *testing.T, raws []string, applyFix bool) ([]ptFrame, *schemas.BifrostContext) {
 	t.Helper()
 	ctx := schemas.NewBifrostContext(nil, time.Time{})
@@ -206,7 +206,8 @@ func runAnthropicPassthrough(t *testing.T, raws []string, applyFix bool) ([]ptFr
 		}
 		for i, r := range responses {
 			seq++
-			useRaw := i == rawIdx && r.Type != schemas.ResponsesStreamResponseTypeContentPartAdded
+			useRaw := i == rawIdx && r.Type != schemas.ResponsesStreamResponseTypeContentPartAdded &&
+				r.Type != schemas.ResponsesStreamResponseTypeReasoningSummaryPartAdded
 			if applyFix && passthroughMustConvert(r) {
 				useRaw = false
 			}

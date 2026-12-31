@@ -1,6 +1,6 @@
 module github.com/maximhq/bifrost/scripts/bifrost-migration-cli
 
-go 1.27.4
+go 1.27.5
 
 // The routers command reads a config database with the same framework code the gateway built from
 // this commit migrates it with, so router ids and priorities match.

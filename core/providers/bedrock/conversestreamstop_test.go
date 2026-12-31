@@ -574,3 +574,71 @@ func TestConverseChatStreamCarriesStopSequence(t *testing.T) {
 		})
 	}
 }
+
+// converseRedactedTurnEvents streams a Claude turn of redacted thinking, signed thinking,
+// redacted thinking and text through the Bedrock ingress, and returns every Bifrost event it
+// produced in order: what a Converse-stream or InvokeModel-stream client is rendered from.
+func converseRedactedTurnEvents(t testing.TB) []*schemas.BifrostResponsesStreamResponse {
+	t.Helper()
+	state := NewBedrockResponsesStreamState()
+	state.Model = new(claudeConverseModel)
+	var out []*schemas.BifrostResponsesStreamResponse
+	seq := 0
+	emit := func(chunk *BedrockStreamEvent) {
+		responses, bErr, _ := chunk.ToBifrostResponsesStream(seq, state)
+		require.Nil(t, bErr)
+		out = append(out, responses...)
+		seq += len(responses)
+	}
+	reasoning := func(index int, delta BedrockReasoningContentText) {
+		emit(&BedrockStreamEvent{ContentBlockIndex: new(index), Delta: &BedrockContentBlockDelta{ReasoningContent: &delta}})
+	}
+	emit(&BedrockStreamEvent{Role: new("assistant")})
+	reasoning(0, BedrockReasoningContentText{RedactedContent: new(claudeRedactedBlob1)})
+	emit(&BedrockStreamEvent{ContentBlockIndex: new(0), ContentBlockStop: true})
+	reasoning(1, BedrockReasoningContentText{Text: new("plan")})
+	reasoning(1, BedrockReasoningContentText{Signature: new(claudeThinkingSig)})
+	emit(&BedrockStreamEvent{ContentBlockIndex: new(1), ContentBlockStop: true})
+	reasoning(2, BedrockReasoningContentText{RedactedContent: new(claudeRedactedBlob2)})
+	emit(&BedrockStreamEvent{ContentBlockIndex: new(2), ContentBlockStop: true})
+	emit(&BedrockStreamEvent{ContentBlockIndex: new(3), Delta: &BedrockContentBlockDelta{Text: new("Hi")}})
+	emit(&BedrockStreamEvent{ContentBlockIndex: new(3), ContentBlockStop: true})
+	emit(&BedrockStreamEvent{StopReason: new("end_turn")})
+	return append(out, FinalizeBedrockStream(state, seq, &schemas.ResponsesResponseUsage{}, nil)...)
+}
+
+// A Converse-stream client closes each content block by its index. Bifrost opened every
+// reasoning block at its own index but closed them all at 0, so blocks 1 and 2 never closed.
+func TestConverseStreamReasoningBlocksCloseAtTheirOwnIndex(t *testing.T) {
+	events := encodeConverseStream(t, converseRedactedTurnEvents(t))
+	opened, stops := map[int]bool{}, map[int]int{}
+	for _, event := range events {
+		data, err := sonic.Marshal(event.Payload)
+		require.NoError(t, err)
+		var payload struct {
+			ContentBlockIndex *int `json:"contentBlockIndex"`
+		}
+		require.NoError(t, sonic.Unmarshal(data, &payload))
+		switch event.EventType {
+		case "contentBlockStart", "contentBlockDelta":
+			require.NotNil(t, payload.ContentBlockIndex, "%s", data)
+			require.Zero(t, stops[*payload.ContentBlockIndex], "block %d has events after its stop: %s", *payload.ContentBlockIndex, data)
+			opened[*payload.ContentBlockIndex] = true
+		case "contentBlockStop":
+			require.NotNil(t, payload.ContentBlockIndex, "%s", data)
+			require.True(t, opened[*payload.ContentBlockIndex], "stop for block %d, which never opened: %s", *payload.ContentBlockIndex, data)
+			stops[*payload.ContentBlockIndex]++
+		}
+	}
+	require.Equal(t, map[int]bool{0: true, 1: true, 2: true, 3: true}, opened)
+	require.Equal(t, map[int]int{0: 1, 1: 1, 2: 1, 3: 1}, stops, "each block closes once, at the index it opened at")
+}
+
+// BenchmarkConverseStreamRedactedTurn is the Converse stream ingress over a turn of redacted,
+// signed and redacted thinking plus text, through finalize.
+func BenchmarkConverseStreamRedactedTurn(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = converseRedactedTurnEvents(b)
+	}
+}

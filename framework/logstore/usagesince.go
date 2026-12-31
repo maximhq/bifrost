@@ -13,6 +13,12 @@ const (
 	MetadataSkipTokens = "governance_skip_tokens"
 )
 
+// MetadataUsageNotCharged marks a log row whose request governance charged to no budget or rate limit
+// because it was paid outside the gateway (a ChatGPT sign-in passthrough call on a deployment that leaves
+// those out of limits). Unlike the markers above it is shown: the log view badges it. The row's cost is
+// still recorded; its empty budget and rate-limit ids are what keep it out of the counters.
+const MetadataUsageNotCharged = "usage_not_charged"
+
 // metadataWithMarkers is the metadata a log row stores: the caller's, without any key that takes a marker's
 // name, plus each marker that is set. Only Log.GovernanceSkipRequests and Log.GovernanceSkipTokens set the
 // markers, so a label or virtual key metadata of the same name cannot, and DeserializeFields takes them back
