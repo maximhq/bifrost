@@ -5896,10 +5896,10 @@ func (s *RDBConfigStore) GetProviderGovernanceModelConfigs(ctx context.Context) 
 	})
 }
 
-// GetModelConfigsPaginated retrieves model configs with pagination, filtering, and search support, newest first. A
-// QueryScope on ctx narrows them, and the total with them.
+// GetModelConfigsPaginated retrieves model configs with pagination, filtering, and search support, newest first, the limits
+// of read-only scopes among them (RegisterReadOnlyModelConfigScope). A QueryScope on ctx narrows them, and the total with them.
 func (s *RDBConfigStore) GetModelConfigsPaginated(ctx context.Context, params ModelConfigsQueryParams) ([]tables.TableModelConfig, int64, error) {
-	limits := limitsOfModelConfigs(s.DB().WithContext(ctx).Model(&tables.TableLimit{}))
+	limits := limitsOfModelConfigs(s.DB().WithContext(ctx).Model(&tables.TableLimit{}), ReadOnlyModelConfigScopes()...)
 	if visible := VisibleLimits(ctx); visible != nil {
 		limits = visible(limits)
 	}
@@ -5939,7 +5939,8 @@ func (s *RDBConfigStore) GetModelConfigsPaginated(ctx context.Context, params Mo
 	if len(ids) == 0 {
 		return []tables.TableModelConfig{}, total, nil
 	}
-	modelConfigs, err := ModelConfigsFromLimits(ctx, s.DB(), func(q *gorm.DB) *gorm.DB { return q.Where("id IN ?", ids) })
+	db := s.DB().WithContext(ctx)
+	modelConfigs, err := shownLimits(db, db.Where("id IN ?", ids))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -5969,11 +5970,17 @@ func firstModelConfig(configs []tables.TableModelConfig, err error) (*tables.Tab
 	return &configs[0], nil
 }
 
-// GetModelConfigByID retrieves a specific model config from the database by ID. A QueryScope on ctx
+// GetModelConfigByID retrieves a specific model config from the database by ID, or a limit of a read-only scope
+// (RegisterReadOnlyModelConfigScope). A QueryScope on ctx
 // narrows the read, so a caller whose visibility is restricted reads a config it may not see as not
 // found.
 func (s *RDBConfigStore) GetModelConfigByID(ctx context.Context, id string) (*tables.TableModelConfig, error) {
-	return firstModelConfig(ModelConfigsFromLimits(ctx, s.DB(), func(q *gorm.DB) *gorm.DB { return q.Where("id = ?", id) }, VisibleLimits(ctx)))
+	db := s.DB().WithContext(ctx)
+	limits := limitsOfModelConfigs(db, ReadOnlyModelConfigScopes()...).Where("id = ?", id)
+	if visible := VisibleLimits(ctx); visible != nil {
+		limits = visible(limits)
+	}
+	return firstModelConfig(shownLimits(db, limits))
 }
 
 // DeleteModelConfigsForScope removes the limits of the owner scopeID of scope (e.g. scope=virtual_key,

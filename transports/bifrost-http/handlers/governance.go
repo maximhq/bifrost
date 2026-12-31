@@ -3932,6 +3932,7 @@ func (h *GovernanceHandler) getModelConfigs(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		h.enrichModelConfigScopeNames(ctx, modelConfigs)
+		addLimitHolders(ctx, modelConfigs)
 		SendJSON(ctx, map[string]any{
 			"model_configs": modelConfigs,
 			"count":         len(modelConfigs),
@@ -3961,6 +3962,7 @@ func (h *GovernanceHandler) getModelConfigs(ctx *fasthttp.RequestCtx) {
 	// Pages come newest first; this route has always answered in id order.
 	sort.Slice(modelConfigs, func(i, j int) bool { return modelConfigs[i].ID < modelConfigs[j].ID })
 	h.enrichModelConfigScopeNames(ctx, modelConfigs)
+	addLimitHolders(ctx, modelConfigs)
 	SendJSON(ctx, map[string]any{
 		"model_configs": modelConfigs,
 		"count":         len(modelConfigs),
@@ -3983,8 +3985,10 @@ func (h *GovernanceHandler) getModelConfig(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	h.resolveModelConfigScopeName(ctx, mc, map[string]string{})
+	shown := []configstoreTables.TableModelConfig{*mc}
+	addLimitHolders(ctx, shown)
 	SendJSON(ctx, map[string]interface{}{
-		"model_config": mc,
+		"model_config": shown[0],
 	})
 }
 
@@ -4021,6 +4025,53 @@ func (h *GovernanceHandler) enrichModelConfigScopeNames(ctx context.Context, con
 	h.prefetchModelConfigScopeNames(ctx, configs, cache)
 	for i := range configs {
 		h.resolveModelConfigScopeName(ctx, &configs[i], cache)
+	}
+}
+
+// LimitHoldersResolver counts the holders of these limits, all of one scope, as model configs show them, and gives each its
+// Holders. It counts only the holders ctx's caller may see.
+type LimitHoldersResolver func(ctx context.Context, limits []*configstoreTables.TableModelConfig) error
+
+// limitHoldersResolver counts the holders of the limits of one scope.
+type limitHoldersResolver struct {
+	scope string
+	count LimitHoldersResolver
+}
+
+// limitHoldersResolvers lists the scopes whose limits several holders each count on by themselves, one entry a scope.
+// RegisterLimitHoldersResolver fills it at startup and never changes a list it stored. Guarded by limitHoldersResolversMu.
+var (
+	limitHoldersResolversMu sync.RWMutex
+	limitHoldersResolvers   []limitHoldersResolver
+)
+
+// RegisterLimitHoldersResolver sets how the holders of the limits of scope are counted. Called again it replaces the last.
+func RegisterLimitHoldersResolver(scope string, fn LimitHoldersResolver) {
+	limitHoldersResolversMu.Lock()
+	defer limitHoldersResolversMu.Unlock()
+	others := slices.DeleteFunc(slices.Clone(limitHoldersResolvers), func(r limitHoldersResolver) bool { return r.scope == scope })
+	limitHoldersResolvers = append(others, limitHoldersResolver{scope: scope, count: fn})
+}
+
+// addLimitHolders gives the configs of scopes with a resolver their Holders. One whose holders could not be counted is
+// shown without them.
+func addLimitHolders(ctx context.Context, configs []configstoreTables.TableModelConfig) {
+	limitHoldersResolversMu.RLock()
+	resolvers := limitHoldersResolvers
+	limitHoldersResolversMu.RUnlock()
+	for _, r := range resolvers {
+		var limits []*configstoreTables.TableModelConfig
+		for i := range configs {
+			if configs[i].Scope == r.scope {
+				limits = append(limits, &configs[i])
+			}
+		}
+		if len(limits) == 0 {
+			continue
+		}
+		if err := r.count(ctx, limits); err != nil {
+			logger.Error("failed to count the holders of limits of scope %s: %v", r.scope, err)
+		}
 	}
 }
 
@@ -4110,6 +4161,17 @@ func refuseOwnersOwnLimit(ctx *fasthttp.RequestCtx, scope, modelName string) boo
 		return false
 	}
 	SendError(ctx, 400, fmt.Sprintf("A limit on all models of a %s is set on the %s itself, not as a model config", scope, scope))
+	return true
+}
+
+// refuseReadOnlyModelConfig refuses a write of a limit that is shown as a model config and set with its owner
+// (configstore.RegisterReadOnlyModelConfigScope). On a refusal the 400 has been sent and true is returned; the caller must
+// return immediately.
+func refuseReadOnlyModelConfig(ctx *fasthttp.RequestCtx, mc *configstoreTables.TableModelConfig) bool {
+	if !slices.Contains(configstore.ReadOnlyModelConfigScopes(), mc.Scope) {
+		return false
+	}
+	SendError(ctx, 400, fmt.Sprintf("A limit of scope %q is read-only here: change it on what scope_id %q names", mc.Scope, derefOr(mc.ScopeID, "")))
 	return true
 }
 
@@ -4296,6 +4358,9 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to retrieve model config")
 		return
 	}
+	if refuseReadOnlyModelConfig(ctx, mc) {
+		return
+	}
 	before := lib.AuditSnapshot(mc)
 	if req.ModelName != nil || req.Provider != nil {
 		nextName, nextProvider := mc.ModelName, mc.Provider
@@ -4400,6 +4465,9 @@ func (h *GovernanceHandler) deleteModelConfig(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		SendError(ctx, 500, "Failed to retrieve model config")
+		return
+	}
+	if refuseReadOnlyModelConfig(ctx, mc) {
 		return
 	}
 	// Delete the model config

@@ -96,6 +96,9 @@ type TableModelConfig struct {
 	// the scope target (e.g. the virtual key's name) so the UI can render a label
 	// instead of an opaque scope_id. Populated by the HTTP layer on read.
 	ScopeName string `gorm:"-" json:"scope_name,omitempty"`
+	// Holders is a non-persisted, API-only field for a limit several holders each count on by themselves: how many
+	// there are and how many are near their cap or have used it up. Populated by the HTTP layer on read.
+	Holders *LimitHolders `gorm:"-" json:"holders,omitempty"`
 	// BudgetIDs is a config-file-only field listing pre-declared budget IDs (from
 	// governance.budgets) to link to this model config. Not persisted; used by the
 	// config sync path to set model_config_id on each referenced budget row.
@@ -121,6 +124,21 @@ type TableModelConfig struct {
 
 	CreatedAt time.Time `gorm:"index;not null" json:"created_at"`
 	UpdatedAt time.Time `gorm:"index;not null" json:"updated_at"`
+}
+
+// LimitHolders counts the holders of a limit that each count on it by themselves.
+type LimitHolders struct {
+	// Counts has the counts per kind of holder, such as "user" or "team". A kind without a holder is left out.
+	Counts map[string]LimitHolderCounts `json:"counts"`
+	// Partial is set when the limit has holders the caller may not see. They are in no count.
+	Partial bool `json:"partial"`
+}
+
+// LimitHolderCounts counts holders of one kind, each once, by the cap of the limit it has used most of.
+type LimitHolderCounts struct {
+	Total     int `json:"total"`
+	NearLimit int `json:"near_limit"` // close to a cap, and at none
+	UsedUp    int `json:"used_up"`
 }
 
 // TableName sets the table name for each model

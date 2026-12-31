@@ -1490,7 +1490,14 @@
 		"requestUsageAria": "사용량 요청",
 		"usageTokens": "{{used}} / {{max}} 토큰",
 		"usageRequests": "{{used}} / {{max}} 요청",
-		"budgetWithDuration": "예산({{duration}})"
+		"budgetWithDuration": "예산({{duration}})",
+		"holderPeople_other": "{{count}}명",
+		"holderGroups_other": "팀, 부서, 고객 {{count}}개",
+		"holdersNear": "한도 임박 {{count}}",
+		"holdersUsedUp": "한도 소진 {{count}}",
+		"holdersPartial": "볼 수 있는 보유자만 집계합니다. 다른 보유자가 더 있습니다.",
+		"holdersHint": "보유자는 각자 이 한도를 사용하며, 가장 많이 사용한 상한 기준으로 한 번만 집계됩니다. 임박은 {{percent}}% 초과입니다.",
+		"openOwner": "{{scope}} 열기"
 	},
 	"customPricing": {
 		"title": "가격 재정의",

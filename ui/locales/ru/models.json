@@ -1520,7 +1520,20 @@
 		"requestUsageAria": "Использование запросов",
 		"usageTokens": "{{used}} / {{max}} токенов",
 		"usageRequests": "{{used}} / {{max}} запросов",
-		"budgetWithDuration": "Бюджет ({{duration}})"
+		"budgetWithDuration": "Бюджет ({{duration}})",
+		"holderPeople_one": "{{count}} человек",
+		"holderPeople_few": "{{count}} человека",
+		"holderPeople_many": "{{count}} человек",
+		"holderPeople_other": "{{count}} человека",
+		"holderGroups_one": "{{count}} команда, подразделение или клиент",
+		"holderGroups_few": "{{count}} команды, подразделения и клиента",
+		"holderGroups_many": "{{count}} команд, подразделений и клиентов",
+		"holderGroups_other": "{{count}} команды, подразделения и клиента",
+		"holdersNear": "Близко к пределу: {{count}}",
+		"holdersUsedUp": "Исчерпано: {{count}}",
+		"holdersPartial": "Учитываются только доступные вам владельцы. Есть и другие.",
+		"holdersHint": "Каждый владелец расходует этот лимит отдельно и учитывается здесь один раз: по самому использованному пределу. Близко означает более {{percent}}%.",
+		"openOwner": "Открыть: {{scope}}"
 	},
 	"customPricing": {
 		"title": "Переопределения тарифов",

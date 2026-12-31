@@ -1490,7 +1490,14 @@
 		"requestUsageAria": "リクエスト使用量",
 		"usageTokens": "{{used}} / {{max}} トークン",
 		"usageRequests": "{{used}} / {{max}} リクエスト",
-		"budgetWithDuration": "予算（{{duration}}）"
+		"budgetWithDuration": "予算（{{duration}}）",
+		"holderPeople_other": "{{count}} 人",
+		"holderGroups_other": "{{count}} 件のチーム・部門・顧客",
+		"holdersNear": "上限間近 {{count}}",
+		"holdersUsedUp": "上限到達 {{count}}",
+		"holdersPartial": "表示できる保持者だけを数えています。ほかにもいます。",
+		"holdersHint": "保持者はそれぞれ個別にこの制限を消費し、最も使用率の高い上限で 1 回だけ数えます。上限間近は {{percent}}% 超です。",
+		"openOwner": "{{scope}}を開く"
 	},
 	"customPricing": {
 		"title": "料金オーバーライド",

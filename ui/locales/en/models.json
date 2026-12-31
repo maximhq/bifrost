@@ -1490,7 +1490,16 @@
 		"requestUsageAria": "Request usage",
 		"usageTokens": "{{used}} / {{max}} tokens",
 		"usageRequests": "{{used}} / {{max}} requests",
-		"budgetWithDuration": "Budget ({{duration}})"
+		"budgetWithDuration": "Budget ({{duration}})",
+		"holderPeople_one": "{{count}} person",
+		"holderPeople_other": "{{count}} people",
+		"holderGroups_one": "{{count}} team, unit or customer",
+		"holderGroups_other": "{{count}} teams, units and customers",
+		"holdersNear": "{{count}} near a cap",
+		"holdersUsedUp": "{{count}} used up",
+		"holdersPartial": "Only the holders you can see are counted. There are more.",
+		"holdersHint": "Each holder counts on this limit alone, and once here: by the cap used most. Near is above {{percent}}%.",
+		"openOwner": "Open {{scope}}"
 	},
 	"customPricing": {
 		"title": "Pricing Overrides",

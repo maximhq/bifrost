@@ -1490,7 +1490,16 @@
 		"requestUsageAria": "Anfragenutzung",
 		"usageTokens": "{{used}} / {{max}} Tokens",
 		"usageRequests": "{{used}} / {{max}} Anfragen",
-		"budgetWithDuration": "Budget ({{duration}})"
+		"budgetWithDuration": "Budget ({{duration}})",
+		"holderPeople_one": "{{count}} Person",
+		"holderPeople_other": "{{count}} Personen",
+		"holderGroups_one": "{{count}} Team, Einheit oder Kunde",
+		"holderGroups_other": "{{count}} Teams, Einheiten und Kunden",
+		"holdersNear": "{{count}} nahe am Limit",
+		"holdersUsedUp": "{{count}} aufgebraucht",
+		"holdersPartial": "Es werden nur die Inhaber gezählt, die Sie sehen können. Es gibt weitere.",
+		"holdersHint": "Jeder Inhaber verbraucht dieses Limit für sich und zählt hier einmal: nach der am stärksten genutzten Obergrenze. Nahe bedeutet über {{percent}} %.",
+		"openOwner": "{{scope}} öffnen"
 	},
 	"customPricing": {
 		"title": "Preisüberschreibungen",

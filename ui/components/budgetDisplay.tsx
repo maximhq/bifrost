@@ -1,6 +1,6 @@
 import { Progress } from "@/components/ui/progress";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { fiscalQuarterNote, resetDurationLabels, supportsCalendarAlignment } from "@/lib/constants/governance";
+import { fiscalQuarterNote, NEAR_LIMIT_PERCENT, resetDurationLabels, supportsCalendarAlignment } from "@/lib/constants/governance";
 import { Budget } from "@/lib/types/governance";
 import { cn } from "@/lib/utils";
 import { formatCurrency, getEffectiveBudgetLimit, hasActiveBudgetOverride } from "@/lib/utils/governance";
@@ -52,7 +52,11 @@ export function BudgetDisplay({ budgets, calendarAligned, maxVisible, sharedNote
 				const hasOverride = hasActiveBudgetOverride(b);
 				const pct = effectiveMaxLimit > 0 ? Math.min((b.current_usage / effectiveMaxLimit) * 100, 100) : 0;
 				const isExhausted = effectiveMaxLimit > 0 && b.current_usage >= effectiveMaxLimit;
-				const barClass = isExhausted ? "[&>div]:bg-red-500/70" : pct > 80 ? "[&>div]:bg-amber-500/70" : "[&>div]:bg-emerald-500/70";
+				const barClass = isExhausted
+					? "[&>div]:bg-red-500/70"
+					: pct > NEAR_LIMIT_PERCENT
+						? "[&>div]:bg-amber-500/70"
+						: "[&>div]:bg-emerald-500/70";
 
 				return (
 					<Tooltip key={b.id ?? idx}>

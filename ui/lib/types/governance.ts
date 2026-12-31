@@ -511,8 +511,21 @@ export interface ModelConfig {
 	budgets?: Budget[]; // Multi-budget: each with a distinct reset_duration
 	budget?: Budget; // Deprecated: superseded by budgets (kept for back-compat reads)
 	rate_limit?: RateLimit;
+	holders?: LimitHolders; // On a limit several holders each count on by themselves (read-only)
 	created_at: string;
 	updated_at: string;
+}
+
+export interface LimitHolderCounts {
+	total: number;
+	near_limit: number;
+	used_up: number;
+}
+
+// The holders of a limit that each count on it by themselves, per kind of holder ("user", "team", ...).
+export interface LimitHolders {
+	counts: Record<string, LimitHolderCounts>;
+	partial: boolean; // The limit has holders the caller may not see; they are in no count
 }
 
 // Request types for model config operations

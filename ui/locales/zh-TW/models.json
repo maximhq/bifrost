@@ -1490,7 +1490,14 @@
 		"requestUsageAria": "請求使用",
 		"usageTokens": "{{used}} / {{max}} 代幣",
 		"usageRequests": "{{used}} / {{max}} 請求",
-		"budgetWithDuration": "預算（{{duration}}）"
+		"budgetWithDuration": "預算（{{duration}}）",
+		"holderPeople_other": "{{count}} 人",
+		"holderGroups_other": "{{count}} 個團隊、部門和客戶",
+		"holdersNear": "{{count}} 接近上限",
+		"holdersUsedUp": "{{count}} 已用盡",
+		"holdersPartial": "僅統計您可以查看的持有者，還有其他持有者。",
+		"holdersHint": "每個持有者單獨使用此限額，並依使用最多的上限在此只計一次。接近指超過 {{percent}}%。",
+		"openOwner": "開啟{{scope}}"
 	},
 	"customPricing": {
 		"title": "定價覆蓋",
