@@ -663,6 +663,9 @@ func (h *RelaysHandler) searchLogs(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, "failed to search relay logs")
 		return
 	}
+	for i := range result.Logs {
+		showLimitIDs(h.config.LiveStore, result.Logs[i].LimitRefs, &result.Logs[i].BudgetIDsParsed, &result.Logs[i].RateLimitIDsParsed)
+	}
 	SendJSON(ctx, result)
 }
 
@@ -683,6 +686,7 @@ func (h *RelaysHandler) getLog(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, "failed to read relay log")
 		return
 	}
+	showLimitIDs(h.config.LiveStore, entry.LimitRefs, &entry.BudgetIDsParsed, &entry.RateLimitIDsParsed)
 	SendJSON(ctx, entry)
 }
 

@@ -1814,6 +1814,8 @@ type AgentLogSummary struct {
 	OverheadBreakdown       []OverheadBucket `gorm:"-" json:"overhead_breakdown,omitempty"`
 	ContentType             *string          `json:"content_type,omitempty"`
 	Input                   *string          `json:"input,omitempty"`
+
+	LimitRefs schemas.LimitRefs `gorm:"type:text" json:"-"` // counters of limits with windows this row was charged to
 }
 
 // AgentLogDetail is the rich public contract. Persistence and object-storage
@@ -1847,7 +1849,7 @@ func NewAgentLogDetail(entry *AgentLog) AgentLogDetail {
 		TeamID: entry.TeamID, TeamName: entry.TeamName, TeamIDs: entry.TeamIDsParsed, TeamNames: entry.TeamNamesParsed,
 		CustomerID: entry.CustomerID, CustomerName: entry.CustomerName, CustomerIDs: entry.CustomerIDsParsed, CustomerNames: entry.CustomerNamesParsed,
 		BusinessUnitID: entry.BusinessUnitID, BusinessUnitName: entry.BusinessUnitName, BusinessUnitIDs: entry.BusinessUnitIDsParsed, BusinessUnitNames: entry.BusinessUnitNamesParsed,
-		ProjectID: entry.ProjectID, ProjectName: entry.ProjectName, BudgetIDs: entry.BudgetIDsParsed, RateLimitIDs: entry.RateLimitIDsParsed,
+		ProjectID: entry.ProjectID, ProjectName: entry.ProjectName, BudgetIDs: entry.BudgetIDsParsed, RateLimitIDs: entry.RateLimitIDsParsed, LimitRefs: entry.LimitRefs,
 		RequestID: entry.RequestID, TraceID: entry.TraceID, TaskID: entry.TaskID, ContextID: entry.ContextID,
 		MessageID: entry.MessageID, RequestMessageID: entry.RequestMessageID, ResponseMessageID: entry.ResponseMessageID,
 		ArtifactID: entry.ArtifactID, PushConfigID: entry.PushConfigID, DeliveryID: entry.DeliveryID, AttemptID: entry.AttemptID,
