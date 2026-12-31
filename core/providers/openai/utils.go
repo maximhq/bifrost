@@ -155,9 +155,8 @@ func omittedEffortReasons(caps schemas.ModelCaps, model string) bool {
 	return effort != "" && effort != schemas.ReasoningEffortNone
 }
 
-// defaultEffortControl widens the base low/medium/high ladder with the effort
-// levels a model natively accepts. Only the widening is name-derived; the
-// datasheet's per-level booleans take precedence when a row exists.
+// defaultEffortControl supplies the provider and model fallback when the
+// datasheet doesn't specify reasoning_effort_levels.
 func defaultEffortControl(provider schemas.ModelProvider, model string) *schemas.EffortControl {
 	levels := []string{schemas.ReasoningEffortLow, schemas.ReasoningEffortMedium, schemas.ReasoningEffortHigh}
 	// BytePlus Ark accepts minimal/low/medium/high on every reasoning model; Baseten
@@ -168,8 +167,10 @@ func defaultEffortControl(provider schemas.ModelProvider, model string) *schemas
 	if includeXHighInDefaultLadder(provider, model) {
 		levels = append(levels, schemas.ReasoningEffortXHigh)
 	}
+	// vLLM checkpoints can use either "max" or "xhigh" as their top level.
+	// Keep both labels unless the model's datasheet says otherwise.
 	// MiniMax accepts "max" on every chat model (and defaults to it); M2.x ignores effort entirely.
-	if acceptsMaxEffort(model) || provider == schemas.MiniMax || provider == schemas.Baseten || provider == schemas.Alchemy {
+	if provider == schemas.VLLM || acceptsMaxEffort(model) || provider == schemas.MiniMax || provider == schemas.Baseten || provider == schemas.Alchemy {
 		levels = append(levels, schemas.ReasoningEffortMax)
 	}
 	return &schemas.EffortControl{Levels: levels}

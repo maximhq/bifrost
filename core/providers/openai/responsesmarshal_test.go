@@ -197,9 +197,10 @@ func TestNormalizeOpenAIReasoningEffort(t *testing.T) {
 		{"gpt-5.1 downgrades xhigh to high", schemas.OpenAI, "gpt-5.1", "xhigh", "high"},
 		{"standard effort passes through", schemas.OpenAI, "gpt-5.1", "medium", "medium"},
 		{"vllm preserves xhigh for qwen", schemas.VLLM, "qwen/qwen3.8-27b", "xhigh", "xhigh"},
-		{"vllm maps max to xhigh for qwen", schemas.VLLM, "qwen/qwen3.8-27b", "max", "xhigh"},
+		{"vllm preserves max without a published ladder", schemas.VLLM, "qwen/qwen3.8-27b", "max", "max"},
 		{"vllm still maps minimal to low", schemas.VLLM, "qwen/qwen3.8-27b", "minimal", "low"},
 		{"ollama preserves xhigh", schemas.Ollama, "qwen3.8:27b", "xhigh", "xhigh"},
+		{"ollama still maps max to xhigh", schemas.Ollama, "local-checkpoint", "max", "xhigh"},
 		{"sgl preserves xhigh", schemas.SGL, "qwen/qwen3.8-27b", "xhigh", "xhigh"},
 		{"custom openai-compatible provider preserves xhigh", schemas.ModelProvider("gpustack-rtxpro-6000"), "qwen/qwen3.8-27b", "xhigh", "xhigh"},
 		{"openai still downgrades xhigh on qwen-named models", schemas.OpenAI, "qwen/qwen3.8-27b", "xhigh", "high"},
@@ -210,6 +211,58 @@ func TestNormalizeOpenAIReasoningEffort(t *testing.T) {
 			caps := schemas.ResolveModelCaps(tt.provider, tt.model)
 			if got := caps.NormalizeReasoningEffort(tt.effort, defaultEffortControl(tt.provider, tt.model)); got != tt.expected {
 				t.Errorf("provider %q model %q: NormalizeReasoningEffort(%q) = %q, want %q", tt.provider, tt.model, tt.effort, got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestVLLMMaxReasoningEffort(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	t.Run("chat", func(t *testing.T) {
+		var req OpenAIChatRequest
+		require.NoError(t, sonic.UnmarshalString(`{
+			"model":"vllm/mistralai/NemoChonk-Nano-95B-A7B-Preview",
+			"messages":[{"role":"user","content":"Hello"}],
+			"reasoning_effort":"max"
+		}`, &req))
+		body, err := ToOpenAIChatRequest(ctx, req.ToBifrostChatRequest(ctx)).MarshalJSON()
+		require.NoError(t, err)
+		require.Equal(t, "max", gjson.GetBytes(body, "reasoning_effort").String())
+	})
+	t.Run("responses", func(t *testing.T) {
+		installCapabilityRecord(t, "local-checkpoint", &schemas.ModelCapabilities{SupportsReasoning: schemas.Ptr(true)})
+		var req OpenAIResponsesRequest
+		require.NoError(t, sonic.UnmarshalString(`{"model":"vllm/local-checkpoint","input":"Hello","reasoning":{"effort":"max"}}`, &req))
+		body, err := ToOpenAIResponsesRequest(ctx, req.ToBifrostResponsesRequest(ctx)).MarshalJSON()
+		require.NoError(t, err)
+		require.Equal(t, "max", gjson.GetBytes(body, "reasoning.effort").String())
+	})
+	t.Run("anthropic messages", func(t *testing.T) {
+		var req anthropic.AnthropicMessageRequest
+		require.NoError(t, sonic.UnmarshalString(`{
+			"model":"vllm/local-checkpoint","max_tokens":64,
+			"messages":[{"role":"user","content":"Hello"}],
+			"output_config":{"effort":"max"}
+		}`, &req))
+		body, err := ToOpenAIResponsesRequest(ctx, req.ToBifrostResponsesRequest(ctx)).MarshalJSON()
+		require.NoError(t, err)
+		require.Equal(t, "max", gjson.GetBytes(body, "reasoning.effort").String())
+	})
+}
+
+func BenchmarkNormalizeReasoningEffort(b *testing.B) {
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		model    string
+	}{
+		{schemas.VLLM, "mistralai/NemoChonk-Nano-95B-A7B-Preview"},
+		{schemas.OpenAI, "gpt-5.5"},
+	} {
+		b.Run(string(tc.provider), func(b *testing.B) {
+			caps := schemas.ResolveModelCaps(tc.provider, tc.model)
+			b.ReportAllocs()
+			for b.Loop() {
+				normalizeReasoningEffort(tc.provider, caps, schemas.ReasoningEffortMax)
 			}
 		})
 	}
@@ -243,6 +296,20 @@ func TestNormalizeReasoningEffortHonorsProviderCapabilityRecord(t *testing.T) {
 	caps := schemas.ResolveModelCaps(schemas.VLLM, model)
 	if got := normalizeReasoningEffort(schemas.VLLM, caps, schemas.ReasoningEffortXHigh); got != schemas.ReasoningEffortHigh {
 		t.Fatalf("normalizeReasoningEffort(vllm, xhigh) with record = %q, want high", got)
+	}
+}
+
+func TestVLLMMaxReasoningEffortOverrides(t *testing.T) {
+	const model = "qwen/qwen3.8-27b"
+	for name, record := range map[string]*schemas.ModelCapabilities{
+		"levels": {ReasoningEffortLevels: []string{"low", "medium", "xhigh"}},
+		"rename": {ReasoningEffortRenames: map[string]string{"max": "xhigh"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			installCapabilityRecord(t, model, record)
+			caps := schemas.ResolveModelCaps(schemas.VLLM, model)
+			require.Equal(t, "xhigh", normalizeReasoningEffort(schemas.VLLM, caps, "max"))
+		})
 	}
 }
 
