@@ -17,6 +17,12 @@ export interface ClientBackend {
 	model: string;
 }
 
+// Startup history uses OpenAI's text-message schema, not the Responses input format.
+// 历史消息使用 Live 官方启动格式，不使用 Responses 请求格式。
+export type LiveHistoryMessage =
+	| { type: "message"; role: "user"; content: [{ type: "input_text"; text: string }] }
+	| { type: "message"; role: "assistant"; content: [{ type: "output_text"; text: string }] };
+
 export interface LiveConfig {
 	virtualKey: string;
 	model: string;
@@ -25,6 +31,9 @@ export interface LiveConfig {
 	instructions: string;
 	backendModel: string;
 	webSearch: boolean;
+	store?: boolean;
+	input?: LiveHistoryMessage[];
+	forkSessionId?: string;
 	// Present only for Client Delegation; the selected model never goes to OpenAI Live.
 	// 仅客户端委托使用，所选后端模型不传给 OpenAI Live。
 	clientBackend?: ClientBackend;
@@ -57,28 +66,39 @@ export class LiveHTTPError extends Error {
 // upstream connection stay on the gateway. Do not send SDP or credentials to a logger.
 // 浏览器只访问 Bifrost 同源接口；上游密钥由网关管理，不记录 SDP 或任何密钥。
 export async function createLiveSession(config: LiveConfig, sdp: string, signal: AbortSignal) {
-	const session: LivePayload = { model: config.model, audio: { output: { voice: config.voice } } };
-	if (config.instructions.trim()) session.instructions = config.instructions.trim();
-	if (config.clientBackend) {
-		session.delegation = { type: "client" };
-		// Let Live know what the client backend can do, while keeping user instructions.
-		// 告知语音模型后端能力，保留用户自定义指令。
-		session.instructions = [
-			"A text backend can help with requests that need careful reasoning. Delegate when helpful and wait for its findings before claiming results.",
-			config.instructions.trim(),
-		]
-			.filter(Boolean)
-			.join("\n\n");
-	} else if (config.backendModel.trim()) {
-		session.delegation = {
-			type: "responses",
-			responses: {
-				model: config.backendModel.trim(),
-				...(config.webSearch ? { tools: [{ type: "web_search" }], tool_choice: "auto" } : {}),
-			},
-		};
+	const session: LivePayload = config.forkSessionId
+		? { store: config.store ?? false }
+		: { model: config.model, audio: { output: { voice: config.voice } } };
+	// A fork inherits startup settings. Only the explicit storage override is sent.
+	// Fork 继承源会话的启动配置，只发送本次是否存储的覆盖项。
+	if (!config.forkSessionId) {
+		if (config.store !== undefined) session.store = config.store;
+		if (config.input?.length) session.input = config.input;
+		if (config.instructions.trim()) session.instructions = config.instructions.trim();
+		if (config.clientBackend) {
+			session.delegation = { type: "client" };
+			// Let Live know what the client backend can do, while keeping user instructions.
+			// 告知语音模型后端能力，保留用户自定义指令。
+			session.instructions = [
+				"A text backend can help with requests that need careful reasoning. Delegate when helpful and wait for its findings before claiming results.",
+				config.instructions.trim(),
+			]
+				.filter(Boolean)
+				.join("\n\n");
+		} else if (config.backendModel.trim()) {
+			session.delegation = {
+				type: "responses",
+				responses: {
+					model: config.backendModel.trim(),
+					...(config.webSearch ? { tools: [{ type: "web_search" }], tool_choice: "auto" } : {}),
+				},
+			};
+		}
 	}
-	const response = await fetch(withBasePath("/openai/v1/live/sessions"), {
+	const path = config.forkSessionId
+		? `/openai/v1/live/sessions/${encodeURIComponent(config.forkSessionId)}/fork`
+		: "/openai/v1/live/sessions";
+	const response = await fetch(withBasePath(path), {
 		method: "POST",
 		// Let the gateway enforce its configured authentication policy.
 		// 是否需要虚拟密钥及其有效性，交由网关按自身配置判断。

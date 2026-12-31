@@ -1,3 +1,4 @@
+import { VirtualKeySelector } from "@/components/entitySelectors/virtualKeySelector";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -8,9 +9,20 @@ import { ProviderSelector } from "@/components/ui/providerSelector";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useLiveSession } from "@/hooks/useLiveSession";
-import { groupTranscript, LIVE_MODELS, modelVideoCapability } from "@/lib/live/protocol";
+import {
+	historyInput,
+	historySettings,
+	loadLiveHistory,
+	saveLiveHistory,
+	type HistorySettings,
+	type LiveHistoryRecord,
+} from "@/lib/live/history";
+import { groupTranscript, LIVE_MODELS, modelVideoCapability, type LiveConfig, type LiveHistoryMessage } from "@/lib/live/protocol";
+import { useGetVirtualKeyQuery } from "@/lib/store";
+import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import LiveHistory, { type HistorySelection } from "./views/liveHistory";
 import LiveMedia from "./views/liveMedia";
 
 const liveModelOptions = LIVE_MODELS.map(({ id }) => ({ value: id, label: id }));
@@ -18,7 +30,21 @@ const liveModelOptions = LIVE_MODELS.map(({ id }) => ({ value: id, label: id }))
 export default function LivePlayground() {
 	const { t } = useTranslation("live");
 	const { state, events, transcript, historyLimited, start, end, requestBackend, setMuted, setCamera } = useLiveSession();
-	const [virtualKey, setVirtualKey] = useState("");
+	const [manualKey, setManualKey] = useState("");
+	const [selectedKeyId, setSelectedKeyId] = useState("");
+	const [manualEntry, setManualEntry] = useState(false);
+	const canViewKeys = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
+	const selectKey = canViewKeys && !manualEntry;
+	// Reuse governance's authorized by-ID lookup. Only the name/ID is shown in the picker;
+	// the resolved value is used for inference, never written to local history.
+	// 复用治理模块的鉴权与详情查询：下拉仅显示名称和 ID，实际密钥仅用于推理，不保存到历史。
+	const keyQuery = useGetVirtualKeyQuery(selectedKeyId, { skip: !selectKey || !selectedKeyId, refetchOnMountOrArgChange: true });
+	const selectedKey = keyQuery.currentData?.virtual_key;
+	const keyReady =
+		!selectKey ||
+		!selectedKeyId ||
+		(!keyQuery.isFetching && !!selectedKey?.is_active && !!selectedKey.value && !selectedKey.value.includes("*"));
+	const virtualKey = selectKey ? (selectedKey?.value ?? "") : manualKey;
 	const [model, setModel] = useState<string>(LIVE_MODELS[0].id);
 	const [customVideo, setCustomVideo] = useState(false);
 	const [voice, setVoice] = useState("marin");
@@ -28,13 +54,79 @@ export default function LivePlayground() {
 	const [clientProvider, setClientProvider] = useState("");
 	const [clientModel, setClientModel] = useState("");
 	const [webSearch, setWebSearch] = useState(false);
+	const [store, setStore] = useState(false);
+	const [records, setRecords] = useState(loadLiveHistory);
+	const [selection, setSelection] = useState<HistorySelection>();
+	const [historyError, setHistoryError] = useState(false);
+	// Snapshot the started call, not whatever settings the user edits after ending it.
+	// 保存实际启动时的配置，而不是结束通话后用户可能修改过的界面配置。
+	const [activeHistory, setActiveHistory] = useState<{ settings: HistorySettings; previous: LiveHistoryMessage[] }>();
+	const fork = selection?.mode === "fork";
 	const knownVideo = modelVideoCapability(model.trim());
 	const video = knownVideo ?? customVideo;
 	const busy = state.status === "connecting" || state.status === "connected" || state.status === "closing";
+	const settingsLocked = busy || fork;
 	const clientMode = delegationMode === "client";
 	const backendReady = clientMode ? !!clientProvider && !!clientModel.trim() : !!backendModel.trim();
-	const canStart = !busy && !!model.trim() && !!voice.trim() && (!clientMode || backendReady);
+	const canStart = !busy && keyReady && !!model.trim() && !!voice.trim() && (!clientMode || backendReady);
 	const turns = useMemo(() => groupTranscript(transcript), [transcript]);
+	const canSave =
+		!!state.id && !!activeHistory && (transcript.length > 0 || activeHistory.previous.length > 0 || (state.finalized && state.stored));
+
+	const updateRecords = (next: LiveHistoryRecord[]) => {
+		try {
+			setRecords(saveLiveHistory(next));
+			setHistoryError(false);
+		} catch {
+			setHistoryError(true);
+		}
+	};
+	const saveCurrent = () => {
+		if (!canSave || !activeHistory || busy) return;
+		const record: LiveHistoryRecord = {
+			id: state.id,
+			savedAt: Date.now(),
+			settings: activeHistory.settings,
+			forkable: state.finalized && state.stored,
+			input: historyInput(activeHistory.previous, transcript),
+		};
+		updateRecords([record, ...records.filter((entry) => entry.id !== record.id)]);
+	};
+	const selectHistory = (next?: HistorySelection) => {
+		setSelection(next);
+		if (next?.mode !== "fork") return;
+		const source = next.record.settings;
+		setModel(source.model);
+		setCustomVideo(source.video);
+		setVoice(source.voice);
+		setInstructions("");
+		setDelegationMode(source.clientBackend ? "client" : "responses");
+		setBackendModel(source.backendModel);
+		setWebSearch(source.webSearch);
+		setClientProvider(source.clientBackend?.provider ?? "");
+		setClientModel(source.clientBackend?.model ?? "");
+	};
+	const startConversation = () => {
+		if (!canStart) return;
+		const config: LiveConfig = {
+			virtualKey: virtualKey.trim(),
+			model: model.trim(),
+			video,
+			voice: voice.trim(),
+			instructions,
+			backendModel: clientMode ? "" : backendModel,
+			webSearch: !clientMode && webSearch,
+			clientBackend: clientMode ? { provider: clientProvider, model: clientModel.trim() } : undefined,
+			store,
+			// Text is also available to Client Delegation; the native fork request
+			// itself omits input and inherits its history directly from OpenAI.
+			// 客户端委托可使用本地文本；原生 Fork 请求不发送 input，由 OpenAI 继承。
+			input: selection?.record.input,
+			forkSessionId: selection?.mode === "fork" ? selection.record.id : undefined,
+		};
+		setActiveHistory({ settings: historySettings(config), previous: selection?.record.input ?? [] });
+		start(config);
+	};
 
 	return (
 		<div className="mx-auto w-full max-w-7xl space-y-4 p-4 md:p-6">
@@ -66,30 +158,59 @@ export default function LivePlayground() {
 							className="space-y-4"
 							onSubmit={(event) => {
 								event.preventDefault();
-								if (canStart)
-									start({
-										virtualKey: virtualKey.trim(),
-										model: model.trim(),
-										video,
-										voice: voice.trim(),
-										instructions,
-										backendModel: clientMode ? "" : backendModel,
-										webSearch: !clientMode && webSearch,
-										clientBackend: clientMode ? { provider: clientProvider, model: clientModel.trim() } : undefined,
-									});
+								startConversation();
 							}}
 						>
 							<div className="space-y-2">
 								<Label htmlFor="live-key">{t("virtualKey")}</Label>
-								<Input
-									id="live-key"
-									type="password"
-									autoComplete="off"
-									placeholder="sk-bf-..."
-									value={virtualKey}
-									onChange={(event) => setVirtualKey(event.target.value)}
-									disabled={busy}
-								/>
+								{selectKey ? (
+									<>
+										<VirtualKeySelector
+											id="live-key"
+											data-testid="live-key-selector"
+											value={selectedKeyId}
+											onChange={setSelectedKeyId}
+											disabled={busy}
+											placeholder={t("keyByName")}
+										/>
+										{selectedKeyId && !keyReady && !keyQuery.isFetching && (
+											<p role="alert" className="text-destructive text-xs">
+												{t("keyUnavailable")}
+											</p>
+										)}
+										{selectedKeyId && (
+											<Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => setSelectedKeyId("")}>
+												{t("keyClear")}
+											</Button>
+										)}
+									</>
+								) : (
+									<Input
+										id="live-key"
+										type="password"
+										autoComplete="off"
+										placeholder="sk-bf-..."
+										value={manualKey}
+										onChange={(event) => setManualKey(event.target.value)}
+										disabled={busy}
+									/>
+								)}
+								{canViewKeys && (
+									<Button
+										type="button"
+										variant="ghost"
+										size="sm"
+										disabled={busy}
+										onClick={() => {
+											setManualEntry(!manualEntry);
+											setManualKey("");
+											setSelectedKeyId("");
+										}}
+										data-testid="live-key-mode"
+									>
+										{t(selectKey ? "keyManual" : "keyByName")}
+									</Button>
+								)}
 								<p className="text-muted-foreground text-xs">{t("keyHint")}</p>
 							</div>
 							<div className="space-y-2">
@@ -102,7 +223,7 @@ export default function LivePlayground() {
 										setModel(next);
 										setCustomVideo(false);
 									}}
-									disabled={busy}
+									disabled={settingsLocked}
 									extraOptions={liveModelOptions}
 									disableDeprecated={false}
 									openWithEmptySearch
@@ -115,7 +236,7 @@ export default function LivePlayground() {
 											type="checkbox"
 											checked={customVideo}
 											onChange={(event) => setCustomVideo(event.target.checked)}
-											disabled={busy}
+											disabled={settingsLocked}
 										/>
 										<Label htmlFor="live-custom-video">{t("enableVideo")}</Label>
 									</div>
@@ -124,7 +245,13 @@ export default function LivePlayground() {
 							</div>
 							<div className="space-y-2">
 								<Label htmlFor="live-voice">{t("voice")}</Label>
-								<Input id="live-voice" value={voice} onChange={(event) => setVoice(event.target.value)} disabled={busy} required />
+								<Input
+									id="live-voice"
+									value={voice}
+									onChange={(event) => setVoice(event.target.value)}
+									disabled={settingsLocked}
+									required
+								/>
 							</div>
 							<div className="space-y-2">
 								<Label htmlFor="live-instructions">{t("instructions")}</Label>
@@ -132,8 +259,8 @@ export default function LivePlayground() {
 									id="live-instructions"
 									value={instructions}
 									onChange={(event) => setInstructions(event.target.value)}
-									placeholder={t("instructionsHint")}
-									disabled={busy}
+									placeholder={t(fork ? "forkInherited" : "instructionsHint")}
+									disabled={settingsLocked}
 									rows={3}
 								/>
 							</div>
@@ -144,7 +271,7 @@ export default function LivePlayground() {
 									<Select
 										value={delegationMode}
 										onValueChange={(value) => setDelegationMode(value === "client" ? "client" : "responses")}
-										disabled={busy}
+										disabled={settingsLocked}
 									>
 										<SelectTrigger id="live-delegation-mode" data-testid="live-delegation-mode">
 											<SelectValue />
@@ -168,7 +295,7 @@ export default function LivePlayground() {
 													setClientProvider(provider);
 													setClientModel("");
 												}}
-												disabled={busy}
+												disabled={settingsLocked}
 											/>
 										</div>
 										<div className="space-y-2">
@@ -180,7 +307,7 @@ export default function LivePlayground() {
 												data-testid="live-client-model"
 												value={clientModel}
 												onChange={setClientModel}
-												disabled={busy || !clientProvider}
+												disabled={settingsLocked || !clientProvider}
 												disableDeprecated={false}
 												allowCustomModel={false}
 												openWithEmptySearch
@@ -197,7 +324,7 @@ export default function LivePlayground() {
 												inputId="live-backend"
 												value={backendModel}
 												onChange={setBackendModel}
-												disabled={busy}
+												disabled={settingsLocked}
 												allowCustomModel
 												placeholder={t("noBackend")}
 											/>
@@ -206,7 +333,7 @@ export default function LivePlayground() {
 													type="button"
 													variant="ghost"
 													size="sm"
-													disabled={busy}
+													disabled={settingsLocked}
 													onClick={() => {
 														setBackendModel("");
 														setWebSearch(false);
@@ -222,7 +349,7 @@ export default function LivePlayground() {
 												type="checkbox"
 												checked={webSearch}
 												onChange={(event) => setWebSearch(event.target.checked)}
-												disabled={busy || !backendModel}
+												disabled={settingsLocked || !backendModel}
 											/>
 											<Label htmlFor="live-search">{t("webSearch")}</Label>
 										</div>
@@ -230,6 +357,24 @@ export default function LivePlayground() {
 									</>
 								)}
 							</details>
+							<div className="space-y-1">
+								<div className="flex items-center gap-2">
+									<input
+										id="live-store"
+										type="checkbox"
+										checked={store}
+										onChange={(event) => setStore(event.target.checked)}
+										disabled={busy}
+									/>
+									<Label htmlFor="live-store">{t("storeSession")}</Label>
+								</div>
+								<p className="text-muted-foreground text-xs">{t("storeSessionHint")}</p>
+							</div>
+							{selection && (
+								<p className="text-muted-foreground text-xs break-all">
+									{t(selection.mode === "fork" ? "selectedFork" : "selectedText", { id: selection.record.id })}
+								</p>
+							)}
 							<p className="text-muted-foreground text-xs">{t("billingHint")}</p>
 							<div className="flex flex-wrap gap-2">
 								<Button type="submit" disabled={!canStart}>
@@ -258,6 +403,19 @@ export default function LivePlayground() {
 					</CardContent>
 				</Card>
 			</div>
+			<LiveHistory
+				records={records}
+				selection={selection}
+				busy={busy}
+				canSave={canSave}
+				error={historyError}
+				onSave={saveCurrent}
+				onSelect={selectHistory}
+				onRemove={(id) => {
+					updateRecords(records.filter((record) => record.id !== id));
+					if (selection?.record.id === id) setSelection(undefined);
+				}}
+			/>
 			<div className="grid gap-4 lg:grid-cols-2">
 				<Card>
 					<CardHeader>

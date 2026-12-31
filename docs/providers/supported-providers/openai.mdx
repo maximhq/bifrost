@@ -280,7 +280,33 @@ For [Instant Connect](https://developers.openai.com/api/docs/guides/voice-webrtc
 
 For [stored session continuation](https://developers.openai.com/api/docs/guides/live-conversations#store-and-fork-a-session), send `store: true` on the original session and wait for `session.closed`. Save the provider session ID. For WebRTC, POST a new offer to the fork path, omitting `session` or providing only supported overrides such as `store` or `delegation`. For WebSocket, open the fork path and send `{"type":"session.start","session":{}}`. Do not supply `session.model`: the source model is inherited. A fork receives a new session ID and is billed independently. OpenAI owns the recording and history, subject to its storage policy and retention period. Bifrost records only the finalized source's model, backend model, and provider key ID in its existing provider-object ownership table; no additional audio or video storage is introduced. This requires a config store and a source finalized through the updated gateway. A source created under a custom provider can be addressed using the existing `x-model-provider` header. Earlier recordings without routing metadata can still be downloaded where the provider permits, but cannot be forked through the gateway. There is no new history-list or deletion API.
 
-The API routes do not modify the Live playground or the encoded audio/video forwarding path.
+For text-only continuation, the client can instead provide prior messages in `session.input` when creating a normal session (WebRTC, WebSocket, or an automatic-start Instant Connect ticket). This is an ordinary startup field and is passed through without conversion. It does not require storing a source recording. For example, include the following session object with a new SDP offer or in the WebSocket `session.start` event:
+
+```json
+{
+  "model": "gpt-live-1.2",
+  "input": [
+    {
+      "type": "message",
+      "role": "user",
+      "content": [{ "type": "input_text", "text": "My name is Alex." }]
+    },
+    {
+      "type": "message",
+      "role": "assistant",
+      "content": [{ "type": "output_text", "text": "Hello, Alex." }]
+    }
+  ]
+}
+```
+
+OpenAI accepts up to 128 messages and 8,192 combined tokens in this field. Text continuation starts a new session and can use a different model. The stored-session fork path instead inherits the source model, voice, instructions, and conversation; do not send startup history or these inherited fields in a fork request.
+
+In the Live playground, enable **Store session with OpenAI** before starting if you want native forks. After the call closes, **Save current conversation** explicitly saves a recent text transcript, the source ID and public session settings in the current browser (up to 20 conversations, most recent first). No credential, original instructions, raw events or media are saved by the browser. The list has **Use text history** and **Fork stored session** actions; select one, enter the appropriate virtual key, then start the call. Fork is offered only after confirmed closure and a storage-enabled session; the provider still decides if a recording is available. On a native fork, inherited settings are locked and only the child's explicit `store` choice is sent as a session override. Text history can use new settings. Client delegation uses the selected local text as prior context for its independent backend request. For browser-managed history, recent messages are limited to 128 and a conservative 7,000 UTF-8 bytes; longer or older text may be omitted. Removing a local record does not delete the upstream recording. Local history survives a page refresh but is not synchronized across devices.
+
+If the signed-in user can view virtual keys, the playground uses the existing searchable governance selector to choose a virtual key by name and resolves its actual value through the authorized detail endpoint. Users without that permission (or users who prefer their own key) may enter a key manually. Neither the selection nor the key is stored in local history.
+
+These controls reuse the existing WebRTC session controller without modifying the encoded audio/video forwarding path.
 
 ### WebRTC fixed UDP port (optional)
 

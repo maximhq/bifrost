@@ -2,6 +2,8 @@
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { LiveConfig, TranscriptFragment } from "@/lib/live/protocol";
+import type { LiveState } from "@/lib/live/session";
 import LivePlayground from "./page";
 
 // Exercise the playground's selection state through the existing selector contracts.
@@ -59,6 +61,47 @@ vi.mock("@/components/ui/modelSelector", () => ({
 	),
 }));
 
+const keys = vi.hoisted(() => ({ access: true }));
+vi.mock("@enterprise/lib", () => ({
+	RbacOperation: { View: "view" },
+	RbacResource: { VirtualKeys: "virtual_keys" },
+	useRbac: () => keys.access,
+}));
+vi.mock("@/lib/store", () => ({
+	useGetVirtualKeyQuery: (id: string, { skip }: { skip: boolean }) => ({
+		currentData: skip ? undefined : { virtual_key: { id, is_active: id === "vk-active", value: "sk-bf-secret" } },
+		isFetching: false,
+	}),
+}));
+vi.mock("@/components/entitySelectors/virtualKeySelector", () => ({
+	VirtualKeySelector: ({ id, value, onChange, disabled, "data-testid": testId }: SelectorProps & { id: string }) => (
+		<select id={id} data-testid={testId} value={value} disabled={disabled} onChange={(event) => onChange(event.target.value)}>
+			<option value="" />
+			<option value="vk-active">My virtual key</option>
+			<option value="vk-inactive">Inactive virtual key</option>
+		</select>
+	),
+}));
+
+const live = vi.hoisted(() => ({
+	start: vi.fn<(config: LiveConfig) => void>(),
+	state: { status: "idle", id: "", finalized: false, stored: false } as LiveState,
+	transcript: [] as TranscriptFragment[],
+}));
+vi.mock("@/hooks/useLiveSession", () => ({
+	useLiveSession: () => ({
+		state: live.state,
+		transcript: live.transcript,
+		events: [],
+		historyLimited: false,
+		start: live.start,
+		end: vi.fn(),
+		requestBackend: vi.fn(),
+		setMuted: vi.fn(),
+		setCamera: vi.fn(),
+	}),
+}));
+
 vi.mock("./views/liveMedia", () => ({ default: () => null }));
 
 describe("Live playground client backend selection", () => {
@@ -67,6 +110,30 @@ describe("Live playground client backend selection", () => {
 
 	beforeEach(() => {
 		vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+		// Use the same explicit storage fixture as other workspace page tests;
+		// Node 26's jsdom environment does not expose localStorage by default.
+		// 与仓库现有页面测试一致，显式模拟浏览器存储，避免 Node 版本差异。
+		const data = new Map<string, string>();
+		const storage: Storage = {
+			get length() {
+				return data.size;
+			},
+			clear: () => data.clear(),
+			getItem: (key) => data.get(key) ?? null,
+			key: (index) => Array.from(data.keys())[index] ?? null,
+			removeItem: (key) => {
+				data.delete(key);
+			},
+			setItem: (key, value) => {
+				data.set(key, String(value));
+			},
+		};
+		Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage });
+		Object.defineProperty(window, "localStorage", { configurable: true, value: storage });
+		keys.access = true;
+		live.start.mockClear();
+		live.state = { status: "idle", id: "", finalized: false, stored: false } as LiveState;
+		live.transcript = [];
 		container = document.createElement("div");
 		document.body.appendChild(container);
 		root = createRoot(container);
@@ -107,5 +174,70 @@ describe("Live playground client backend selection", () => {
 		expect(container.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
 		change("live-client-model", "anthropic-model");
 		expect(container.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(false);
+	});
+	it("saves only explicit local history and resumes through either native or text mode", () => {
+		const submit = () =>
+			act(() => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+		const click = (testId: string) => act(() => container.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`)!.click());
+		const model = () =>
+			container.querySelector<HTMLSelectElement>("#live-model") ?? container.querySelector<HTMLSelectElement>('[data-provider="openai"]')!;
+		// A new call has no local history until the user commands a save.
+		const checkbox = container.querySelector<HTMLInputElement>("#live-store")!;
+		act(() => checkbox.click());
+		submit();
+		expect(live.start).toHaveBeenCalledWith(expect.objectContaining({ store: true }));
+		live.state = { status: "closed", id: "live_source", finalized: true, stored: true } as LiveState;
+		live.transcript = [{ role: "user", text: "My name is Alex.", startMs: 0, endMs: 100 }];
+		act(() => root.render(<LivePlayground />));
+		expect(window.localStorage.length).toBe(0);
+		click("live-save-history");
+		const saved = window.localStorage.getItem("bifrost-live-history-v1")!;
+		expect(saved).toContain("My name is Alex.");
+		expect(saved).not.toContain("virtualKey");
+		click("live-history-text");
+		expect(model().disabled).toBe(false);
+		submit();
+		expect(live.start).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "My name is Alex." }] }],
+				forkSessionId: undefined,
+			}),
+		);
+		click("live-history-fork");
+		expect(model().disabled).toBe(true);
+		expect(container.querySelector<HTMLInputElement>("#live-voice")!.disabled).toBe(true);
+		submit();
+		expect(live.start).toHaveBeenLastCalledWith(expect.objectContaining({ forkSessionId: "live_source", model: "gpt-live-1.2" }));
+		// A fresh page can load the saved record without retaining the virtual key.
+		act(() => root.unmount());
+		root = createRoot(container);
+		act(() => root.render(<LivePlayground />));
+		expect(container.querySelector('[data-testid="live-history-fork"]')).not.toBeNull();
+		expect(container.querySelector<HTMLInputElement>("#live-key")!.value).toBe("");
+	});
+
+	it("does not offer native forking when OpenAI did not confirm storage", () => {
+		act(() => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+		live.state = { status: "closed", id: "live_unstored", finalized: true, stored: false } as LiveState;
+		live.transcript = [{ role: "user", text: "hello", startMs: 0, endMs: 100 }];
+		act(() => root.render(<LivePlayground />));
+		act(() => container.querySelector<HTMLButtonElement>('[data-testid="live-save-history"]')!.click());
+		expect(container.querySelector<HTMLButtonElement>('[data-testid="live-history-fork"]')!.disabled).toBe(true);
+		expect(container.querySelector<HTMLButtonElement>('[data-testid="live-history-text"]')!.disabled).toBe(false);
+	});
+	it("selects a virtual key by name, resolves its credential, and does not render its value", () => {
+		change("live-key-selector", "vk-active");
+		expect(container.textContent).not.toContain("sk-bf-secret");
+		act(() => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+		expect(live.start).toHaveBeenLastCalledWith(expect.objectContaining({ virtualKey: "sk-bf-secret" }));
+		change("live-key-selector", "vk-inactive");
+		expect(container.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
+	});
+
+	it("keeps manual key entry for users without governance list permission", () => {
+		keys.access = false;
+		act(() => root.render(<LivePlayground />));
+		expect(container.querySelector('[data-testid="live-key-selector"]')).toBeNull();
+		expect(container.querySelector<HTMLInputElement>("#live-key")?.type).toBe("password");
 	});
 });

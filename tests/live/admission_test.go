@@ -1,6 +1,7 @@
 package live
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -445,10 +446,28 @@ func TestAdmission_LiveWebRTCVideoVersionGuard(t *testing.T) {
 	}
 }
 
+// Use the complete official startup message format, including a developer/user/assistant
+// history, and verify the provider receives each message unchanged on both transports.
+// 中文：使用官方完整消息格式，验证网关不重建或丢弃任何启动历史字段。
+const liveHistoryInput = `[{"type":"message","role":"developer","content":[{"type":"input_text","text":"Keep replies brief."}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"我叫小明 🐱"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好，小明。"}]}]`
+
+func TestAdmission_LiveHistoryInput(t *testing.T) {
+	requireFake(t)
+	forEachTransport(t, func(t *testing.T, tr transport) {
+		vk := createVirtualKey(t, virtualKeySpec{})
+		c, upstream := openFakeSession(t, tr, vk, "openai/"+backendModel, map[string]any{
+			"model": "openai/" + voiceModel,
+			"input": json.RawMessage(liveHistoryInput),
+		})
+		assert.JSONEq(t, liveHistoryInput, string(upstream.startInput))
+		c.CloseSession()
+	})
+}
+
 func TestAdmission_LiveWebRTCInstantConnect(t *testing.T) {
 	requireFake(t)
 	vk := createVirtualKey(t, virtualKeySpec{})
-	session := sessionFor(t, "openai/"+voiceModel, backendModel, nil)
+	session := sessionFor(t, "openai/"+voiceModel, backendModel, map[string]any{"input": json.RawMessage(liveHistoryInput)})
 	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
 	require.NoError(t, err)
 	client := &liveClient{pc: pc, t: t}
@@ -473,6 +492,7 @@ func TestAdmission_LiveWebRTCInstantConnect(t *testing.T) {
 	require.NotEmpty(t, answer)
 	require.False(t, gjson.GetBytes(raw, "session.id").Exists())
 	upstream := fake.WaitSession(t, session["instructions"].(string))
+	assert.JSONEq(t, liveHistoryInput, string(upstream.startInput))
 	assert.Zero(t, upstream.Connections())
 	other := createVirtualKey(t, virtualKeySpec{})
 	status, _, err = apiCall(http.MethodPost, "/v1/live/connections/"+id, body, vkHeaders(other))
@@ -515,6 +535,8 @@ func TestAdmission_LiveWebRTCInstantConnect(t *testing.T) {
 	assert.NotEqual(t, answer, newAnswer)
 	require.NoError(t, replacement.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: newAnswer}))
 	await(t, nextOpened, "replacement ticket data channel")
-	assert.NotEqual(t, upstream.ID(), next.WaitFor("session.started").Get("session.id").Str)
+	replacementStarted := next.WaitFor("session.started")
+	assert.NotEqual(t, upstream.ID(), replacementStarted.Get("session.id").Str)
+	assert.JSONEq(t, liveHistoryInput, replacementStarted.Get("session.input").Raw)
 	next.CloseSession()
 }

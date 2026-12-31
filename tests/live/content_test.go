@@ -2,6 +2,7 @@ package live
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strconv"
@@ -157,7 +158,7 @@ func TestContent_ForkStoredConversation(t *testing.T) {
 	requireFake(t)
 	forEachTransport(t, func(t *testing.T, tr transport) {
 		vk := createVirtualKey(t, virtualKeySpec{})
-		session := sessionFor(t, "openai/"+voiceModel, backendModel, map[string]any{"store": true})
+		session := sessionFor(t, "openai/"+voiceModel, backendModel, map[string]any{"store": true, "input": json.RawMessage(liveHistoryInput)})
 		original := openLive(t, tr, clientOptions{headers: vkHeaders(vk), session: session})
 		original.CloseSession()
 		path := "/v1/live/sessions/" + original.ProviderSessionID + "/fork"
@@ -171,6 +172,7 @@ func TestContent_ForkStoredConversation(t *testing.T) {
 		require.Len(t, started, 1)
 		assert.Equal(t, voiceModel, started[0].Get("session.model").Str)
 		assert.Equal(t, session["instructions"], started[0].Get("session.instructions").Str)
+		assert.JSONEq(t, liveHistoryInput, started[0].Get("session.input").Raw)
 		fork.CloseSession()
 		status, raw, err := apiCall(http.MethodPost, path, map[string]any{"session": map[string]any{"model": "gpt-live-1.2"}, "transport": map[string]any{"type": "webrtc", "sdp": "offer"}}, vkHeaders(vk))
 		require.NoError(t, err)

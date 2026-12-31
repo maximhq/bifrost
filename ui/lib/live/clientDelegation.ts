@@ -7,6 +7,7 @@ import {
 	transcriptFragment,
 	type ClientBackend,
 	type LivePayload,
+	type LiveHistoryMessage,
 	type TranscriptFragment,
 } from "./protocol";
 
@@ -28,6 +29,7 @@ async function callBackend(
 	virtualKey: string,
 	sessionId: string,
 	transcript: TranscriptFragment[],
+	history: LiveHistoryMessage[],
 	signal: AbortSignal,
 ) {
 	// The ordinary Bifrost API already routes provider/model, enforces virtual-key
@@ -43,7 +45,10 @@ async function callBackend(
 		body: JSON.stringify({
 			model: `${backend.provider}/${backend.model}`,
 			instructions: BACKEND_INSTRUCTIONS,
-			input: groupTranscript(transcript).map(({ role, text }) => ({ role, content: text })),
+			input: [
+				...history.map(({ role, content }) => ({ role, content: content[0].text })),
+				...groupTranscript(transcript).map(({ role, text }) => ({ role, content: text })),
+			],
 		}),
 		credentials: "omit",
 		redirect: "error",
@@ -123,6 +128,7 @@ export class ClientDelegation {
 		private send: (event: LivePayload) => void,
 		private onBusy: (busy: boolean) => void,
 		private onError: (error: unknown) => void,
+		private history: LiveHistoryMessage[] = [],
 	) {}
 
 	receive(event: LivePayload, sessionId: string) {
@@ -188,7 +194,7 @@ export class ClientDelegation {
 				this.commentary(task.id, "No caller transcript is available for the text backend. Ask the caller to describe what they need.");
 				return;
 			}
-			const answer = await callBackend(this.backend, this.virtualKey, sessionId, context, signal);
+			const answer = await callBackend(this.backend, this.virtualKey, sessionId, context, this.history, signal);
 			if (!signal.aborted) this.commentary(task.id, answer);
 		} catch (error) {
 			if (signal.aborted) return;
@@ -212,6 +218,7 @@ export class ClientDelegation {
 		if (this.abort.signal.aborted) return;
 		this.abort.abort();
 		this.transcript = [];
+		this.history = [];
 		this.manual = undefined;
 		this.seen.clear();
 		this.onBusy(false);

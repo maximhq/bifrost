@@ -51,6 +51,7 @@ type fakeSession struct {
 	client       bool // client delegation: the app runs the backend itself
 	store        bool
 	clientConfig json.RawMessage
+	startInput   json.RawMessage
 	auth         string
 	createdAt    time.Time
 
@@ -305,6 +306,7 @@ func (f *fakeOpenAI) newSession(transport, upstream, auth string, session gjson.
 		client:       session.Get("delegation.type").Str == "client",
 		store:        session.Get("store").Bool(),
 		clientConfig: json.RawMessage(session.Get("client").Raw),
+		startInput:   json.RawMessage(session.Get("input").Raw),
 		auth:         auth,
 		createdAt:    time.Now(),
 		videoPackets: make(chan *rtp.Packet, 1),
@@ -687,6 +689,9 @@ func (s *fakeSession) sessionFrameLocked(typ string) []byte {
 // sessionObjectLocked is the resolved session as OpenAI echoes it on started, updated and closed.
 func (s *fakeSession) sessionObjectLocked() map[string]any {
 	session := map[string]any{"id": s.id, "model": s.model, "expires_at": s.createdAt.Add(time.Hour).Unix(), "instructions": s.marker, "store": s.store}
+	if len(s.startInput) > 0 {
+		session["input"] = s.startInput
+	}
 	if len(s.clientConfig) > 0 {
 		session["client"] = s.clientConfig
 	}

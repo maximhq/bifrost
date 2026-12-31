@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createLiveSession, LiveHTTPError, modelVideoCapability, transcriptFragment, type LiveConfig } from "./protocol";
+import {
+	createLiveSession,
+	LiveHTTPError,
+	modelVideoCapability,
+	transcriptFragment,
+	type LiveConfig,
+	type LiveHistoryMessage,
+} from "./protocol";
+import { historyInput, historySettings } from "./history";
 import { LiveSession, type LiveEvent, type LiveState } from "./session";
 
 const config: LiveConfig = {
@@ -123,6 +131,83 @@ function backendResponse(text: string) {
 		}),
 	);
 }
+
+const savedInput: LiveHistoryMessage[] = [
+	{ type: "message", role: "user", content: [{ type: "input_text", text: "我叫小明 🐱" }] },
+	{ type: "message", role: "assistant", content: [{ type: "output_text", text: "你好，小明。" }] },
+];
+
+describe("Live history", () => {
+	it("keeps prior and new text in order and uses the official message schema", () => {
+		const input = historyInput(savedInput, [
+			{ role: "assistant", text: "你好", startMs: 1000, endMs: 1500 },
+			{ role: "user", text: "继续", startMs: 0, endMs: 500 },
+		]);
+		expect(input).toEqual([
+			...savedInput,
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "继续" }] },
+			{ type: "message", role: "assistant", content: [{ type: "output_text", text: "你好" }] },
+		]);
+		expect(historySettings({ ...config, input, store: true })).not.toHaveProperty("virtualKey");
+		expect(historySettings(config)).not.toHaveProperty("instructions");
+	});
+
+	it("bounds recent messages and UTF-8 bytes without splitting code points", () => {
+		const messages: LiveHistoryMessage[] = Array.from({ length: 140 }, (_, i) => ({
+			type: "message",
+			role: "user",
+			content: [{ type: "input_text", text: String(i) }],
+		}));
+		expect(historyInput(messages, [])).toEqual(messages.slice(-128));
+		const input = historyInput([], [{ role: "user", text: "猫😺".repeat(2000), startMs: 0, endMs: 1 }]);
+		expect(new TextEncoder().encode(input[0].content[0].text).length).toBeLessThanOrEqual(7000);
+		expect(input[0].content[0].text).not.toContain("�");
+		expect(input[0].content[0].text.endsWith("猫😺")).toBe(true);
+	});
+
+	it("creates a new session with exact startup text and an explicit storage setting", async () => {
+		await createLiveSession({ ...config, input: savedInput, store: false }, "fake-offer", new AbortController().signal);
+		expect(JSON.parse(http.mock.calls[0][1].body).session).toMatchObject({ model: config.model, input: savedInput, store: false });
+	});
+
+	it("forks using the native path, without model, input, voice or delegation overrides", async () => {
+		const view = setup();
+		await view.controller.start({ ...config, input: savedInput, store: true, forkSessionId: "live_old" });
+		expect(http.mock.calls[0][0]).toBe("/gateway/openai/v1/live/sessions/live_old/fork");
+		expect(JSON.parse(http.mock.calls[0][1].body)).toEqual({ session: { store: true }, transport: { type: "webrtc", sdp: "fake-offer" } });
+		expect(peer.setRemoteDescription).toHaveBeenCalledWith({ type: "answer", sdp: "fake-answer" });
+		expect(peer.channel.send).not.toHaveBeenCalled();
+		peer.channel.receive('{"type":"session.started","session":{"id":"live_child","store":true}}');
+		expect(view.state()).toMatchObject({ id: "live_child", status: "connected", stored: true });
+		peer.channel.receive('{"type":"session.closed","session":{"store":false}}');
+		expect(view.state()).toMatchObject({ status: "closed", finalized: true, stored: false });
+	});
+
+	it("passes historical text to client delegation but not in the native fork body", async () => {
+		http.mockImplementationOnce(
+			async () =>
+				new Response(JSON.stringify({ session: { id: "live_child" }, transport: { type: "webrtc", sdp: "fake-answer" } }), { status: 201 }),
+		);
+		http.mockImplementationOnce(async () => backendResponse("A result"));
+		const view = setup();
+		await view.controller.start({
+			...config,
+			forkSessionId: "live_old",
+			input: savedInput,
+			clientBackend: { provider: "gemini", model: "gemini-model" },
+		});
+		peer.channel.receive('{"type":"session.started","session":{"id":"live_child"}}');
+		peer.channel.receive('{"type":"session.input_transcript.delta","delta":"继续","start_ms":0,"end_ms":100}');
+		view.controller.requestBackend();
+		await vi.waitFor(() => expect(http).toHaveBeenCalledTimes(2));
+		expect(JSON.parse(http.mock.calls[1][1].body).input).toEqual([
+			{ role: "user", content: "我叫小明 🐱" },
+			{ role: "assistant", content: "你好，小明。" },
+			{ role: "user", content: "继续" },
+		]);
+		expect(JSON.parse(http.mock.calls[0][1].body).session).toEqual({ store: false });
+	});
+});
 
 describe("Live WebRTC playground", () => {
 	it("creates a same-origin session, with no provider key or redirects", async () => {

@@ -178,3 +178,6 @@ used. The stored-session scenario exercises the official WebRTC and WebSocket fo
 inherited model and instructions, fresh session IDs, and cross-key denial. There are also
 provider HTTP envelope, database ownership and delayed-ICE unit tests. These fake scenarios
 do not prove real OpenAI storage policy, browser/NAT behavior or production billing.
+
+
+Text-history regression: `TestAdmission_LiveHistoryInput` exercises the official typed developer/user/assistant messages on both transports, including Unicode. `TestAdmission_LiveWebRTCInstantConnect` covers the same startup input through ticket creation and replacement; `TestContent_ForkStoredConversation` checks that a fresh fork inherits that input without resending it. These use the fake provider only.

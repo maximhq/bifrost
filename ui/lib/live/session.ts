@@ -15,6 +15,7 @@ export interface LiveState {
 	issue?: { code: LiveIssue; detail?: string };
 	usage?: unknown;
 	finalized: boolean;
+	stored: boolean;
 }
 
 export const INITIAL_LIVE_STATE: LiveState = {
@@ -27,6 +28,7 @@ export const INITIAL_LIVE_STATE: LiveState = {
 	muted: false,
 	backendBusy: false,
 	finalized: false,
+	stored: false,
 };
 
 export interface LiveEvent {
@@ -140,9 +142,10 @@ export class LiveSession {
 						this.patch({ issue: { code: "backend", detail: error.message + "\n" + error.body } });
 					} else this.patch({ issue: { code: "backend", detail: errorDetail(error) } });
 				},
+				config.input,
 			);
 		}
-		this.patch({ status: "connecting" });
+		this.patch({ status: "connecting", stored: config.store === true });
 		if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia || typeof RTCPeerConnection === "undefined") {
 			this.fail("insecure");
 			return;
@@ -208,9 +211,11 @@ export class LiveSession {
 			case "session.started": {
 				if (this.state.status !== "connecting") break;
 				clearTimeout(this.timer);
-				const sessionId = asObject(event.session)?.id;
+				const session = asObject(event.session);
+				const sessionId = session?.id;
 				this.patch({
 					status: "connected",
+					stored: typeof session?.store === "boolean" ? session.store : this.state.stored,
 					canShare: this.video?.currentDirection === "sendonly",
 					...(typeof sessionId === "string" && sessionId ? { id: sessionId } : {}),
 				});
@@ -219,10 +224,17 @@ export class LiveSession {
 			case "session.usage.updated":
 				this.patch({ usage: event.usage });
 				break;
-			case "session.closed":
-				this.patch({ status: "closed", usage: event.usage ?? this.state.usage, finalized: true });
+			case "session.closed": {
+				const stored = asObject(event.session)?.store;
+				this.patch({
+					status: "closed",
+					usage: event.usage ?? this.state.usage,
+					finalized: true,
+					stored: typeof stored === "boolean" ? stored : this.state.stored,
+				});
 				this.release();
 				break;
+			}
 			case "error":
 				// Command errors are not necessarily fatal; keep the original event and the call.
 				// 命令错误不等于连接中断；显示原始事件且不擅自结束对话。
