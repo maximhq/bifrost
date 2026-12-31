@@ -196,10 +196,7 @@ export class ClientDelegation {
 			// Show the exact HTTP error in the playground, not in the model's prompt.
 			// 页面展示原始 HTTP 错误；不要把原始报错或诊断细节注入语音模型。
 			try {
-				this.commentary(
-					task.id,
-					"The text backend could not complete the request. Tell the caller it failed, without inventing a result.",
-				);
+				this.commentary(task.id, "The text backend could not complete the request. Tell the caller it failed, without inventing a result.");
 			} catch {
 				// The event channel may already be closed. The original error is displayed.
 				// 事件通道可能已关闭，保留页面上原始报错。
