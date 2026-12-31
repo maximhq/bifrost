@@ -23,6 +23,15 @@ type CounterKey struct {
 	ConsumerID   string
 }
 
+// CounterKeysOf names the counters ref's consumer, or the limits' owner when ref names none, has on the given windows.
+func CounterKeysOf(ref schemas.LimitRef, windowIDs []string) []CounterKey {
+	keys := make([]CounterKey, len(windowIDs))
+	for i, id := range windowIDs {
+		keys[i] = CounterKey{WindowID: id, ConsumerType: ref.ConsumerType, ConsumerID: ref.ConsumerID}
+	}
+	return keys
+}
+
 // CounterUsage is an amount of usage in the three units a window can cap.
 type CounterUsage struct {
 	Cost     float64

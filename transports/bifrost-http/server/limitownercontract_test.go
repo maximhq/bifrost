@@ -373,7 +373,7 @@ func ageLimits(t *testing.T, server *BifrostHTTPServer, opened time.Time, budget
 	require.NoError(t, server.Config.LiveStore.Refresh(ctx, drop))
 	plugin, err := server.getGovernancePlugin()
 	require.NoError(t, err)
-	require.NoError(t, plugin.GetGovernanceStore().LoadLimitCounters(ctx, "", "", slices.Collect(maps.Keys(windows))))
+	require.NoError(t, plugin.GetGovernanceStore().LoadLimitCounters(ctx, governance.CounterKeysOf(schemas.LimitRef{}, slices.Collect(maps.Keys(windows)))))
 	require.NoError(t, server.Config.LiveStore.Refresh(ctx, read))
 }
 
