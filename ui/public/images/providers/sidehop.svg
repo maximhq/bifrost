@@ -1,0 +1,6 @@
+<svg width="28" height="28" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <title>Sidehop</title>
+  <rect width="28" height="28" rx="7" fill="#111111"/>
+  <path d="M10.4 5H17.6V8.6H10.4V5ZM6.8 8.6H10.4V12.2H6.8V8.6ZM10.4 12.2H17.6V15.8H10.4V12.2ZM17.6 15.8H21.2V19.4H17.6V15.8ZM6.8 19.4H17.6V23H6.8V19.4Z" fill="#FFFFFF"/>
+  <path d="M17.6 5H21.2V8.6H17.6V5Z" fill="#19E76E"/>
+</svg>
