@@ -1337,7 +1337,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	if authToSave != nil {
-		if err := h.writeAuthConfig(ctx, authToSave); err != nil {
+		if err := h.writeAuthConfig(ctx, existingAuthConfig, authToSave); err != nil {
 			logger.Warn("failed to update auth config: %v", err)
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update auth config: %v", err))
 			return
@@ -1786,9 +1786,14 @@ func validateMCPInstructionCaps(perClient, total int) error {
 
 // writeAuthConfig saves the auth settings rows. Credentials are required while auth is enabled;
 // disabling auth needs none.
-func (h *ConfigHandler) writeAuthConfig(ctx context.Context, authConfig *configstore.AuthConfig) error {
+func (h *ConfigHandler) writeAuthConfig(ctx context.Context, stored, authConfig *configstore.AuthConfig) error {
 	if authConfig.IsEnabled && (authConfig.AdminUserName == nil || authConfig.AdminUserName.GetValue() == "" || authConfig.AdminPassword == nil || authConfig.AdminPassword.GetValue() == "") {
 		return fmt.Errorf("username and password are required when auth is enabled")
+	}
+	// Writing a resolved value back would replace a stored env or vault
+	// reference with its contents, or with "" during a secret outage.
+	if stored != nil && authConfig.AdminPassword.Equals(stored.AdminPassword) {
+		authConfig = authConfig.WithoutAdminPassword()
 	}
 	return h.store.ConfigStore.UpdateAuthConfig(ctx, authConfig)
 }
@@ -1807,22 +1812,34 @@ const (
 	adminPasswordReplace
 )
 
-// getAdminPasswordAction distinguishes a new password from an echoed secret
-// when disabling auth. The old reference may no longer resolve, or its value
-// may predate the current password policy.
+// getAdminPasswordAction distinguishes a new password from an echoed secret.
+// The old reference may no longer resolve, or its value may predate the
+// current password policy.
 func getAdminPasswordAction(auth *authConfigWithSetupToken, stored *schemas.SecretVar, body []byte) adminPasswordAction {
 	password := auth.AdminPassword
 	if shouldPreserveAdminPassword(password) {
 		return adminPasswordPreserve
 	}
-	if auth.IsEnabled || !password.IsFromSecret() {
+	if !password.IsFromSecret() {
 		return adminPasswordReplace
 	}
 	value := password.GetValue()
+	saved := stored.GetValue()
+	if password.GetRawRef() != "" && password.GetRawRef() == stored.GetRawRef() && password.Type() == stored.Type() {
+		// The same reference can resolve differently during request decoding
+		// and the database read. Only migrate confirmed legacy plaintext.
+		if saved != "" && !encrypt.IsPasswordHash(saved) && subtle.ConstantTimeCompare([]byte(saved), []byte(value)) == 1 {
+			return adminPasswordRehashLegacy
+		}
+		return adminPasswordPreserve
+	}
+	if auth.IsEnabled || (value == "" && stored.IsFromSecret()) {
+		return adminPasswordReplace
+	}
 	if value == "" {
-		// SecretVar has already resolved the reference and discarded its wire value.
-		// Only a fixed placeholder echoed by the dashboard signals preservation.
-		// A newly supplied reference that fails to resolve must be rejected.
+		// Older rows hold only a hash, so there is no reference to compare.
+		// SecretVar discarded the wire value. Only a fixed placeholder in the
+		// original payload signals preservation here.
 		var raw struct {
 			Auth struct {
 				Password struct {
@@ -1835,7 +1852,6 @@ func getAdminPasswordAction(auth *authConfigWithSetupToken, stored *schemas.Secr
 		}
 		return adminPasswordReplace
 	}
-	saved := stored.GetValue()
 	if encrypt.IsPasswordHash(saved) {
 		if match, err := encrypt.CompareHash(saved, value); err == nil && match {
 			return adminPasswordPreserve

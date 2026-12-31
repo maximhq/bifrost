@@ -7301,11 +7301,13 @@ func (s *RDBConfigStore) UpdateAuthConfig(ctx context.Context, config *AuthConfi
 		}).Error; err != nil {
 			return err
 		}
-		if err := tx.Save(&tables.TableGovernanceConfig{
-			Key:   tables.ConfigAdminPasswordKey,
-			Value: config.AdminPassword.GetValue(),
-		}).Error; err != nil {
-			return err
+		if config.AdminPassword != nil {
+			if err := tx.Save(&tables.TableGovernanceConfig{
+				Key:   tables.ConfigAdminPasswordKey,
+				Value: config.AdminPassword.GetValue(),
+			}).Error; err != nil {
+				return err
+			}
 		}
 		if err := tx.Save(&tables.TableGovernanceConfig{
 			Key:   tables.ConfigIsAuthEnabledKey,

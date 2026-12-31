@@ -2031,6 +2031,125 @@ func TestUpdateConfig_RejectsInvalidAdminPasswordBeforeSaving(t *testing.T) {
 	}
 }
 
+func TestUpdateConfig_StoredAdminPasswordReference(t *testing.T) {
+	SetLogger(&mockLogger{})
+	const key = "BIFROST_TEST_STORED_ADMIN_PASSWORD"
+	const password = "Previous-Pass-123!"
+	hash, err := encrypt.Hash(password)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, ref                      string
+		missingAtGet, missingDuringPut bool
+	}{
+		{name: "missing before GET", ref: "env." + key, missingAtGet: true},
+		{name: "missing after GET", ref: "env." + key},
+		{name: "vault missing before GET", ref: "vault.dashboard/password", missingAtGet: true},
+		{name: "vault missing after GET", ref: "vault.dashboard/password"},
+		{name: "vault missing during PUT", ref: "vault.dashboard/password", missingDuringPut: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldHook := schemas.VaultResolveHook
+			t.Cleanup(func() { schemas.VaultResolveHook = oldHook })
+			var vaultValue string
+			var expireAfterLookup bool
+			schemas.VaultResolveHook = func(_ context.Context, value *string) error {
+				if *value != tc.ref || vaultValue == "" {
+					return errors.New("secret unavailable")
+				}
+				*value = vaultValue
+				if expireAfterLookup {
+					vaultValue = ""
+					expireAfterLookup = false
+				}
+				return nil
+			}
+			setSecret := func(value string) {
+				t.Setenv(key, value)
+				vaultValue = value
+			}
+			setSecret(hash)
+			if tc.missingAtGet {
+				setSecret("")
+			}
+			store := newRealOAuth2Store(t)
+			// Seed the original reference verbatim, without resolving it first.
+			require.NoError(t, store.UpdateAuthConfig(t.Context(), &configstore.AuthConfig{
+				IsEnabled: true, AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: &schemas.SecretVar{Val: tc.ref},
+			}))
+			cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+			h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+			getPassword := func() json.RawMessage {
+				t.Helper()
+				get := putConfigCtx("")
+				get.Request.Header.SetMethod("GET")
+				h.getConfig(get)
+				require.Equal(t, fasthttp.StatusOK, get.Response.StatusCode())
+				var result struct {
+					Auth struct {
+						Password json.RawMessage `json:"admin_password"`
+					} `json:"auth_config"`
+				}
+				require.NoError(t, json.Unmarshal(get.Response.Body(), &result))
+				require.Contains(t, string(result.Auth.Password), tc.ref)
+				return result.Auth.Password
+			}
+			echo := getPassword()
+			if tc.missingDuringPut {
+				// Only the request decoder can still resolve the reference.
+				expireAfterLookup = true
+			} else {
+				setSecret("")
+			}
+			disable := putConfigCtx(fmt.Sprintf(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":false,"admin_password":%s}}`, echo))
+			h.updateConfig(disable)
+			require.Equal(t, fasthttp.StatusOK, disable.Response.StatusCode(), string(disable.Response.Body()))
+			require.False(t, cfg.AuthSettings().IsEnabled)
+			var row configtables.TableGovernanceConfig
+			require.NoError(t, store.DB().Where("key = ?", configtables.ConfigAdminPasswordKey).First(&row).Error)
+			require.Equal(t, tc.ref, row.Value)
+
+			setSecret(hash)
+			enable := putConfigCtx(fmt.Sprintf(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":true,"admin_password":%s,"current_password":%q}}`, getPassword(), password))
+			enable.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+			h.updateConfig(enable)
+			require.Equal(t, fasthttp.StatusOK, enable.Response.StatusCode(), string(enable.Response.Body()))
+			require.True(t, cfg.AuthSettings().IsEnabled)
+			require.Equal(t, tc.ref, cfg.AuthSettings().AdminPassword.GetRawRef())
+			login := putConfigCtx(`{"username":"admin","password":"` + password + `"}`)
+			(&SessionHandler{configStore: store}).login(login)
+			require.Equal(t, fasthttp.StatusOK, login.Response.StatusCode(), string(login.Response.Body()))
+		})
+	}
+}
+
+func TestUpdateConfig_RejectsDifferentUnresolvedAdminPasswordReference(t *testing.T) {
+	SetLogger(&mockLogger{})
+	t.Setenv("BIFROST_TEST_STORED_ADMIN_PASSWORD", "")
+	t.Setenv("BIFROST_TEST_NEW_ADMIN_PASSWORD", "")
+	store := newRealOAuth2Store(t)
+	const storedRef = "env.BIFROST_TEST_STORED_ADMIN_PASSWORD"
+	require.NoError(t, store.UpdateAuthConfig(t.Context(), &configstore.AuthConfig{
+		IsEnabled: true, AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: &schemas.SecretVar{Val: storedRef},
+	}))
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+	for _, password := range []string{
+		`{"value":"","ref":"env.BIFROST_TEST_NEW_ADMIN_PASSWORD","type":"env"}`,
+		`{"value":"<REDACTED>","ref":"env.BIFROST_TEST_NEW_ADMIN_PASSWORD","type":"env"}`,
+		`{"value":"","ref":"env.BIFROST_TEST_STORED_ADMIN_PASSWORD","type":"vault"}`,
+	} {
+		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":false,"admin_password":` + password + `}}`)
+		h.updateConfig(ctx)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		require.Contains(t, string(ctx.Response.Body()), "resolved to an empty value")
+	}
+	saved, err := store.GetAuthConfig(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, saved)
+	assert.True(t, saved.IsEnabled)
+	assert.Equal(t, storedRef, saved.AdminPassword.GetRawRef())
+}
+
 func TestUpdateConfig_AdminPasswordWhileDisablingAuth(t *testing.T) {
 	SetLogger(&mockLogger{})
 	const ref = `{"value":"<REDACTED>","ref":"env.BIFROST_TEST_ADMIN_PASSWORD","type":"env"}`

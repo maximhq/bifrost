@@ -233,6 +233,28 @@ func readStoredComplexityRouterSettings(t *testing.T, db *gorm.DB) *ComplexityAn
 	return settings
 }
 
+func TestRDBConfigStore_UpdateAuthConfigWithoutAdminPassword(t *testing.T) {
+	store := setupRDBTestStore(t)
+	auth := &AuthConfig{AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: schemas.NewSecretVar("original"), IsEnabled: true}
+	require.NoError(t, store.UpdateAuthConfig(t.Context(), auth))
+
+	// Another writer replaces the password after this caller's read.
+	update := auth.WithoutAdminPassword()
+	update.AdminUserName = schemas.NewSecretVar("renamed")
+	update.IsEnabled = false
+	require.Equal(t, "original", auth.AdminPassword.GetValue())
+	auth.AdminPassword = schemas.NewSecretVar("rotated")
+	require.NoError(t, store.UpdateAuthConfig(t.Context(), auth))
+	require.NoError(t, store.UpdateAuthConfig(t.Context(), update))
+
+	saved, err := store.GetAuthConfig(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, saved)
+	assert.Equal(t, "rotated", saved.AdminPassword.GetValue())
+	assert.Equal(t, "renamed", saved.AdminUserName.GetValue())
+	assert.False(t, saved.IsEnabled)
+}
+
 func TestRDBConfigStore_UpsertModelPricesSyncsIsDeprecated(t *testing.T) {
 	store := setupRDBTestStore(t)
 	require.NoError(t, store.DB().AutoMigrate(&tables.TableModelPricing{}))

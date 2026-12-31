@@ -3304,6 +3304,13 @@ type AuthConfig struct {
 	IsEnabled     bool               `json:"is_enabled"`
 }
 
+// WithoutAdminPassword returns a copy for UpdateAuthConfig that leaves the
+// stored password row untouched, even when its secret reference cannot resolve.
+func (c AuthConfig) WithoutAdminPassword() *AuthConfig {
+	c.AdminPassword = nil
+	return &c
+}
+
 // ConfigMap maps provider names to their configurations.
 type ConfigMap map[schemas.ModelProvider]ProviderConfig
 
