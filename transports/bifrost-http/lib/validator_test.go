@@ -983,13 +983,23 @@ func TestValidateConfigSchema_Entity_ParentNeedsTypeAndID(t *testing.T) {
 	}
 }
 
-// TestValidateConfigSchema_TeamsAndCustomersSectionsRejected checks that the schema no longer
-// accepts governance.teams or governance.customers.
-func TestValidateConfigSchema_TeamsAndCustomersSectionsRejected(t *testing.T) {
+// TestValidateConfigSchema_TeamsAndCustomersSections checks that the deprecated governance.teams and
+// governance.customers lists are accepted, and that each row still needs an id and a name.
+func TestValidateConfigSchema_TeamsAndCustomersSections(t *testing.T) {
 	for _, section := range []string{"teams", "customers"} {
-		invalidConfig := `{"governance": {"` + section + `": [{"id": "x-1", "name": "X"}]}}`
-		if err := ValidateConfigSchema([]byte(invalidConfig), loadLocalSchema(t)); err == nil {
-			t.Errorf("expected governance.%s to fail validation", section)
+		for row, valid := range map[string]bool{
+			`{"id": "x-1", "name": "X"}`: true,
+			`{"name": "X"}`:              false,
+			`{"id": "x-1"}`:              false,
+		} {
+			config := `{"governance": {"` + section + `": [` + row + `]}}`
+			err := ValidateConfigSchema([]byte(config), loadLocalSchema(t))
+			if valid && err != nil {
+				t.Errorf("governance.%s with %s failed validation: %v", section, row, err)
+			}
+			if !valid && err == nil {
+				t.Errorf("expected governance.%s with %s to fail validation", section, row)
+			}
 		}
 	}
 }

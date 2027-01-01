@@ -1117,12 +1117,229 @@
       "type": "object",
       "description": "Governance configuration for budgets, rate limits, customers, teams and virtual keys",
       "properties": {
+        "customers": {
+          "type": "array",
+          "deprecated": true,
+          "description": "Deprecated: use governance.entities.customer. Converted in memory when the gateway starts. Customer configurations",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Customer ID"
+              },
+              "name": {
+                "type": "string",
+                "description": "Customer name"
+              },
+              "budgets": {
+                "type": "array",
+                "description": "Inline budget configurations for this customer. Each entry must have a unique reset_duration. Mutually exclusive with budget_id.",
+                "items": {
+                  "$ref": "#/$defs/budget_line"
+                }
+              },
+              "budget_id": {
+                "type": "string",
+                "description": "Single budget reference (pre-declared in governance.budgets). Deprecated in favour of inline budgets."
+              },
+              "rate_limit_id": {
+                "type": "string",
+                "description": "Associated rate limit ID"
+              },
+              "access_profile": {
+                "type": "string",
+                "description": "Name of the access profile (defined in access_profiles) this customer holds. The profile governs everything under the customer and replaces its own budgets and rate limit, so it cannot be combined with them. Under source_of_truth \"split\" the declaration is applied when it is new or changed and dashboard changes are kept otherwise; under \"config.json\" it is enforced on every startup and an entry without access_profile has its profile removed."
+              },
+              "calendar_aligned": {
+                "type": "boolean",
+                "description": "Snap the customer's budget and rate-limit reset windows to clean calendar boundaries (day, week, month, year)",
+                "default": false
+              },
+              "virtual_key_count": {
+                "type": "integer",
+                "description": "Computed count of virtual keys associated with this customer",
+                "minimum": 0,
+                "readOnly": true
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ],
+            "not": {
+              "required": [
+                "budgets",
+                "budget_id"
+              ]
+            },
+            "additionalProperties": false
+          }
+        },
+        "teams": {
+          "type": "array",
+          "deprecated": true,
+          "description": "Deprecated: use governance.entities.team. Converted in memory when the gateway starts. Team configurations",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Team ID"
+              },
+              "name": {
+                "type": "string",
+                "description": "Team name"
+              },
+              "source_id": {
+                "type": "string",
+                "description": "Optional external source identifier (e.g. SCIM group ID) used to map this team to an upstream system. Unique when set."
+              },
+              "customer_id": {
+                "type": "string",
+                "description": "Associated customer ID"
+              },
+              "budget_id": {
+                "type": "string",
+                "description": "Associated budget ID"
+              },
+              "rate_limit_id": {
+                "type": "string",
+                "description": "Associated rate limit ID"
+              },
+              "business_unit_id": {
+                "type": "string",
+                "description": "Associated business unit ID"
+              },
+              "profile": {
+                "type": "object",
+                "description": "Team profile data"
+              },
+              "config": {
+                "type": "object",
+                "description": "Team configuration data"
+              },
+              "claims": {
+                "type": "object",
+                "description": "Team claims data"
+              },
+              "access_profile": {
+                "type": "string",
+                "description": "Name of the access profile (defined in access_profiles) this team holds. The profile governs everything under the team and replaces its own budgets and rate limit, so it cannot be combined with them. Under source_of_truth \"split\" the declaration is applied when it is new or changed and dashboard changes are kept otherwise; under \"config.json\" it is enforced on every startup and an entry without access_profile has its profile removed."
+              },
+              "calendar_aligned": {
+                "type": "boolean",
+                "description": "Snap the team's budget and rate-limit reset windows to clean calendar boundaries (day, week, month, year)",
+                "default": false
+              },
+              "disable_content_logging": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "Team-level override of content logging for requests made by or through this team. Omit to inherit. Precedence, highest first: business unit, team, user, then the credential (virtual key, provider key and access profile, where any that says true wins), then client.disable_content_logging. So a team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. The x-bf-disable-content-logging request header, when client.allow_per_request_content_storage_override is on, still takes precedence for the log store."
+              },
+              "virtual_key_count": {
+                "type": "integer",
+                "description": "Computed count of virtual keys associated with this team",
+                "minimum": 0,
+                "readOnly": true
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "business_units": {
+          "type": "array",
+          "deprecated": true,
+          "description": "Deprecated: use governance.entities.business_unit. Converted in memory when the gateway starts. Business unit configurations with optional team assignments",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Business unit ID"
+              },
+              "name": {
+                "type": "string",
+                "description": "Business unit name"
+              },
+              "budgets": {
+                "type": "array",
+                "description": "Inline budget configurations for this business unit, matched by id. One budget per reset_duration is recommended. Only the business unit's own calendar_aligned is read; calendar_aligned on an entry is ignored.",
+                "items": {
+                  "$ref": "#/$defs/budget_line"
+                }
+              },
+              "budget_id": {
+                "type": "string",
+                "description": "Deprecated: use budgets. ID of a budget declared in governance.budgets that this business unit holds, alongside any inline budgets."
+              },
+              "calendar_aligned": {
+                "type": "boolean",
+                "description": "When true, the business unit's budgets and rate limit reset at calendar boundaries (start of hour, day, week, month, quarter or year) instead of rolling windows.",
+                "default": false
+              },
+              "rate_limit_id": {
+                "type": "string",
+                "description": "Associated rate limit ID"
+              },
+              "profile": {
+                "type": "object",
+                "description": "Business unit profile data"
+              },
+              "config": {
+                "type": "object",
+                "description": "Business unit configuration data"
+              },
+              "claims": {
+                "type": "object",
+                "description": "Business unit claims data"
+              },
+              "access_profile": {
+                "type": "string",
+                "description": "Name of the access profile (defined in access_profiles) this business unit holds. The profile governs everything under the business unit and replaces its own budgets and rate limit, so it cannot be combined with them. Under source_of_truth \"split\" the declaration is applied when it is new or changed and dashboard changes are kept otherwise; under \"config.json\" it is enforced on every startup and an entry without access_profile has its profile removed."
+              },
+              "team_ids": {
+                "type": "array",
+                "description": "Team IDs to assign to this business unit",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        },
         "budgets": {
           "type": "array",
           "description": "Budget configurations",
           "items": {
             "type": "object",
             "properties": {
+              "team_id": {
+                "type": "string",
+                "deprecated": true,
+                "description": "Deprecated: use owner_type and owner_id. ID of the team this budget belongs to (mutually exclusive with virtual_key_id and provider_config_id)"
+              },
+              "customer_id": {
+                "type": "string",
+                "deprecated": true,
+                "description": "Deprecated: use owner_type and owner_id. ID of the customer this budget belongs to (mutually exclusive with the other owner IDs)"
+              },
+              "business_unit_id": {
+                "type": "string",
+                "deprecated": true,
+                "description": "Deprecated: use owner_type and owner_id. ID of the business unit this budget belongs to."
+              },
               "id": {
                 "type": "string",
                 "description": "Budget ID"
@@ -1655,8 +1872,106 @@
           "type": "array",
           "description": "Virtual key configurations",
           "items": {
+            "allOf": [
+              {
+                "$comment": "A virtual key belongs to at most one owner: team_id and customer_id cannot both name one.",
+                "not": {
+                  "allOf": [
+                    {
+                      "required": [
+                        "team_id"
+                      ],
+                      "properties": {
+                        "team_id": {
+                          "pattern": "\\S"
+                        }
+                      }
+                    },
+                    {
+                      "required": [
+                        "customer_id"
+                      ],
+                      "properties": {
+                        "customer_id": {
+                          "pattern": "\\S"
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "$comment": "A virtual key belongs to at most one owner: team_id and business_unit_id cannot both name one.",
+                "not": {
+                  "allOf": [
+                    {
+                      "required": [
+                        "team_id"
+                      ],
+                      "properties": {
+                        "team_id": {
+                          "pattern": "\\S"
+                        }
+                      }
+                    },
+                    {
+                      "required": [
+                        "business_unit_id"
+                      ],
+                      "properties": {
+                        "business_unit_id": {
+                          "pattern": "\\S"
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "$comment": "A virtual key belongs to at most one owner: customer_id and business_unit_id cannot both name one.",
+                "not": {
+                  "allOf": [
+                    {
+                      "required": [
+                        "customer_id"
+                      ],
+                      "properties": {
+                        "customer_id": {
+                          "pattern": "\\S"
+                        }
+                      }
+                    },
+                    {
+                      "required": [
+                        "business_unit_id"
+                      ],
+                      "properties": {
+                        "business_unit_id": {
+                          "pattern": "\\S"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
             "type": "object",
             "properties": {
+              "team_id": {
+                "type": "string",
+                "deprecated": true,
+                "description": "Deprecated: use owner. Associated team ID (mutually exclusive with customer_id and business_unit_id)"
+              },
+              "customer_id": {
+                "type": "string",
+                "deprecated": true,
+                "description": "Deprecated: use owner. Associated customer ID (mutually exclusive with team_id and business_unit_id)"
+              },
+              "business_unit_id": {
+                "type": "string",
+                "deprecated": true,
+                "description": "Deprecated: use owner. Associated business unit ID (mutually exclusive with team_id and customer_id)"
+              },
               "id": {
                 "type": "string",
                 "description": "Virtual key ID"
