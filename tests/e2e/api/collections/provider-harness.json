@@ -405488,6 +405488,104 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "606. Bedrock invoke routes refuse a url image source (#9528 / PR #10947)",
+      "description": "POST /bedrock/model/{modelId}/invoke and /invoke-with-response-stream take Claude's native Anthropic Messages body, and InvokeModel accepts only base64 image sources for Claude. An image block with a url source fails the request decode, so both routes answer 400 before any provider call, as Bedrock does, and the response never contains the image URL (a pre-signed URL's query is a credential). Case 1 pins the non-streaming route and case 2 the streaming route. Go-level pin: TestInvokeRequest_UnforwardableImageIsRejected.",
+      "item": [
+        {
+          "name": "[EXPECT-400] 606.1 Bedrock invoke: url image source is refused with a 400 (Haiku 4.5)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('invoke: a url image source is refused with a 400 that does not echo the URL', function () {",
+                  "  pm.expect(pm.response.code, 'expected exactly 400, got ' + pm.response.code + ': ' + pm.response.text()).to.equal(400);",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(text, 'expected the invalid-request body, got: ' + text).to.include('Invalid JSON');",
+                  "  pm.expect(text, 'the error must not echo the image URL').to.not.include('example.com');",
+                  "  pm.expect(text, 'the error must not echo the image URL query').to.not.include('X-Amz-Signature');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"anthropic_version\": \"bedrock-2023-05-31\",\n  \"max_tokens\": 32,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"What animal is in the image? Answer with one word. If no image is provided, answer exactly: NOT_PROVIDED\"\n        },\n        {\n          \"type\": \"image\",\n          \"source\": {\n            \"type\": \"url\",\n            \"url\": \"https://example.com/cat.png?X-Amz-Signature=harness-secret\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-haiku-4-5-20251001-v1:0/invoke",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "invoke"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] 606.2 Bedrock invoke-with-response-stream: url image source is refused with a 400 (Haiku 4.5)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('invoke-with-response-stream: a url image source is refused with a 400 that does not echo the URL', function () {",
+                  "  pm.expect(pm.response.code, 'expected exactly 400, got ' + pm.response.code + ': ' + pm.response.text()).to.equal(400);",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(text, 'expected the invalid-request body, got: ' + text).to.include('Invalid JSON');",
+                  "  pm.expect(text, 'the error must not echo the image URL').to.not.include('example.com');",
+                  "  pm.expect(text, 'the error must not echo the image URL query').to.not.include('X-Amz-Signature');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"anthropic_version\": \"bedrock-2023-05-31\",\n  \"max_tokens\": 32,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"What animal is in the image? Answer with one word. If no image is provided, answer exactly: NOT_PROVIDED\"\n        },\n        {\n          \"type\": \"image\",\n          \"source\": {\n            \"type\": \"url\",\n            \"url\": \"https://example.com/cat.png?X-Amz-Signature=harness-secret\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-haiku-4-5-20251001-v1:0/invoke-with-response-stream",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "invoke-with-response-stream"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

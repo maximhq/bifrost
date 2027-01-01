@@ -206,12 +206,9 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 
 	switch *aux.Type {
 	case "image":
-		// InvokeModel takes only base64 image sources for Claude; Bedrock answers
-		// a url source with 400 "URL content sources are not yet supported for
-		// this model". Fail the request the same way rather than dropping the
-		// block, which sent the rest of the prompt without the image and answered
-		// 200. Errors never echo the URL: a pre-signed URL's query is a bearer
-		// credential.
+		// InvokeModel takes only base64 image sources for Claude, so any other
+		// source fails the decode. Errors never echo the URL: a pre-signed URL's
+		// query is a bearer credential.
 		if err := validateAnthropicImageSourceForInvoke(aux.Source); err != nil {
 			return err
 		}
@@ -342,8 +339,7 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 // source on the InvokeModel ingress. Only an inline base64 source can be sent on;
 // a missing source, a url or file source, or a base64 source without data is an
 // error, so the caller gets a 4xx instead of a request that reaches the model
-// without the image. A source with data and no type is accepted as base64, as
-// before.
+// without the image. A source with data and no type is accepted as base64.
 func validateAnthropicImageSourceForInvoke(source *anthropicInvokeSource) error {
 	if source == nil {
 		return fmt.Errorf("image block requires a source")

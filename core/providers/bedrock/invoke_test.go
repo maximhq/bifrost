@@ -703,10 +703,9 @@ func TestBedrockContentBlock_AnthropicImageNormalized(t *testing.T) {
 	assert.Equal(t, pngBase64Fixture, *block.Image.Source.Bytes)
 }
 
-// TestInvokeRequest_UnforwardableImageIsRejected covers #9528: an image block
-// InvokeModel cannot take (a url source, a source without data) failed nothing and
-// was dropped, so the request reached the model without the image and answered 200.
-// Bedrock refuses a url source with 400; Bifrost now fails the request too.
+// TestInvokeRequest_UnforwardableImageIsRejected checks that an image block
+// InvokeModel cannot take fails the decode and that the error does not echo the
+// image URL.
 func TestInvokeRequest_UnforwardableImageIsRejected(t *testing.T) {
 	const secretURL = "https://example.com/cat.png?X-Amz-Signature=secret"
 	cases := map[string]struct {
