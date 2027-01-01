@@ -21,11 +21,13 @@ class ExposedOperationIDs(unittest.TestCase):
         s = spec(**{
             "/api/providers": {"get": {"operationId": "listProviders"}, "parameters": []},
             "/api/teams": {"get": {"operationId": "listTeamsLegacy", "deprecated": True}},
+            "/api/governance/teams": {"get": {"operationId": "listTeams", "deprecated": True, "x-bifrost-mcp": True}},
+            "/api/customers": {"get": {"operationId": "listCustomersAlias", "deprecated": True, "x-bifrost-mcp": True, "x-bifrost-successor": "/api/governance/customers"}},
             "/v1/chat/completions": {"post": {"operationId": "chatCompletion"}},
             "/api/version": {"get": {}},
             "/api/governance/users": {"get": {"operationId": "listUsers", "x-mint": {"metadata": {"tag": "Enterprise"}}}},
         })
-        self.assertEqual(check.exposed_operation_ids(s), {"listProviders"})
+        self.assertEqual(check.exposed_operation_ids(s), {"listProviders", "listTeams"})
 
 
 class UnannouncedRemovals(unittest.TestCase):
