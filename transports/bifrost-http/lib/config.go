@@ -3894,11 +3894,16 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 				if existingClientConfig.ConfigHash != fileHash {
 					if legacy, err := configstore.MCPClientHashMatchesLegacy(fileClientRow, existingClientConfig.ConfigHash, existingClientConfig.IsCodeModeClient); err == nil && legacy {
 						// Same file client, hashed by an older build: keep the stored edits and move the stored
-						// hash to the current form so this runs once. That build never stored the file's prices,
-						// so when the file prices a tool the stored row does not, the stored row with those
-						// prices added (a stored price wins) and the new hash is one update, like a file edit.
+						// hash to the current form so this runs once. A build that did not hash prices never
+						// stored the file's, so when the file prices a tool the stored row does not, the stored
+						// row with those prices added (a stored price wins) and the new hash is one update, like
+						// a file edit. A build that hashed prices stored them, so a missing one was deleted.
 						logger.Debug("MCP client %q carries a hash from an older build, keeping DB config", newClientConfig.Name)
-						if row, filled := mcpClientRowWithFilePrices(existingClientConfig, newClientConfig.ToolPricing, fileHash); filled {
+						filePrices := newClientConfig.ToolPricing
+						if pricedHash, err := configstore.MCPClientLegacyHash(fileClientRow); err == nil && pricedHash == existingClientConfig.ConfigHash {
+							filePrices = nil
+						}
+						if row, filled := mcpClientRowWithFilePrices(existingClientConfig, filePrices, fileHash); filled {
 							clientConfigsToUpdate = append(clientConfigsToUpdate, row)
 						} else {
 							clientHashUpgrades[existingClientConfig.ID] = [2]string{existingClientConfig.ConfigHash, fileHash}
@@ -4233,6 +4238,7 @@ func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreT
 		ToolSyncInterval:       int(clientConfig.ToolSyncInterval / time.Second),
 		MaxProtocolVersion:     clientConfig.MaxProtocolVersion,
 		ToolExecutionTimeout:   int(math.Ceil(clientConfig.ToolExecutionTimeout.Seconds())),
+		MaxInstructionsLength:  clientConfig.MaxInstructionsLength,
 		ToolPricing:            clientConfig.ToolPricing,
 		AllowByDefault:         clientConfig.AllowByDefault,
 		Disabled:               clientConfig.Disabled,

@@ -62,8 +62,10 @@ func TestGenerateMCPClientHash_EndpointSlug(t *testing.T) {
 		return h
 	}
 
-	assert.Equal(t, "4e079178fdf0b46b348e3f1b415589e6bd519a73a280faf9200ad204ad389edf", hash(""),
-		"an omitted slug must not move existing stored hashes")
+	legacy, err := MCPClientLegacyHash(base(""))
+	require.NoError(t, err)
+	assert.Equal(t, "4e079178fdf0b46b348e3f1b415589e6bd519a73a280faf9200ad204ad389edf", legacy,
+		"an omitted slug must not move the hash the formula had before the field")
 	assert.NotEqual(t, hash(""), hash("custom"), "declaring a slug must drift the hash")
 	assert.NotEqual(t, hash("custom"), hash("other"), "changing a declared slug must drift the hash")
 	assert.Equal(t, hash("my-slug"), hash("My Slug"), "spellings of the same slug must hash the same")
@@ -85,8 +87,10 @@ func TestGenerateMCPClientHash_ToolSyncIntervalAndExecutionTimeout(t *testing.T)
 		return h
 	}
 
-	assert.Equal(t, "4e079178fdf0b46b348e3f1b415589e6bd519a73a280faf9200ad204ad389edf", hash(0, 0),
-		"unset values must not move existing stored hashes")
+	legacy, err := MCPClientLegacyHash(tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "headers"})
+	require.NoError(t, err)
+	assert.Equal(t, "4e079178fdf0b46b348e3f1b415589e6bd519a73a280faf9200ad204ad389edf", legacy,
+		"unset values must not move the hash the formula had before the fields")
 	assert.NotEqual(t, hash(0, 0), hash(60, 0), "declaring tool_sync_interval must drift the hash")
 	assert.NotEqual(t, hash(60, 0), hash(120, 0), "changing tool_sync_interval must drift the hash")
 	assert.NotEqual(t, hash(0, 0), hash(0, 30), "declaring tool_execution_timeout must drift the hash")
@@ -708,6 +712,12 @@ func TestMCPClientHashMatchesLegacy(t *testing.T) {
 		require.NoError(t, err)
 		return h
 	}
+	older := func(m tables.TableMCPClient) string {
+		t.Helper()
+		h, err := MCPClientLegacyHash(m)
+		require.NoError(t, err)
+		return h
+	}
 	match := func(m tables.TableMCPClient, stored string, storedCodeMode bool) bool {
 		t.Helper()
 		ok, err := MCPClientHashMatchesLegacy(m, stored, storedCodeMode)
@@ -723,16 +733,16 @@ func TestMCPClientHashMatchesLegacy(t *testing.T) {
 	}
 	prices := map[string]float64{"search": 0.25}
 	priced := without(true, prices)
-	preCodeMode := hash(without(false, nil))
-	prePricing := hash(without(true, nil))
-	require.NotEqual(t, preCodeMode, hash(row), "fixture check: the formula changed for a code-mode client")
-	require.NotEqual(t, prePricing, hash(priced), "fixture check: the formula changed for a priced client")
+	preCodeMode := older(without(false, nil))
+	prePricing := older(without(true, nil))
+	require.NotEqual(t, preCodeMode, older(row), "fixture check: the formula changed for a code-mode client")
+	require.NotEqual(t, prePricing, older(priced), "fixture check: the formula changed for a priced client")
 
 	// Code mode alone, as before tool_pricing joined the hash.
 	assert.True(t, match(row, preCodeMode, true), "the same code-mode client under the old formula")
 	assert.False(t, match(row, hash(row), true), "a current hash is not a legacy one")
 	assert.False(t, match(row, "", true), "no stored hash")
-	assert.False(t, match(without(false, nil), preCodeMode, false), "a client without code mode hashes the same under both formulas")
+	assert.True(t, match(without(false, nil), preCodeMode, false), "a client without code mode hashes the same under both older formulas, so the stored one is the same file")
 	assert.False(t, match(row, preCodeMode, false), "config.json turning code mode on for a stored client without it is a file edit")
 	edited := row
 	edited.ToolsToExecute = []string{"echo"}
@@ -740,10 +750,10 @@ func TestMCPClientHashMatchesLegacy(t *testing.T) {
 
 	// Tool pricing, alone and with code mode.
 	assert.True(t, match(priced, prePricing, true), "a priced code-mode client hashed without its prices")
-	assert.True(t, match(without(false, prices), hash(without(false, nil)), false), "a priced client without code mode hashed without its prices")
+	assert.True(t, match(without(false, prices), older(without(false, nil)), false), "a priced client without code mode hashed without its prices")
 	assert.True(t, match(priced, preCodeMode, true), "a priced code-mode client hashed without prices or code mode")
 	assert.False(t, match(priced, preCodeMode, false), "config.json turning code mode on is a file edit, priced or not")
-	assert.False(t, match(priced, hash(without(false, prices)), true), "no build hashed prices without code mode")
+	assert.False(t, match(priced, older(without(false, prices)), true), "no build hashed prices without code mode")
 	assert.False(t, match(priced, hash(priced), true), "a current priced hash is not a legacy one")
 	pricedEdit := without(true, prices)
 	pricedEdit.ToolsToExecute = []string{"echo"}

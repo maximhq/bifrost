@@ -1,3 +1,4 @@
+- fix: configstore - hash six more MCP client fields so config.json edits to only those are applied [@kunalgoesbyken](https://github.com/kunalgoesbyken)
 - fix: configstore, jobaccounting - a batch job created through a key alias keeps the alias target in the new `batch_jobs.target_model` column and settles under it
 - fix: model catalog - keep configured vLLM names routable during partial model discovery
 - fix: model catalog - match vLLM names and aliases to the key that contributed each model

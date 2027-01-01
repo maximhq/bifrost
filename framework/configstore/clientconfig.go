@@ -2506,10 +2506,69 @@ func GeneratePricingOverrideHash(p tables.TablePricingOverride) (string, error) 
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
+// mcpClientHashFormat marks the hash of a build that hashes tools_to_auto_execute, allowed_extra_headers,
+// is_ping_available, allow_by_default, require_public_target and max_instructions_length. It is written for
+// every client, because a client that leaves all six at their defaults would otherwise hash the same before
+// and after: MCPClientHashMatchesLegacy could not tell a stored hash from an older build (keep the stored
+// edits) from one of this build (the file changed, apply it).
+const mcpClientHashFormat = "mcp_client_hash_format:2;"
+
 // GenerateMCPClientHash generates a SHA256 hash for an MCP client.
 // This is used to detect changes to MCP clients between config.json and database.
 // Skips: ID (autoIncrement), ClientID (system-assigned), CreatedAt, UpdatedAt (dynamic fields)
 func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
+	hash, err := mcpClientHashBase(m)
+	if err != nil {
+		return "", err
+	}
+	// Lists are sorted: their order carries no meaning, and an empty list allows nothing, as an omitted
+	// one does. is_ping_available is written only when false: a missing value means the server is pinged,
+	// and the store reads a missing column back as true, so a row and the file it came from hash alike.
+	for _, list := range []struct {
+		label string
+		value schemas.WhiteList
+	}{{"tools_to_auto_execute:", m.ToolsToAutoExecute}, {"allowed_extra_headers:", m.AllowedExtraHeaders}} {
+		if len(list.value) == 0 {
+			continue
+		}
+		data, err := sortedStringsJSON(list.value)
+		if err != nil {
+			return "", err
+		}
+		hash.Write([]byte(list.label))
+		hash.Write(data)
+	}
+	if m.IsPingAvailable != nil && !*m.IsPingAvailable {
+		hash.Write([]byte("is_ping_available:false"))
+	}
+	if m.AllowByDefault {
+		hash.Write([]byte("allow_by_default:true"))
+	}
+	if m.RequirePublicTarget {
+		hash.Write([]byte("require_public_target:true"))
+	}
+	if m.MaxInstructionsLength > 0 {
+		hash.Write([]byte("max_instructions_length:" + strconv.Itoa(m.MaxInstructionsLength)))
+	}
+	hash.Write([]byte(mcpClientHashFormat))
+
+	// will enable it in the future with a migration
+	// hash.Write([]byte("disabled:" + strconv.FormatBool(m.Disabled)))
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// MCPClientLegacyHash is the hash the last builds before mcpClientHashFormat stored for the client. Those
+// builds hashed tool_pricing and stored it, unlike the older ones MCPClientHashMatchesLegacy also recognises.
+func MCPClientLegacyHash(m tables.TableMCPClient) (string, error) {
+	hash, err := mcpClientHashBase(m)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// mcpClientHashBase writes every field that was hashed before mcpClientHashFormat.
+func mcpClientHashBase(m tables.TableMCPClient) (hash.Hash, error) {
 	hash := sha256.New()
 
 	// Hash Name
@@ -2531,7 +2590,7 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 	if m.StdioConfig != nil {
 		data, err := sonic.Marshal(m.StdioConfig)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		hash.Write(data)
 	}
@@ -2540,7 +2599,7 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 	if m.TLSConfig != nil {
 		data, err := sonic.Marshal(m.TLSConfig)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		hash.Write(data)
 	}
@@ -2552,7 +2611,7 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 		sort.Strings(sortedTools)
 		data, err := sonic.Marshal(sortedTools)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		hash.Write(data)
 	}
@@ -2641,7 +2700,7 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 			// JSON keeps entry boundaries: ["a,b"] and ["a","b"] hash apart.
 			data, err := sonic.Marshal([]string(list.value))
 			if err != nil {
-				return "", err
+				return nil, err
 			}
 			hash.Write([]byte(list.name + ":"))
 			hash.Write(data)
@@ -2656,7 +2715,7 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 		sort.Strings(sortedKeys)
 		data, err := sonic.Marshal(sortedKeys)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		hash.Write(data)
 	}
@@ -2672,7 +2731,7 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 	} else if m.PendingOAuthConfig != nil {
 		data, err := json.Marshal(m.PendingOAuthConfig)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		hash.Write(data)
 	}
@@ -2685,7 +2744,7 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 	} else if m.TokenExchange != nil {
 		data, err := json.Marshal(m.TokenExchange)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		hash.Write(data)
 	}
@@ -2696,7 +2755,7 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 	} else if m.ClientCredentials != nil {
 		data, err := json.Marshal(m.ClientCredentials)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		hash.Write(data)
 	}
@@ -2707,7 +2766,7 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 	} else if m.AWSSigV4 != nil {
 		data, err := json.Marshal(m.AWSSigV4)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		hash.Write(data)
 	}
@@ -2802,27 +2861,35 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 		fmt.Fprintf(hash, "tool_pricing:%d:%s=%s;", len(tool), tool, price)
 	}
 
-	// will enable it in the future with a migration
-	// hash.Write([]byte("disabled:" + strconv.FormatBool(m.Disabled)))
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	return hash, nil
 }
 
 // MCPClientHashMatchesLegacy reports whether storedHash is this client's hash under the formula of an older
-// build. Builds before tool_pricing was hashed left out the prices, and builds before is_code_mode_client was
-// hashed left out code mode as well; no build hashed prices without code mode, so that form is never tried.
-// The first restart after each change sees a mismatch for every affected client even when config.json is
-// untouched, so reconciliation calls this before treating a mismatch as a file edit: UI and API edits
-// survive, and the caller adds the file's prices for tools the stored row does not price, since those builds
-// never stored a file client's prices at create. The code-mode form also needs storedCodeMode: without code
-// mode both formulas agree, so a stored client without it that now declares it is a file edit, not an old hash.
+// build. Builds before mcpClientHashFormat left out six fields, builds before tool_pricing was hashed left out
+// the prices as well, and builds before is_code_mode_client was hashed left out code mode as well; no build
+// hashed prices without code mode, so that form is never tried. The first restart after each change sees a
+// mismatch for every affected client even when config.json is untouched, so reconciliation calls this before
+// treating a mismatch as a file edit: UI and API edits survive, and the caller adds the file's prices for tools
+// the stored row does not price, since those builds never stored a file client's prices at create. The
+// code-mode form also needs storedCodeMode: without code mode both formulas agree, so a stored client without
+// it that now declares it is a file edit, not an old hash. A stored hash of this build's format is never
+// legacy. An edit to only the six fields, made in the restart that first sees the new format, cannot be told
+// from an untouched file, and is not applied.
 func MCPClientHashMatchesLegacy(m tables.TableMCPClient, storedHash string, storedCodeMode bool) (bool, error) {
 	if storedHash == "" {
 		return false, nil
 	}
+	legacy, err := MCPClientLegacyHash(m)
+	if err != nil {
+		return false, err
+	}
+	if legacy == storedHash {
+		return true, nil
+	}
 	priced := len(m.ToolPricing) > 0
 	m.ToolPricing = nil
 	if priced {
-		legacy, err := GenerateMCPClientHash(m)
+		legacy, err := MCPClientLegacyHash(m)
 		if err != nil {
 			return false, err
 		}
@@ -2834,7 +2901,7 @@ func MCPClientHashMatchesLegacy(m tables.TableMCPClient, storedHash string, stor
 		return false, nil
 	}
 	m.IsCodeModeClient = false
-	legacy, err := GenerateMCPClientHash(m)
+	legacy, err = MCPClientLegacyHash(m)
 	if err != nil {
 		return false, err
 	}

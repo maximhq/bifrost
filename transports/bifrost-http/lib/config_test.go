@@ -27351,10 +27351,8 @@ func TestMergeMCPConfig_PreCodeModeHashKeepsDBEdits(t *testing.T) {
 		}
 	}
 	// Stored by an older build: config.json's client hashed without is_code_mode_client, then edited in the UI.
-	legacyRow, err := mcpClientConfigToTable(declared(false))
-	require.NoError(t, err)
-	legacyHash, err := configstore.GenerateMCPClientHash(legacyRow)
-	require.NoError(t, err)
+	// The hash is pinned as that build computed it: a hash of the current format is never an older build's.
+	const legacyHash = "65bafde627ca014c06e08876e9dee652247991792bce024dc166ee6aed6d599a"
 	existing := declared(true)
 	existing.ID = "mcp-existing"
 	existing.ToolsToExecute = schemas.WhiteList{"echo"}
@@ -30394,6 +30392,14 @@ func toolPrice(t *testing.T, catalog *mcpcatalog.MCPCatalog, server, tool string
 	return entry.CostPerExecution
 }
 
+// The hashes a build from before mcp_client_hash_format stored for billingToolsFileClient without prices, with
+// and without code mode, pinned as that build computed them: a hash of the current format is never an older
+// build's.
+const (
+	billingToolsHashBeforeHashFormat         = "3a5d7ba84232ab3687e024a7f4b12f5210922d7a8ef65b5a8d348f64fe9a87fc"
+	billingToolsCodeModeHashBeforeHashFormat = "e3add8cd691356ab45caa05ec734f68c809acf5b767d422d87e7c9bea7c4fba1"
+)
+
 // mcpFileClientHash returns the config hash of client as config.json declares it.
 func mcpFileClientHash(t *testing.T, client *schemas.MCPClientConfig) string {
 	t.Helper()
@@ -30463,7 +30469,10 @@ func TestLoadMCPConfig_UpgradeFillsFileToolPricing(t *testing.T) {
 			// What an older build stored: the file client without prices, under its hash then.
 			old := billingToolsFileClient(tc.storedCodeMode, nil)
 			old.ID = "billing-1"
-			old.ConfigHash = hashOf(billingToolsFileClient(tc.hashedCodeMode, nil))
+			old.ConfigHash = billingToolsHashBeforeHashFormat
+			if tc.hashedCodeMode {
+				old.ConfigHash = billingToolsCodeModeHashBeforeHashFormat
+			}
 			require.NoError(t, store.CreateMCPClientConfig(ctx, old, nil))
 			editStoredMCPClient(t, store, "billing_tools", func(row *tables.TableMCPClient) {
 				row.Headers = map[string]schemas.SecretVar{"X-Team": *schemas.NewSecretVar("dashboard")}
@@ -30515,7 +30524,7 @@ func TestLoadMCPConfig_UpgradeFillKeepsEveryStoredField(t *testing.T) {
 	// Stored by an older build from config.json, under that build's hash, then edited everywhere it can be.
 	stored := billingToolsFileClient(false, map[string]float64{"search": 0.9})
 	stored.ID = "billing-1"
-	stored.ConfigHash = mcpFileClientHash(t, billingToolsFileClient(false, nil))
+	stored.ConfigHash = billingToolsHashBeforeHashFormat
 	stored.ConnectionString = schemas.NewSecretVar("http://localhost:3002/mcp")
 	stored.Headers = map[string]schemas.SecretVar{"X-Team": *schemas.NewSecretVar("dashboard")}
 	stored.TLSConfig = &schemas.MCPTLSConfig{InsecureSkipVerify: true}
