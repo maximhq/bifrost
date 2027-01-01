@@ -20,7 +20,7 @@ import { formulaCost, measures } from "./relay-harness/pricing.mjs";
 import { budget, rateLimit, governance } from "./relay-harness/governance.mjs";
 import { forcedFields, previewedBody, relayLevelFields, routeOptOut, savedRelay, jsonTypes } from "./relay-harness/body-overrides.mjs";
 import { textractJobs, jobEdgeCases, statusChecks } from "./relay-harness/async-jobs.mjs";
-import { callerOverrides, auth } from "./relay-harness/auth.mjs";
+import { callerOverrides, auth, perUserOAuth, perUserHeaders } from "./relay-harness/auth.mjs";
 import { errorsAndLimits, timeouts } from "./relay-harness/network.mjs";
 import { liveMatching, previewCases } from "./relay-harness/usage-preview.mjs";
 import { streaming } from "./relay-harness/streaming.mjs";
@@ -38,7 +38,7 @@ if (!Number.isInteger(PORT) || PORT <= 0) throw new Error("--fixture-port must b
 const FOLDERS = [
   accessGrants, disabledRoutes, headerMatchers, formulaCost, budget, rateLimit, headerMatcherNames, globalHeaderFilter,
   forcedFields, previewedBody, relayLevelFields, routeOptOut, savedRelay, textractJobs, callerOverrides,
-  errorsAndLimits, liveMatching, jobEdgeCases, auth, routing, measures, streaming, timeouts, jsonTypes,
+  errorsAndLimits, liveMatching, jobEdgeCases, auth, perUserOAuth, perUserHeaders, routing, measures, streaming, timeouts, jsonTypes,
   statusChecks, governance, relayLogs, management, validation, previewCases,
 ];
 

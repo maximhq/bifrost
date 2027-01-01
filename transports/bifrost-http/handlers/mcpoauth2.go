@@ -386,8 +386,12 @@ func checkOAuthReturnURL(ctx *fasthttp.RequestCtx, store *lib.Config, returnURL 
 // (/auth-success or /auth-failed) which don't require a cookie. This mirrors
 // the model used by the temp-token-aware UI: keep admins in the dashboard,
 // route end users to chrome-less landings. Paths carry server.base_path so the
-// browser lands back under the proxy prefix.
+// browser lands back under the proxy prefix. A relay's sign-in returns to the
+// relay pages instead (relaySignInRedirect).
 func perUserCallbackRedirect(ctx *fasthttp.RequestCtx, store configstore.ConfigStore, userMsg string, success bool, origin string, target schemas.CredentialTarget) string {
+	if target.Kind == schemas.CredentialTargetRelay {
+		return relaySignInRedirect(ctx, store, userMsg, success, origin, target.ID)
+	}
 	mcpClientID := mcpClientIDOf(target)
 	switch origin {
 	case configstoreTables.MCPOauthFlowOriginHome:
@@ -408,6 +412,29 @@ func perUserCallbackRedirect(ctx *fasthttp.RequestCtx, store configstore.ConfigS
 		return lib.WithBasePath("/workspace/mcp-sessions?error=" + url.QueryEscape(userMsg))
 	}
 	return lib.WithBasePath("/workspace/mcp-sessions/auth-failed?error=" + url.QueryEscape(userMsg))
+}
+
+// relaySignInRedirect is perUserCallbackRedirect for a relay's sign-in: the Home page it was
+// started from, naming the relay, else the relay credentials page for a dashboard visitor, else the
+// relay sign-in page showing the outcome to a temp-token visitor.
+func relaySignInRedirect(ctx *fasthttp.RequestCtx, store configstore.ConfigStore, userMsg string, success bool, origin, relayName string) string {
+	if origin == configstoreTables.MCPOauthFlowOriginHome {
+		if success {
+			return lib.WithBasePath("/workspace/home?tab=access&sign_in=connected&relay=" + url.QueryEscape(relayName))
+		}
+		return lib.WithBasePath("/workspace/home?tab=access&sign_in=failed&relay=" + url.QueryEscape(relayName) + "&error=" + url.QueryEscape(userMsg))
+	}
+	cookieToken := string(ctx.Request.Header.Cookie("token"))
+	authenticated := cookieToken != "" && validateSession(ctx, store, cookieToken)
+	switch {
+	case success && authenticated:
+		return lib.WithBasePath("/workspace/relay-sessions?completed=1")
+	case success:
+		return lib.WithBasePath("/workspace/relay-sessions/auth?status=success&relay=" + url.QueryEscape(relayName))
+	case authenticated:
+		return lib.WithBasePath("/workspace/relay-sessions?error=" + url.QueryEscape(userMsg))
+	}
+	return lib.WithBasePath("/workspace/relay-sessions/auth?status=failed&relay=" + url.QueryEscape(relayName) + "&error=" + url.QueryEscape(userMsg))
 }
 
 // withToolsPending marks a per-user sign-in success redirect to say clientName's

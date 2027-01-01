@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/maximhq/bifrost/core/callercreds"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -63,6 +64,8 @@ type Manager struct {
 	// knownJob reports whether a relay started a job with this id on this job route; nil (no job
 	// store) relays no call as a status check.
 	knownJob atomic.Pointer[JobLookup]
+	// perUserCreds resolves each identity's own credential for a per-user relay; nil refuses such calls.
+	perUserCreds atomic.Pointer[perUserCredentials]
 }
 
 // NewManager returns an empty manager. store may be nil, in which case endpoints can only be made
@@ -736,6 +739,13 @@ func (m *Manager) run(ctx *schemas.BifrostContext, e *endpoint, p plan, req *sch
 
 	span = startRelaySpan(ctx, entrySpanID, req, start)
 	upstream := upstreamRequest{method: req.Method, path: req.Path, rawQuery: req.RawQuery, headers: req.Headers, body: req.Body}
+	if e.cfg.Auth.Type.IsPerUser() {
+		perUserAuth, credErr := m.perUserCredential(ctx, e, true)
+		if credErr != nil {
+			return recovered(runPost(nil, credErr))
+		}
+		upstream.perUserAuth = perUserAuth
+	}
 	requestUnits := p.usage.requestUnits(req.Body)
 
 	var reply *bufferedResult
@@ -753,8 +763,28 @@ func (m *Manager) run(ctx *schemas.BifrostContext, e *endpoint, p plan, req *sch
 	}
 	if p.stream == streamOff && threshold <= 0 {
 		reply, bErr = e.doBuffered(ctx, upstream)
+		if bErr == nil && retriesWithRefreshedToken(e, reply.status) {
+			var retry bool
+			if upstream.perUserAuth, retry, bErr = m.refreshedPerUserCredential(ctx, e, true); retry {
+				reply, bErr = e.doBuffered(ctx, upstream)
+			}
+		}
 	} else {
 		resp, start, releaseOpen, openErr := e.openStream(ctx, upstream)
+		if openErr == nil && retriesWithRefreshedToken(e, resp.StatusCode) {
+			perUserAuth, retry, refreshErr := m.refreshedPerUserCredential(ctx, e, true)
+			switch {
+			case refreshErr != nil:
+				releaseOpen()
+				_ = resp.Body.Close()
+				return recovered(runPost(nil, refreshErr))
+			case retry:
+				releaseOpen()
+				_ = resp.Body.Close()
+				upstream.perUserAuth = perUserAuth
+				resp, start, releaseOpen, openErr = e.openStream(ctx, upstream)
+			}
+		}
 		if openErr != nil {
 			return recovered(runPost(nil, openErr))
 		}
@@ -871,7 +901,9 @@ type JobPollResponse struct {
 
 // PollJob sends a job poll for the sweeper with the endpoint's credential. It skips the hooks and
 // the route check: the poll is the operator's own configured request, not a caller's, and is not
-// billed by itself.
+// billed by itself. On a per-user relay the poll carries the credential of the job's owner, the
+// identity on ctx; an owner with none usable sends nothing (PerUserNotConnected tells that error
+// apart), and a poll never starts a flow to connect one.
 func (m *Manager) PollJob(ctx *schemas.BifrostContext, endpointName string, poll JobPollRequest) (*JobPollResponse, *schemas.BifrostError) {
 	e := m.get(endpointName)
 	if e == nil {
@@ -881,9 +913,29 @@ func (m *Manager) PollJob(ctx *schemas.BifrostContext, endpointName string, poll
 	for k, v := range poll.Headers {
 		headers[k] = v
 	}
-	reply, bErr := e.doBuffered(ctx, upstreamRequest{method: poll.Method, path: poll.Path, rawQuery: poll.RawQuery, headers: headers, body: poll.Body, internal: true})
+	upstream := upstreamRequest{method: poll.Method, path: poll.Path, rawQuery: poll.RawQuery, headers: headers, body: poll.Body, internal: true}
+	if e.cfg.Auth.Type.IsPerUser() {
+		perUserAuth, credErr := m.perUserCredential(ctx, e, false)
+		if credErr != nil {
+			return nil, credErr
+		}
+		upstream.perUserAuth = perUserAuth
+	}
+	reply, bErr := e.doBuffered(ctx, upstream)
+	if bErr == nil && retriesWithRefreshedToken(e, reply.status) {
+		var retry bool
+		if upstream.perUserAuth, retry, bErr = m.refreshedPerUserCredential(ctx, e, false); retry {
+			reply, bErr = e.doBuffered(ctx, upstream)
+		}
+	}
 	if bErr != nil {
 		return nil, bErr
 	}
 	return &JobPollResponse{StatusCode: reply.status, ContentType: reply.contentType, Body: reply.body}, nil
+}
+
+// PerUserNotConnected reports whether PollJob sent nothing because the job's owner holds no usable
+// credential of their own for the relay.
+func PerUserNotConnected(bErr *schemas.BifrostError) bool {
+	return bErr != nil && bErr.Error != nil && (errors.Is(bErr.Error.Error, callercreds.ErrNotConnected) || errors.Is(bErr.Error.Error, callercreds.ErrNoIdentity))
 }

@@ -2528,3 +2528,265 @@ func TestRelaySpanCarriesItsEnrichmentFromItsStart(t *testing.T) {
 	span.end(ctx, nil, nil)
 	assert.Same(t, before, rec.span.Enrichment, "the end does not write it again")
 }
+
+// fakeOAuthProvider answers the per-user OAuth lookups a relay makes from tokens held by identity.
+// Methods a relay never calls are left to the embedded nil interface.
+type fakeOAuthProvider struct {
+	schemas.OAuth2Provider
+	mu        sync.Mutex
+	tokens    map[string]string // identity -> access token
+	refreshTo map[string]string // identity -> token a forced refresh issues; absent means the refresh is rejected
+	refreshes int
+	flows     int
+}
+
+// GetUserAccessTokenByMode answers the token held for identity on a relay target.
+func (f *fakeOAuthProvider) GetUserAccessTokenByMode(_ context.Context, _ schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if target.Kind != schemas.CredentialTargetRelay {
+		return "", fmt.Errorf("unexpected target kind %q", target.Kind)
+	}
+	if token, ok := f.tokens[identity]; ok {
+		return token, nil
+	}
+	return "", schemas.ErrOAuth2TokenNotFound
+}
+
+// InitiateUserOAuthFlow counts the flow and names a fixed one.
+func (f *fakeOAuthProvider) InitiateUserOAuthFlow(_ context.Context, _ string, _ schemas.CredentialTarget, _ string, _ schemas.MCPAuthMode, _, _ string) (*schemas.OAuth2FlowInitiation, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.flows++
+	return &schemas.OAuth2FlowInitiation{AuthorizeURL: "https://gateway.example.com/oauth/consent?flow=flow-1"}, "flow-1", nil
+}
+
+// ForceRefreshUserAccessToken issues the identity's next token, or drops its token as a rejected refresh does.
+func (f *fakeOAuthProvider) ForceRefreshUserAccessToken(ctx *schemas.BifrostContext, target schemas.CredentialTarget) error {
+	_, identity := target.CallerIdentity(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refreshes++
+	if next, ok := f.refreshTo[identity]; ok {
+		f.tokens[identity] = next
+		return nil
+	}
+	delete(f.tokens, identity)
+	return errors.New("invalid_grant")
+}
+
+// fakeHeadersProvider answers the per-user header lookups a relay makes from values held by identity.
+type fakeHeadersProvider struct {
+	schemas.MCPHeadersProvider
+	values map[string]map[string]string // identity -> header values
+	flows  int
+}
+
+// GetCredentialByMode answers the values held for identity.
+func (f *fakeHeadersProvider) GetCredentialByMode(_ context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*schemas.MCPHeadersUserCredential, error) {
+	if values, ok := f.values[identity]; ok {
+		return &schemas.MCPHeadersUserCredential{Target: target, AuthMode: mode, Headers: values, Status: schemas.MCPHeadersUserCredentialStatusActive}, nil
+	}
+	return nil, schemas.ErrHeadersCredentialNotFound
+}
+
+// InitiateUserSubmissionFlow counts the flow and names a fixed one.
+func (f *fakeHeadersProvider) InitiateUserSubmissionFlow(_ context.Context, _ schemas.MCPAuthMode, _ string, _ schemas.CredentialTarget, baseURL string) (*schemas.MCPHeadersFlowInitiation, error) {
+	f.flows++
+	return &schemas.MCPHeadersFlowInitiation{FlowID: "hflow-1", FrontendURL: baseURL + "/workspace/mcp-sessions/auth?flow=hflow-1"}, nil
+}
+
+// perUserCtx is a request context for the virtual key with row ID vkID, as the governance
+// pre-hook leaves it, with the base URL flows are built from.
+func perUserCtx(t testing.TB, vkID string) *schemas.BifrostContext {
+	ctx := testCtx(t)
+	if vkID != "" {
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, vkID)
+	}
+	ctx.SetValue(schemas.BifrostContextKeyMCPCallbackBaseURL, "https://gateway.example.com")
+	return ctx
+}
+
+// A per_user_oauth relay sends the token the virtual key signed in for, never the client's own
+// Authorization; a key with none gets 401 relay_auth_required naming a sign-in, and nothing is sent.
+func TestPerUserOAuthRelaySendsTheKeysOwnToken(t *testing.T) {
+	var hits atomic.Int32
+	var seen atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		seen.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+	cfg := &schemas.RelayConfig{Name: "crm", BaseURL: upstream.URL, Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserOAuth, OauthConfigID: "oc-1"}, Routes: []schemas.RelayRouteConfig{{Method: "POST", Path: "/v1/echo"}}}
+	m, _ := newTestManager(t, cfg)
+	oauth := &fakeOAuthProvider{tokens: map[string]string{"vk-alice": "at-alice"}}
+	m.SetPerUserCredentials(oauth, &fakeHeadersProvider{})
+
+	res, bErr := m.Serve(perUserCtx(t, "vk-alice"), Request{Endpoint: "crm", Method: "POST", Path: "/v1/echo", Headers: map[string]string{"authorization": "Bearer client-own"}})
+	require.Nil(t, bErr)
+	assert.Equal(t, 200, res.Response.StatusCode)
+	assert.Equal(t, "Bearer at-alice", seen.Load())
+
+	_, bErr = m.Serve(perUserCtx(t, "vk-bob"), Request{Endpoint: "crm", Method: "POST", Path: "/v1/echo"})
+	require.NotNil(t, bErr)
+	assert.Equal(t, 401, *bErr.StatusCode)
+	assert.Equal(t, schemas.RelayAuthRequiredErrorType, *bErr.Type)
+	require.NotNil(t, bErr.ExtraFields.RelayAuthRequired)
+	assert.Equal(t, "oauth", bErr.ExtraFields.RelayAuthRequired.Kind)
+	assert.Equal(t, "crm", bErr.ExtraFields.RelayAuthRequired.RelayName)
+	assert.Equal(t, "flow-1", bErr.ExtraFields.RelayAuthRequired.SessionID)
+	assert.Contains(t, bErr.Error.Message, bErr.ExtraFields.RelayAuthRequired.AuthorizeURL)
+	assert.Equal(t, int32(1), hits.Load(), "a key with no token sends nothing upstream")
+}
+
+// The pre-hooks decide the grant before any credential is read: a refused key starts no flow, and
+// a request with only an MCP session id has no identity the relay accepts.
+func TestPerUserRelayChecksTheGrantAndIdentityBeforeAnyCredential(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("nothing may reach the upstream") }))
+	defer upstream.Close()
+	cfg := &schemas.RelayConfig{Name: "crm", BaseURL: upstream.URL, Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserOAuth, OauthConfigID: "oc-1"}, Routes: []schemas.RelayRouteConfig{{Method: "POST", Path: "/v1/echo"}}}
+	m, pipeline := newTestManager(t, cfg)
+	oauth := &fakeOAuthProvider{tokens: map[string]string{}}
+	m.SetPerUserCredentials(oauth, &fakeHeadersProvider{})
+
+	pipeline.deny = statusError(403, "no grant")
+	_, bErr := m.Serve(perUserCtx(t, "vk-none"), Request{Endpoint: "crm", Method: "POST", Path: "/v1/echo"})
+	require.NotNil(t, bErr)
+	assert.Equal(t, 403, *bErr.StatusCode)
+	assert.Zero(t, oauth.flows, "a key without the grant starts no flow")
+
+	pipeline.deny = nil
+	ctx := perUserCtx(t, "")
+	ctx.SetValue(schemas.BifrostContextKeyMCPSessionID, "sess-1")
+	_, bErr = m.Serve(ctx, Request{Endpoint: "crm", Method: "POST", Path: "/v1/echo"})
+	require.NotNil(t, bErr)
+	assert.Equal(t, 401, *bErr.StatusCode)
+	assert.Contains(t, bErr.Error.Message, "requires an identity: sign in, or send a Virtual Key (x-bf-vk)")
+	assert.Nil(t, bErr.ExtraFields.RelayAuthRequired)
+	assert.Zero(t, oauth.flows)
+}
+
+// An upstream 401 on a per-user token is answered by one forced refresh and one retry carrying the
+// new token, with the same body; a refresh the authorization server rejects answers
+// relay_auth_required and sends the call no second time.
+func TestPerUserOAuthRelayRefreshesOnceOnAnUpstream401(t *testing.T) {
+	var mu sync.Mutex
+	var auths, bodies []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		bodies = append(bodies, string(body))
+		mu.Unlock()
+		if r.Header.Get("Authorization") != "Bearer at-new" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+	cfg := &schemas.RelayConfig{Name: "crm", BaseURL: upstream.URL, Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserOAuth, OauthConfigID: "oc-1"}, Routes: []schemas.RelayRouteConfig{{Method: "POST", Path: "/v1/echo"}}}
+	m, _ := newTestManager(t, cfg)
+	oauth := &fakeOAuthProvider{tokens: map[string]string{"vk-alice": "at-old", "vk-bob": "at-bob"}, refreshTo: map[string]string{"vk-alice": "at-new"}}
+	m.SetPerUserCredentials(oauth, &fakeHeadersProvider{})
+
+	res, bErr := m.Serve(perUserCtx(t, "vk-alice"), Request{Endpoint: "crm", Method: "POST", Path: "/v1/echo", Body: []byte(`{"q":1}`)})
+	require.Nil(t, bErr)
+	assert.Equal(t, 200, res.Response.StatusCode)
+	assert.Equal(t, []string{"Bearer at-old", "Bearer at-new"}, auths)
+	assert.Equal(t, []string{`{"q":1}`, `{"q":1}`}, bodies, "the retry replays the same body")
+	assert.Equal(t, 1, oauth.refreshes)
+
+	auths, bodies = nil, nil
+	_, bErr = m.Serve(perUserCtx(t, "vk-bob"), Request{Endpoint: "crm", Method: "POST", Path: "/v1/echo"})
+	require.NotNil(t, bErr)
+	assert.Equal(t, 401, *bErr.StatusCode)
+	require.NotNil(t, bErr.ExtraFields.RelayAuthRequired, "a rejected refresh sends the key to sign in again")
+	assert.Equal(t, []string{"Bearer at-bob"}, auths, "the call is not sent a second time")
+}
+
+// A per_user_headers relay sends the declared headers' values the key submitted, over the client's
+// own copies and their x-bf-eh copies; a key with none gets relay_auth_required naming a submission.
+func TestPerUserHeadersRelaySendsTheKeysOwnValues(t *testing.T) {
+	var seen atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen.Store(r.Header.Values("X-User-Key"))
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+	cfg := &schemas.RelayConfig{Name: "crm", BaseURL: upstream.URL, Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserHeaders, PerUserHeaderKeys: []string{"X-User-Key"}}, Routes: []schemas.RelayRouteConfig{{Method: "POST", Path: "/v1/echo"}}}
+	m, _ := newTestManager(t, cfg)
+	headers := &fakeHeadersProvider{values: map[string]map[string]string{"vk-alice": {"x-user-key": "alice-key"}}}
+	m.SetPerUserCredentials(&fakeOAuthProvider{}, headers)
+
+	ctx := perUserCtx(t, "vk-alice")
+	ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{"x-user-key": {"forged-eh"}})
+	_, bErr := m.Serve(ctx, Request{Endpoint: "crm", Method: "POST", Path: "/v1/echo", Headers: map[string]string{"x-user-key": "forged"}})
+	require.Nil(t, bErr)
+	assert.Equal(t, []string{"alice-key"}, seen.Load())
+
+	_, bErr = m.Serve(perUserCtx(t, "vk-bob"), Request{Endpoint: "crm", Method: "POST", Path: "/v1/echo"})
+	require.NotNil(t, bErr)
+	require.NotNil(t, bErr.ExtraFields.RelayAuthRequired)
+	assert.Equal(t, "headers", bErr.ExtraFields.RelayAuthRequired.Kind)
+	assert.Equal(t, []string{"x-user-key"}, bErr.ExtraFields.RelayAuthRequired.RequiredHeaderKeys)
+	assert.Equal(t, "hflow-1", bErr.ExtraFields.RelayAuthRequired.SessionID)
+}
+
+// A job poll on a per-user relay carries its owner's token; an owner with none sends nothing and
+// starts no flow, which PerUserNotConnected tells apart.
+func TestPerUserRelayJobPollUsesTheOwnersCredential(t *testing.T) {
+	var seen atomic.Value
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		seen.Store(r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`{"status":"done"}`))
+	}))
+	defer upstream.Close()
+	cfg := &schemas.RelayConfig{Name: "crm", BaseURL: upstream.URL, Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserOAuth, OauthConfigID: "oc-1"}, Routes: []schemas.RelayRouteConfig{{Method: "POST", Path: "/v1/echo"}}}
+	m, _ := newTestManager(t, cfg)
+	oauth := &fakeOAuthProvider{tokens: map[string]string{"vk-bob": "at-bob"}}
+	m.SetPerUserCredentials(oauth, &fakeHeadersProvider{})
+	poll := JobPollRequest{Method: "GET", Path: "/v1/jobs/1"}
+
+	owner := testCtx(t)
+	owner.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-bob")
+	res, bErr := m.PollJob(owner, "crm", poll)
+	require.Nil(t, bErr)
+	assert.Equal(t, 200, res.StatusCode)
+	assert.Equal(t, "Bearer at-bob", seen.Load())
+
+	gone := testCtx(t)
+	gone.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-alice")
+	_, bErr = m.PollJob(gone, "crm", poll)
+	require.NotNil(t, bErr)
+	assert.True(t, PerUserNotConnected(bErr))
+	assert.Zero(t, oauth.flows, "a poll never starts a flow")
+	assert.Equal(t, int32(1), hits.Load())
+
+	_, bErr = m.PollJob(testCtx(t), "crm", poll)
+	assert.True(t, PerUserNotConnected(bErr), "a job with no owner identity is not connected either")
+}
+
+// A per-user relay refuses its calls until the providers are wired, and a per_user_oauth relay
+// whose OAuth client was never registered refuses them with a message an administrator can act on.
+func TestPerUserRelayRefusesWithoutProvidersOrAnOAuthClient(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("nothing may reach the upstream") }))
+	defer upstream.Close()
+	cfg := &schemas.RelayConfig{Name: "crm", BaseURL: upstream.URL, Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserOAuth, OauthConfigID: "oc-1"}, Routes: []schemas.RelayRouteConfig{{Method: "POST", Path: "/v1/echo"}}}
+	m, _ := newTestManager(t, cfg)
+	_, bErr := m.Serve(perUserCtx(t, "vk-alice"), Request{Endpoint: "crm", Method: "POST", Path: "/v1/echo"})
+	require.NotNil(t, bErr)
+	assert.Contains(t, bErr.Error.Message, "per-user credentials are not available")
+
+	pending := cfg.Clone()
+	pending.Auth.OauthConfigID = ""
+	require.NoError(t, m.Upsert(pending))
+	m.SetPerUserCredentials(&fakeOAuthProvider{}, &fakeHeadersProvider{})
+	_, bErr = m.Serve(perUserCtx(t, "vk-alice"), Request{Endpoint: "crm", Method: "POST", Path: "/v1/echo"})
+	require.NotNil(t, bErr)
+	assert.Contains(t, bErr.Error.Message, "has no registered OAuth client")
+}

@@ -364,8 +364,23 @@ func (s *RelaySettler) Poll(ctx context.Context, listed *cstables.TableProviderJ
 	pastDeadline := relayPastDeadline(&job, snap)
 	pollCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
 	defer pollCtx.Cancel()
+	if id := deref(job.UserID); id != "" {
+		pollCtx.SetValue(schemas.BifrostContextKeyUserID, id)
+	}
+	if id := deref(job.VirtualKeyID); id != "" {
+		pollCtx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, id)
+	}
 	upstreamID := schemas.RelayUpstreamJobID(job.JobID)
 	resp, bErr := s.poller.PollJob(pollCtx, job.Provider, snap.PollRequest(upstreamID))
+	if relay.PerUserNotConnected(bErr) {
+		if !pastDeadline {
+			return &PollResult{Job: &job, Retry: true}, nil
+		}
+		return settle(&relayVerdict{
+			snap: snap, reason: UnpriceableReasonRelayJobTimeout,
+			reasonErr: fmt.Errorf("job was not checked within %ds: its owner's credential for the relay is not connected", snap.Timeout()),
+		})
+	}
 	// A relay that is not loaded refuses the poll locally; anything else reached the upstream.
 	if bErr == nil || bErr.Error == nil || !errors.Is(bErr.Error.Error, relay.ErrRelayNotFound) {
 		s.countPoll(ctx, &job)

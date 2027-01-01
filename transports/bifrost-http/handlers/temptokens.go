@@ -51,6 +51,31 @@ var mcpHeadersAuthScope = temptoken.Scope{
 	MaxTTL:           15 * time.Minute,
 }
 
+// relayAuthScope declares the routes the relay_auth scope grants access to: the relay sign-in
+// page's flow detail and start, bound to one flow ID as mcpAuthScope is.
+var relayAuthScope = temptoken.Scope{
+	Name: temptoken.RelayAuthScopeName,
+	AllowedRoutes: []temptoken.RoutePattern{
+		{Method: "GET", Path: "/api/relay-sessions/oauth-flows/{id}"},
+		{Method: "GET", Path: "/api/relay-sessions/oauth-flows/{id}/start"},
+	},
+	ResourceIDInPath: "{id}",
+	MaxTTL:           15 * time.Minute,
+}
+
+// relayHeadersAuthScope declares the routes the relay_headers_auth scope grants access to: the
+// relay header submission page's flow detail and submit, bound to one flow ID as
+// mcpHeadersAuthScope is.
+var relayHeadersAuthScope = temptoken.Scope{
+	Name: temptoken.RelayHeadersAuthScopeName,
+	AllowedRoutes: []temptoken.RoutePattern{
+		{Method: "GET", Path: "/api/relay-sessions/header-flows/{id}"},
+		{Method: "PUT", Path: "/api/relay-sessions/header-flows/{id}"},
+	},
+	ResourceIDInPath: "{id}",
+	MaxTTL:           15 * time.Minute,
+}
+
 // oauth2ConsentScope authorizes the public OAuth2 consent page to call the
 // consent flow APIs. The flow request ID is substituted into {id} at
 // validation time, binding each token to exactly one authorize request.
@@ -77,6 +102,12 @@ func RegisterTempTokenScopes(svc *temptoken.Service) error {
 	}
 	if err := svc.Registry().Register(mcpHeadersAuthScope); err != nil {
 		return fmt.Errorf("temp_token_scopes: register mcp_headers_auth: %w", err)
+	}
+	if err := svc.Registry().Register(relayAuthScope); err != nil {
+		return fmt.Errorf("temp_token_scopes: register relay_auth: %w", err)
+	}
+	if err := svc.Registry().Register(relayHeadersAuthScope); err != nil {
+		return fmt.Errorf("temp_token_scopes: register relay_headers_auth: %w", err)
 	}
 	if err := svc.Registry().Register(oauth2ConsentScope); err != nil {
 		return fmt.Errorf("temp_token_scopes: register oauth2_consent: %w", err)

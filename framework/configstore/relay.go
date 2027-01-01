@@ -201,7 +201,7 @@ func (s *RDBConfigStore) UpdateRelay(ctx context.Context, cfg *schemas.RelayConf
 			return err
 		}
 		row.CreatedAt = existing.CreatedAt
-		fields := []string{"description", "config_json", "credential_value", "aws_access_key", "aws_secret_key", "aws_session_token", "aws_region", "aws_role_arn", "aws_external_id", "aws_session_name", "has_aws_credential", "extra_headers_json", "proxy_type", "proxy_url", "proxy_username", "proxy_password", "proxy_ca_cert_pem", "encryption_status", "updated_at"}
+		fields := []string{"description", "config_json", "oauth_config_id", "credential_value", "aws_access_key", "aws_secret_key", "aws_session_token", "aws_region", "aws_role_arn", "aws_external_id", "aws_session_name", "has_aws_credential", "extra_headers_json", "proxy_type", "proxy_url", "proxy_username", "proxy_password", "proxy_ca_cert_pem", "encryption_status", "updated_at"}
 		if configHash != "" {
 			fields = append(fields, "config_hash")
 		}
@@ -216,8 +216,10 @@ func (s *RDBConfigStore) UpdateRelay(ctx context.Context, cfg *schemas.RelayConf
 	})
 }
 
-// DeleteRelay removes an endpoint, its grants and its vault-owned secrets, ErrNotFound
-// when it does not exist.
+// DeleteRelay removes an endpoint, its grants, its vault-owned secrets, the per-user OAuth tokens,
+// header credentials and pending flows held for it, and its OAuth client, ErrNotFound when it does
+// not exist. Per-user rows name the relay by target with no foreign key, so they are removed here,
+// in the same transaction.
 func (s *RDBConfigStore) DeleteRelay(ctx context.Context, name string) error {
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// The relay row is locked before its children, in the same order UpdateRelay takes, so the two
@@ -234,6 +236,14 @@ func (s *RDBConfigStore) DeleteRelay(ctx context.Context, name string) error {
 		}
 		if err := tx.Where("relay_name = ?", name).Delete(&tables.TableRelayRoute{}).Error; err != nil {
 			return err
+		}
+		if err := deleteTargetCredentials(tx, schemas.RelayCredentialTarget(name)); err != nil {
+			return err
+		}
+		if row.OauthConfigID != "" {
+			if err := tx.Where("id = ?", row.OauthConfigID).Delete(&tables.TableOauthConfig{}).Error; err != nil {
+				return err
+			}
 		}
 		return tx.Delete(&row).Error
 	})
@@ -442,4 +452,44 @@ func PruneRelayGrantRoutes(tx *gorm.DB, table, holderColumn, relayName string, k
 		}
 	}
 	return changed, nil
+}
+
+// deleteTargetCredentials removes every per-user OAuth token, OAuth flow, header credential and
+// header flow held for target, for a delete of the target itself.
+func deleteTargetCredentials(tx *gorm.DB, target schemas.CredentialTarget) error {
+	for _, model := range []any{&tables.TableMCPOauthToken{}, &tables.TableMCPOauthFlow{}, &tables.TableMCPPerUserHeaderCredential{}, &tables.TableMCPPerUserHeaderFlow{}} {
+		if err := tx.Scopes(credentialTargetScope(target)).Delete(model).Error; err != nil {
+			return fmt.Errorf("delete per-user credentials of %s %s: %w", target.Kind, target.ID, err)
+		}
+	}
+	return nil
+}
+
+// RelayUsesOauthConfig reports whether a stored relay signs its users and virtual keys in with the
+// OAuth client oauthConfigID.
+func (s *RDBConfigStore) RelayUsesOauthConfig(ctx context.Context, oauthConfigID string) (bool, error) {
+	if oauthConfigID == "" {
+		return false, nil
+	}
+	var count int64
+	if err := s.DB().WithContext(ctx).Model(&tables.TableRelay{}).Where("oauth_config_id = ?", oauthConfigID).Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// MarkPerUserHeaderCredentialsNeedsUpdateByTarget flips every active header credential held for
+// target to 'needs_update', for a change of the header names the target declares: the stored
+// values stay so a resubmission can prefill them, and no lookup uses them until then.
+func (s *RDBConfigStore) MarkPerUserHeaderCredentialsNeedsUpdateByTarget(ctx context.Context, target schemas.CredentialTarget) error {
+	if !target.IsSet() {
+		return nil
+	}
+	if err := s.DB().WithContext(ctx).Model(&tables.TableMCPPerUserHeaderCredential{}).
+		Scopes(credentialTargetScope(target)).
+		Where("status = ?", "active").
+		Update("status", "needs_update").Error; err != nil {
+		return fmt.Errorf("failed to mark per-user header credentials needs_update for %s %s: %w", target.Kind, target.ID, err)
+	}
+	return nil
 }

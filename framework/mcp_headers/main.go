@@ -453,7 +453,8 @@ func (p *Provider) InitiateUserSubmissionFlow(ctx context.Context, mode schemas.
 	// the same URL pattern; `kind=headers` tells the page to call the
 	// per-user-headers flow APIs instead of the OAuth ones. The OAuth
 	// counterpart omits the `kind` param (default branch).
-	frontendURL := strings.TrimRight(baseURL, "/") + "/workspace/mcp-sessions/auth?flow=" + flow.ID + "&kind=headers"
+	pagePath, tempTokenScope := headersSubmissionPage(target)
+	frontendURL := strings.TrimRight(baseURL, "/") + pagePath + "?flow=" + flow.ID + "&kind=headers"
 
 	// Mint a mcp_headers_auth temp token bound to this flow's row ID and
 	// embed it in the URL as a fragment so a browser hitting the auth page
@@ -475,9 +476,9 @@ func (p *Provider) InitiateUserSubmissionFlow(ctx context.Context, mode schemas.
 	if svc := p.tempTokenService(); svc != nil && p.mcpTempTokenAuthEnabled(ctx) && mode != schemas.MCPAuthModeUser {
 		ttl := time.Until(flow.ExpiresAt)
 		if ttl > 0 {
-			plaintext, mintErr := svc.Mint(ctx, temptoken.MCPHeadersAuthScopeName, flow.ID, ttl)
+			plaintext, mintErr := svc.Mint(ctx, tempTokenScope, flow.ID, ttl)
 			if mintErr != nil {
-				p.logger.Warn("Failed to mint mcp_headers_auth temp token for flow %s: %v (link still usable for dashboard-authenticated callers)", flow.ID, mintErr)
+				p.logger.Warn("Failed to mint %s temp token for flow %s: %v (link still usable for dashboard-authenticated callers)", tempTokenScope, flow.ID, mintErr)
 			} else {
 				frontendURL = frontendURL + "#t=" + plaintext
 			}
@@ -489,6 +490,15 @@ func (p *Provider) InitiateUserSubmissionFlow(ctx context.Context, mode schemas.
 		FrontendURL: frontendURL,
 		ExpiresAt:   flow.ExpiresAt,
 	}, nil
+}
+
+// headersSubmissionPage is the dashboard page a header submission link for target opens and the
+// temp-token scope minted for it: a relay's submission has its own page and routes, apart from MCP's.
+func headersSubmissionPage(target schemas.CredentialTarget) (path, tempTokenScope string) {
+	if target.Kind == schemas.CredentialTargetRelay {
+		return "/workspace/relay-sessions/auth", temptoken.RelayHeadersAuthScopeName
+	}
+	return "/workspace/mcp-sessions/auth", temptoken.MCPHeadersAuthScopeName
 }
 
 // rowToCredential converts the gorm row into the in-memory schema view,

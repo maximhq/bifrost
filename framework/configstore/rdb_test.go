@@ -6778,6 +6778,9 @@ func TestDeleteAbandonedOauthConfigs(t *testing.T) {
 	require.NoError(t, db.Create(&tables.TableMCPClient{
 		ClientID: "linked-client", Name: "linked", ConnectionType: "http", AuthType: "oauth", OauthConfigID: &linkedID,
 	}).Error)
+	seedConfig("relay-linked", "pending", old)
+	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{Name: "crm", BaseURL: "https://crm.example.com",
+		Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserOAuth, OauthConfigID: "relay-linked"}}, ""))
 
 	n, err := store.DeleteAbandonedOauthConfigs(ctx, 0)
 	require.NoError(t, err)
@@ -6789,7 +6792,7 @@ func TestDeleteAbandonedOauthConfigs(t *testing.T) {
 
 	var remaining []string
 	require.NoError(t, db.Model(&tables.TableOauthConfig{}).Order("id").Pluck("id", &remaining).Error)
-	assert.Equal(t, []string{"authorized", "has-token", "linked", "live-flow", "young-pending"}, remaining)
+	assert.Equal(t, []string{"authorized", "has-token", "linked", "live-flow", "relay-linked", "young-pending"}, remaining, "the OAuth client a relay signs in with is never abandoned")
 }
 
 // TestDeleteAbandonedOauthConfigs_BoundedBatch pins that one call removes at
@@ -6831,7 +6834,7 @@ const oauthSweepPGSchema = "configstore_oauth_sweep_test"
 // and keep the row; deleting it would cascade and delete the new client.
 func TestDeleteAbandonedOauthConfigs_ConcurrentClientLinkSurvives(t *testing.T) {
 	store := trySetupPostgresSchemaStore(t, oauthSweepPGSchema,
-		&tables.TableOauthConfig{}, &tables.TableMCPClient{}, &tables.TableMCPOauthFlow{}, &tables.TableMCPOauthToken{})
+		&tables.TableOauthConfig{}, &tables.TableMCPClient{}, &tables.TableRelay{}, &tables.TableMCPOauthFlow{}, &tables.TableMCPOauthToken{})
 	if store == nil {
 		t.Skip("test Postgres not reachable")
 	}

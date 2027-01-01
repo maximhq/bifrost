@@ -44,6 +44,15 @@ func (s *BifrostHTTPServer) InitializeRelays(ctx context.Context, relayManager h
 		)
 	}
 	manager.SetGlobalProxy(func() (*schemas.ProxyConfig, error) { return lib.InheritedGlobalProxy(s.Config.GetGlobalProxyConfig()) })
+	var oauthProvider schemas.OAuth2Provider
+	if s.Config.OAuthProvider != nil {
+		oauthProvider = s.Config.OAuthProvider
+	}
+	var headersProvider schemas.MCPHeadersProvider
+	if s.Config.MCPHeadersProvider != nil {
+		headersProvider = s.Config.MCPHeadersProvider
+	}
+	manager.SetPerUserCredentials(oauthProvider, headersProvider)
 	if err := manager.Reload(ctx); err != nil {
 		logger.Warn("failed to load relays: %v", err)
 	}
@@ -166,10 +175,18 @@ func (s *BifrostHTTPServer) UpdateRelay(ctx context.Context, name string, cfg *s
 	return s.relays.Update(ctx, name, cfg)
 }
 
-// DeleteRelay deletes one relay locally and returns the keys whose grants it took away.
+// DeleteRelay deletes one relay locally and returns the keys whose grants it took away. The delete
+// removed the per-user credentials held for the relay, so their cached copies are dropped too.
 func (s *BifrostHTTPServer) DeleteRelay(ctx context.Context, name string) ([]string, error) {
 	if s.relays == nil {
 		return nil, errRelaysNotInitialized
 	}
-	return s.relays.Delete(ctx, name)
+	granted, err := s.relays.Delete(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	target := schemas.RelayCredentialTarget(name)
+	s.EvictOauthTokenCacheByTarget(ctx, target)
+	s.EvictHeaderCredentialCacheByTarget(ctx, target)
+	return granted, nil
 }
