@@ -705,3 +705,111 @@ func TestRelayRouteIDValidation(t *testing.T) {
 	dup := &RelayConfig{Routes: []RelayRouteConfig{route(id, "/a"), route(id, "/b")}}
 	assert.ErrorContains(t, dup.Validate(), "repeats routes[0].id")
 }
+
+// A per-user relay sends each identity's own credential, so it holds none of its own and declares
+// what each identity provides: an OAuth client or the header names to submit.
+func TestRelayPerUserAuthValidate(t *testing.T) {
+	perUser := func(auth RelayAuthConfig) *RelayConfig {
+		return &RelayConfig{Name: "crm", BaseURL: "https://crm.example.com", Auth: auth}
+	}
+	require.NoError(t, perUser(RelayAuthConfig{Type: RelayAuthPerUserOAuth, OauthConfigID: "oc-1"}).ValidateEndpoint())
+	require.NoError(t, perUser(RelayAuthConfig{Type: RelayAuthPerUserHeaders, PerUserHeaderKeys: []string{"X-User-Key"}}).ValidateEndpoint())
+
+	cases := map[string]struct {
+		cfg  *RelayConfig
+		want string
+	}{
+		"per_user_oauth with a credential": {
+			cfg:  &RelayConfig{Name: "crm", BaseURL: "https://crm.example.com", Auth: RelayAuthConfig{Type: RelayAuthPerUserOAuth}, Credential: &RelayCredential{Value: NewSecretVar("sk")}},
+			want: "credential must not be set for auth.type per_user_oauth",
+		},
+		"per_user_headers with no keys": {
+			cfg:  perUser(RelayAuthConfig{Type: RelayAuthPerUserHeaders}),
+			want: "auth.per_user_header_keys must name at least one header",
+		},
+		"a key listed twice": {
+			cfg:  perUser(RelayAuthConfig{Type: RelayAuthPerUserHeaders, PerUserHeaderKeys: []string{"X-K", "x-k"}}),
+			want: "is listed twice",
+		},
+		"a key the relay never sends": {
+			cfg:  perUser(RelayAuthConfig{Type: RelayAuthPerUserHeaders, PerUserHeaderKeys: []string{"Host"}}),
+			want: "is never sent",
+		},
+		"a key that is also an extra header": {
+			cfg: &RelayConfig{Name: "crm", BaseURL: "https://crm.example.com", Auth: RelayAuthConfig{Type: RelayAuthPerUserHeaders, PerUserHeaderKeys: []string{"X-K"}},
+				ExtraHeaders: map[string]SecretVar{"x-k": *NewSecretVar("operator")}},
+			want: "is also one of the relay's extra_headers",
+		},
+		"header keys on another auth type": {
+			cfg:  &RelayConfig{Name: "crm", BaseURL: "https://crm.example.com", Auth: RelayAuthConfig{Type: RelayAuthBearer, PerUserHeaderKeys: []string{"X-K"}}, Credential: &RelayCredential{Value: NewSecretVar("sk")}},
+			want: "auth.per_user_header_keys applies to auth.type per_user_headers only",
+		},
+		"an OAuth client on another auth type": {
+			cfg:  &RelayConfig{Name: "crm", BaseURL: "https://crm.example.com", Auth: RelayAuthConfig{Type: RelayAuthBearer, OauthConfigID: "oc-1"}, Credential: &RelayCredential{Value: NewSecretVar("sk")}},
+			want: "auth.oauth_config applies to auth.type per_user_oauth only",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := tc.cfg.ValidateEndpoint()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+		})
+	}
+
+	// A stored relay whose OAuth client was never registered still loads; saving one needs a client.
+	pending := perUser(RelayAuthConfig{Type: RelayAuthPerUserOAuth})
+	require.NoError(t, pending.ValidateEndpoint())
+	require.ErrorContains(t, pending.CheckOAuthClient(), "auth.oauth_config is required for auth.type per_user_oauth")
+	pending.Auth.OauthConfig = &OAuth2Config{}
+	assert.NoError(t, pending.CheckOAuthClient())
+}
+
+// A relay's credentials are held for the relay by name, under a user or a virtual key only, with
+// header names lower-cased as stored credentials key them.
+func TestRelayConfigCredentialTarget(t *testing.T) {
+	oauth := (&RelayConfig{Name: "crm", Auth: RelayAuthConfig{Type: RelayAuthPerUserOAuth, OauthConfigID: "oc-1"}}).CredentialTarget()
+	assert.Equal(t, CredentialTarget{Kind: CredentialTargetRelay, ID: "crm", Name: "crm", OauthConfigID: "oc-1", AllowedModes: []MCPAuthMode{MCPAuthModeUser, MCPAuthModeVK}}, oauth)
+	assert.False(t, oauth.AllowsMode(MCPAuthModeSession), "a relay call with only an MCP session id has no identity")
+
+	headers := (&RelayConfig{Name: "crm", Auth: RelayAuthConfig{Type: RelayAuthPerUserHeaders, PerUserHeaderKeys: []string{" X-User-Key ", "X-Region"}}}).CredentialTarget()
+	assert.Equal(t, []string{"x-user-key", "x-region"}, headers.PerUserHeaderKeys)
+	assert.Empty(t, headers.OauthConfigID)
+	assert.Equal(t, CredentialTarget{Kind: CredentialTargetRelay, ID: "crm"}, RelayCredentialTarget("crm"))
+}
+
+// The OAuth client block carries a client secret: it is never returned, and an edit that registers
+// no new client keeps the one the relay signs in with.
+func TestRelayPerUserOAuthRedactAndMerge(t *testing.T) {
+	stored := &RelayConfig{Name: "crm", BaseURL: "https://crm.example.com", Auth: RelayAuthConfig{Type: RelayAuthPerUserOAuth, OauthConfigID: "oc-1"}}
+	withBlock := stored.Clone()
+	withBlock.Auth.OauthConfig = &OAuth2Config{ClientID: NewSecretVar("cid"), ClientSecret: NewSecretVar("csecret"), Scopes: []string{"read"}}
+	assert.Nil(t, withBlock.Redacted().Auth.OauthConfig)
+	assert.Equal(t, "oc-1", withBlock.Redacted().Auth.OauthConfigID)
+
+	clone := withBlock.Clone()
+	clone.Auth.OauthConfig.Scopes[0] = "write"
+	assert.Equal(t, "read", withBlock.Auth.OauthConfig.Scopes[0], "a clone owns its OAuth block")
+
+	edit := &RelayConfig{Name: "crm", BaseURL: "https://crm.example.com", Auth: RelayAuthConfig{Type: RelayAuthPerUserOAuth}}
+	edit.MergeRedacted(stored)
+	assert.Equal(t, "oc-1", edit.Auth.OauthConfigID, "an edit without a new client keeps the stored one")
+
+	replace := &RelayConfig{Name: "crm", BaseURL: "https://crm.example.com", Auth: RelayAuthConfig{Type: RelayAuthPerUserOAuth, OauthConfig: &OAuth2Config{}}}
+	replace.MergeRedacted(stored)
+	assert.Empty(t, replace.Auth.OauthConfigID, "an edit that registers a new client takes the new one")
+}
+
+// A relay that sends a per-user header refuses a poll header of the same name: the poll would
+// carry a credential in plain text.
+func TestRelayJobRefusesAPerUserHeader(t *testing.T) {
+	cfg := &RelayConfig{
+		Name: "crm", BaseURL: "https://crm.example.com",
+		Auth: RelayAuthConfig{Type: RelayAuthPerUserHeaders, PerUserHeaderKeys: []string{"X-User-Key"}},
+		Routes: []RelayRouteConfig{{Method: "POST", Path: "/jobs", Job: &RelayJobConfig{
+			IDPath: "id", StatusPath: "status", Succeeded: []string{"done"},
+			Poll: RelayJobPoll{Method: "GET", Path: "/jobs/{{job.id}}", Headers: map[string]string{"x-user-key": "k"}},
+		}}},
+	}
+	assert.ErrorContains(t, cfg.ValidateEndpoint(), "carries a credential")
+}

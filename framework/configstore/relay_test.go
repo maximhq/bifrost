@@ -401,3 +401,163 @@ func TestVirtualKeyRelayGrantsStayReadable(t *testing.T) {
 	both.PromoteDeprecatedRelayGrants()
 	assert.Equal(t, []tables.TableVirtualKeyRelayGrant{{RelayName: "exa", Routes: schemas.WhiteList{search}}}, both.RelayConfigs, "relay_configs wins")
 }
+
+// Deleting a relay removes the per-user tokens, flows, header credentials and header flows held for
+// it and the OAuth client it signed in with, in its own transaction; rows of an MCP client with the
+// same ID and of another relay stay.
+func TestDeleteRelayRemovesItsPerUserCredentials(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	db := store.DB()
+	require.NoError(t, db.Create(&tables.TableOauthConfig{ID: "oc-crm", Status: "pending", RedirectURI: "http://localhost/api/oauth/callback"}).Error)
+	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{Name: "crm", BaseURL: "https://crm.example.com",
+		Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserOAuth, OauthConfigID: "oc-crm"}}, ""))
+	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{Name: "other", BaseURL: "https://other.example.com",
+		Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserHeaders, PerUserHeaderKeys: []string{"x-k"}}}, ""))
+	used, err := store.RelayUsesOauthConfig(ctx, "oc-crm")
+	require.NoError(t, err)
+	assert.True(t, used)
+
+	vk := "vk-1"
+	seed := func(kind schemas.CredentialTargetKind, id, suffix string) {
+		require.NoError(t, db.Create(&tables.TableMCPOauthToken{ID: "tok-" + suffix, TargetKind: kind, TargetID: id, AuthMode: "vk", VirtualKeyID: &vk,
+			OauthConfigID: "oc-crm", Status: "active", AccessToken: "at", TokenType: "Bearer"}).Error)
+		require.NoError(t, db.Create(&tables.TableMCPOauthFlow{ID: "flow-" + suffix, TargetKind: kind, TargetID: id, State: "state-" + suffix,
+			OauthConfigID: "oc-crm", FlowMode: "vk", VirtualKeyID: &vk, Status: "pending", ExpiresAt: time.Now().Add(time.Hour)}).Error)
+		require.NoError(t, db.Create(&tables.TableMCPPerUserHeaderCredential{ID: "cred-" + suffix, TargetKind: kind, TargetID: id, AuthMode: "vk",
+			VirtualKeyID: &vk, HeadersJSON: `{"x-k":"v"}`, Status: "active"}).Error)
+		require.NoError(t, db.Create(&tables.TableMCPPerUserHeaderFlow{ID: "hflow-" + suffix, TargetKind: kind, TargetID: id, FlowMode: "vk",
+			VirtualKeyID: &vk, Status: "pending", ExpiresAt: time.Now().Add(time.Hour)}).Error)
+	}
+	seed(schemas.CredentialTargetRelay, "crm", "relay")
+	seed(schemas.CredentialTargetMCPClient, "crm", "mcp")
+	seed(schemas.CredentialTargetRelay, "other", "other")
+
+	require.NoError(t, store.DeleteRelay(ctx, "crm"))
+
+	ids := func(model any) []string {
+		var out []string
+		require.NoError(t, db.Model(model).Order("id").Pluck("id", &out).Error)
+		return out
+	}
+	assert.Equal(t, []string{"tok-mcp", "tok-other"}, ids(&tables.TableMCPOauthToken{}))
+	assert.Equal(t, []string{"flow-mcp", "flow-other"}, ids(&tables.TableMCPOauthFlow{}))
+	assert.Equal(t, []string{"cred-mcp", "cred-other"}, ids(&tables.TableMCPPerUserHeaderCredential{}))
+	assert.Equal(t, []string{"hflow-mcp", "hflow-other"}, ids(&tables.TableMCPPerUserHeaderFlow{}))
+	assert.Empty(t, ids(&tables.TableOauthConfig{}), "the relay's OAuth client goes with it")
+	used, err = store.RelayUsesOauthConfig(ctx, "oc-crm")
+	require.NoError(t, err)
+	assert.False(t, used)
+}
+
+// A per_user_oauth relay keeps the OAuth client it signs in with in its own column, never in the
+// stored config, and the block it was registered from is not stored at all.
+func TestRelayOAuthClientIsStoredOutsideTheConfig(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	cfg := &schemas.RelayConfig{Name: "crm", BaseURL: "https://crm.example.com", Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserOAuth, OauthConfigID: "oc-1",
+		OauthConfig: &schemas.OAuth2Config{ClientID: schemas.NewSecretVar("cid"), ClientSecret: schemas.NewSecretVar("client-secret-value")}}}
+	require.NoError(t, store.CreateRelay(ctx, cfg, ""))
+	got, err := store.GetRelay(ctx, "crm")
+	require.NoError(t, err)
+	assert.Equal(t, "oc-1", got.Auth.OauthConfigID)
+	assert.Nil(t, got.Auth.OauthConfig)
+
+	var raw tables.TableRelay
+	require.NoError(t, store.DB().Session(&gorm.Session{SkipHooks: true}).First(&raw, "name = ?", "crm").Error)
+	assert.Equal(t, "oc-1", raw.OauthConfigID)
+	assert.NotContains(t, raw.ConfigJSON, "client-secret-value")
+	assert.NotContains(t, raw.ConfigJSON, "oc-1")
+
+	got.Auth.OauthConfigID = "oc-2"
+	require.NoError(t, store.UpdateRelay(ctx, got, ""))
+	got, err = store.GetRelay(ctx, "crm")
+	require.NoError(t, err)
+	assert.Equal(t, "oc-2", got.Auth.OauthConfigID, "an update writes the new client")
+}
+
+// Changing the header names a relay declares flips its active header credentials to
+// needs_update, and only its own: an MCP client with the same ID keeps its rows as they are.
+func TestMarkPerUserHeaderCredentialsNeedsUpdateByTarget(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	vk := "vk-1"
+	for _, row := range []tables.TableMCPPerUserHeaderCredential{
+		{ID: "relay-active", TargetKind: schemas.CredentialTargetRelay, TargetID: "crm", AuthMode: "vk", VirtualKeyID: &vk, HeadersJSON: `{"x-k":"v"}`, Status: "active"},
+		{ID: "mcp-active", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "crm", AuthMode: "vk", VirtualKeyID: &vk, HeadersJSON: `{"x-k":"v"}`, Status: "active"},
+	} {
+		require.NoError(t, store.DB().Create(&row).Error)
+	}
+	require.NoError(t, store.MarkPerUserHeaderCredentialsNeedsUpdateByTarget(ctx, schemas.RelayCredentialTarget("crm")))
+	status := func(id string) string {
+		var row tables.TableMCPPerUserHeaderCredential
+		require.NoError(t, store.DB().First(&row, "id = ?", id).Error)
+		return row.Status
+	}
+	assert.Equal(t, "needs_update", status("relay-active"))
+	assert.Equal(t, "active", status("mcp-active"))
+}
+
+// Adding the OAuth client column leaves existing relays with none and indexes it; a second run
+// changes nothing.
+func TestMigrationAddRelayOauthConfigIDColumn(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE config_relays (name varchar(64) PRIMARY KEY, description text, config_json text NOT NULL, created_at datetime, updated_at datetime)").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_relays (name, description, config_json, created_at, updated_at) VALUES ('tavily', '', '{}', ?, ?)", time.Now(), time.Now()).Error)
+
+	require.NoError(t, migrationAddRelayOauthConfigIDColumn(ctx, db, testMigrationLogger))
+	require.NoError(t, migrationAddRelayOauthConfigIDColumn(ctx, db, testMigrationLogger))
+
+	var id string
+	require.NoError(t, db.Table("config_relays").Where("name = ?", "tavily").Pluck("oauth_config_id", &id).Error)
+	assert.Empty(t, id)
+	assert.True(t, db.Migrator().HasIndex("config_relays", "idx_config_relays_oauth_config_id"))
+}
+
+// Per-user credential rows name their target with no foreign key, so each target kind's own delete
+// must remove them: after deleting a target of either kind, none of its tokens, flows, header
+// credentials or header flows is left, and the other kind's target with the same ID keeps all of
+// its rows.
+func TestEveryTargetKindsDeleteLeavesNoCredentialRows(t *testing.T) {
+	deletes := map[schemas.CredentialTargetKind]func(t *testing.T, store *RDBConfigStore, id string){
+		schemas.CredentialTargetMCPClient: func(t *testing.T, store *RDBConfigStore, id string) {
+			require.NoError(t, store.DeleteMCPClientConfig(context.Background(), id))
+		},
+		schemas.CredentialTargetRelay: func(t *testing.T, store *RDBConfigStore, id string) {
+			require.NoError(t, store.DeleteRelay(context.Background(), id))
+		},
+	}
+	for kind, deleteTarget := range deletes {
+		t.Run(string(kind), func(t *testing.T) {
+			ctx := context.Background()
+			store := setupRDBTestStore(t)
+			db := store.DB()
+			require.NoError(t, db.Create(&tables.TableMCPClient{ClientID: "dup", Name: "dup", EndpointSlug: "dup", ConnectionType: "http", AuthType: "per_user_headers"}).Error)
+			require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{Name: "dup", BaseURL: "https://dup.example.com",
+				Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthPerUserHeaders, PerUserHeaderKeys: []string{"x-k"}}}, ""))
+			vk := "vk-1"
+			for _, k := range []schemas.CredentialTargetKind{schemas.CredentialTargetMCPClient, schemas.CredentialTargetRelay} {
+				suffix := string(k)
+				require.NoError(t, db.Create(&tables.TableMCPOauthToken{ID: "tok-" + suffix, TargetKind: k, TargetID: "dup", AuthMode: "vk", VirtualKeyID: &vk,
+					Status: "active", AccessToken: "at", TokenType: "Bearer"}).Error)
+				require.NoError(t, db.Create(&tables.TableMCPOauthFlow{ID: "flow-" + suffix, TargetKind: k, TargetID: "dup", State: "state-" + suffix,
+					FlowMode: "vk", VirtualKeyID: &vk, Status: "pending", ExpiresAt: time.Now().Add(time.Hour)}).Error)
+				require.NoError(t, db.Create(&tables.TableMCPPerUserHeaderCredential{ID: "cred-" + suffix, TargetKind: k, TargetID: "dup", AuthMode: "vk",
+					VirtualKeyID: &vk, HeadersJSON: `{"x-k":"v"}`, Status: "active"}).Error)
+				require.NoError(t, db.Create(&tables.TableMCPPerUserHeaderFlow{ID: "hflow-" + suffix, TargetKind: k, TargetID: "dup", FlowMode: "vk",
+					VirtualKeyID: &vk, Status: "pending", ExpiresAt: time.Now().Add(time.Hour)}).Error)
+			}
+
+			deleteTarget(t, store, "dup")
+
+			for _, model := range []any{&tables.TableMCPOauthToken{}, &tables.TableMCPOauthFlow{}, &tables.TableMCPPerUserHeaderCredential{}, &tables.TableMCPPerUserHeaderFlow{}} {
+				var kinds []string
+				require.NoError(t, db.Model(model).Pluck("target_kind", &kinds).Error)
+				assert.NotContains(t, kinds, string(kind), "%T keeps a row of the deleted %s", model, kind)
+				assert.Len(t, kinds, 1, "%T keeps the other kind's row", model)
+			}
+		})
+	}
+}

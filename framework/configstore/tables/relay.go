@@ -41,6 +41,9 @@ type TableRelay struct {
 	ProxyUsername    *schemas.SecretVar           `gorm:"column:proxy_username;type:text" json:"-"`
 	ProxyPassword    *schemas.SecretVar           `gorm:"column:proxy_password;type:text" json:"-"`
 	ProxyCACertPEM   *schemas.SecretVar           `gorm:"column:proxy_ca_cert_pem;type:text" json:"-"`
+	// OauthConfigID is the oauth_configs row a per_user_oauth relay's users and virtual keys sign in
+	// with, kept as a column so OAuth bookkeeping can tell a relay still uses it.
+	OauthConfigID string `gorm:"column:oauth_config_id;type:varchar(255);not null;default:'';index:idx_config_relays_oauth_config_id" json:"-"`
 
 	EncryptionStatus string    `gorm:"type:varchar(20);default:'plain_text'" json:"-"`
 	ConfigHash       string    `gorm:"type:varchar(255);null" json:"-"` // detects changes synced from config.json
@@ -115,7 +118,8 @@ func (t *TableRelay) VaultPathKey() string { return t.Name }
 // without timestamps: the store sets those, keeping each existing route's created_at.
 func NewTableRelay(cfg *schemas.RelayConfig) (*TableRelay, error) {
 	plain := cfg.Clone()
-	row := &TableRelay{Name: cfg.Name, Description: cfg.Description, ExtraHeaders: plain.ExtraHeaders}
+	row := &TableRelay{Name: cfg.Name, Description: cfg.Description, ExtraHeaders: plain.ExtraHeaders, OauthConfigID: plain.Auth.OauthConfigID}
+	plain.Auth.OauthConfigID, plain.Auth.OauthConfig = "", nil
 	for _, route := range plain.Routes {
 		row.Routes = append(row.Routes, NewTableRelayRoute(cfg.Name, route))
 	}
@@ -148,6 +152,7 @@ func (t *TableRelay) ToConfig() (*schemas.RelayConfig, error) {
 		return nil, fmt.Errorf("relay %s: decode config: %w", t.Name, err)
 	}
 	cfg.Name, cfg.Description = t.Name, t.Description
+	cfg.Auth.OauthConfigID = t.OauthConfigID
 	cfg.Routes = nil
 	if len(t.Routes) > 0 {
 		routes := slices.Clone(t.Routes)

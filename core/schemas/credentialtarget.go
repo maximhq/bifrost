@@ -35,6 +35,11 @@ func MCPClientCredentialTarget(clientID string) CredentialTarget {
 	return CredentialTarget{Kind: CredentialTargetMCPClient, ID: clientID}
 }
 
+// RelayCredentialTarget is the target of the relay with the given name, with only its kind and ID set.
+func RelayCredentialTarget(name string) CredentialTarget {
+	return CredentialTarget{Kind: CredentialTargetRelay, ID: name}
+}
+
 // IsSet reports whether the target names a kind and an ID, the two values its rows are keyed by.
 func (t CredentialTarget) IsSet() bool {
 	return t.Kind != "" && t.ID != ""
@@ -91,6 +96,46 @@ func (e *CallerAuthRequiredError) ToMCP(adminHeaderKeys []string) *MCPAuthRequir
 	if e.Kind == MCPAuthRequiredKindHeaders {
 		out.RequiredHeaderKeys = append([]string(nil), e.RequiredHeaderKeys...)
 		out.AdminHeaderKeys = adminHeaderKeys
+	}
+	return out
+}
+
+// RelayAuthRequiredErrorType is the error type of a relay call refused because the user or virtual
+// key has not connected its own credential for the relay yet.
+const RelayAuthRequiredErrorType = "relay_auth_required"
+
+// RelayAuthRequiredError is extra_fields.relay_auth_required on a relay call refused because the
+// user or virtual key holds no usable credential of its own for the relay. Its fields are those of
+// MCPAuthRequiredError with the relay in place of the MCP client: Kind "oauth" carries
+// AuthorizeURL, Kind "headers" carries SubmitURL and RequiredHeaderKeys, and SessionID names the
+// pending flow either way.
+type RelayAuthRequiredError struct {
+	Kind               string   `json:"kind"`
+	RelayName          string   `json:"relay_name"`
+	Message            string   `json:"message"`
+	AuthorizeURL       string   `json:"authorize_url,omitempty"`
+	SessionID          string   `json:"session_id,omitempty"`
+	SubmitURL          string   `json:"submit_url,omitempty"`
+	RequiredHeaderKeys []string `json:"required_header_keys,omitempty"`
+}
+
+// Error returns the message, which carries the URL to visit.
+func (e *RelayAuthRequiredError) Error() string {
+	return e.Message
+}
+
+// ToRelay is the error a relay's user or virtual key receives for e.
+func (e *CallerAuthRequiredError) ToRelay() *RelayAuthRequiredError {
+	out := &RelayAuthRequiredError{
+		Kind:         e.Kind,
+		RelayName:    e.Target.ID,
+		Message:      e.Message,
+		AuthorizeURL: e.AuthorizeURL,
+		SessionID:    e.SessionID,
+		SubmitURL:    e.SubmitURL,
+	}
+	if e.Kind == MCPAuthRequiredKindHeaders {
+		out.RequiredHeaderKeys = append([]string(nil), e.RequiredHeaderKeys...)
 	}
 	return out
 }

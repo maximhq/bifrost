@@ -41,6 +41,9 @@ type endpoint struct {
 	hasJobs            bool  // a route starts an async job, so replies are checked for status checks
 	jobOrder           []int // the job routes, most specific poll template first, ranked once here
 	hasDisabled        bool  // a route is disabled, so a rewrite (even adding or removing a header) can reach it
+	// target is what per-user credentials for the relay are held for; set only for a per-user auth type.
+	target      schemas.CredentialTarget
+	perUserKeys map[string]struct{} // per_user_headers: the lower-cased header names each identity submits
 }
 
 // newEndpoint validates cfg and compiles it. proxy is the effective proxy (the endpoint's own, or
@@ -81,6 +84,15 @@ func newEndpoint(cfg *schemas.RelayConfig, proxy *schemas.ProxyConfig) (*endpoin
 		e.streamIdle = cfg.Network.StreamIdleTimeoutInSeconds
 	}
 	e.indexRoutes()
+	if cfg.Auth.Type.IsPerUser() {
+		e.target = cfg.CredentialTarget()
+		if len(e.target.PerUserHeaderKeys) > 0 {
+			e.perUserKeys = make(map[string]struct{}, len(e.target.PerUserHeaderKeys))
+			for _, key := range e.target.PerUserHeaderKeys {
+				e.perUserKeys[key] = struct{}{}
+			}
+		}
+	}
 	if cfg.Auth.Type == schemas.RelayAuthAWSSigV4 && cfg.Credential != nil && cfg.Credential.AWS != nil {
 		e.awsKey = bedrockKeyConfig(cfg.Credential.AWS)
 		e.awsRegion = cfg.Credential.AWS.Region.GetValue()
@@ -238,6 +250,8 @@ type upstreamRequest struct {
 	headers  map[string]string
 	body     []byte
 	internal bool // a job poll: the operator's own request, whose headers keep their x-amz-* names
+	// perUserAuth is the identity's own credential on a per-user relay, applied over every other header.
+	perUserAuth http.Header
 }
 
 // buildRequest turns a request into the upstream net/http request: host-pinned URL, caller headers
@@ -306,6 +320,9 @@ func (e *endpoint) buildRequest(ctx *schemas.BifrostContext, req upstreamRequest
 	if bifrostErr := e.applyAuth(ctx, httpReq); bifrostErr != nil {
 		return nil, bifrostErr
 	}
+	for name, values := range req.perUserAuth {
+		httpReq.Header[name] = values
+	}
 	return httpReq, nil
 }
 
@@ -327,6 +344,9 @@ func (e *endpoint) dropsCallerHeader(name string, internal, extra bool) bool {
 			return true
 		}
 		if authHeader := e.authHeader(); authHeader != "" && strings.EqualFold(lower, authHeader) {
+			return true
+		}
+		if _, perUser := e.perUserKeys[lower]; perUser {
 			return true
 		}
 	}
@@ -380,6 +400,9 @@ func (e *endpoint) routeHeaders(headers map[string]string, extra map[string][]st
 		// The credential is applied after every caller header, so an x-bf-eh-* copy of its header
 		// is never what the upstream reads.
 		if len(values) == 0 || e.dropsCallerHeader(name, false, true) || (authHeader != "" && strings.EqualFold(name, authHeader)) {
+			continue
+		}
+		if _, perUser := e.perUserKeys[strings.ToLower(name)]; perUser {
 			continue
 		}
 		merged[strings.ToLower(name)] = strings.Join(values, ", ")
