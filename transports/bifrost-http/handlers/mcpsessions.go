@@ -485,7 +485,7 @@ func clientSummaryOf(client *tables.TableMCPClient, mcpClientID string) *mcpClie
 }
 
 func bindingKeyFromToken(t tables.TableMCPOauthToken) sessionBindingKey {
-	k := sessionBindingKey{Mode: t.AuthMode, MCPClientID: t.MCPClientID}
+	k := sessionBindingKey{Mode: t.AuthMode, MCPClientID: t.TargetID}
 	switch schemas.MCPAuthMode(t.AuthMode) {
 	case schemas.MCPAuthModeUser:
 		if t.UserID != nil {
@@ -502,7 +502,7 @@ func bindingKeyFromToken(t tables.TableMCPOauthToken) sessionBindingKey {
 }
 
 func bindingKeyFromFlow(f tables.TableMCPOauthFlow) sessionBindingKey {
-	k := sessionBindingKey{Mode: f.FlowMode, MCPClientID: f.MCPClientID}
+	k := sessionBindingKey{Mode: f.FlowMode, MCPClientID: f.TargetID}
 	switch schemas.MCPAuthMode(f.FlowMode) {
 	case schemas.MCPAuthModeUser:
 		if f.UserID != nil {
@@ -607,7 +607,7 @@ func (h *MCPSessionsHandler) loadRefreshSession(ctx context.Context, rowID strin
 		return nil, err
 	}
 	if cred != nil {
-		session := &refreshSession{kind: "header", mcpClientID: cred.MCPClientID, mode: schemas.MCPAuthMode(cred.AuthMode),
+		session := &refreshSession{kind: "header", mcpClientID: cred.TargetID, mode: schemas.MCPAuthMode(cred.AuthMode),
 			userID: cred.UserID, virtualKeyID: cred.VirtualKeyID, status: cred.Status, updatedAt: cred.UpdatedAt}
 		session.identity = bindingIdentity(session.mode, cred.UserID, cred.VirtualKeyID, cred.SessionID)
 		return session, nil
@@ -616,7 +616,7 @@ func (h *MCPSessionsHandler) loadRefreshSession(ctx context.Context, rowID strin
 	if err != nil || tok == nil {
 		return nil, err
 	}
-	session := &refreshSession{kind: "token", mcpClientID: tok.MCPClientID, mode: schemas.MCPAuthMode(tok.AuthMode),
+	session := &refreshSession{kind: "token", mcpClientID: tok.TargetID, mode: schemas.MCPAuthMode(tok.AuthMode),
 		userID: tok.UserID, virtualKeyID: tok.VirtualKeyID, status: tok.Status, updatedAt: tok.UpdatedAt}
 	session.identity = bindingIdentity(session.mode, tok.UserID, tok.VirtualKeyID, tok.SessionID)
 	return session, nil
@@ -882,14 +882,14 @@ func (h *MCPSessionsHandler) reauth(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	redirectURI := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL()) + "/api/oauth/callback"
-	flow, sessionID, err := provider.InitiateUserOAuthFlow(bfCtx, tok.OauthConfigID, tok.MCPClientID, redirectURI, rowMode, "", returnURL)
+	flow, sessionID, err := provider.InitiateUserOAuthFlow(bfCtx, tok.OauthConfigID, tok.TargetID, redirectURI, rowMode, "", returnURL)
 	if err != nil {
 		logger.Error("[mcp/sessions] reauth flow init failed: token=%s err=%v", rowID, err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to initiate reauthentication")
 		return
 	}
-	logger.Debug("[mcp/sessions] reauth initiated: token=%s mcp_client=%s mode=%s flow=%s", rowID, tok.MCPClientID, rowMode, sessionID)
-	lib.RecordAuditChange(ctx, "mcp_session.reauth_started", "mcp_session", rowID, mcpSessionAuditName(tok.MCPClient, tok.MCPClientID), nil, auditMCPSession("oauth_token", tok.MCPClientID, tok.AuthMode, tok.UserID, tok.VirtualKeyID))
+	logger.Debug("[mcp/sessions] reauth initiated: token=%s mcp_client=%s mode=%s flow=%s", rowID, tok.TargetID, rowMode, sessionID)
+	lib.RecordAuditChange(ctx, "mcp_session.reauth_started", "mcp_session", rowID, mcpSessionAuditName(tok.MCPClient, tok.TargetID), nil, auditMCPSession("oauth_token", tok.TargetID, tok.AuthMode, tok.UserID, tok.VirtualKeyID))
 	SendJSON(ctx, map[string]any{
 		"authorize_url": flow.AuthorizeURL,
 		"session_id":    sessionID,
@@ -944,14 +944,14 @@ func (h *MCPSessionsHandler) reauthHeaderCredential(ctx *fasthttp.RequestCtx, bf
 		SendError(ctx, fasthttp.StatusInternalServerError, "Could not derive callback base URL")
 		return
 	}
-	initiation, err := provider.InitiateUserSubmissionFlow(bfCtx, rowMode, identity, cred.MCPClientID, baseURL)
+	initiation, err := provider.InitiateUserSubmissionFlow(bfCtx, rowMode, identity, cred.TargetID, baseURL)
 	if err != nil {
 		logger.Error("[mcp/sessions] reauth header flow init failed: cred=%s err=%v", cred.ID, err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to initiate header resubmission")
 		return
 	}
-	logger.Debug("[mcp/sessions] reauth header initiated: cred=%s mcp_client=%s mode=%s flow=%s", cred.ID, cred.MCPClientID, rowMode, initiation.FlowID)
-	lib.RecordAuditChange(ctx, "mcp_session.reauth_started", "mcp_session", cred.ID, mcpSessionAuditName(cred.MCPClient, cred.MCPClientID), nil, auditMCPSession("header_credential", cred.MCPClientID, cred.AuthMode, cred.UserID, cred.VirtualKeyID))
+	logger.Debug("[mcp/sessions] reauth header initiated: cred=%s mcp_client=%s mode=%s flow=%s", cred.ID, cred.TargetID, rowMode, initiation.FlowID)
+	lib.RecordAuditChange(ctx, "mcp_session.reauth_started", "mcp_session", cred.ID, mcpSessionAuditName(cred.MCPClient, cred.TargetID), nil, auditMCPSession("header_credential", cred.TargetID, cred.AuthMode, cred.UserID, cred.VirtualKeyID))
 	SendJSON(ctx, map[string]any{
 		// submit_url is set so a future header-specific client can branch
 		// cleanly; authorize_url stays compatible with the existing UI which
@@ -1180,7 +1180,7 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 			credIdentity = headerCred.SessionID
 		}
 		if credIdentity != "" {
-			if delErr := h.store.ConfigStore.DeleteMCPPerUserHeaderFlowsByModeIdentityAndMCPClient(ctx, credMode, credIdentity, headerCred.MCPClientID); delErr != nil {
+			if delErr := h.store.ConfigStore.DeleteMCPPerUserHeaderFlowsByModeIdentityAndTarget(ctx, credMode, credIdentity, headerCred.Target()); delErr != nil {
 				logger.Error("[mcp/sessions] clearing header flow rows failed: cred=%s err=%v", rowID, delErr)
 				SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
 				return
@@ -1192,9 +1192,9 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		h.mcpCredentialCacheManager.EvictMCPHeaderCredentialCacheByID(ctx, headerCred.ID)
-		evictRevokedCredentialDiscovery(ctx, h.mcpCredentialCacheManager, credMode, credIdentity, headerCred.MCPClientID)
-		logger.Debug("[mcp/sessions] revoked header credential: id=%s mcp_client=%s mode=%s", rowID, headerCred.MCPClientID, headerCred.AuthMode)
-		lib.RecordAuditChange(ctx, "mcp_session.revoked", "mcp_session", headerCred.ID, mcpSessionAuditName(headerCred.MCPClient, headerCred.MCPClientID), auditMCPSession("header_credential", headerCred.MCPClientID, headerCred.AuthMode, headerCred.UserID, headerCred.VirtualKeyID), nil)
+		evictRevokedCredentialDiscovery(ctx, h.mcpCredentialCacheManager, credMode, credIdentity, headerCred.TargetID)
+		logger.Debug("[mcp/sessions] revoked header credential: id=%s mcp_client=%s mode=%s", rowID, headerCred.TargetID, headerCred.AuthMode)
+		lib.RecordAuditChange(ctx, "mcp_session.revoked", "mcp_session", headerCred.ID, mcpSessionAuditName(headerCred.MCPClient, headerCred.TargetID), auditMCPSession("header_credential", headerCred.TargetID, headerCred.AuthMode, headerCred.UserID, headerCred.VirtualKeyID), nil)
 		ctx.SetStatusCode(fasthttp.StatusNoContent)
 		return
 	}
@@ -1214,8 +1214,8 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
 			return
 		}
-		logger.Debug("[mcp/sessions] revoked header flow: id=%s mcp_client=%s mode=%s", rowID, headerFlow.MCPClientID, headerFlow.FlowMode)
-		lib.RecordAuditChange(ctx, "mcp_session.revoked", "mcp_session", headerFlow.ID, mcpSessionAuditName(headerFlow.MCPClient, headerFlow.MCPClientID), auditMCPSession("header_flow", headerFlow.MCPClientID, headerFlow.FlowMode, headerFlow.UserID, headerFlow.VirtualKeyID), nil)
+		logger.Debug("[mcp/sessions] revoked header flow: id=%s mcp_client=%s mode=%s", rowID, headerFlow.TargetID, headerFlow.FlowMode)
+		lib.RecordAuditChange(ctx, "mcp_session.revoked", "mcp_session", headerFlow.ID, mcpSessionAuditName(headerFlow.MCPClient, headerFlow.TargetID), auditMCPSession("header_flow", headerFlow.TargetID, headerFlow.FlowMode, headerFlow.UserID, headerFlow.VirtualKeyID), nil)
 		ctx.SetStatusCode(fasthttp.StatusNoContent)
 		return
 	}
@@ -1239,8 +1239,8 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
 			return
 		}
-		logger.Debug("[mcp/sessions] revoked oauth flow: id=%s mcp_client=%s mode=%s", rowID, oauthFlow.MCPClientID, oauthFlow.FlowMode)
-		lib.RecordAuditChange(ctx, "mcp_session.revoked", "mcp_session", oauthFlow.ID, mcpSessionAuditName(oauthFlow.MCPClient, oauthFlow.MCPClientID), auditMCPSession("oauth_flow", oauthFlow.MCPClientID, oauthFlow.FlowMode, oauthFlow.UserID, oauthFlow.VirtualKeyID), nil)
+		logger.Debug("[mcp/sessions] revoked oauth flow: id=%s mcp_client=%s mode=%s", rowID, oauthFlow.TargetID, oauthFlow.FlowMode)
+		lib.RecordAuditChange(ctx, "mcp_session.revoked", "mcp_session", oauthFlow.ID, mcpSessionAuditName(oauthFlow.MCPClient, oauthFlow.TargetID), auditMCPSession("oauth_flow", oauthFlow.TargetID, oauthFlow.FlowMode, oauthFlow.UserID, oauthFlow.VirtualKeyID), nil)
 		ctx.SetStatusCode(fasthttp.StatusNoContent)
 		return
 	}
@@ -1261,7 +1261,7 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 	// touching the token, so the caller retries cleanly.
 	rowMode, rowIdentity := identityFromTokenRow(tok)
 	if rowIdentity != "" {
-		if delErr := h.store.ConfigStore.DeleteOauthUserSessionsByModeIdentityAndMCPClient(ctx, rowMode, rowIdentity, tok.MCPClientID); delErr != nil {
+		if delErr := h.store.ConfigStore.DeleteOauthUserSessionsByModeIdentityAndTarget(ctx, rowMode, rowIdentity, tok.Target()); delErr != nil {
 			logger.Error("[mcp/sessions] clearing flow rows failed: token=%s err=%v", rowID, delErr)
 			SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
 			return
@@ -1273,9 +1273,9 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	h.mcpCredentialCacheManager.EvictOauthTokenCacheByID(ctx, tok.ID)
-	evictRevokedCredentialDiscovery(ctx, h.mcpCredentialCacheManager, rowMode, rowIdentity, tok.MCPClientID)
-	logger.Debug("[mcp/sessions] revoked: token=%s mcp_client=%s mode=%s", rowID, tok.MCPClientID, tok.AuthMode)
-	lib.RecordAuditChange(ctx, "mcp_session.revoked", "mcp_session", tok.ID, mcpSessionAuditName(tok.MCPClient, tok.MCPClientID), auditMCPSession("oauth_token", tok.MCPClientID, tok.AuthMode, tok.UserID, tok.VirtualKeyID), nil)
+	evictRevokedCredentialDiscovery(ctx, h.mcpCredentialCacheManager, rowMode, rowIdentity, tok.TargetID)
+	logger.Debug("[mcp/sessions] revoked: token=%s mcp_client=%s mode=%s", rowID, tok.TargetID, tok.AuthMode)
+	lib.RecordAuditChange(ctx, "mcp_session.revoked", "mcp_session", tok.ID, mcpSessionAuditName(tok.MCPClient, tok.TargetID), auditMCPSession("oauth_token", tok.TargetID, tok.AuthMode, tok.UserID, tok.VirtualKeyID), nil)
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
 }
 
@@ -1333,7 +1333,7 @@ func (h *MCPSessionsHandler) flowDetail(ctx *fasthttp.RequestCtx) {
 	if flow.MCPClient != nil {
 		resp.MCPClient = &mcpClientSummary{ClientID: flow.MCPClient.ClientID, Name: flow.MCPClient.Name}
 	} else {
-		resp.MCPClient = &mcpClientSummary{ClientID: flow.MCPClientID}
+		resp.MCPClient = &mcpClientSummary{ClientID: flow.TargetID}
 	}
 	if flow.VirtualKey != nil {
 		resp.VirtualKey = &virtualKeySummary{ID: flow.VirtualKey.ID, Name: flow.VirtualKey.Name}
@@ -1366,7 +1366,7 @@ func (h *MCPSessionsHandler) flowDetail(ctx *fasthttp.RequestCtx) {
 			identity = flow.SessionID
 		}
 		if identity != "" {
-			if tok, lookupErr := h.store.ConfigStore.GetOauthUserTokenByMode(ctx, flowMode, identity, flow.MCPClientID); lookupErr == nil && tok != nil {
+			if tok, lookupErr := h.store.ConfigStore.GetOauthUserTokenByMode(ctx, flowMode, identity, flow.Target()); lookupErr == nil && tok != nil {
 				resp.HasActiveToken = true
 			}
 		}
@@ -1499,7 +1499,7 @@ func tokenRow(t tables.TableMCPOauthToken) mcpSessionRow {
 		CreatedAt:     t.CreatedAt.UTC().Format(rfc3339Nano),
 		OauthConfigID: t.OauthConfigID,
 	}
-	row.MCPClient = clientSummaryOf(t.MCPClient, t.MCPClientID)
+	row.MCPClient = clientSummaryOf(t.MCPClient, t.TargetID)
 	if t.VirtualKey != nil {
 		row.VirtualKey = &virtualKeySummary{ID: t.VirtualKey.ID, Name: t.VirtualKey.Name}
 	} else if t.VirtualKeyID != nil {
@@ -1567,7 +1567,7 @@ func flowRow(f tables.TableMCPOauthFlow) mcpSessionRow {
 		CreatedAt:     f.CreatedAt.UTC().Format(rfc3339Nano),
 		OauthConfigID: f.OauthConfigID,
 	}
-	row.MCPClient = clientSummaryOf(f.MCPClient, f.MCPClientID)
+	row.MCPClient = clientSummaryOf(f.MCPClient, f.TargetID)
 	if f.VirtualKey != nil {
 		row.VirtualKey = &virtualKeySummary{ID: f.VirtualKey.ID, Name: f.VirtualKey.Name}
 	} else if f.VirtualKeyID != nil {
@@ -1599,7 +1599,7 @@ func headerCredentialRow(c tables.TableMCPPerUserHeaderCredential) mcpSessionRow
 		CreatedAt: c.CreatedAt.UTC().Format(rfc3339Nano),
 		UpdatedAt: &updated,
 	}
-	row.MCPClient = clientSummaryOf(c.MCPClient, c.MCPClientID)
+	row.MCPClient = clientSummaryOf(c.MCPClient, c.TargetID)
 	if c.VirtualKey != nil {
 		row.VirtualKey = &virtualKeySummary{ID: c.VirtualKey.ID, Name: c.VirtualKey.Name}
 	} else if c.VirtualKeyID != nil {
@@ -1630,7 +1630,7 @@ func headerFlowRow(f tables.TableMCPPerUserHeaderFlow) mcpSessionRow {
 		ExpiresAt: &exp,
 		CreatedAt: f.CreatedAt.UTC().Format(rfc3339Nano),
 	}
-	row.MCPClient = clientSummaryOf(f.MCPClient, f.MCPClientID)
+	row.MCPClient = clientSummaryOf(f.MCPClient, f.TargetID)
 	if f.VirtualKey != nil {
 		row.VirtualKey = &virtualKeySummary{ID: f.VirtualKey.ID, Name: f.VirtualKey.Name}
 	} else if f.VirtualKeyID != nil {
@@ -1650,7 +1650,7 @@ func headerFlowRow(f tables.TableMCPPerUserHeaderFlow) mcpSessionRow {
 // key for de-dup between credentials and their in-flight resubmission flow.
 // Mirrors bindingKeyFromToken / bindingKeyFromFlow on the OAuth side.
 func bindingKeyFromHeaderCredential(c tables.TableMCPPerUserHeaderCredential) sessionBindingKey {
-	k := sessionBindingKey{Mode: c.AuthMode, MCPClientID: c.MCPClientID}
+	k := sessionBindingKey{Mode: c.AuthMode, MCPClientID: c.TargetID}
 	switch schemas.MCPAuthMode(c.AuthMode) {
 	case schemas.MCPAuthModeUser:
 		if c.UserID != nil {
@@ -1667,7 +1667,7 @@ func bindingKeyFromHeaderCredential(c tables.TableMCPPerUserHeaderCredential) se
 }
 
 func bindingKeyFromHeaderFlow(f tables.TableMCPPerUserHeaderFlow) sessionBindingKey {
-	k := sessionBindingKey{Mode: f.FlowMode, MCPClientID: f.MCPClientID}
+	k := sessionBindingKey{Mode: f.FlowMode, MCPClientID: f.TargetID}
 	switch schemas.MCPAuthMode(f.FlowMode) {
 	case schemas.MCPAuthModeUser:
 		if f.UserID != nil {

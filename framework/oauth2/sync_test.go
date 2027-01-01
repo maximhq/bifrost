@@ -181,7 +181,7 @@ func (s *testConfigStore) GetAdminOauthTokenByMCPClientID(_ context.Context, mcp
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, token := range s.oauthTokens {
-		if token.MCPClientID == mcpClientID && token.AuthMode == "admin" {
+		if token.TargetID == mcpClientID && token.AuthMode == "admin" {
 			return bifrost.Ptr(*token), nil
 		}
 	}
@@ -315,15 +315,15 @@ func (s *testConfigStore) UpdateOauthUserSession(_ context.Context, session *tab
 	return nil
 }
 
-// GetOauthUserSessionByModeIdentityAndMCPClient is the test-double
+// GetOauthUserSessionByModeIdentityAndTarget is the test-double
 // equivalent of the real store's canonical flow-row lookup by binding. Mirrors
 // the real implementation's admin carve-out: admin mode matches on
 // (flow_mode='admin', mcp_client_id) alone, every other mode requires a
 // non-empty identity and matches on its own identity column.
-func (s *testConfigStore) GetOauthUserSessionByModeIdentityAndMCPClient(_ context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthFlow, error) {
+func (s *testConfigStore) GetOauthUserSessionByModeIdentityAndTarget(_ context.Context, mode schemas.MCPAuthMode, identity string, target schemas.CredentialTarget) (*tables.TableMCPOauthFlow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if mcpClientID == "" {
+	if target.ID == "" {
 		return nil, nil
 	}
 	if mode != schemas.MCPAuthModeAdmin && identity == "" {
@@ -331,7 +331,7 @@ func (s *testConfigStore) GetOauthUserSessionByModeIdentityAndMCPClient(_ contex
 	}
 	var best *tables.TableMCPOauthFlow
 	for _, flow := range s.oauthFlows {
-		if flow.MCPClientID != mcpClientID {
+		if flow.TargetID != target.ID {
 			continue
 		}
 		var match bool
@@ -409,7 +409,8 @@ func seedFixtures(t *testing.T, store *testConfigStore, tokenURL string) (oauthC
 	store.oauthTokens[tokenID] = &tables.TableMCPOauthToken{
 		ID:            tokenID,
 		AuthMode:      "shared",
-		MCPClientID:   "test-mcp-client-id",
+		TargetKind:    schemas.CredentialTargetMCPClient,
+		TargetID:      "test-mcp-client-id",
 		OauthConfigID: oauthConfigID,
 		Status:        "active",
 		AccessToken:   "old-access-token",
@@ -501,6 +502,7 @@ func TestTestConfigStore_GetExpiringOauthTokens(t *testing.T) {
 		before := now.Add(5 * time.Minute)
 
 		store.oauthTokens["nil-expiry"] = &tables.TableMCPOauthToken{
+			TargetKind:   schemas.CredentialTargetMCPClient,
 			ID:           "nil-expiry",
 			AuthMode:     "shared",
 			AccessToken:  "access-token",
@@ -510,6 +512,7 @@ func TestTestConfigStore_GetExpiringOauthTokens(t *testing.T) {
 			Scopes:       "[]",
 		}
 		store.oauthTokens["expiring"] = &tables.TableMCPOauthToken{
+			TargetKind:   schemas.CredentialTargetMCPClient,
 			ID:           "expiring",
 			AuthMode:     "shared",
 			AccessToken:  "access-token-2",
@@ -531,6 +534,7 @@ func TestTestConfigStore_GetExpiringOauthTokens(t *testing.T) {
 		before := now.Add(5 * time.Minute)
 
 		store.oauthTokens["shared-tok"] = &tables.TableMCPOauthToken{
+			TargetKind:   schemas.CredentialTargetMCPClient,
 			ID:           "shared-tok",
 			AuthMode:     "shared",
 			AccessToken:  "access-token",
@@ -540,6 +544,7 @@ func TestTestConfigStore_GetExpiringOauthTokens(t *testing.T) {
 			Scopes:       "[]",
 		}
 		store.oauthTokens["user-tok"] = &tables.TableMCPOauthToken{
+			TargetKind:   schemas.CredentialTargetMCPClient,
 			ID:           "user-tok",
 			AuthMode:     "user",
 			AccessToken:  "access-token-2",
@@ -581,6 +586,7 @@ func TestTokenRefreshWorker_DefaultAuthModes_ExcludesUserModeTokens(t *testing.T
 
 	userTokenID := "test-user-token-id"
 	store.oauthTokens[userTokenID] = &tables.TableMCPOauthToken{
+		TargetKind:    schemas.CredentialTargetMCPClient,
 		ID:            userTokenID,
 		AuthMode:      "user",
 		OauthConfigID: oauthConfigID,
@@ -1296,7 +1302,7 @@ func TestTokenRefreshWorker_OnTokenRefreshed_NoFireWhenMCPClientIDEmpty(t *testi
 
 	store := newTestConfigStore()
 	_, tokenID := seedFixtures(t, store, server.URL+"/token")
-	store.oauthTokens[tokenID].MCPClientID = "" // legacy row with no owning client
+	store.oauthTokens[tokenID].TargetID = "" // legacy row with no owning client
 
 	worker := newTestWorker(store)
 	hook, calls := newRecordingRefreshHook()
@@ -1375,7 +1381,7 @@ func TestInitiateUserOAuthFlow_AdminMode_CreatesFlowWithNoIdentity(t *testing.T)
 	flow := store.oauthFlows[flowID]
 	require.NotNil(t, flow, "flow row must be created")
 	assert.Equal(t, "admin", flow.FlowMode)
-	assert.Equal(t, "mcp-client-1", flow.MCPClientID)
+	assert.Equal(t, "mcp-client-1", flow.TargetID)
 	assert.Equal(t, oauthConfigID, flow.OauthConfigID)
 	assert.Empty(t, flow.SessionID, "admin-mode flow must have no session identity")
 	assert.Nil(t, flow.UserID, "admin-mode flow must have no user identity")

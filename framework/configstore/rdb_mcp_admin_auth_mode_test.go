@@ -22,11 +22,11 @@ func TestGetAdminOauthTokenByMCPClientID(t *testing.T) {
 	now := time.Now()
 
 	require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-		ID: "tok-admin", AuthMode: "admin", OauthConfigID: "cfg-1", MCPClientID: "client-1", Status: "active",
+		ID: "tok-admin", AuthMode: "admin", OauthConfigID: "cfg-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-1", Status: "active",
 		AccessToken: "at-admin", TokenType: "Bearer", CreatedAt: now, UpdatedAt: now,
 	}).Error)
 	require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-		ID: "tok-shared", AuthMode: "shared", OauthConfigID: "cfg-1", MCPClientID: "client-1", Status: "active",
+		ID: "tok-shared", AuthMode: "shared", OauthConfigID: "cfg-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-1", Status: "active",
 		AccessToken: "at-shared", TokenType: "Bearer", CreatedAt: now, UpdatedAt: now,
 	}).Error)
 
@@ -56,16 +56,16 @@ func TestGetAdminOauthTokensByMCPClientIDs(t *testing.T) {
 	now := time.Now()
 
 	rows := []*tables.TableMCPOauthToken{
-		{ID: "tok-a-active", AuthMode: "admin", MCPClientID: "client-a", Status: "active",
+		{ID: "tok-a-active", AuthMode: "admin", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-a", Status: "active",
 			AccessToken: "x", TokenType: "Bearer", CreatedAt: now, UpdatedAt: now},
 		// token_exchange-shaped admin row: no oauth_config_id at all.
-		{ID: "tok-b-reauth", AuthMode: "admin", MCPClientID: "client-b", Status: "needs_reauth",
+		{ID: "tok-b-reauth", AuthMode: "admin", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-b", Status: "needs_reauth",
 			AccessToken: "x", TokenType: "Bearer", CreatedAt: now, UpdatedAt: now},
 		// Non-admin rows on the same clients must be excluded.
-		{ID: "tok-a-shared", AuthMode: "shared", MCPClientID: "client-a", Status: "active",
+		{ID: "tok-a-shared", AuthMode: "shared", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-a", Status: "active",
 			AccessToken: "x", TokenType: "Bearer", CreatedAt: now, UpdatedAt: now},
 		// A client with only a shared row must be absent from the result.
-		{ID: "tok-c-shared", AuthMode: "shared", MCPClientID: "client-c", Status: "active",
+		{ID: "tok-c-shared", AuthMode: "shared", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-c", Status: "active",
 			AccessToken: "x", TokenType: "Bearer", CreatedAt: now, UpdatedAt: now},
 	}
 	for _, r := range rows {
@@ -102,15 +102,15 @@ func TestGetAdminMCPPerUserHeaderCredentialsByClientIDs(t *testing.T) {
 	uid := "user-1"
 
 	rows := []*tables.TableMCPPerUserHeaderCredential{
-		{ID: "cred-a-active", MCPClientID: "client-a", AuthMode: "admin", Status: "active",
+		{ID: "cred-a-active", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-a", AuthMode: "admin", Status: "active",
 			HeadersJSON: "{}", CreatedAt: now, UpdatedAt: now},
-		{ID: "cred-b-update", MCPClientID: "client-b", AuthMode: "admin", Status: "needs_update",
+		{ID: "cred-b-update", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-b", AuthMode: "admin", Status: "needs_update",
 			HeadersJSON: "{}", CreatedAt: now, UpdatedAt: now},
 		// Non-admin rows on the same clients must be excluded.
-		{ID: "cred-a-user", MCPClientID: "client-a", AuthMode: "user", UserID: &uid, Status: "active",
+		{ID: "cred-a-user", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-a", AuthMode: "user", UserID: &uid, Status: "active",
 			HeadersJSON: "{}", CreatedAt: now, UpdatedAt: now},
 		// A client with only a per-identity row must be absent from the result.
-		{ID: "cred-c-user", MCPClientID: "client-c", AuthMode: "user", UserID: &uid, Status: "needs_update",
+		{ID: "cred-c-user", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-c", AuthMode: "user", UserID: &uid, Status: "needs_update",
 			HeadersJSON: "{}", CreatedAt: now, UpdatedAt: now},
 	}
 	for _, r := range rows {
@@ -146,13 +146,14 @@ func TestPromoteSharedOauthTokenToAdmin_ReplacesExistingAdminRow(t *testing.T) {
 
 	sharedExpiresAt := time.Now().Add(2 * time.Hour)
 	require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-		ID: "tok-admin", AuthMode: "admin", OauthConfigID: "cfg-1", MCPClientID: "client-1",
+		ID: "tok-admin", AuthMode: "admin", OauthConfigID: "cfg-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-1",
 		Status: "needs_reauth", AccessToken: "at-dead", RefreshToken: "rt-dead",
 		TokenType: "MAC", Scopes: `["dead"]`, EncryptionStatus: tables.EncryptionStatusPlainText,
 		CreatedAt: adminCreated, UpdatedAt: adminCreated,
 	}).Error)
 	require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-		ID: "tok-shared", AuthMode: "shared", OauthConfigID: "cfg-1", Status: "active",
+		TargetKind: schemas.CredentialTargetMCPClient,
+		ID:         "tok-shared", AuthMode: "shared", OauthConfigID: "cfg-1", Status: "active",
 		AccessToken: "at-fresh", RefreshToken: "rt-fresh", TokenType: "Bearer",
 		ExpiresAt: &sharedExpiresAt, Scopes: `["read","write"]`,
 		EncryptionStatus: tables.EncryptionStatusEncrypted,
@@ -168,7 +169,7 @@ func TestPromoteSharedOauthTokenToAdmin_ReplacesExistingAdminRow(t *testing.T) {
 	assert.Equal(t, "active", admin.Status)
 	assert.Equal(t, "at-fresh", admin.AccessToken)
 	assert.Equal(t, "rt-fresh", admin.RefreshToken)
-	assert.Equal(t, "client-1", admin.MCPClientID)
+	assert.Equal(t, "client-1", admin.TargetID)
 	assert.Equal(t, "Bearer", admin.TokenType, "TokenType must be transferred from the shared row")
 	require.NotNil(t, admin.ExpiresAt, "ExpiresAt must be transferred from the shared row")
 	assert.True(t, sharedExpiresAt.Equal(*admin.ExpiresAt), "ExpiresAt must be transferred from the shared row: got %v, want %v", admin.ExpiresAt, sharedExpiresAt)
@@ -194,7 +195,8 @@ func TestPromoteSharedOauthTokenToAdmin_RetagsWhenNoAdminRow(t *testing.T) {
 	ctx := context.Background()
 
 	require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-		ID: "tok-shared", AuthMode: "shared", OauthConfigID: "cfg-1", Status: "active",
+		TargetKind: schemas.CredentialTargetMCPClient,
+		ID:         "tok-shared", AuthMode: "shared", OauthConfigID: "cfg-1", Status: "active",
 		AccessToken: "at-fresh", TokenType: "Bearer",
 	}).Error)
 
@@ -204,7 +206,7 @@ func TestPromoteSharedOauthTokenToAdmin_RetagsWhenNoAdminRow(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, admin)
 	assert.Equal(t, "tok-shared", admin.ID, "the shared row itself must be retagged, keeping its ID")
-	assert.Equal(t, "client-1", admin.MCPClientID)
+	assert.Equal(t, "client-1", admin.TargetID)
 	assert.Equal(t, "active", admin.Status)
 
 	shared, err := s.GetSharedOauthTokenByConfigID(ctx, "cfg-1")
@@ -227,17 +229,19 @@ func TestPromoteSharedOauthTokenToAdmin_ClearsStrayShareRows(t *testing.T) {
 
 	t.Run("replace-admin-row branch", func(t *testing.T) {
 		require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-			ID: "tok-admin-1", AuthMode: "admin", OauthConfigID: "cfg-1", MCPClientID: "client-1",
+			ID: "tok-admin-1", AuthMode: "admin", OauthConfigID: "cfg-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-1",
 			Status: "needs_reauth", AccessToken: "at-dead", TokenType: "Bearer",
 		}).Error)
 		// A stale shared row (older, non-active) that a bare First() with no
 		// ORDER BY could select instead of the active one below.
 		require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-			ID: "tok-shared-stale", AuthMode: "shared", OauthConfigID: "cfg-1", Status: "needs_reauth",
+			TargetKind: schemas.CredentialTargetMCPClient,
+			ID:         "tok-shared-stale", AuthMode: "shared", OauthConfigID: "cfg-1", Status: "needs_reauth",
 			AccessToken: "at-stale", TokenType: "Bearer",
 		}).Error)
 		require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-			ID: "tok-shared-active", AuthMode: "shared", OauthConfigID: "cfg-1", Status: "active",
+			TargetKind: schemas.CredentialTargetMCPClient,
+			ID:         "tok-shared-active", AuthMode: "shared", OauthConfigID: "cfg-1", Status: "active",
 			AccessToken: "at-fresh", TokenType: "Bearer",
 		}).Error)
 
@@ -260,11 +264,13 @@ func TestPromoteSharedOauthTokenToAdmin_ClearsStrayShareRows(t *testing.T) {
 
 	t.Run("first-time-retag branch", func(t *testing.T) {
 		require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-			ID: "tok-shared-stale-2", AuthMode: "shared", OauthConfigID: "cfg-2", Status: "needs_reauth",
+			TargetKind: schemas.CredentialTargetMCPClient,
+			ID:         "tok-shared-stale-2", AuthMode: "shared", OauthConfigID: "cfg-2", Status: "needs_reauth",
 			AccessToken: "at-stale-2", TokenType: "Bearer",
 		}).Error)
 		require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-			ID: "tok-shared-active-2", AuthMode: "shared", OauthConfigID: "cfg-2", Status: "active",
+			TargetKind: schemas.CredentialTargetMCPClient,
+			ID:         "tok-shared-active-2", AuthMode: "shared", OauthConfigID: "cfg-2", Status: "active",
 			AccessToken: "at-fresh-2", TokenType: "Bearer",
 		}).Error)
 
@@ -298,11 +304,12 @@ func TestPromoteSharedOauthTokenToAdmin_Errors(t *testing.T) {
 	require.Error(t, s.PromoteSharedOauthTokenToAdmin(ctx, "cfg-none", "client-1"), "missing shared row must error")
 
 	require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-		ID: "tok-admin", AuthMode: "admin", OauthConfigID: "cfg-1", MCPClientID: "client-1",
+		ID: "tok-admin", AuthMode: "admin", OauthConfigID: "cfg-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-1",
 		Status: "needs_reauth", AccessToken: "at-dead", TokenType: "Bearer",
 	}).Error)
 	require.NoError(t, s.DB().Create(&tables.TableMCPOauthToken{
-		ID: "tok-shared", AuthMode: "shared", OauthConfigID: "cfg-1", Status: "needs_reauth",
+		TargetKind: schemas.CredentialTargetMCPClient,
+		ID:         "tok-shared", AuthMode: "shared", OauthConfigID: "cfg-1", Status: "needs_reauth",
 		AccessToken: "at-stale", TokenType: "Bearer",
 	}).Error)
 
@@ -325,17 +332,17 @@ func TestGetMCPPerUserHeaderCredentialByMode_AdminMode(t *testing.T) {
 	now := time.Now()
 
 	require.NoError(t, s.DB().Create(&tables.TableMCPPerUserHeaderCredential{
-		ID: "cred-admin", MCPClientID: "client-1", AuthMode: "admin", Status: "active",
+		ID: "cred-admin", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-1", AuthMode: "admin", Status: "active",
 		HeadersJSON: "{}", CreatedAt: now, UpdatedAt: now,
 	}).Error)
 
-	got, err := s.GetMCPPerUserHeaderCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "", "client-1")
+	got, err := s.GetMCPPerUserHeaderCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "", schemas.MCPClientCredentialTarget("client-1"))
 	require.NoError(t, err)
-	require.NotNil(t, got, "admin mode must resolve by mcp_client_id alone, with an empty identity")
+	require.NotNil(t, got, "admin mode must resolve by target alone, with an empty identity")
 	assert.Equal(t, "cred-admin", got.ID)
 
 	for _, mode := range []schemas.MCPAuthMode{schemas.MCPAuthModeUser, schemas.MCPAuthModeVK, schemas.MCPAuthModeSession} {
-		got, err := s.GetMCPPerUserHeaderCredentialByMode(ctx, mode, "", "client-1")
+		got, err := s.GetMCPPerUserHeaderCredentialByMode(ctx, mode, "", schemas.MCPClientCredentialTarget("client-1"))
 		require.NoError(t, err)
 		assert.Nil(t, got, "mode %s with an empty identity must still return nil, nil — unaffected by the admin widening", mode)
 	}
@@ -352,9 +359,10 @@ func TestUpsertMCPPerUserHeaderCredential_AdminMode(t *testing.T) {
 	ctx := context.Background()
 
 	cred := &tables.TableMCPPerUserHeaderCredential{
-		MCPClientID: "client-1",
-		AuthMode:    "admin",
-		Status:      "active",
+		TargetKind: schemas.CredentialTargetMCPClient,
+		TargetID:   "client-1",
+		AuthMode:   "admin",
+		Status:     "active",
 	}
 	require.NoError(t, cred.SetHeaders(map[string]string{"X-Api-Key": "v1"}))
 	require.NoError(t, s.UpsertMCPPerUserHeaderCredential(ctx, cred))
@@ -366,14 +374,15 @@ func TestUpsertMCPPerUserHeaderCredential_AdminMode(t *testing.T) {
 	// mcp_client_id — the caller-side shape a re-submitted admin credential
 	// takes (see credentialToRow, which always builds a fresh row).
 	cred2 := &tables.TableMCPPerUserHeaderCredential{
-		MCPClientID: "client-1",
-		AuthMode:    "admin",
-		Status:      "active",
+		TargetKind: schemas.CredentialTargetMCPClient,
+		TargetID:   "client-1",
+		AuthMode:   "admin",
+		Status:     "active",
 	}
 	require.NoError(t, cred2.SetHeaders(map[string]string{"X-Api-Key": "v2"}))
 	require.NoError(t, s.UpsertMCPPerUserHeaderCredential(ctx, cred2))
 
-	assert.Equal(t, firstID, cred2.ID, "second upsert for the same mcp_client_id must reuse the same row ID")
+	assert.Equal(t, firstID, cred2.ID, "second upsert for the same target must reuse the same row ID")
 	// SQLite round-trips time.Time with a bare UTC-offset Location rather than
 	// time.Local, so assert.Equal (which also compares the Location pointer)
 	// would spuriously fail on an identical instant; .Equal compares the
@@ -382,10 +391,10 @@ func TestUpsertMCPPerUserHeaderCredential_AdminMode(t *testing.T) {
 
 	var count int64
 	require.NoError(t, s.DB().Model(&tables.TableMCPPerUserHeaderCredential{}).
-		Where("mcp_client_id = ? AND auth_mode = ?", "client-1", "admin").Count(&count).Error)
-	assert.Equal(t, int64(1), count, "must not insert a duplicate row for the same mcp_client_id")
+		Where("target_kind = ? AND target_id = ? AND auth_mode = ?", schemas.CredentialTargetMCPClient, "client-1", "admin").Count(&count).Error)
+	assert.Equal(t, int64(1), count, "must not insert a duplicate row for the same target")
 
-	got, err := s.GetMCPPerUserHeaderCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "", "client-1")
+	got, err := s.GetMCPPerUserHeaderCredentialByMode(ctx, schemas.MCPAuthModeAdmin, "", schemas.MCPClientCredentialTarget("client-1"))
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	headers, err := got.GetHeaders()

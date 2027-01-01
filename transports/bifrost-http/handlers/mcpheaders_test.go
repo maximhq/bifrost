@@ -19,7 +19,7 @@ func TestHeadersCredentialRevoke_DropsItsDiscovery(t *testing.T) {
 	cfg, store := newSignInConfig(t)
 	client := headersNotesClient()
 	createSignInClient(t, store, client, true)
-	cred := &tables.TableMCPPerUserHeaderCredential{MCPClientID: client.ID, AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active", HeadersJSON: `{"x-api-key":"k"}`}
+	cred := &tables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active", HeadersJSON: `{"x-api-key":"k"}`}
 	require.NoError(t, store.UpsertMCPPerUserHeaderCredential(context.Background(), cred))
 	seedDiscovery(t, store, schemas.MCPAuthModeUser, "alice", client.ID)
 	log := &evictionLog{}
@@ -48,7 +48,7 @@ func TestHeadersCredentialRevoke_LeavesOthersCredentialsToCallersTheServerAllows
 			cfg, store := newSignInConfig(t)
 			client := headersNotesClient()
 			createSignInClient(t, store, client, true)
-			cred := &tables.TableMCPPerUserHeaderCredential{MCPClientID: client.ID, AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active", HeadersJSON: `{"x-api-key":"k"}`}
+			cred := &tables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active", HeadersJSON: `{"x-api-key":"k"}`}
 			require.NoError(t, store.UpsertMCPPerUserHeaderCredential(context.Background(), cred))
 			policy := credentialsPolicy{others: tc.others}
 
@@ -73,7 +73,7 @@ func TestFlowSubmit_AcceptsAKeyStoredWithMixedCase(t *testing.T) {
 
 	now := time.Now()
 	flow := &tables.TableMCPPerUserHeaderFlow{
-		ID: "flow-mixed-case-1", MCPClientID: client.ID, SessionID: "session-1", FlowMode: string(schemas.MCPAuthModeSession),
+		ID: "flow-mixed-case-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, SessionID: "session-1", FlowMode: string(schemas.MCPAuthModeSession),
 		Status: "pending", ExpiresAt: now.Add(10 * time.Minute), CreatedAt: now, UpdatedAt: now,
 	}
 	require.NoError(t, h.store.ConfigStore.CreateMCPPerUserHeaderFlow(context.Background(), flow))

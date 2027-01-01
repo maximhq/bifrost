@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
@@ -169,7 +170,7 @@ func TestInListLimitMCPSessionFilters(t *testing.T) {
 			require.NoError(t, db.Create(&client).Error)
 			userID := "user-real"
 			require.NoError(t, db.Create(&tables.TableMCPOauthToken{
-				ID: "tok-1", AuthMode: "user", MCPClientID: client.ClientID, OauthConfigID: "cfg-1",
+				ID: "tok-1", AuthMode: "user", TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ClientID, OauthConfigID: "cfg-1",
 				UserID: &userID, Status: "active", AccessToken: "x", TokenType: "Bearer", CreatedAt: time.Now(),
 			}).Error)
 

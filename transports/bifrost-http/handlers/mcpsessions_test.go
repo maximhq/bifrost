@@ -135,14 +135,14 @@ func TestRevokeMCPSession_PendingOAuthFlow(t *testing.T) {
 	vk := "vk-1"
 	now := time.Now()
 	require.NoError(t, h.store.ConfigStore.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
-		ID: "flow-1", MCPClientID: "client-1", OauthConfigID: "oauth-config-1", State: "state-1",
+		ID: "flow-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-1", OauthConfigID: "oauth-config-1", State: "state-1",
 		VirtualKeyID: &vk, FlowMode: "vk", Status: "pending",
 		ExpiresAt: now.Add(15 * time.Minute), CreatedAt: now, UpdatedAt: now,
 	}))
 	// A re-authentication pending on a stored credential: the flow sits beside the
 	// binding's token, and revoking the flow must leave that token in place.
 	require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, &tables.TableMCPOauthToken{
-		ID: "token-1", AuthMode: "vk", VirtualKeyID: &vk, MCPClientID: "client-1", OauthConfigID: "oauth-config-1",
+		ID: "token-1", AuthMode: "vk", VirtualKeyID: &vk, TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-1", OauthConfigID: "oauth-config-1",
 		Status: "active", AccessToken: "secret", TokenType: "Bearer", Scopes: "null", CreatedAt: now, UpdatedAt: now,
 	}))
 	sessions := NewMCPSessionsHandler(h.store, nil, gatewayCredentials{})
@@ -173,7 +173,7 @@ func TestFlowStart_ExpiredOAuthFlowIsGone(t *testing.T) {
 	vk := "vk-1"
 	expired := time.Now().Add(-time.Minute)
 	require.NoError(t, h.store.ConfigStore.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
-		ID: "flow-expired", MCPClientID: "client-1", OauthConfigID: "oauth-config-1", State: "state-expired",
+		ID: "flow-expired", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "client-1", OauthConfigID: "oauth-config-1", State: "state-expired",
 		VirtualKeyID: &vk, FlowMode: "vk", Status: "pending",
 		ExpiresAt: expired, CreatedAt: expired.Add(-15 * time.Minute), UpdatedAt: expired,
 	}))
@@ -264,7 +264,7 @@ func TestMCPSessionsRevoke_DropsTheRevokedCredentialsDiscovery(t *testing.T) {
 		{
 			name: "header credential", mode: schemas.MCPAuthModeUser, identity: "alice",
 			seed: func(t *testing.T, store configstore.ConfigStore, clientID string) string {
-				cred := &tables.TableMCPPerUserHeaderCredential{MCPClientID: clientID, AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active", HeadersJSON: `{"x-api-key":"k"}`}
+				cred := &tables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: clientID, AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active", HeadersJSON: `{"x-api-key":"k"}`}
 				require.NoError(t, store.UpsertMCPPerUserHeaderCredential(context.Background(), cred))
 				return cred.ID
 			},
@@ -272,7 +272,7 @@ func TestMCPSessionsRevoke_DropsTheRevokedCredentialsDiscovery(t *testing.T) {
 		{
 			name: "oauth token", mode: schemas.MCPAuthModeVK, identity: "vk-1",
 			seed: func(t *testing.T, store configstore.ConfigStore, clientID string) string {
-				token := &tables.TableMCPOauthToken{ID: "tok-vk", MCPClientID: clientID, AuthMode: "vk", VirtualKeyID: schemas.Ptr("vk-1"), Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "oauth-notes"}
+				token := &tables.TableMCPOauthToken{ID: "tok-vk", TargetKind: schemas.CredentialTargetMCPClient, TargetID: clientID, AuthMode: "vk", VirtualKeyID: schemas.Ptr("vk-1"), Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "oauth-notes"}
 				require.NoError(t, store.CreateOauthToken(context.Background(), token))
 				return token.ID
 			},
@@ -280,7 +280,7 @@ func TestMCPSessionsRevoke_DropsTheRevokedCredentialsDiscovery(t *testing.T) {
 		{
 			name: "session-mode header credential", mode: schemas.MCPAuthModeSession, identity: "sess-1",
 			seed: func(t *testing.T, store configstore.ConfigStore, clientID string) string {
-				cred := &tables.TableMCPPerUserHeaderCredential{MCPClientID: clientID, AuthMode: "session", SessionID: "sess-1", Status: "active", HeadersJSON: `{"x-api-key":"k"}`}
+				cred := &tables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: clientID, AuthMode: "session", SessionID: "sess-1", Status: "active", HeadersJSON: `{"x-api-key":"k"}`}
 				require.NoError(t, store.UpsertMCPPerUserHeaderCredential(context.Background(), cred))
 				return cred.ID
 			},
@@ -350,13 +350,13 @@ func TestMCPSessionsRevoke_HoldsAgainstASignInFinishingDuringIt(t *testing.T) {
 			ToolsToExecute:   []string{"*"},
 		}
 		createSignInClient(t, store, client, false)
-		require.NoError(t, store.CreateOauthToken(context.Background(), &tables.TableMCPOauthToken{ID: existingID, MCPClientID: client.ID, AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active", AccessToken: "old", TokenType: "Bearer", OauthConfigID: "oauth-notes"}))
+		require.NoError(t, store.CreateOauthToken(context.Background(), &tables.TableMCPOauthToken{ID: existingID, TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active", AccessToken: "old", TokenType: "Bearer", OauthConfigID: "oauth-notes"}))
 		createUserOAuthFlow(t, store, client.ID, "alice", "state-1")
 
 		location := callOAuthCallback(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), "state-1")
 
 		require.Equal(t, int32(fasthttp.StatusNoContent), revokeStatus.Load())
-		token, err := store.GetOauthUserTokenByMode(context.Background(), schemas.MCPAuthModeUser, "alice", client.ID)
+		token, err := store.GetOauthUserTokenByMode(context.Background(), schemas.MCPAuthModeUser, "alice", schemas.MCPClientCredentialTarget(client.ID))
 		require.NoError(t, err)
 		assert.Nil(t, token, "the revoke holds: the sign-in that was finishing stores no token")
 		assert.NotContains(t, location, "auth-success")
@@ -366,9 +366,9 @@ func TestMCPSessionsRevoke_HoldsAgainstASignInFinishingDuringIt(t *testing.T) {
 		cfg, store := newSignInConfig(t)
 		client := headersNotesClient()
 		createSignInClient(t, store, client, false)
-		existing := &tables.TableMCPPerUserHeaderCredential{MCPClientID: client.ID, AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active", HeadersJSON: `{"x-api-key":"old"}`}
+		existing := &tables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active", HeadersJSON: `{"x-api-key":"old"}`}
 		require.NoError(t, store.UpsertMCPPerUserHeaderCredential(context.Background(), existing))
-		createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", MCPClientID: client.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice")})
+		createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice")})
 
 		// Verification dials the upstream with the submitted values: the revoke
 		// runs while it does.
@@ -380,7 +380,7 @@ func TestMCPSessionsRevoke_HoldsAgainstASignInFinishingDuringIt(t *testing.T) {
 
 		require.Equal(t, fasthttp.StatusNoContent, revokeStatus)
 		assert.Equal(t, fasthttp.StatusNotFound, status, string(body))
-		cred, err := store.GetMCPPerUserHeaderCredentialByMode(context.Background(), schemas.MCPAuthModeUser, "alice", client.ID)
+		cred, err := store.GetMCPPerUserHeaderCredentialByMode(context.Background(), schemas.MCPAuthModeUser, "alice", schemas.MCPClientCredentialTarget(client.ID))
 		require.NoError(t, err)
 		assert.Nil(t, cred, "the revoke holds: the submit that was finishing stores no credential")
 	})
@@ -433,7 +433,7 @@ func TestMCPSessionsList_CarriesEachCallersDiscovery(t *testing.T) {
 	require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true)}))
 
 	headerCredential := func(clientID string, mode schemas.MCPAuthMode, identity string) {
-		cred := &tables.TableMCPPerUserHeaderCredential{MCPClientID: clientID, AuthMode: string(mode), Status: "active", HeadersJSON: `{"x-api-key":"k"}`}
+		cred := &tables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: clientID, AuthMode: string(mode), Status: "active", HeadersJSON: `{"x-api-key":"k"}`}
 		switch mode {
 		case schemas.MCPAuthModeUser:
 			cred.UserID = schemas.Ptr(identity)
@@ -452,9 +452,9 @@ func TestMCPSessionsList_CarriesEachCallersDiscovery(t *testing.T) {
 	headerCredential(notes.ID, schemas.MCPAuthModeSession, "sess-1")
 	headerCredential(wiki.ID, schemas.MCPAuthModeUser, "alice")
 	seedDiscovery(t, store, schemas.MCPAuthModeUser, "alice", wiki.ID)
-	require.NoError(t, store.CreateOauthToken(ctx, &tables.TableMCPOauthToken{ID: "tok-erin", MCPClientID: notes.ID, AuthMode: "user", UserID: schemas.Ptr("erin"), Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "oauth-notes"}))
+	require.NoError(t, store.CreateOauthToken(ctx, &tables.TableMCPOauthToken{ID: "tok-erin", TargetKind: schemas.CredentialTargetMCPClient, TargetID: notes.ID, AuthMode: "user", UserID: schemas.Ptr("erin"), Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "oauth-notes"}))
 	seedDiscovery(t, store, schemas.MCPAuthModeUser, "erin", notes.ID)
-	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-dave", MCPClientID: notes.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("dave")})
+	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-dave", TargetKind: schemas.CredentialTargetMCPClient, TargetID: notes.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("dave")})
 
 	h := NewMCPSessionsHandler(cfg, &evictionLog{}, gatewayCredentials{})
 	rows := map[string]mcpSessionRow{}
@@ -531,7 +531,7 @@ var refreshCases = []refreshCase{
 		seed: func(t *testing.T, store configstore.ConfigStore, mode schemas.MCPAuthMode, identity string) (*schemas.MCPClientConfig, string) {
 			client := headersNotesClient()
 			createSignInClient(t, store, client, true)
-			cred := &tables.TableMCPPerUserHeaderCredential{MCPClientID: client.ID, AuthMode: string(mode), Status: "active", HeadersJSON: `{"x-api-key":"stored-key"}`}
+			cred := &tables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, AuthMode: string(mode), Status: "active", HeadersJSON: `{"x-api-key":"stored-key"}`}
 			if mode == schemas.MCPAuthModeUser {
 				cred.UserID = schemas.Ptr(identity)
 			} else {
@@ -566,7 +566,7 @@ var refreshCases = []refreshCase{
 				ToolsToExecute:   []string{"*"},
 			}
 			createSignInClient(t, store, client, true)
-			token := &tables.TableMCPOauthToken{ID: "tok-" + identity, MCPClientID: client.ID, AuthMode: string(mode), Status: "active", AccessToken: "stored-token", TokenType: "Bearer", OauthConfigID: "oauth-notes"}
+			token := &tables.TableMCPOauthToken{ID: "tok-" + identity, TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, AuthMode: string(mode), Status: "active", AccessToken: "stored-token", TokenType: "Bearer", OauthConfigID: "oauth-notes"}
 			if mode == schemas.MCPAuthModeUser {
 				token.UserID = schemas.Ptr(identity)
 			} else {
@@ -753,7 +753,7 @@ func TestMCPSessionsRefresh_UsesTheTokenItsReadRefreshed(t *testing.T) {
 	}
 	createSignInClient(t, store, client, true)
 	expired := time.Now().Add(-time.Hour)
-	token := &tables.TableMCPOauthToken{ID: "tok-vk-1", MCPClientID: client.ID, AuthMode: string(schemas.MCPAuthModeVK), VirtualKeyID: schemas.Ptr("vk-1"),
+	token := &tables.TableMCPOauthToken{ID: "tok-vk-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, AuthMode: string(schemas.MCPAuthModeVK), VirtualKeyID: schemas.Ptr("vk-1"),
 		Status: "active", AccessToken: "stale-token", RefreshToken: "refresh-1", TokenType: "Bearer", OauthConfigID: "oauth-notes", ExpiresAt: &expired}
 	require.NoError(t, store.CreateOauthToken(context.Background(), token))
 	seedDiscovery(t, store, schemas.MCPAuthModeVK, "vk-1", client.ID)
@@ -771,7 +771,7 @@ func TestMCPSessionsRefresh_UsesTheTokenItsReadRefreshed(t *testing.T) {
 // Everything else is refused before anything is dialed.
 func TestMCPSessionsRefresh_RefusesWhatItCannotRefresh(t *testing.T) {
 	headerRow := func(t *testing.T, store configstore.ConfigStore, client *schemas.MCPClientConfig, mode schemas.MCPAuthMode, status string) string {
-		cred := &tables.TableMCPPerUserHeaderCredential{MCPClientID: client.ID, AuthMode: string(mode), Status: status, HeadersJSON: `{"x-api-key":"k"}`}
+		cred := &tables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, AuthMode: string(mode), Status: status, HeadersJSON: `{"x-api-key":"k"}`}
 		switch mode {
 		case schemas.MCPAuthModeVK:
 			cred.VirtualKeyID = schemas.Ptr("vk-1")
@@ -810,7 +810,7 @@ func TestMCPSessionsRefresh_RefusesWhatItCannotRefresh(t *testing.T) {
 		}},
 		{name: "a token that needs reauthorizing", status: fasthttp.StatusBadRequest, seed: func(t *testing.T, store configstore.ConfigStore) string {
 			client, rowID := refreshCases[1].seed(t, store, schemas.MCPAuthModeVK, "vk-1")
-			require.NoError(t, store.DB().Model(&tables.TableMCPOauthToken{}).Where("id = ? AND mcp_client_id = ?", rowID, client.ID).Update("status", "needs_reauth").Error)
+			require.NoError(t, store.DB().Model(&tables.TableMCPOauthToken{}).Where("id = ? AND target_id = ?", rowID, client.ID).Update("status", "needs_reauth").Error)
 			return rowID
 		}},
 	} {
@@ -843,7 +843,7 @@ func TestMCPSessionsList_SaysWhichSessionsCanBeRefreshed(t *testing.T) {
 	createSignInClient(t, store, docs, true)
 	awaitAdminVerification(t, store, docs.ID)
 	credential := func(clientID string, mode schemas.MCPAuthMode, identity, status string) {
-		cred := &tables.TableMCPPerUserHeaderCredential{MCPClientID: clientID, AuthMode: string(mode), Status: status, HeadersJSON: `{"x-api-key":"k"}`}
+		cred := &tables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: clientID, AuthMode: string(mode), Status: status, HeadersJSON: `{"x-api-key":"k"}`}
 		switch mode {
 		case schemas.MCPAuthModeUser:
 			cred.UserID = schemas.Ptr(identity)
@@ -860,7 +860,7 @@ func TestMCPSessionsList_SaysWhichSessionsCanBeRefreshed(t *testing.T) {
 	credential(notes.ID, schemas.MCPAuthModeSession, "sess-1", "active")
 	credential(wiki.ID, schemas.MCPAuthModeVK, "vk-1", "active")
 	credential(docs.ID, schemas.MCPAuthModeVK, "vk-1", "active")
-	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-dave", MCPClientID: notes.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("dave")})
+	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-dave", TargetKind: schemas.CredentialTargetMCPClient, TargetID: notes.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("dave")})
 
 	refreshable := func(manager MCPManager) map[string]bool {
 		var req fasthttp.Request
@@ -960,7 +960,7 @@ func TestMCPSessionsRevoke_LeavesOthersRowsToCallersTheServerAllows(t *testing.T
 		{
 			name: "header credential", mode: schemas.MCPAuthModeUser,
 			seed: func(t *testing.T, store configstore.ConfigStore, clientID string) row {
-				cred := &tables.TableMCPPerUserHeaderCredential{MCPClientID: clientID, AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active", HeadersJSON: `{"x-api-key":"k"}`}
+				cred := &tables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: clientID, AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active", HeadersJSON: `{"x-api-key":"k"}`}
 				require.NoError(t, store.UpsertMCPPerUserHeaderCredential(ctx, cred))
 				return row{cred.ID, func(store configstore.ConfigStore) bool {
 					got, err := store.GetMCPPerUserHeaderCredentialByID(ctx, cred.ID)
@@ -971,7 +971,7 @@ func TestMCPSessionsRevoke_LeavesOthersRowsToCallersTheServerAllows(t *testing.T
 		{
 			name: "pending header flow", mode: schemas.MCPAuthModeUser,
 			seed: func(t *testing.T, store configstore.ConfigStore, clientID string) row {
-				createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-alice", MCPClientID: clientID, FlowMode: "user", UserID: schemas.Ptr("alice")})
+				createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-alice", TargetKind: schemas.CredentialTargetMCPClient, TargetID: clientID, FlowMode: "user", UserID: schemas.Ptr("alice")})
 				return row{"flow-alice", func(store configstore.ConfigStore) bool {
 					got, err := store.GetMCPPerUserHeaderFlowByID(ctx, "flow-alice")
 					return err == nil && got != nil
@@ -983,7 +983,7 @@ func TestMCPSessionsRevoke_LeavesOthersRowsToCallersTheServerAllows(t *testing.T
 			seed: func(t *testing.T, store configstore.ConfigStore, clientID string) row {
 				now := time.Now()
 				require.NoError(t, store.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
-					ID: "oauth-flow-alice", MCPClientID: clientID, OauthConfigID: "oauth-notes", State: "state-alice",
+					ID: "oauth-flow-alice", TargetKind: schemas.CredentialTargetMCPClient, TargetID: clientID, OauthConfigID: "oauth-notes", State: "state-alice",
 					UserID: schemas.Ptr("alice"), FlowMode: "user", Status: "pending",
 					ExpiresAt: now.Add(15 * time.Minute), CreatedAt: now, UpdatedAt: now,
 				}))
@@ -996,7 +996,7 @@ func TestMCPSessionsRevoke_LeavesOthersRowsToCallersTheServerAllows(t *testing.T
 		{
 			name: "oauth token", mode: schemas.MCPAuthModeUser,
 			seed: func(t *testing.T, store configstore.ConfigStore, clientID string) row {
-				require.NoError(t, store.CreateOauthToken(ctx, &tables.TableMCPOauthToken{ID: "tok-alice", MCPClientID: clientID, AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "oauth-notes"}))
+				require.NoError(t, store.CreateOauthToken(ctx, &tables.TableMCPOauthToken{ID: "tok-alice", TargetKind: schemas.CredentialTargetMCPClient, TargetID: clientID, AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "oauth-notes"}))
 				return row{"tok-alice", func(store configstore.ConfigStore) bool {
 					got, err := store.GetOauthUserTokenByID(ctx, "tok-alice")
 					return err == nil && got != nil
@@ -1006,7 +1006,7 @@ func TestMCPSessionsRevoke_LeavesOthersRowsToCallersTheServerAllows(t *testing.T
 		{
 			name: "virtual key header credential", mode: schemas.MCPAuthModeVK,
 			seed: func(t *testing.T, store configstore.ConfigStore, clientID string) row {
-				cred := &tables.TableMCPPerUserHeaderCredential{MCPClientID: clientID, AuthMode: "vk", VirtualKeyID: schemas.Ptr("vk-1"), Status: "active", HeadersJSON: `{"x-api-key":"k"}`}
+				cred := &tables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: clientID, AuthMode: "vk", VirtualKeyID: schemas.Ptr("vk-1"), Status: "active", HeadersJSON: `{"x-api-key":"k"}`}
 				require.NoError(t, store.UpsertMCPPerUserHeaderCredential(ctx, cred))
 				return row{cred.ID, func(store configstore.ConfigStore) bool {
 					got, err := store.GetMCPPerUserHeaderCredentialByID(ctx, cred.ID)
@@ -1159,7 +1159,7 @@ func TestMCPSessionsConnect_RecordsAnAllowedReturnURL(t *testing.T) {
 
 	status, refused := callConnect(t, h, `{"mcp_client_id":"client-notes","return_url":"https://app.example.com/done"}`, "alice")
 	require.Equal(t, fasthttp.StatusBadRequest, status, refused)
-	flows, err := store.GetOauthUserSessionByModeIdentityAndMCPClient(context.Background(), schemas.MCPAuthModeUser, "alice", "client-notes")
+	flows, err := store.GetOauthUserSessionByModeIdentityAndTarget(context.Background(), schemas.MCPAuthModeUser, "alice", schemas.MCPClientCredentialTarget("client-notes"))
 	require.NoError(t, err)
 	assert.Nil(t, flows, "a refused return_url starts no flow")
 
@@ -1201,7 +1201,7 @@ func TestMCPSessionsReauth_RecordsAnAllowedReturnURL(t *testing.T) {
 		return ctx.Response.StatusCode(), string(ctx.Response.Body())
 	}
 	pending := func() *tables.TableMCPOauthFlow {
-		flow, err := store.GetOauthUserSessionByModeIdentityAndMCPClient(context.Background(), schemas.MCPAuthModeVK, "vk-1", client.ID)
+		flow, err := store.GetOauthUserSessionByModeIdentityAndTarget(context.Background(), schemas.MCPAuthModeVK, "vk-1", schemas.MCPClientCredentialTarget(client.ID))
 		require.NoError(t, err)
 		return flow
 	}
@@ -1307,7 +1307,7 @@ func TestMCPSessionsList_SaysWhichSessionsTheCallerOwns(t *testing.T) {
 	notes := headersNotesClient()
 	createSignInClient(t, store, notes, false)
 	credential := func(mode schemas.MCPAuthMode, identity string) {
-		cred := &tables.TableMCPPerUserHeaderCredential{MCPClientID: notes.ID, AuthMode: string(mode), Status: "active", HeadersJSON: `{"x-api-key":"k"}`}
+		cred := &tables.TableMCPPerUserHeaderCredential{TargetKind: schemas.CredentialTargetMCPClient, TargetID: notes.ID, AuthMode: string(mode), Status: "active", HeadersJSON: `{"x-api-key":"k"}`}
 		switch mode {
 		case schemas.MCPAuthModeUser:
 			cred.UserID = schemas.Ptr(identity)
@@ -1373,7 +1373,8 @@ func TestMCPSessionsConnect_NamesTheHeaderKeysTheCallersCredentialLacks(t *testi
 	client.PerUserHeaderKeys = []string{"x-api-key", "x-org"}
 	cfg, store := newConnectConfig(t, client)
 	require.NoError(t, store.UpsertMCPPerUserHeaderCredential(context.Background(), &tables.TableMCPPerUserHeaderCredential{
-		MCPClientID: client.ID, AuthMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice"),
+		TargetKind: schemas.CredentialTargetMCPClient,
+		TargetID:   client.ID, AuthMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice"),
 		Status: "needs_update", HeadersJSON: `{"x-api-key":"k"}`,
 	}))
 

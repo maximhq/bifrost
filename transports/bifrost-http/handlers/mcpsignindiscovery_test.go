@@ -154,7 +154,8 @@ func createUserOAuthFlow(t *testing.T, store configstore.ConfigStore, clientID, 
 	t.Helper()
 	require.NoError(t, store.CreateOauthUserSession(context.Background(), &tables.TableMCPOauthFlow{
 		ID:            "flow-" + state,
-		MCPClientID:   clientID,
+		TargetKind:    schemas.CredentialTargetMCPClient,
+		TargetID:      clientID,
 		OauthConfigID: "oauth-notes",
 		State:         state,
 		CodeVerifier:  "verifier",
@@ -281,7 +282,7 @@ func TestOAuthCallback_DiscoversNothingForAClientWithoutPerUserDiscovery(t *test
 func TestOAuthCallback_StoresNothingWhenTheTokenIsRevokedDuringDiscovery(t *testing.T) {
 	cfg, store, client := newOAuthSignIn(t, true)
 	manager := &signInMCPManager{duringVerify: func() {
-		token, err := store.GetOauthUserTokenByMode(context.Background(), schemas.MCPAuthModeUser, "alice", client.ID)
+		token, err := store.GetOauthUserTokenByMode(context.Background(), schemas.MCPAuthModeUser, "alice", schemas.MCPClientCredentialTarget(client.ID))
 		require.NoError(t, err)
 		require.NoError(t, store.DeleteOauthToken(context.Background(), token.ID))
 		cfg.OAuthProvider.EvictUserTokenByID(token.ID)
@@ -372,7 +373,7 @@ func TestHeadersSubmit_KeepsTheVerificationAsTheCallersDiscovery(t *testing.T) {
 	client := headersNotesClient()
 	cfg, store := newSignInConfig(t)
 	createSignInClient(t, store, client, true)
-	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", MCPClientID: client.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice")})
+	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice")})
 	manager := &signInMCPManager{}
 
 	body := submitHeaders(t, NewMCPPerUserHeadersHandler(manager, nil, cfg, nil), "flow-1", "alice")
@@ -395,7 +396,7 @@ func TestHeadersSubmit_ReportsADiscoveryItCouldNotStore(t *testing.T) {
 	createSignInClient(t, store, client, true)
 	seedEarlierDiscovery(t, store, client, schemas.MCPAuthModeUser, "alice")
 	failDiscoveryWrites(cfg, store)
-	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", MCPClientID: client.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice")})
+	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice")})
 
 	body := submitHeaders(t, NewMCPPerUserHeadersHandler(&signInMCPManager{}, nil, cfg, nil), "flow-1", "alice")
 
@@ -418,7 +419,7 @@ func TestHeadersSubmit_StoresNoDiscoveryWhileTheClientAwaitsAdminVerification(t 
 	createSignInClient(t, store, client, true)
 	seedEarlierDiscovery(t, store, client, schemas.MCPAuthModeUser, "alice")
 	awaitAdminVerification(t, store, client.ID)
-	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", MCPClientID: client.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice")})
+	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice")})
 
 	body := submitHeaders(t, NewMCPPerUserHeadersHandler(&signInMCPManager{}, nil, cfg, nil), "flow-1", "alice")
 
@@ -435,7 +436,7 @@ func TestHeadersSubmit_StoresAVirtualKeysDiscoveryUnderTheKey(t *testing.T) {
 	cfg, store := newSignInConfig(t)
 	createSignInClient(t, store, client, true)
 	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true)}))
-	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", MCPClientID: client.ID, FlowMode: string(schemas.MCPAuthModeVK), VirtualKeyID: schemas.Ptr("vk-1")})
+	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, FlowMode: string(schemas.MCPAuthModeVK), VirtualKeyID: schemas.Ptr("vk-1")})
 
 	submitHeaders(t, NewMCPPerUserHeadersHandler(&signInMCPManager{}, nil, cfg, nil), "flow-1", "bob")
 
@@ -447,7 +448,7 @@ func TestHeadersSubmit_StoresNoDiscoveryForAClientWithoutPerUserDiscovery(t *tes
 	client := headersNotesClient()
 	cfg, store := newSignInConfig(t)
 	createSignInClient(t, store, client, false)
-	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", MCPClientID: client.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice")})
+	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: client.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice")})
 
 	body := submitHeaders(t, NewMCPPerUserHeadersHandler(&signInMCPManager{}, nil, cfg, nil), "flow-1", "alice")
 	assert.Nil(t, storedDiscovery(store, schemas.MCPAuthModeUser, "alice", client.ID))
