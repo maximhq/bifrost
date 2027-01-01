@@ -30,6 +30,9 @@ export default function GovernanceVirtualKeysPage() {
 			search: parseAsSafeString.withDefault(""),
 			owner_type: parseAsString.withDefault(""),
 			owner_id: parseAsString.withDefault(""),
+			// Links from before keys had one owner name the team or customer on its own.
+			team_id: parseAsString.withDefault(""),
+			customer_id: parseAsString.withDefault(""),
 			user_id: parseAsString.withDefault(""),
 			metadata_key: parseAsString.withDefault(""),
 			metadata_value: parseAsString.withDefault(""),
@@ -40,6 +43,9 @@ export default function GovernanceVirtualKeysPage() {
 		},
 		{ history: "push" },
 	);
+
+	const ownerTypeFilter = urlState.owner_type || (urlState.team_id ? "team" : urlState.customer_id ? "customer" : "");
+	const ownerIdFilter = urlState.owner_type ? urlState.owner_id : urlState.team_id || urlState.customer_id;
 
 	const debouncedSearch = useDebouncedValue(urlState.search, 300);
 
@@ -60,7 +66,7 @@ export default function GovernanceVirtualKeysPage() {
 			offset: urlState.offset,
 			search: debouncedSearch || undefined,
 			// The owner filter applies once a record of the chosen type is picked.
-			...(urlState.owner_type && urlState.owner_id ? { owner_type: urlState.owner_type, owner_id: urlState.owner_id } : {}),
+			...(ownerTypeFilter && ownerIdFilter ? { owner_type: ownerTypeFilter, owner_id: ownerIdFilter } : {}),
 			user_id: urlState.user_id || undefined,
 			metadata: activeMetadataKey ? { [activeMetadataKey]: urlState.metadata_value } : undefined,
 			sort_by: (urlState.sort_by as VirtualKeySortBy) || undefined,
@@ -115,7 +121,7 @@ export default function GovernanceVirtualKeysPage() {
 	};
 
 	const handleOwnerFilterChange = (ownerType: string, ownerId: string) => {
-		setUrlState({ owner_type: ownerType || null, owner_id: ownerId || null, offset: 0 });
+		setUrlState({ owner_type: ownerType || null, owner_id: ownerId || null, team_id: null, customer_id: null, offset: 0 });
 	};
 
 	const handleUserFilterChange = (value: string) => {
@@ -171,8 +177,8 @@ export default function GovernanceVirtualKeysPage() {
 				search={urlState.search}
 				debouncedSearch={debouncedSearch}
 				onSearchChange={handleSearchChange}
-				ownerTypeFilter={urlState.owner_type}
-				ownerIdFilter={urlState.owner_id}
+				ownerTypeFilter={ownerTypeFilter}
+				ownerIdFilter={ownerIdFilter}
 				onOwnerFilterChange={handleOwnerFilterChange}
 				userFilter={urlState.user_id}
 				onUserFilterChange={handleUserFilterChange}
