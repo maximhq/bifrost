@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -4588,4 +4589,91 @@ func TestExecuteToolCodeOutputIsCompact(t *testing.T) {
 	if strings.Contains(none, "Available servers") || strings.Contains(none, "Environment:") {
 		t.Fatalf("expected no server footer without servers, got:\n%s", none)
 	}
+}
+
+// A nested code-mode call dials a per-call client before tools/call. A hung
+// initialize is part of that call, so it must stop at the client's tool
+// execution timeout rather than the longer global code-mode timeout.
+func TestCodeMode_PerCallHungInitializeStopsAtClientToolTimeout(t *testing.T) {
+	var handshakeHits atomic.Int32
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if isMCPHandshake(string(body)) {
+			handshakeHits.Add(1)
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		ts.Close()
+	})
+
+	mode := NewStarlarkCodeMode(&codemcp.CodeModeConfig{ToolExecutionTimeout: 5 * time.Second}, nil)
+	mode.clientManager = &testClientManager{
+		clients: map[string]*schemas.MCPClientState{
+			"hang": {
+				Name: "hang",
+				ExecutionConfig: &schemas.MCPClientConfig{
+					Name: "hang", IsCodeModeClient: true, ToolsToExecute: []string{"*"},
+					ToolExecutionTimeout: time.Second,
+				},
+			},
+		},
+		tools: map[string][]schemas.ChatTool{
+			"hang": {{Function: &schemas.ChatToolFunction{Name: "hang-echo"}}},
+		},
+		acquireConn: func(ctx *schemas.BifrostContext, _ *schemas.MCPClientState) (*client.Client, func(), error) {
+			tr, err := transport.NewStreamableHTTP(ts.URL)
+			if err != nil {
+				return nil, nil, err
+			}
+			c := client.NewClient(tr)
+			if err := c.Start(ctx); err != nil {
+				return nil, nil, err
+			}
+			initReq := mcp.InitializeRequest{}
+			initReq.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
+			initReq.Params.ClientInfo = mcp.Implementation{Name: "codemode-test", Version: "1.0.0"}
+			if _, err := c.Initialize(ctx, initReq); err != nil {
+				_ = c.Close()
+				return nil, nil, err
+			}
+			return c, func() { _ = c.Close() }, nil
+		},
+	}
+
+	start := time.Now()
+	msg, err := mode.ExecuteTool(
+		schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
+		schemas.ChatAssistantMessageToolCall{
+			Function: schemas.ChatAssistantMessageToolCallFunction{
+				Name:      schemas.Ptr(codemcp.ToolTypeExecuteToolCode),
+				Arguments: `{"code":"result = hang.echo()"}`,
+			},
+		},
+	)
+	elapsed := time.Since(start)
+	content, isError := vfsToolResponse(t, msg, err)
+	if handshakeHits.Load() == 0 {
+		t.Fatal("hung handshake never reached the mock server")
+	}
+	if !isError {
+		t.Fatalf("expected the nested call to fail, got: %s", content)
+	}
+	if !strings.Contains(content, "context deadline exceeded") {
+		t.Fatalf("expected the reply to report the deadline failure, got: %s", content)
+	}
+	if elapsed >= 3*time.Second {
+		t.Fatalf("nested per-call initialize must stop at the 1s client timeout, took %v: %s", elapsed, content)
+	}
+}
+
+// isMCPHandshake reports whether body is the first JSON-RPC request of a
+// per-call dial: legacy initialize, or server/discover on the modern revision.
+func isMCPHandshake(body string) bool {
+	return strings.Contains(body, `"method":"initialize"`) || strings.Contains(body, `"method":"server/discover"`)
 }

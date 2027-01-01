@@ -3124,6 +3124,14 @@ const INF59 = folder("INF-59 Per-client timeout inside code mode", `Setup: ${CM_
   cmTeardown("INF-59"),
 ]);
 
+const INF90 = folder("INF-90 Per-call handshake timeout inside code mode", `Setup: ${CM_TEXT}, tool_execution_timeout 2; the global tool execution timeout stays at its 180s default; cm then hangs on initialize only. The hung handshake is part of the nested call, so it stops at the client's 2s tool_execution_timeout rather than the 30s connection-establish budget.`, [
+  ...cmSetup("INF-90", ["echo", "add"], { tool_execution_timeout: 2 }),
+  mockPost("INF-90", "cm", "faults", "setup: cm hangs on initialize for 60s", { faults: { hang: "60s", methods: ["initialize"] } }),
+  code("INF-90", "call cm.echo", "r = cm.echo(text='hi')\nresult = r", [A.status(200), isError(), responseTime(1500, 5000)]),
+  mockPost("INF-90", "cm", "faults/clear", "teardown: clear cm's faults"),
+  cmTeardown("INF-90"),
+]);
+
 // INF-58 counts log entries before and after. MCP log entries are written in 5s batches, so the baseline waits 7s
 // for earlier folders' log entries to land, and the after-count polls until the two nested log entries arrive.
 const logCountReq = (id, title, query, varName, pre = [], asserts = []) => request(id, title, "GET", `/api/mcp-logs?${query}`, {
@@ -7793,11 +7801,11 @@ const INF28 = folder("INF-28 Tool-reported failure", `Setup: ${ALPHA_GREET_TEXT}
   alphaGreetTeardown("INF-28"),
 ]);
 
-const CONN11 = folder("CONN-11 Per-call handshake and the tool timeout", "Setup: alpha (echo_tool, add_tool); a per-call client conn11_c on alpha, auth none, tool_execution_timeout 2, tools_to_execute [\"*\"]; alpha then hangs on initialize only. Each initialize attempt has its own 30s bound and failed attempts are retried, so the call fails after 30s or more.", [
+const CONN11 = folder("CONN-11 Per-call handshake and the tool timeout", "Setup: alpha (echo_tool, add_tool); a per-call client conn11_c on alpha, auth none, tool_execution_timeout 2, tools_to_execute [\"*\"]; alpha then hangs on initialize only. The hung handshake is part of the tool call, so it stops at the client's 2s tool_execution_timeout rather than the 30s connection-establish budget.", [
   ...freshServer("CONN-11", "alpha", ["echo_tool", "add_tool"]),
   createClient("CONN-11", httpClient("conn11-c", "conn11_c", "alpha", { tool_execution_timeout: 2, tools_to_execute: ["*"] }), "setup: create the per-call client"),
   mockPost("CONN-11", "alpha", "faults", "setup: alpha hangs on initialize for 60s", { faults: { hang: "60s", methods: ["initialize"] } }),
-  execTool("CONN-11", "execute", "conn11_c-echo_tool", [A.status(400), A.msgContains("failed to establish ephemeral MCP connection"), responseTime(30000, 120000)]),
+  execTool("CONN-11", "execute", "conn11_c-echo_tool", [A.status(400), A.msgContains("failed to establish ephemeral MCP connection"), responseTime(1500, 5000)]),
   mockPost("CONN-11", "alpha", "faults/clear", "teardown: clear alpha's faults", {}),
   deleteClient("CONN-11", "conn11-c"),
 ]);
