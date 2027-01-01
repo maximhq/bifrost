@@ -2537,6 +2537,24 @@
         "developer-tools"
       ],
       "icon_url": "/images/mcp-servers/logbrew.svg"
+    },
+    {
+      "name": "Automatio",
+      "description": "Connect AI tools to Automatio to search the web, read public web pages as text, take page screenshots, and analyze images and videos. Hosted remotely by Automatio; requires an Automatio account.",
+      "category": "AI Tools",
+      "connection_type": "http",
+      "connection_url": "https://automatio.ai/api/v1/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://automatio.ai/mcp",
+      "publisher": "Automatio",
+      "tags": [
+        "automatio",
+        "web-search",
+        "web-pages",
+        "screenshots",
+        "hosted"
+      ],
+      "icon_url": "https://automatio.ai/icons/icon_192x192.png"
     }
   ]
 }
