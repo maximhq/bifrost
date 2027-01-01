@@ -60,6 +60,8 @@ export const MATCH_ORDER = [
   "xai",
   "mistral",
   "cohere",
+  // Ahead of deepseek, whose name appears inside UncensoredLabs model ids.
+  "uncensoredlabs",
   "deepseek",
 ];
 
