@@ -637,7 +637,6 @@
 		"columns": {
 			"name": "Название",
 			"members": "Участники",
-			"belongsTo": "Входит в",
 			"virtualKeys": "Виртуальные ключи",
 			"budget": "Бюджет",
 			"rateLimits": "Лимиты скорости",
@@ -668,7 +667,7 @@
 		"detailTitle": "Сведения: {{name}}",
 		"detailDescription": "Название записи «{{name}}» и лимиты, за счёт которых она финансируется.",
 		"budgetLimits": "Лимиты бюджета",
-		"calendarAlignHelp": "Enabling calendar alignment will reset budget usage to <bold0>$0.00</bold0> and token/request rate-limit counters to <bold1>0</bold1> for this customer, then snap each reset date to the start of its current period (e.g. start of day, week, month, or year). The usage reset cannot be undone, but calendar alignment can be turned off later. This will take effect when you save.",
+		"calendarAlignHelp": "Включение выравнивания по календарю сбросит использование бюджета до <bold0>$0.00</bold0> и счётчики лимитов токенов/запросов до <bold1>0</bold1> для этой записи, затем привяжет каждую дату сброса к началу текущего периода (например, началу дня, недели, месяца или года). Сброс использования нельзя отменить, но выравнивание по календарю можно отключить позже. Изменения вступят в силу при сохранении.",
 		"save": "Сохранить",
 		"moreBudgets_few": "+ ещё {{count}} бюджета",
 		"moreBudgets_many": "+ ещё {{count}} бюджетов"

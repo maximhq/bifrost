@@ -11953,11 +11953,17 @@ func (c *Config) supportsClassifierText(provider schemas.ModelProvider, model st
 // report when its check finds a difference. Afterwards writes to teams and customers are mirrored
 // into the entity tables.
 func runEntityCutover(ctx context.Context, store configstore.ConfigStore, logger schemas.Logger) error {
-	db := store.DB()
-	if db == nil {
+	if store.DB() == nil {
 		return nil
 	}
-	report, err := entitycutover.Run(ctx, db, logger, entitycutover.Core{})
+	// On the migration pool: the upgrade holds its lock on one connection and works on another, which a
+	// runtime pool limited to one connection cannot give it.
+	var report *entitycutover.Report
+	err := store.RunMigration(ctx, func(ctx context.Context, db *gorm.DB) error {
+		var err error
+		report, err = entitycutover.Run(ctx, db, logger, entitycutover.Core{})
+		return err
+	})
 	if err != nil {
 		if report != nil {
 			for _, f := range report.Findings {

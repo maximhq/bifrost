@@ -627,7 +627,6 @@
 		"columns": {
 			"name": "Nom",
 			"members": "Membres",
-			"belongsTo": "Appartient à",
 			"virtualKeys": "Clés virtuelles",
 			"budget": "Budget",
 			"rateLimits": "Limites de débit",
@@ -658,7 +657,7 @@
 		"detailTitle": "Détails : {{name}}",
 		"detailDescription": "Le nom et les limites propres de cet élément {{name}}.",
 		"budgetLimits": "Limites de budget",
-		"calendarAlignHelp": "Enabling calendar alignment will reset budget usage to <bold0>$0.00</bold0> and token/request rate-limit counters to <bold1>0</bold1> for this customer, then snap each reset date to the start of its current period (e.g. start of day, week, month, or year). The usage reset cannot be undone, but calendar alignment can be turned off later. This will take effect when you save.",
+		"calendarAlignHelp": "L’activation de l’alignement calendaire réinitialisera l’usage budgétaire à <bold0>$0.00</bold0> et les compteurs de limite de débit jetons/requêtes à <bold1>0</bold1> pour cet enregistrement, puis calera chaque date de réinitialisation sur le début de sa période en cours (par ex. début du jour, de la semaine, du mois ou de l’année). La réinitialisation de l’usage est irréversible, mais l’alignement calendaire peut être désactivé plus tard. Cela prendra effet à l’enregistrement.",
 		"save": "Enregistrer"
 	}
 }

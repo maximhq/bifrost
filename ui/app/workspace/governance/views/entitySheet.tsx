@@ -32,7 +32,7 @@ import type { CreateBudgetRequest } from "@/lib/types/governance";
 import { entityRbacResource, entityRenameable, entityTestIdPrefix } from "@/lib/utils/entityRbac";
 import { Validator } from "@/lib/utils/validation";
 import { RbacOperation, useRbac } from "@enterprise/lib";
-import isEqual from "lodash.isequal";
+import { deepEqual } from "@/lib/utils/deepEqual";
 import { useEffect, useMemo, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -133,7 +133,7 @@ export default function EntitySheet({ open, onOpenChange, entityType, typeName, 
 		};
 		setFormData((prev) => ({
 			...prev,
-			isDirty: !isEqual(initialState, currentData),
+			isDirty: !deepEqual(initialState, currentData),
 		}));
 	}, [
 		formData.name,

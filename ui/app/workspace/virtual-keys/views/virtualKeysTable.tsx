@@ -1037,11 +1037,12 @@ export default function VirtualKeysTable({
 									icon: <EntityTypeIcon icon={type.icon} slug={type.slug} className="h-3.5 w-3.5" />,
 								})),
 							]}
+							placeholder={t("virtualKeys.allOwnerTypes")}
 							value={ownerTypeFilter}
 							onValueChange={(value) => onOwnerFilterChange(value ?? "", "")}
 							disableSearch
 							hideClear
-							className="h-9 w-36 shrink-0"
+							className={cn("h-9 shrink-0", ownerTypeFilter ? "w-36" : "w-36 @6xl/vk-toolbar:w-full")}
 						/>
 						{ownerTypeFilter && (
 							<EntityRecordSelector

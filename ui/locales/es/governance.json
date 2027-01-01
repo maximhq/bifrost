@@ -627,7 +627,6 @@
 		"columns": {
 			"name": "Nombre",
 			"members": "Miembros",
-			"belongsTo": "Pertenece a",
 			"virtualKeys": "Claves virtuales",
 			"budget": "Presupuesto",
 			"rateLimits": "Límites de tasa",
@@ -658,7 +657,7 @@
 		"detailTitle": "Detalles de {{name}}",
 		"detailDescription": "El nombre de {{name}} y los límites con los que se financia.",
 		"budgetLimits": "Límites de presupuesto",
-		"calendarAlignHelp": "Enabling calendar alignment will reset budget usage to <bold0>$0.00</bold0> and token/request rate-limit counters to <bold1>0</bold1> for this customer, then snap each reset date to the start of its current period (e.g. start of day, week, month, or year). The usage reset cannot be undone, but calendar alignment can be turned off later. This will take effect when you save.",
+		"calendarAlignHelp": "Al activar la alineación con el calendario, el uso del presupuesto de este registro se restablecerá a <bold0>$0.00</bold0> y los contadores de límite de tasa de tokens/solicitudes a <bold1>0</bold1>; después, cada fecha de restablecimiento se ajustará al inicio de su período actual (p. ej., inicio del día, la semana, el mes o el año). El restablecimiento del uso no se puede deshacer, pero la alineación con el calendario se puede desactivar más adelante. Esto se aplicará al guardar.",
 		"save": "Guardar"
 	}
 }

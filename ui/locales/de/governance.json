@@ -627,7 +627,6 @@
 		"columns": {
 			"name": "Name",
 			"members": "Mitglieder",
-			"belongsTo": "Gehört zu",
 			"virtualKeys": "Virtuelle Schlüssel",
 			"budget": "Budget",
 			"rateLimits": "Ratenlimits",
@@ -658,7 +657,7 @@
 		"detailTitle": "{{name}}-Details",
 		"detailDescription": "Name und eigene Limits dieses Eintrags vom Typ {{name}}.",
 		"budgetLimits": "Budgetlimits",
-		"calendarAlignHelp": "Enabling calendar alignment will reset budget usage to <bold0>$0.00</bold0> and token/request rate-limit counters to <bold1>0</bold1> for this customer, then snap each reset date to the start of its current period (e.g. start of day, week, month, or year). The usage reset cannot be undone, but calendar alignment can be turned off later. This will take effect when you save.",
+		"calendarAlignHelp": "Das Aktivieren der Kalenderausrichtung setzt die Budgetnutzung für diesen Eintrag auf <bold0>$0.00</bold0> und die Token-/Anfrage-Ratenlimit-Zähler auf <bold1>0</bold1> zurück. Anschließend wird jedes Rücksetzdatum an den Beginn des aktuellen Zeitraums angepasst (z. B. Beginn des Tages, der Woche, des Monats oder des Jahres). Das Zurücksetzen der Nutzung kann nicht rückgängig gemacht werden, die Kalenderausrichtung kann jedoch später deaktiviert werden. Dies wird wirksam, sobald du speicherst.",
 		"save": "Speichern"
 	}
 }

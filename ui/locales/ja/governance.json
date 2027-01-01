@@ -627,7 +627,6 @@
 		"columns": {
 			"name": "名前",
 			"members": "メンバー",
-			"belongsTo": "所属先",
 			"virtualKeys": "仮想キー",
 			"budget": "予算",
 			"rateLimits": "レート制限",
@@ -658,7 +657,7 @@
 		"detailTitle": "{{name}} の詳細",
 		"detailDescription": "{{name}} の名前と、自身に適用される制限です。",
 		"budgetLimits": "予算の上限",
-		"calendarAlignHelp": "Enabling calendar alignment will reset budget usage to <bold0>$0.00</bold0> and token/request rate-limit counters to <bold1>0</bold1> for this customer, then snap each reset date to the start of its current period (e.g. start of day, week, month, or year). The usage reset cannot be undone, but calendar alignment can be turned off later. This will take effect when you save.",
+		"calendarAlignHelp": "カレンダー整合を有効にすると、このレコードの予算使用量が <bold0>$0.00</bold0> に、トークン/リクエストのレート制限カウンターが <bold1>0</bold1> にリセットされ、各リセット日が現在の期間の開始（例: 日・週・月・年の開始）に揃えられます。使用量のリセットは元に戻せませんが、カレンダー整合は後からオフにできます。保存時に反映されます。",
 		"save": "保存"
 	}
 }

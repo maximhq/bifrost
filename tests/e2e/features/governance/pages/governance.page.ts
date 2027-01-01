@@ -165,10 +165,10 @@ export class GovernancePage extends BasePage {
     await this.waitForSuccessToast()
   }
 
-  /** Links the open team into a customer from the Belongs to tab (enterprise detail sheet). */
+  /** Links the open team into a customer from its Customers tab (enterprise detail sheet). */
   async linkTeamToCustomer(customerName: string): Promise<void> {
     const sheet = this.teamDetailSheet
-    await sheet.getByTestId('entity-tab-belongs-to').click()
+    await sheet.getByTestId('entity-tab-in-customer').click()
     await sheet.getByTestId('entity-link-into-customer-btn').click()
     const search = this.page.getByPlaceholder('Search customers...')
     await search.waitFor({ state: 'visible', timeout: 5000 })

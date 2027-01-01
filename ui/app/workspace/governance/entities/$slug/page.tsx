@@ -1,8 +1,8 @@
 import { EntityListView } from "@/app/workspace/governance/views/entityListView";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import { Navigate, useLocation, useParams } from "@tanstack/react-router";
-import { useState } from "react";
+import { useLocation, useNavigate, useParams } from "@tanstack/react-router";
+import { useEffect, useState } from "react";
 
 /** The org chart's params for a record list's: the same type, record, search and sort. */
 function orgChartSearch(slug: string, { record, action, search, sort_by, order }: Record<string, unknown>) {
@@ -24,9 +24,13 @@ export default function GovernanceEntitiesPage() {
 	const { search } = useLocation();
 	const [chartSearch] = useState(() => orgChartSearch(slug, search as Record<string, unknown>));
 	const canViewOrgChart = useRbac(RbacResource.OrgUnits, RbacOperation.View);
-	if (IS_ENTERPRISE && canViewOrgChart && !isMobile) {
-		return <Navigate to="/workspace/governance/org-chart" search={chartSearch} replace />;
-	}
+	const opensOnChart = IS_ENTERPRISE && canViewOrgChart && !isMobile;
+	const navigate = useNavigate();
+	// An effect rather than <Navigate>, which navigates again on every render while the redirect is under way.
+	useEffect(() => {
+		if (opensOnChart) navigate({ to: "/workspace/governance/org-chart", search: chartSearch, replace: true });
+	}, [opensOnChart, chartSearch, navigate]);
+	if (opensOnChart) return null;
 	return (
 		<div
 			className="no-padding-parent mx-auto flex h-[calc(var(--app-content-viewport)_-_var(--app-bottom-padding))] w-full flex-col p-4"

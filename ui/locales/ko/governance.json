@@ -627,7 +627,6 @@
 		"columns": {
 			"name": "이름",
 			"members": "멤버",
-			"belongsTo": "소속",
 			"virtualKeys": "가상 키",
 			"budget": "예산",
 			"rateLimits": "속도 제한",
@@ -658,7 +657,7 @@
 		"detailTitle": "{{name}} 세부정보",
 		"detailDescription": "{{name}}의 이름과 자체적으로 적용되는 한도예요.",
 		"budgetLimits": "예산 한도",
-		"calendarAlignHelp": "Enabling calendar alignment will reset budget usage to <bold0>$0.00</bold0> and token/request rate-limit counters to <bold1>0</bold1> for this customer, then snap each reset date to the start of its current period (e.g. start of day, week, month, or year). The usage reset cannot be undone, but calendar alignment can be turned off later. This will take effect when you save.",
+		"calendarAlignHelp": "달력 정렬을 활성화하면 이 레코드의 예산 사용량이 <bold0>$0.00</bold0>로, 토큰/요청 속도 제한 카운터가 <bold1>0</bold1>로 재설정돼요. 그런 다음 각 재설정 날짜를 현재 기간의 시작(예: 일, 주, 월 또는 연도의 시작)으로 맞춥니다. 사용량 재설정은 실행 취소할 수 없지만 나중에 달력 정렬을 해제할 수 있어요. 저장하면 적용돼요.",
 		"save": "저장"
 	}
 }

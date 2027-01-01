@@ -78,6 +78,9 @@ async function checkEntitySortHeaders(page: Page, kind: 'team' | 'customer', pre
 
   await expectRowOrder(page, rowId, prefix, names('b', 'a', 'c'))
 
+  // Beside the org chart the sort options sit in a menu; the full table has them as column headers.
+  const sortMenu = page.getByTestId('org-chart-list-sort')
+  if (await sortMenu.isVisible()) await sortMenu.click()
   expect((await clickSortHeader(page, `${header}-name`, path, 'name', 'asc')).ok()).toBe(true)
   await expect(page).toHaveURL(/sort_by=name/)
   await expectRowOrder(page, rowId, prefix, names('a', 'b', 'c'))

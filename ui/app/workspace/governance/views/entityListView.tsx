@@ -128,6 +128,8 @@ export function EntityListView({ entityType }: { entityType: string }) {
 	);
 
 	const typeName = type?.name ?? entityType;
+	// One column per type this one can sit under, named after it.
+	const parentTypes = types.filter((tp) => (tp.member_types ?? []).includes(entityType));
 	const plural = typePlural(type, typeName);
 	const pageTitle = <PageTitle title={plural}>{t("entities.description", { plural: plural.toLowerCase() })}</PageTitle>;
 
@@ -194,7 +196,11 @@ export function EntityListView({ entityType }: { entityType: string }) {
 											<TableHead className="w-28 text-center">
 												<EntitySortHeader column="members" {...sort} />
 											</TableHead>
-											<TableHead className="w-56">{t("entities.columns.belongsTo")}</TableHead>
+											{parentTypes.map((parent) => (
+												<TableHead key={parent.slug} className="w-44">
+													{parent.name}
+												</TableHead>
+											))}
 											<TableHead className="w-28 text-center">
 												<EntitySortHeader column="virtualKeys" {...sort} />
 											</TableHead>
@@ -226,9 +232,11 @@ export function EntityListView({ entityType }: { entityType: string }) {
 													<TableCell className="text-center">
 														<Badge variant={record.member_count > 0 ? "secondary" : "outline"}>{record.member_count ?? 0}</Badge>
 													</TableCell>
-													<TableCell>
-														<ParentBadges record={record} />
-													</TableCell>
+													{parentTypes.map((parent) => (
+														<TableCell key={parent.slug}>
+															<ParentBadges record={record} parentType={parent.slug} />
+														</TableCell>
+													))}
 													<TableCell className="text-center">
 														<Badge variant={record.virtual_key_count > 0 ? "secondary" : "outline"}>{record.virtual_key_count ?? 0}</Badge>
 													</TableCell>

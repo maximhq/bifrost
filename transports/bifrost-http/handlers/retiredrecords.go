@@ -127,7 +127,7 @@ func RetiredRecordAnswers(kind string) RecordAnswers {
 	return RecordAnswers{
 		Label: title, NotFound: title + " not found", Exists: "A " + kind + " with this name already exists",
 		ReadFailed: "Failed to retrieve " + kind, CreateFailed: "failed to create " + kind,
-		UpdateFailed: "Failed to update " + kind, DeleteFailed: "Failed to delete " + kind,
+		UpdateFailed: fmt.Sprintf("Failed to update %s", kind), DeleteFailed: "Failed to delete " + kind,
 		Governed: func(profile string) string {
 			return "this " + kind + " is governed by access profile \"" + profile + "\", so it cannot have budgets or a rate limit of its own - edit the access profile instead"
 		},
