@@ -279,16 +279,6 @@ func (s *RDBConfigStore) AttachVirtualKeyOwners(ctx context.Context, keys []tabl
 	return nil
 }
 
-// isEntityOwnerType reports whether an owner pair names a record rather than a key, a provider or
-// model config, or a user.
-func isEntityOwnerType(ownerType string) bool {
-	switch ownerType {
-	case "", "user", "virtual_key", "provider_config", "model_config":
-		return false
-	}
-	return true
-}
-
 // lockEntityRow holds a record's row for the rest of tx, so writers deciding what the record holds
 // order against each other.
 func lockEntityRow(ctx context.Context, txDB *gorm.DB, entityType, id string) error {
@@ -436,8 +426,8 @@ func (s *RDBConfigStore) GetEntityLinks(ctx context.Context, params EntityLinksQ
 }
 
 // UpsertEntityLink places a child record inside a parent. The parent's type must contain the child's
-// type. A link marked primary demotes the child's other primary parent of the same type; a child's
-// first parent of a type is primary when none is marked.
+// type. A link marked primary demotes the child's other primary parent of the same type; no link becomes
+// primary unasked, since a primary parent is replaced when another one is set.
 func (s *RDBConfigStore) UpsertEntityLink(ctx context.Context, link *tables.TableEntityLink, tx ...*gorm.DB) error {
 	run := func(db *gorm.DB) error {
 		parentType, err := s.GetEntityType(ctx, link.ParentType, db)
@@ -446,13 +436,6 @@ func (s *RDBConfigStore) UpsertEntityLink(ctx context.Context, link *tables.Tabl
 		}
 		if !slices.Contains(parentType.ParsedMemberTypes, link.ChildType) {
 			return fmt.Errorf("%w: %s records cannot be linked into %s records", ErrInvalidEntityLink, link.ChildType, link.ParentType)
-		}
-		var siblings []tables.TableEntityLink
-		if err := db.Where("child_type = ? AND child_id = ? AND parent_type = ?", link.ChildType, link.ChildID, link.ParentType).Find(&siblings).Error; err != nil {
-			return err
-		}
-		if !link.IsPrimary && !slices.ContainsFunc(siblings, func(l tables.TableEntityLink) bool { return l.IsPrimary && l.ParentID != link.ParentID }) {
-			link.IsPrimary = true
 		}
 		if link.IsPrimary {
 			if err := db.Model(&tables.TableEntityLink{}).

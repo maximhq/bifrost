@@ -278,9 +278,9 @@ func TestRunLeavesRateLimitsFreeToDelete(t *testing.T) {
 	require.NoError(t, db.Delete(&tables.TableRateLimit{}, "id IN ?", []string{"rl-acme", "rl-payments"}).Error)
 }
 
-// TestRunGivesASharedRateLimitToItsOldestHolder checks that a rate limit two teams name goes to the one
-// created first, and that the report says so.
-func TestRunGivesASharedRateLimitToItsOldestHolder(t *testing.T) {
+// TestRunCopiesASharedRateLimit checks that of two teams naming one rate limit the older keeps it and
+// the other gets a copy with the same limit and usage, and that the report says so.
+func TestRunCopiesASharedRateLimit(t *testing.T) {
 	db := openLegacyDB(t)
 	seedLimits(t, db, "rl-shared")
 	insertLegacy(t, db, &tables.LegacyTeam{ID: "a-newer", Name: "Newer", RateLimitID: new("rl-shared"), CreatedAt: createdAt.Add(time.Hour), UpdatedAt: createdAt})
@@ -291,6 +291,27 @@ func TestRunGivesASharedRateLimitToItsOldestHolder(t *testing.T) {
 	assert.Equal(t, "team:b-older", ownerOf(t, db, "governance_rate_limits", "rl-shared"))
 	require.Len(t, report.Findings, 1)
 	assert.Equal(t, "shared_governance_rate_limits", report.Findings[0].Code)
+	var limits []tables.TableRateLimit
+	require.NoError(t, db.Where("owner_type = ? AND owner_id = ?", tables.EntityTypeTeam, "a-newer").Find(&limits).Error)
+	require.Len(t, limits, 1, "the other team is still limited")
+	assert.Equal(t, tables.RateLimitCopyID("rl-shared", tables.EntityTypeTeam, "a-newer"), limits[0].ID)
+	assert.EqualValues(t, 1000, *limits[0].TokenMaxLimit)
+	assert.EqualValues(t, 7, limits[0].TokenCurrentUsage)
+}
+
+// TestRunKeepsARecordLimitedWhenAKeyHoldsItsRateLimit checks that a team keeps a limit when an older
+// virtual key names the same rate limit.
+func TestRunKeepsARecordLimitedWhenAKeyHoldsItsRateLimit(t *testing.T) {
+	db := openLegacyDB(t)
+	seedLimits(t, db, "rl-shared")
+	seedKey(t, db, "vk-older", "", "")
+	exec(t, db, "UPDATE governance_virtual_keys SET rate_limit_id = 'rl-shared', created_at = ? WHERE id = 'vk-older'", createdAt.Add(-time.Hour))
+	insertLegacy(t, db, &tables.LegacyTeam{ID: "payments", Name: "Payments", RateLimitID: new("rl-shared"), CreatedAt: createdAt, UpdatedAt: createdAt})
+
+	_, err := Run(context.Background(), db, quietLogger, Core{})
+	require.NoError(t, err)
+	assert.Equal(t, "virtual_key:vk-older", ownerOf(t, db, "governance_rate_limits", "rl-shared"))
+	assert.Equal(t, "team:payments", ownerOf(t, db, "governance_rate_limits", tables.RateLimitCopyID("rl-shared", tables.EntityTypeTeam, "payments")))
 }
 
 // TestRunKeepsAnOwnerAlreadySet checks that a key, budget or rate limit that names its owner keeps it

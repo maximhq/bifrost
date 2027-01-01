@@ -75,6 +75,90 @@ func TestConfigSyncKeepsRecordCreationAcrossReapply(t *testing.T) {
 	assert.True(t, links[0].IsPrimary)
 }
 
+// TestConfigSyncKeepsParentsAttachedElsewhere checks that applying a changed record again, and applying
+// the file as the source of truth, leaves a customer attached outside the file, and removes only the
+// parents the file itself declared and dropped.
+func TestConfigSyncKeepsParentsAttachedElsewhere(t *testing.T) {
+	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+sourceOfTruth, func(t *testing.T) {
+			initTestLogger()
+			ctx := context.Background()
+			tempDir := createTempDir(t)
+			declare := func(name string, parents ...configstore.EntityParentConfig) {
+				configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+				configData.SourceOfTruth = sourceOfTruth
+				configData.Governance = &configstore.GovernanceConfig{Entities: []configstore.EntityConfig{
+					{Type: tables.EntityTypeCustomer, ID: "main", Name: "Main"},
+					{Type: tables.EntityTypeCustomer, ID: "second", Name: "Second"},
+					{Type: tables.EntityTypeCustomer, ID: "attached", Name: "Attached"},
+					{Type: tables.EntityTypeTeam, ID: "team-1", Name: name, Parents: parents},
+				}}
+				createConfigFile(t, tempDir, configData)
+			}
+			parentsOf := func(config *Config) []string {
+				links, err := config.ConfigStore.GetEntityLinks(ctx, configstore.EntityLinksQueryParams{ChildType: tables.EntityTypeTeam, ChildID: "team-1"})
+				require.NoError(t, err)
+				var ids []string
+				for _, l := range links {
+					ids = append(ids, l.ParentID)
+				}
+				return ids
+			}
+
+			declare("v1", configstore.EntityParentConfig{Type: tables.EntityTypeCustomer, ID: "main", Primary: true},
+				configstore.EntityParentConfig{Type: tables.EntityTypeCustomer, ID: "second"})
+			config1, err := LoadConfig(ctx, tempDir)
+			require.NoError(t, err)
+			require.NoError(t, config1.ConfigStore.UpsertEntityLink(ctx, &tables.TableEntityLink{ChildType: tables.EntityTypeTeam, ChildID: "team-1",
+				ParentType: tables.EntityTypeCustomer, ParentID: "attached"}))
+			require.ElementsMatch(t, []string{"main", "second", "attached"}, parentsOf(config1))
+			config1.Close(ctx)
+
+			declare("v2")
+			config2, err := LoadConfig(ctx, tempDir)
+			require.NoError(t, err)
+			defer config2.Close(ctx)
+			assert.Equal(t, []string{"attached"}, parentsOf(config2))
+		})
+	}
+}
+
+// TestConfigSyncLimitsEveryRecordNamingOneRateLimit checks that two teams naming one rate limit are both
+// limited, the second by a copy it keeps when the file is applied again.
+func TestConfigSyncLimitsEveryRecordNamingOneRateLimit(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	tempDir := createTempDir(t)
+	declare := func(name string, maxTokens int64) {
+		configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+		configData.Governance = &configstore.GovernanceConfig{
+			RateLimits: []tables.TableRateLimit{{ID: "rl-1", TokenMaxLimit: &maxTokens, TokenResetDuration: new("1h")}},
+			Entities: []configstore.EntityConfig{
+				{Type: tables.EntityTypeTeam, ID: "a", Name: "A " + name, RateLimitID: new("rl-1")},
+				{Type: tables.EntityTypeTeam, ID: "b", Name: "B " + name, RateLimitID: new("rl-1")},
+			},
+		}
+		createConfigFile(t, tempDir, configData)
+	}
+	check := func(maxTokens int64) {
+		config, err := LoadConfig(ctx, tempDir)
+		require.NoError(t, err)
+		defer config.Close(ctx)
+		var limits []tables.TableRateLimit
+		require.NoError(t, config.ConfigStore.DB().Order("owner_id").Find(&limits).Error)
+		require.Len(t, limits, 2)
+		for i, want := range []struct{ owner, id string }{{"a", "rl-1"}, {"b", tables.RateLimitCopyID("rl-1", tables.EntityTypeTeam, "b")}} {
+			assert.Equal(t, want.owner, *limits[i].OwnerID)
+			assert.Equal(t, want.id, limits[i].ID)
+			assert.Equal(t, maxTokens, *limits[i].TokenMaxLimit)
+		}
+	}
+	declare("v1", 100)
+	check(100)
+	declare("v2", 200)
+	check(200)
+}
+
 // TestValidateEntityConfigsDropsWhatCannotBeApplied checks that a type without a valid slug or
 // attachment, a record without a type or name, a record declared twice and a parent without an id are
 // dropped with a warning, and that a budget id declared on two records stays with the first.

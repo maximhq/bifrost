@@ -347,14 +347,21 @@ func (g *Graph) Parents(r Ref) []Ref {
 // must not be modified.
 func (g *Graph) Children(r Ref) []Ref { return g.children[r] }
 
-// PrimaryParent returns r's primary parent of the given type, if one is marked.
+// PrimaryParent returns r's primary parent of the given type: the one marked, or its only one.
 func (g *Graph) PrimaryParent(r Ref, parentType string) (Ref, bool) {
+	var only Ref
+	count := 0
 	for _, link := range g.parents[r] {
-		if link.Primary && link.Parent.Type == parentType {
+		if link.Parent.Type != parentType {
+			continue
+		}
+		if link.Primary {
 			return link.Parent, true
 		}
+		only = link.Parent
+		count++
 	}
-	return Ref{}, false
+	return only, count == 1
 }
 
 // Ancestors returns every record r sits under, nearest first and each once, following parents in

@@ -571,13 +571,13 @@ func (h *GovernanceHandler) teamViewsByID(ctx context.Context, ids map[string]bo
 	return out, nil
 }
 
-// customerViewsByID shapes the customers with these IDs the caller can see, by ID, with their teams.
+// customerViewsByID shapes the customers with these IDs the caller can see, by ID, without their teams.
 func (h *GovernanceHandler) customerViewsByID(ctx context.Context, ids map[string]bool) (map[string]*configstoreTables.CustomerView, error) {
 	rows, err := h.recordsByID(ctx, schemas.EntityTypeCustomer, slices.Collect(maps.Keys(ids)), true)
 	if err != nil {
 		return nil, err
 	}
-	views, err := h.customerViews(ctx, rows, true, false)
+	views, err := h.customerViews(ctx, rows, false, false)
 	if err != nil {
 		return nil, err
 	}

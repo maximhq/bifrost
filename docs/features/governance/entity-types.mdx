@@ -32,7 +32,7 @@ A type can never end up inside itself: Bifrost refuses any change that would cre
 
 ### Links
 
-Placing one record inside another is a **link** from the child to the parent. A record can sit inside several parents; one link per parent type can be marked **primary** (for example a team's main customer).
+Placing one record inside another is a **link** from the child to the parent. A record can sit inside several parents; one link per parent type can be marked **primary** (for example a team's main customer). A link is primary only when you set `is_primary`, and the deprecated `customer_id` of a team is its primary customer.
 
 ```bash
 # Put team "platform" under customer "acme" as its primary customer

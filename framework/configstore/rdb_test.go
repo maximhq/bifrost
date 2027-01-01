@@ -4223,7 +4223,7 @@ func TestEntityLinkChangesAndClearsParent(t *testing.T) {
 	require.NoError(t, store.UpsertEntityLink(ctx, link("cust-a")))
 	links := parentOf()
 	require.Len(t, links, 1)
-	assert.True(t, links[0].IsPrimary, "a child's first parent of a type is primary")
+	assert.True(t, links[0].IsPrimary, "a link marked primary is stored so")
 
 	// Marking cust-b primary demotes cust-a; dropping cust-a leaves cust-b alone.
 	require.NoError(t, store.UpsertEntityLink(ctx, link("cust-b")))
@@ -4239,6 +4239,28 @@ func TestEntityLinkChangesAndClearsParent(t *testing.T) {
 
 	require.NoError(t, store.DeleteEntityLink(ctx, tables.EntityTypeTeam, "team-1", tables.EntityTypeCustomer, "cust-b"))
 	assert.Empty(t, parentOf())
+}
+
+// TestUpsertEntityLinkMarksNoPrimaryUnasked checks that attaching a parent leaves it an ordinary one, so
+// setting or replacing the primary parent never detaches it.
+func TestUpsertEntityLinkMarksNoPrimaryUnasked(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	for _, id := range []string{"attached", "main"} {
+		createTestEntity(t, store, tables.EntityTypeCustomer, id, id)
+	}
+	createTestEntity(t, store, tables.EntityTypeTeam, "team-1", "team-1")
+	for _, l := range []tables.TableEntityLink{{ParentID: "attached"}, {ParentID: "main", IsPrimary: true}} {
+		l.ChildType, l.ChildID, l.ParentType = tables.EntityTypeTeam, "team-1", tables.EntityTypeCustomer
+		require.NoError(t, store.UpsertEntityLink(ctx, &l))
+	}
+	links, err := store.GetEntityLinks(ctx, EntityLinksQueryParams{ChildType: tables.EntityTypeTeam, ChildID: "team-1"})
+	require.NoError(t, err)
+	primary := map[string]bool{}
+	for _, l := range links {
+		primary[l.ParentID] = l.IsPrimary
+	}
+	assert.Equal(t, map[string]bool{"attached": false, "main": true}, primary)
 }
 
 // TestCreateEntity_Team checks a team record linked into a customer round-trips, and that its

@@ -103,7 +103,7 @@ Virtual key create and update take one `owner` object, which replaces the deprec
 ```
 
 - On update, send `"owner": null` to remove the owner.
-- The deprecated fields work as before: send one of them, and on update send `null` to remove an owner of that kind. Two of them, or one that disagrees with `owner`, answer 400.
+- The deprecated fields work as before: send one of them, and on update send `null` in any of them to leave the key without a team, customer or business unit. Two of them, or one that disagrees with `owner`, answer 400.
 - Responses carry `owner: {type, id, name}`, `owner_type` and `owner_id`, beside the deprecated `team_id`, `customer_id`, `business_unit_id`, `team`, `customer` and `business_unit`.
 - List filters: `?owner_type=team&owner_id=team-eng`. `team_id`, `customer_id` and `business_unit_id` still work as shorthands.
 

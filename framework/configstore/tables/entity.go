@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -25,7 +26,10 @@ const (
 	EntityTypeCustomer = "customer"
 )
 
-// EntityLinkSourceManual marks a link an admin made, through the API, the dashboard or config.json,
+// EntityLinkSourceConfig marks a link config.json declares, which goes once the file stops declaring it.
+const EntityLinkSourceConfig = "config_json"
+
+// EntityLinkSourceManual marks a link an admin made, through the API or the dashboard,
 // or that the cutover carried over from one. Link sources use the same values as membership sources,
 // so a link identity sync creates later carries that sync's source instead.
 const EntityLinkSourceManual = "manual"
@@ -51,6 +55,16 @@ func ValidateEntityTypeSlug(slug string) error {
 		return fmt.Errorf("entity type slug %q is reserved", slug)
 	}
 	return nil
+}
+
+// IsEntityOwnerType reports whether the type half of an owner pair names an entity type, rather than a
+// user, key, provider, project or another holder whose own row links its limits.
+func IsEntityOwnerType(ownerType string) bool { return ValidateEntityTypeSlug(ownerType) == nil }
+
+// RateLimitCopyID names the copy of a rate limit a record gets when several holders named the same one.
+// It is the same on every run, so the cutover and config.json agree on the row.
+func RateLimitCopyID(rateLimitID, entityType, entityID string) string {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(rateLimitID+"\x00"+entityType+"\x00"+entityID)).String()
 }
 
 // TableEntityType is one kind of group in the organization, such as Team or Customer, and what its

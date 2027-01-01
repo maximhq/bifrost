@@ -100,13 +100,20 @@ func (f VirtualKeyOwnerFields) Change() (VirtualKeyOwnerChange, error) {
 	return VirtualKeyOwnerChange{Owner: owner}, nil
 }
 
-// Leaves reports whether the change takes a key off this owner. Clearing one kind leaves an owner of
-// another kind in place, and a user is never cleared here: the user routes assign users.
+// Leaves reports whether the change takes a key off this owner. Clearing any of the per-kind fields
+// clears an owner of any of those kinds, as it did before owner existed. A user is never cleared here:
+// the user routes assign users.
 func (c VirtualKeyOwnerChange) Leaves(ownerType, ownerID string) bool {
 	if c.Owner != nil {
 		return c.Owner.Type != ownerType || c.Owner.ID != ownerID
 	}
-	return ownerType != "user" && (c.clearsAny || slices.Contains(c.clearsKinds, ownerType))
+	switch ownerType {
+	case "user":
+		return false
+	case schemas.EntityTypeTeam, schemas.EntityTypeCustomer, schemas.EntityTypeBusinessUnit:
+		return c.clearsAny || len(c.clearsKinds) > 0
+	}
+	return c.clearsAny
 }
 
 // Apply writes the change onto a key's owner pair.

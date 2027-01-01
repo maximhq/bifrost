@@ -218,6 +218,9 @@ EntityTypeChangeImpact:
       type: array
       items:
         $ref: '#/EntityTypeUserImpact'
+    hidden_users:
+      type: integer
+      description: Affected users left out of the lists because the caller may not see them
     budget_changes:
       type: array
       items:

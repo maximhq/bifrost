@@ -62,11 +62,19 @@ type OwnerAssignment struct {
 	OwnerID   string
 }
 
+// RateLimitCopy gives a record its own copy of a rate limit another holder keeps.
+type RateLimitCopy struct {
+	RowID     string
+	OwnerType string
+	OwnerID   string
+}
+
 // Plan is everything the cutover will write, and what it noticed while building it.
 type Plan struct {
 	Entities []tables.TableEntity
 	Links    []tables.TableEntityLink
 	Owners   []OwnerAssignment
+	Copies   []RateLimitCopy
 	Findings []Finding
 	// Data lets contributors hand state from planning to checking.
 	Data map[string]any
@@ -286,6 +294,18 @@ func loadStored(tx *gorm.DB, plan *Plan) error {
 	return nil
 }
 
+// copyRateLimit plans a copy of a shared rate limit for a record that does not keep the original, which
+// would otherwise be left without a limit. It reports false for a budget or a claimant that is not a record.
+func copyRateLimit(plan *Plan, table, rowID, holder string, c OwnerCandidate) bool {
+	if table != rateLimitsTable || !tables.IsEntityOwnerType(c.OwnerType) {
+		return false
+	}
+	plan.Copies = append(plan.Copies, RateLimitCopy{RowID: rowID, OwnerType: c.OwnerType, OwnerID: c.OwnerID})
+	plan.Add(SeverityApplied, "shared_"+table, "%s %s was shared; %s keeps it and %s %s gets a copy with the usage so far",
+		table, rowID, holder, c.OwnerType, c.OwnerID)
+	return true
+}
+
 // dropOwnedClaims leaves a budget or rate limit that has an owner with it: whatever an earlier cutover
 // or a later write settled stands. A claim by another owner is reported.
 func dropOwnedClaims(tx *gorm.DB, plan *Plan) error {
@@ -303,6 +323,9 @@ func dropOwnedClaims(tx *gorm.DB, plan *Plan) error {
 		for _, r := range rows {
 			for _, c := range claims[r.ID] {
 				if c.OwnerType != r.OwnerType || c.OwnerID != r.OwnerID {
+					if copyRateLimit(plan, table, r.ID, r.OwnerType+" "+r.OwnerID, c) {
+						continue
+					}
 					plan.Add(SeverityApplied, "owner_kept_"+table, "%s %s belongs to %s %s, which keeps it; %s %s held it too",
 						table, r.ID, r.OwnerType, r.OwnerID, c.OwnerType, c.OwnerID)
 				}
@@ -366,6 +389,17 @@ func apply(ctx context.Context, tx *gorm.DB, plan *Plan) error {
 			return fmt.Errorf("set owner of %s %s: %w", o.Table, o.RowID, err)
 		}
 	}
+	for _, c := range plan.Copies {
+		var row tables.TableRateLimit
+		if err := tx.Where("id = ?", c.RowID).Take(&row).Error; err != nil {
+			return fmt.Errorf("read shared rate limit %s: %w", c.RowID, err)
+		}
+		row.ID = tables.RateLimitCopyID(c.RowID, c.OwnerType, c.OwnerID)
+		row.OwnerType, row.OwnerID = &c.OwnerType, &c.OwnerID
+		if err := tx.Session(&gorm.Session{SkipHooks: true}).Create(&row).Error; err != nil {
+			return fmt.Errorf("copy rate limit %s for %s %s: %w", c.RowID, c.OwnerType, c.OwnerID, err)
+		}
+	}
 	return nil
 }
 
@@ -393,6 +427,9 @@ func reportOf(plan *Plan, applied bool) *Report {
 	return r
 }
 
+// rateLimitsTable is the one table whose rows several holders could name.
+const rateLimitsTable = "governance_rate_limits"
+
 // OwnerCandidate is one row that claims to own a budget or rate limit.
 type OwnerCandidate struct {
 	OwnerType string
@@ -401,7 +438,7 @@ type OwnerCandidate struct {
 }
 
 // AssignOwners gives each row of table the oldest of the owners claiming it, by creation time then
-// owner id, and reports every row that had more than one.
+// owner id, and reports every row that had more than one. A record that loses a rate limit gets a copy.
 func AssignOwners(plan *Plan, table string, claims map[string][]OwnerCandidate) {
 	rowIDs := make([]string, 0, len(claims))
 	for id := range claims {
@@ -424,7 +461,13 @@ func AssignOwners(plan *Plan, table string, claims map[string][]OwnerCandidate) 
 		if len(unique) > 1 {
 			var losers []string
 			for _, c := range unique[1:] {
+				if copyRateLimit(plan, table, rowID, winner.OwnerType+" "+winner.OwnerID, c) {
+					continue
+				}
 				losers = append(losers, c.OwnerType+" "+c.OwnerID)
+			}
+			if len(losers) == 0 {
+				continue
 			}
 			plan.Add(SeverityApplied, "shared_"+table, "%s %s was held by %s %s and %s; %s %s keeps it",
 				table, rowID, winner.OwnerType, winner.OwnerID, strings.Join(losers, ", "), winner.OwnerType, winner.OwnerID)
@@ -488,13 +531,6 @@ func SetKeyOwner(plan *Plan, keyID, ownerType, ownerID string) {
 		plan.Data[keyOwnersKey] = owners
 	}
 	owners[keyID] = OwnerCandidate{OwnerType: ownerType, OwnerID: ownerID}
-}
-
-// KeyOwner returns the owner recorded for a virtual key.
-func KeyOwner(plan *Plan, keyID string) (OwnerCandidate, bool) {
-	owners, _ := plan.Data[keyOwnersKey].(map[string]OwnerCandidate)
-	o, ok := owners[keyID]
-	return o, ok
 }
 
 // assignKeyOwners turns the recorded key owners into owner assignments.

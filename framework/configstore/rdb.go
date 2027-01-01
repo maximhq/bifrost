@@ -138,7 +138,7 @@ func lockBudgetOwner(ctx context.Context, txDB *gorm.DB, budget tables.TableBudg
 			}
 			return err
 		}
-	case budget.OwnerType != nil && budget.OwnerID != nil && isEntityOwnerType(*budget.OwnerType):
+	case budget.OwnerType != nil && budget.OwnerID != nil && tables.IsEntityOwnerType(*budget.OwnerType):
 		if err := lockEntityRow(ctx, txDB, *budget.OwnerType, *budget.OwnerID); err != nil {
 			return err
 		}

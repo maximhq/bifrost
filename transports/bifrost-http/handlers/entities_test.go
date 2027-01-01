@@ -277,7 +277,7 @@ func TestEntityParentsLeaveOutHiddenRecords(t *testing.T) {
 		require.NoError(t, json.Unmarshal(ctx.Response.Body(), &answer))
 		return answer.Entity.Parents
 	}
-	want := []entityParent{{EntityType: "area", ID: "eu", Name: "EU", IsPrimary: true}}
+	want := []entityParent{{EntityType: "area", ID: "eu", Name: "EU"}}
 	require.Equal(t, want, call(handler.getEntity, ""))
 	call(handler.updateEntity, `{"name":"Europe and more"}`)
 	require.Equal(t, want, call(handler.getEntity, ""))

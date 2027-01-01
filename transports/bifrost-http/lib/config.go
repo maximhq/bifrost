@@ -1112,6 +1112,7 @@ func prepareGovernance(cd *ConfigData, warn func(string, ...any)) {
 	promoteDeprecatedCalendarAligned(cd)
 	lockNeverBudgetOverrides(cd, warn)
 	validateEntityConfigs(cd.Governance, warn)
+	splitSharedRateLimits(cd.Governance, warn)
 	if cd.Version == 1 {
 		applyV1CompatGovernance(cd)
 	}
@@ -6008,7 +6009,7 @@ func governanceLimitsToKeep(ctx context.Context, store configstore.ConfigStore, 
 		}
 	}
 	for _, rateLimit := range existing.RateLimits {
-		if rateLimit.OwnerType != nil && isRecordOwnerType(*rateLimit.OwnerType) && !configReadsEntityType(*rateLimit.OwnerType) {
+		if rateLimit.OwnerType != nil && configstoreTables.IsEntityOwnerType(*rateLimit.OwnerType) && !configReadsEntityType(*rateLimit.OwnerType) {
 			rateLimits[rateLimit.ID] = true
 		}
 	}
@@ -7354,7 +7355,7 @@ func validateBudgetLinkOwnership(tx *gorm.DB, budgetID *string, ownerType, owner
 		return fmt.Errorf("failed to validate budget ownership for %s %q: %w", ownerType, ownerID, err)
 	}
 
-	if (budget.OwnerType != nil && isRecordOwnerType(*budget.OwnerType)) || budget.VirtualKeyID != nil || budget.ProviderConfigID != nil {
+	if (budget.OwnerType != nil && configstoreTables.IsEntityOwnerType(*budget.OwnerType)) || budget.VirtualKeyID != nil || budget.ProviderConfigID != nil {
 		return fmt.Errorf("budget_id %q is already owned by another governance entity and cannot be linked to %s %q", id, ownerType, ownerID)
 	}
 
@@ -7425,7 +7426,7 @@ func validateRateLimitLinkOwnership(tx *gorm.DB, rateLimitID *string, ownerType,
 		return fmt.Errorf("failed to validate rate_limit ownership for %s %q: %w", ownerType, ownerID, err)
 	}
 
-	if rateLimit.OwnerType != nil && rateLimit.OwnerID != nil && isRecordOwnerType(*rateLimit.OwnerType) {
+	if rateLimit.OwnerType != nil && rateLimit.OwnerID != nil && configstoreTables.IsEntityOwnerType(*rateLimit.OwnerType) {
 		return fmt.Errorf("rate_limit_id %q is already linked to %s %q; cannot link to %s %q", id, *rateLimit.OwnerType, *rateLimit.OwnerID, ownerType, ownerID)
 	}
 
@@ -8668,7 +8669,7 @@ func writeVirtualKeyTierLimits(ctx context.Context, store configstore.ConfigStor
 			return fmt.Errorf("failed to get budget %s: %w", budget.ID, err)
 		}
 		// A record holds the row outright; otherwise the declaration names its tier.
-		ownedElsewhere := existing.OwnerType != nil && isRecordOwnerType(*existing.OwnerType)
+		ownedElsewhere := existing.OwnerType != nil && configstoreTables.IsEntityOwnerType(*existing.OwnerType)
 		if ownedElsewhere {
 			budget.ModelConfigID = nil
 			budget.OwnerType, budget.OwnerID = existing.OwnerType, existing.OwnerID
@@ -11966,14 +11967,4 @@ func runEntityCutover(ctx context.Context, store configstore.ConfigStore, logger
 		return fmt.Errorf("entity cutover: %w", err)
 	}
 	return nil
-}
-
-// isRecordOwnerType reports whether an owner pair names a record of an entity type, rather than a
-// key, a provider or model config, or a user.
-func isRecordOwnerType(ownerType string) bool {
-	switch ownerType {
-	case "", "user", "virtual_key", "provider_config", "model_config", "provider":
-		return false
-	}
-	return true
 }

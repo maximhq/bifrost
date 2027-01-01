@@ -1705,7 +1705,7 @@
                 },
                 "parents": {
                   "type": "array",
-                  "description": "Records this record sits in. The parent's type must contain this record's type. A primary parent replaces the record's primary link of that type; a primary link no entry names is removed.",
+                  "description": "Records this record sits in. The parent's type must contain this record's type. With source_of_truth config.json, parents the file declared before and no longer names are removed; parents attached in the dashboard or by API stay, except a primary one. One parent per type can be primary.",
                   "items": {
                     "type": "object",
                     "properties": {

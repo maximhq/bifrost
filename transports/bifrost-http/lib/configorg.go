@@ -95,7 +95,7 @@ func dropUnreadEntityTypes(gov *configstore.GovernanceConfig, warn func(string, 
 		gov.Entities[i].Parents = slices.DeleteFunc(gov.Entities[i].Parents, func(p configstore.EntityParentConfig) bool { return unread(p.Type) })
 	}
 	unreadOwner := func(ownerType *string) bool {
-		return ownerType != nil && isRecordOwnerType(*ownerType) && unread(*ownerType)
+		return ownerType != nil && configstoreTables.IsEntityOwnerType(*ownerType) && unread(*ownerType)
 	}
 	gov.Budgets = slices.DeleteFunc(gov.Budgets, func(b configstoreTables.TableBudget) bool { return unreadOwner(b.OwnerType) })
 	gov.RateLimits = slices.DeleteFunc(gov.RateLimits, func(r configstoreTables.TableRateLimit) bool { return unreadOwner(r.OwnerType) })
@@ -212,6 +212,61 @@ func validateEntityConfigs(gov *configstore.GovernanceConfig, warn func(string, 
 		records = append(records, e)
 	}
 	gov.Entities = records
+}
+
+// splitSharedRateLimits gives each record its own copy of a governance.rate_limits entry that something
+// declared before it also names. A rate limit has one holder, so without a copy the others would be
+// left with no limit.
+func splitSharedRateLimits(gov *configstore.GovernanceConfig, warn func(string, ...any)) {
+	if gov == nil {
+		return
+	}
+	declared := make(map[string]configstoreTables.TableRateLimit, len(gov.RateLimits))
+	for _, rl := range gov.RateLimits {
+		declared[rl.ID] = rl
+	}
+	holderOf := map[string]string{}
+	hold := func(id *string, holder string) {
+		if id != nil && *id != "" && holderOf[*id] == "" {
+			holderOf[*id] = holder
+		}
+	}
+	for i := range gov.VirtualKeys {
+		vk := &gov.VirtualKeys[i]
+		hold(vk.RateLimitID, "virtual key "+vk.ID)
+		for j := range vk.ProviderConfigs {
+			hold(vk.ProviderConfigs[j].RateLimitID, "virtual key "+vk.ID)
+		}
+	}
+	for i := range gov.ModelConfigs {
+		hold(gov.ModelConfigs[i].RateLimitID, "model config "+gov.ModelConfigs[i].ID)
+	}
+	for i := range gov.Providers {
+		hold(gov.Providers[i].RateLimitID, "provider "+gov.Providers[i].Name)
+	}
+	for i := range gov.Entities {
+		e := &gov.Entities[i]
+		ref := e.RateLimitRef()
+		if ref == nil || *ref == "" {
+			continue
+		}
+		holder, label := holderOf[*ref], e.Type+" "+e.ID
+		if holder == "" {
+			holderOf[*ref] = label
+			continue
+		}
+		row, ok := declared[*ref]
+		if e.RateLimit != nil {
+			row, ok = *e.RateLimit, true
+		}
+		if !ok {
+			continue
+		}
+		warn("rate limit %q is named by both %s and %s; a rate limit has one holder, so %s gets a copy of its own", *ref, holder, label, label)
+		row.ID = configstoreTables.RateLimitCopyID(*ref, e.Type, e.ID)
+		row.OwnerType, row.OwnerID = nil, nil
+		e.RateLimitID, e.RateLimit = nil, &row
+	}
 }
 
 // entitySectionPresent reports whether governance.entities has a section for the type. A present
@@ -420,7 +475,7 @@ func clearRecordHash(tx *gorm.DB, entityType, id string) error {
 
 // recordOwnerOf returns the entity type of the record a budget names as its owner, or "".
 func recordOwnerOf(b *configstoreTables.TableBudget) string {
-	if b == nil || b.OwnerType == nil || b.OwnerID == nil || *b.OwnerID == "" || !isRecordOwnerType(*b.OwnerType) {
+	if b == nil || b.OwnerType == nil || b.OwnerID == nil || *b.OwnerID == "" || !configstoreTables.IsEntityOwnerType(*b.OwnerType) {
 		return ""
 	}
 	return *b.OwnerType
@@ -619,9 +674,8 @@ func saveRecord(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB,
 }
 
 // setRecordParents makes the record's declared parents its links. A declared primary parent replaces
-// the record's primary link of that type; a stored primary link no declaration names is removed, so
-// a record whose file entry drops its parent leaves it. Other links of the record (secondary ones, and
-// ones an identity sync made) are left alone.
+// the record's primary link of that type. A link the file declared before, or a primary one, is removed
+// once no declaration names it. Parents attached elsewhere, or by an identity sync, are left alone.
 func setRecordParents(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, e configstore.EntityConfig) error {
 	links, err := store.GetEntityLinks(ctx, configstore.EntityLinksQueryParams{ChildType: e.Type, ChildID: e.ID}, tx)
 	if err != nil {
@@ -631,7 +685,8 @@ func setRecordParents(ctx context.Context, store configstore.ConfigStore, tx *go
 		return slices.ContainsFunc(e.Parents, func(p configstore.EntityParentConfig) bool { return p.Type == parentType && p.ID == parentID })
 	}
 	for _, l := range links {
-		if l.IsPrimary && l.Source == configstoreTables.EntityLinkSourceManual && !declared(l.ParentType, l.ParentID) {
+		fromFile := l.Source == configstoreTables.EntityLinkSourceConfig || l.IsPrimary && l.Source == configstoreTables.EntityLinkSourceManual
+		if fromFile && !declared(l.ParentType, l.ParentID) {
 			if err := store.DeleteEntityLink(ctx, e.Type, e.ID, l.ParentType, l.ParentID, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
 				return err
 			}
@@ -652,7 +707,7 @@ func setRecordParents(ctx context.Context, store configstore.ConfigStore, tx *go
 	for _, p := range ordered {
 		if err := store.UpsertEntityLink(ctx, &configstoreTables.TableEntityLink{
 			ChildType: e.Type, ChildID: e.ID, ParentType: p.Type, ParentID: p.ID,
-			IsPrimary: p.Primary, Source: configstoreTables.EntityLinkSourceManual, CreatedAt: time.Now(),
+			IsPrimary: p.Primary, Source: configstoreTables.EntityLinkSourceConfig, CreatedAt: time.Now(),
 		}, tx); err != nil {
 			return fmt.Errorf("parent %s %s: %w", p.Type, p.ID, err)
 		}

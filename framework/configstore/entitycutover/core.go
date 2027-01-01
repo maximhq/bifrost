@@ -261,10 +261,10 @@ func ReleaseRateLimits(ctx context.Context, tx *gorm.DB, table string) error {
 }
 
 // AddLink plans a link, keeping one link per child and parent; a repeat that marks it primary makes
-// it primary. A child's first parent of a type is primary unless one is already marked. A link that is
-// stored already is left as it is, and a stored primary parent stays the primary one.
+// it primary. Only a link its old rows called the record's own parent is primary: one attached
+// separately is not, so replacing the parent leaves it. A link that is stored already is left as it
+// is, and a stored primary parent stays the primary one.
 func AddLink(plan *Plan, childType, childID, parentType, parentID string, primary bool) {
-	hasPrimary := false
 	for _, l := range plan.storedLinks {
 		if l.ChildType != childType || l.ChildID != childID || l.ParentType != parentType {
 			continue
@@ -272,25 +272,19 @@ func AddLink(plan *Plan, childType, childID, parentType, parentID string, primar
 		if l.ParentID == parentID {
 			return
 		}
-		hasPrimary = hasPrimary || l.IsPrimary
+		primary = primary && !l.IsPrimary
 	}
-	if hasPrimary {
-		primary = false
-	}
+	primary = primary && !hasPrimaryOther(plan, childType, childID, parentType, parentID)
 	for i := range plan.Links {
 		l := &plan.Links[i]
-		if l.ChildType != childType || l.ChildID != childID || l.ParentType != parentType {
-			continue
-		}
-		if l.ParentID == parentID {
-			l.IsPrimary = l.IsPrimary || (primary && !hasPrimaryOther(plan, childType, childID, parentType, parentID))
+		if l.ChildType == childType && l.ChildID == childID && l.ParentType == parentType && l.ParentID == parentID {
+			l.IsPrimary = l.IsPrimary || primary
 			return
 		}
-		hasPrimary = hasPrimary || l.IsPrimary
 	}
 	plan.Links = append(plan.Links, tables.TableEntityLink{
 		ChildType: childType, ChildID: childID, ParentType: parentType, ParentID: parentID,
-		IsPrimary: primary || !hasPrimary, Source: tables.EntityLinkSourceManual, CreatedAt: time.Now(),
+		IsPrimary: primary, Source: tables.EntityLinkSourceManual, CreatedAt: time.Now(),
 	})
 }
 

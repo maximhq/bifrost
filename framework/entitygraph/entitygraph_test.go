@@ -100,6 +100,21 @@ func TestBuildRefusesLinksTheTypesDoNotAllow(t *testing.T) {
 	assert.ErrorContains(t, err, "two primary")
 }
 
+// Without a marked parent, a record's only parent of a type counts as its primary one; of several none does.
+func TestPrimaryParentFallsBackToTheOnlyOne(t *testing.T) {
+	g, err := Build(diamondTypes(), []Link{
+		{Child: ref("team", "payments"), Parent: ref("customer", "acme")},
+		{Child: ref("team", "search"), Parent: ref("customer", "acme")},
+		{Child: ref("team", "search"), Parent: ref("customer", "globex")},
+	})
+	require.NoError(t, err)
+	primary, ok := g.PrimaryParent(ref("team", "payments"), "customer")
+	assert.True(t, ok)
+	assert.Equal(t, ref("customer", "acme"), primary)
+	_, ok = g.PrimaryParent(ref("team", "search"), "customer")
+	assert.False(t, ok)
+}
+
 // A repeated link is kept once, and a repeat marking it primary makes it primary.
 func TestBuildCollapsesRepeatedLinks(t *testing.T) {
 	g, err := Build(diamondTypes(), []Link{
