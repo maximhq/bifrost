@@ -830,21 +830,11 @@ func (p *OAuth2Provider) RemovePendingMCPClient(oauthConfigID string) error {
 	return nil
 }
 
-// InitiateOAuthFlow creates an OAuth config and returns the authorization URL
-// Supports OAuth discovery and PKCE
-func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.OAuth2Config) (*schemas.OAuth2FlowInitiation, error) {
-	// No MCP client row exists yet, so the caller states the policy.
-	ctx = withRequirePublicTarget(ctx, config.RequirePublicTarget)
-
-	// Generate state token for CSRF protection
-	state, err := generateSecureRandomString(32)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate state token: %w", err)
-	}
-
-	// Create oauth config ID
-	oauthConfigID := uuid.New().String()
-
+// resolveOAuthClient settles the OAuth client config describes: its endpoints, by discovery when
+// any is missing, and its client ID, by Client ID Metadata Document or dynamic registration when
+// none is given. It returns the oauth_configs row to store, with no ID or status yet, and the scopes
+// to request.
+func (p *OAuth2Provider) resolveOAuthClient(ctx context.Context, config *schemas.OAuth2Config) (*tables.TableOauthConfig, []string, error) {
 	// Determine OAuth endpoints (discovery or provided)
 	authorizeURL := config.AuthorizeURL
 	tokenURL := config.TokenURL
@@ -863,37 +853,37 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 	// Opted in: the admin vouches for support, so the advertised flag is not needed.
 	if config.UseClientMetadataDocument {
 		if config.ClientID.IsSet() {
-			return nil, ErrClientMetadataDocumentWithClientID
+			return nil, nil, ErrClientMetadataDocumentWithClientID
 		}
 		if clientMetadataDocumentID(config.ClientMetadataURL, true) == "" {
-			return nil, ErrClientMetadataDocumentUnavailable
+			return nil, nil, ErrClientMetadataDocumentUnavailable
 		}
 	}
 
 	if needsDiscovery {
 		if config.ServerURL == "" {
-			return nil, fmt.Errorf("server_url is required for OAuth discovery when authorize_url or token_url is not provided")
+			return nil, nil, fmt.Errorf("server_url is required for OAuth discovery when authorize_url or token_url is not provided")
 		}
 
 		logger.Debug("Performing OAuth discovery for missing endpoints", "server_url", config.ServerURL)
 
 		metadata, err := DiscoverOAuthMetadata(ctx, config.ServerURL)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w. Please provide authorize_url, token_url, and registration_url manually", ErrOAuthDiscoveryFailed, err)
+			return nil, nil, fmt.Errorf("%w: %w. Please provide authorize_url, token_url, and registration_url manually", ErrOAuthDiscoveryFailed, err)
 		}
 
 		// Use discovered values only for missing fields (prefer user-provided values)
 		if authorizeURL == "" {
 			authorizeURL = metadata.AuthorizationURL
 			if authorizeURL == "" {
-				return nil, fmt.Errorf("%w: authorize_url could not be discovered. Please provide it manually", ErrOAuthDiscoveryFailed)
+				return nil, nil, fmt.Errorf("%w: authorize_url could not be discovered. Please provide it manually", ErrOAuthDiscoveryFailed)
 			}
 			logger.Debug("Discovered authorize_url", "url", authorizeURL)
 		}
 		if tokenURL == "" {
 			tokenURL = metadata.TokenURL
 			if tokenURL == "" {
-				return nil, fmt.Errorf("%w: token_url could not be discovered. Please provide it manually", ErrOAuthDiscoveryFailed)
+				return nil, nil, fmt.Errorf("%w: token_url could not be discovered. Please provide it manually", ErrOAuthDiscoveryFailed)
 			}
 			logger.Debug("Discovered token_url", "url", tokenURL)
 		}
@@ -921,10 +911,10 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 
 	// Validate required fields after discovery
 	if authorizeURL == "" {
-		return nil, fmt.Errorf("authorize_url is required (provide manually or ensure server supports OAuth discovery)")
+		return nil, nil, fmt.Errorf("authorize_url is required (provide manually or ensure server supports OAuth discovery)")
 	}
 	if tokenURL == "" {
-		return nil, fmt.Errorf("token_url is required (provide manually or ensure server supports OAuth discovery)")
+		return nil, nil, fmt.Errorf("token_url is required (provide manually or ensure server supports OAuth discovery)")
 	}
 
 	// Dynamic Client Registration (RFC 7591)
@@ -952,7 +942,7 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 		dynamicallyRegistered = true
 		// Check if registration URL is available
 		if registrationURL == nil || *registrationURL == "" {
-			return nil, fmt.Errorf("client_id is required when the OAuth provider does not support dynamic client registration (RFC 7591). Please provide client_id manually or use an OAuth provider that supports dynamic registration")
+			return nil, nil, fmt.Errorf("client_id is required when the OAuth provider does not support dynamic client registration (RFC 7591). Please provide client_id manually or use an OAuth provider that supports dynamic registration")
 		}
 
 		logger.Debug("client_id not provided, attempting dynamic client registration (RFC 7591)")
@@ -960,22 +950,16 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 		var err error
 		clientID, clientSecret, err = registerDynamicClient(ctx, *registrationURL, config.RedirectURI, scopes, p.ClientIdentity())
 		if err != nil {
-			return nil, fmt.Errorf("dynamic client registration failed: %w. Please provide client_id manually", err)
+			return nil, nil, fmt.Errorf("dynamic client registration failed: %w. Please provide client_id manually", err)
 		}
 
 		logger.Debug("Dynamic client registration successful: client_id: %s, has_secret: %t", clientID.GetValue(), clientSecret.IsSet())
 	}
 
-	// Generate PKCE challenge
-	codeVerifier, codeChallenge, err := GeneratePKCEChallenge()
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate PKCE challenge: %w", err)
-	}
-
 	// Serialize scopes
 	scopesJSON, err := json.Marshal(scopes)
 	if err != nil {
-		return nil, fmt.Errorf("failed to serialize scopes: %w", err)
+		return nil, nil, fmt.Errorf("failed to serialize scopes: %w", err)
 	}
 
 	// Create oauth_config record (using dynamically registered or user-provided client_id).
@@ -986,9 +970,7 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 	// per-user flow (InitiateUserOAuthFlow) has never stored it either, since
 	// it's recomputed deterministically from CodeVerifier when needed again
 	// (see BuildUpstreamAuthorizeURL).
-	expiresAt := time.Now().Add(15 * time.Minute)
 	oauthConfigRecord := &tables.TableOauthConfig{
-		ID:              oauthConfigID,
 		ClientID:        clientID, // May be from dynamic registration
 		ClientSecret:    clientSecret,
 		AuthorizeURL:    authorizeURL,
@@ -997,7 +979,6 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 		RedirectURI:     config.RedirectURI,
 		Scopes:          string(scopesJSON),
 		Resource:        resource,
-		Status:          "pending",
 		ServerURL:       config.ServerURL,
 		UseDiscovery:    config.UseDiscovery,
 
@@ -1007,6 +988,41 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 	if discovered != nil {
 		oauthConfigRecord.Issuer, oauthConfigRecord.IssParameterSupported = discovered.Issuer, discovered.IssParameterSupported
 	}
+	return oauthConfigRecord, scopes, nil
+}
+
+// InitiateOAuthFlow creates an OAuth config and returns the authorization URL
+// Supports OAuth discovery and PKCE
+func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.OAuth2Config) (*schemas.OAuth2FlowInitiation, error) {
+	// No MCP client row exists yet, so the caller states the policy.
+	ctx = withRequirePublicTarget(ctx, config.RequirePublicTarget)
+
+	// Generate state token for CSRF protection
+	state, err := generateSecureRandomString(32)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate state token: %w", err)
+	}
+
+	// Create oauth config ID
+	oauthConfigID := uuid.New().String()
+
+	oauthConfigRecord, scopes, err := p.resolveOAuthClient(ctx, config)
+	if err != nil {
+		return nil, err
+	}
+	oauthConfigRecord.ID = oauthConfigID
+	oauthConfigRecord.Status = "pending"
+	clientID := oauthConfigRecord.ClientID
+	resource := oauthConfigRecord.Resource
+	authorizeURL := oauthConfigRecord.AuthorizeURL
+
+	// Generate PKCE challenge
+	codeVerifier, codeChallenge, err := GeneratePKCEChallenge()
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate PKCE challenge: %w", err)
+	}
+
+	expiresAt := time.Now().Add(15 * time.Minute)
 
 	// TargetID: best-effort, same lookup CompleteOAuthFlow uses at
 	// callback time (see the comment there). Nothing has linked

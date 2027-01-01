@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildOAuthConfigPayload } from "./mcpClientOAuthPayload";
+import { buildOAuthConfigPayload } from "./oauthConfigPayload";
 
 const raw = { serverURL: "https://mcp.linear.app/mcp", scopesText: "", resourceText: "" };
 

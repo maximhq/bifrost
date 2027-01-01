@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"github.com/maximhq/bifrost/core/schemas"
 	"testing"
 	"time"
 
@@ -92,16 +93,16 @@ func TestResolveOAuthFlowPollStatus(t *testing.T) {
 // lands back under server.base_path, and is unchanged at the domain root.
 func TestPerUserCallbackRedirect_BasePath(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
-	if got := perUserCallbackRedirect(ctx, nil, "", true, "", ""); got != "/workspace/mcp-sessions/auth-success" {
+	if got := perUserCallbackRedirect(ctx, nil, "", true, "", schemas.CredentialTarget{}); got != "/workspace/mcp-sessions/auth-success" {
 		t.Fatalf("redirect without base path = %q", got)
 	}
 
 	lib.SetBasePath("/bifrost")
 	t.Cleanup(func() { lib.SetBasePath("") })
-	if got := perUserCallbackRedirect(ctx, nil, "", true, "", ""); got != "/bifrost/workspace/mcp-sessions/auth-success" {
+	if got := perUserCallbackRedirect(ctx, nil, "", true, "", schemas.CredentialTarget{}); got != "/bifrost/workspace/mcp-sessions/auth-success" {
 		t.Fatalf("success redirect = %q", got)
 	}
-	if got := perUserCallbackRedirect(ctx, nil, "denied", false, "", ""); got != "/bifrost/workspace/mcp-sessions/auth-failed?error=denied" {
+	if got := perUserCallbackRedirect(ctx, nil, "denied", false, "", schemas.CredentialTarget{}); got != "/bifrost/workspace/mcp-sessions/auth-failed?error=denied" {
 		t.Fatalf("failure redirect = %q", got)
 	}
 }
