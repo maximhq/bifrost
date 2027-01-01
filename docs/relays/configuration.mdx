@@ -114,6 +114,8 @@ The caller's remaining headers then go through the global [header filter](/deplo
 | **Basic auth** | `basic` | `Authorization: Basic ...` |
 | **AWS SigV4** | `aws_sigv4` | An AWS signature |
 | **No authentication** | `none` | Nothing |
+| **Per-user OAuth** | `per_user_oauth` | The OAuth token of the user or virtual key making the call |
+| **Per-user headers** | `per_user_headers` | The header values the user or virtual key making the call submitted |
 
 <Tabs>
 <Tab title="Bearer token">
@@ -270,6 +272,19 @@ For APIs that need no credential, such as an internal service on a private netwo
 ```
 
 </Tab>
+<Tab title="Per-user OAuth and headers">
+
+For APIs where each person has their own account. The relay holds no secret: each user or virtual key signs in, or submits their header values, once, and Bifrost sends their own credential on their calls. A call from someone who has not connected yet is answered 401 `relay_auth_required` with a link to connect. See [Per-user credentials](./per-user-credentials).
+
+```json
+{
+  "name": "crm",
+  "base_url": "https://api.crm.example.com",
+  "auth": { "type": "per_user_headers", "per_user_header_keys": ["X-API-Key"] }
+}
+```
+
+</Tab>
 </Tabs>
 
 In Helm, every example above goes under `bifrost.relays` with the same fields.
@@ -387,8 +402,8 @@ When the global proxy changes, every relay that inherits it picks up the change.
 | `name` | Yes | Address of the relay: `/relay/{name}`. Pattern `^[A-Za-z0-9._-]{1,64}$`. Cannot be changed. |
 | `base_url` | Yes | Full `http(s)` URL every call is sent under. |
 | `description` | No | Shown in the relay list. |
-| `auth` | No | How Bifrost signs in: `type`, plus `header_name` and `value_prefix` (custom header), `query_param` (query parameter) or `aws.service` (AWS SigV4). Defaults to `bearer`. |
-| `credential` | No | `value` for bearer, custom header, query parameter and basic auth. `aws` for AWS SigV4: `region` (required), `access_key`, `secret_key`, `session_token`, `role_arn`, `external_id`, `session_name`. Leave out for `none`. |
+| `auth` | No | How Bifrost signs in: `type`, plus `header_name` and `value_prefix` (custom header), `query_param` (query parameter), `aws.service` (AWS SigV4), `oauth_config` (per-user OAuth; write-only, the response carries `oauth_config_id`) or `per_user_header_keys` (per-user headers). Defaults to `bearer`. |
+| `credential` | No | `value` for bearer, custom header, query parameter and basic auth. `aws` for AWS SigV4: `region` (required), `access_key`, `secret_key`, `session_token`, `role_arn`, `external_id`, `session_name`. Leave out for `none`, `per_user_oauth` and `per_user_headers`. |
 | `extra_headers` | No | Headers added to every call. See [Extra headers](#extra-headers). |
 | `network` | No | See [Network](#network). |
 | `proxy_config` | No | See [Proxy](#proxy). |
@@ -405,4 +420,5 @@ When the global proxy changes, every relay that inherits it picks up the change.
 
 - **[Routes](./routes)**: list the operations callers may use.
 - **[Pricing](./pricing)**: put a price on each call.
+- **[Per-user credentials](./per-user-credentials)**: let each user or virtual key call with their own account.
 - **[Virtual keys: relay access](/features/governance/virtual-keys#relay-access)**: let a key call the relay.

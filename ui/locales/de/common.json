@@ -609,7 +609,9 @@
 			"credentialRequired": "Für diesen Authentifizierungstyp sind Anmeldedaten erforderlich",
 			"proxyUrlRequired": "Proxy-URL ist erforderlich",
 			"rootedPathSearch": "Gib einen Pfad ab Wurzel ein, z. B. /v1/search",
-			"statusRange": "Der Status muss zwischen 100 und 599 liegen"
+			"statusRange": "Der Status muss zwischen 100 und 599 liegen",
+			"perUserHeaderInvalid": "{{name}} ist kein gültiger Header-Name",
+			"perUserHeaderExtraHeader": "{{name}} ist auch einer der zusätzlichen Header des Relays"
 		},
 		"proxyUrlIsRequiredForHttpSocks5": "Für http/socks5 ist eine Proxy-URL erforderlich",
 		"usernameAndPasswordMustBothBeProvided": "Benutzername und Passwort müssen beide angegeben werden",

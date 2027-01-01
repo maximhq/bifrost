@@ -8,7 +8,8 @@ import { useGetRelaysQuery } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { showLoadError } from "@/lib/utils/loadError";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import { ArrowLeft, PlusIcon } from "lucide-react";
+import { Link } from "@tanstack/react-router";
+import { ArrowLeft, KeyRound, PlusIcon } from "lucide-react";
 import { useQueryState } from "nuqs";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -104,8 +105,8 @@ export default function RelaysPage() {
 								<TruncatedLabel className="flex-1 text-sm">{endpoint.name}</TruncatedLabel>
 							</div>
 						))}
-						{canCreate && (
-							<div className="sticky bottom-0 bg-zinc-50/50 py-2 backdrop-blur-sm dark:bg-zinc-800/20">
+						<div className="sticky bottom-0 flex flex-col gap-2 bg-zinc-50/50 py-2 backdrop-blur-sm dark:bg-zinc-800/20">
+							{canCreate && (
 								<Button
 									size="sm"
 									variant="outline"
@@ -116,8 +117,14 @@ export default function RelaysPage() {
 									<PlusIcon className="h-4 w-4" />
 									{t("relays.page.addRelay")}
 								</Button>
-							</div>
-						)}
+							)}
+							<Button size="sm" variant="ghost" className="w-full justify-start" asChild>
+								<Link to="/workspace/relay-sessions" data-testid="relays-credentials-link">
+									<KeyRound className="h-4 w-4" />
+									{t("relays.sessions.viewCredentials")}
+								</Link>
+							</Button>
+						</div>
 					</div>
 				</div>
 			</div>

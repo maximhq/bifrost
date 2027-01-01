@@ -36,6 +36,7 @@ const FIELD_TAB: Record<string, string> = {
 	base_url: "general",
 	auth: "authentication",
 	credential_value: "authentication",
+	oauth_config: "authentication",
 	aws: "authentication",
 	usage: "general",
 	streaming: "advanced",
@@ -232,7 +233,7 @@ export function EndpointConfigSheet({ show, onCancel, endpoint }: { show: boolea
 									</TabsContent>
 
 									<TabsContent value="authentication" className="space-y-6 px-4 md:px-6">
-										<CredentialFields form={form} disabled={!canUpdate} />
+										<CredentialFields form={form} disabled={!canUpdate} editing />
 										{saveButton("authentication")}
 									</TabsContent>
 

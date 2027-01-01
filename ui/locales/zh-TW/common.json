@@ -379,7 +379,9 @@
 			"credentialRequired": "此認證類型需要憑證",
 			"proxyUrlRequired": "代理 URL 為必填",
 			"rootedPathSearch": "請輸入以 / 開頭的路徑，例如 /v1/search",
-			"statusRange": "狀態碼必須介於 100 到 599 之間"
+			"statusRange": "狀態碼必須介於 100 到 599 之間",
+			"perUserHeaderInvalid": "{{name}} 不是有效的標頭名稱",
+			"perUserHeaderExtraHeader": "{{name}} 也是此中繼的額外標頭之一"
 		},
 		"proxyUrlIsRequiredForHttpSocks5": "http/socks5 需要填寫代理 URL",
 		"usernameAndPasswordMustBothBeProvided": "使用者名稱和密碼必須同時填寫",

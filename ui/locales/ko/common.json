@@ -609,7 +609,9 @@
 			"credentialRequired": "이 인증 유형에는 자격 증명이 필요합니다",
 			"proxyUrlRequired": "프록시 URL은 필수입니다",
 			"rootedPathSearch": "/v1/search 같은 루트 경로를 입력하세요",
-			"statusRange": "상태 코드는 100에서 599 사이여야 합니다"
+			"statusRange": "상태 코드는 100에서 599 사이여야 합니다",
+			"perUserHeaderInvalid": "{{name}}은(는) 유효한 헤더 이름이 아닙니다",
+			"perUserHeaderExtraHeader": "{{name}}은(는) 릴레이의 추가 헤더에도 포함되어 있습니다"
 		},
 		"proxyUrlIsRequiredForHttpSocks5": "http/socks5에는 프록시 URL이 필요해요",
 		"usernameAndPasswordMustBothBeProvided": "사용자 이름과 비밀번호를 모두 입력해야 해요",

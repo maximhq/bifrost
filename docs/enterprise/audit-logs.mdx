@@ -347,6 +347,14 @@ Every event Bifrost records by name, grouped by area. Events marked "System even
 | `mcp_header_credential.revoked`      | A user's MCP header credentials are revoked.                                              |
 | `oauth_config.token_revoked`         | An OAuth configuration and its token are revoked.                                         |
 
+### Relay credentials
+
+| Event                                | What it means and when it occurs                                                   |
+| ------------------------------------ | ---------------------------------------------------------------------------------- |
+| `relay_session.connect_started`      | A user starts connecting their own credential to a per-user relay.                 |
+| `relay_session.revoked`              | A user's or virtual key's relay credential, or a pending relay sign-in, is revoked. |
+| `relay_header_credential.submitted`  | A user or virtual key submits their own header values for a per-user relay.        |
+
 ### Guardrails
 
 | Event                      | What it means and when it occurs                          |

@@ -379,7 +379,9 @@
 			"credentialRequired": "The credential is required for this auth type",
 			"proxyUrlRequired": "Proxy URL is required",
 			"rootedPathSearch": "Enter a rooted path such as /v1/search",
-			"statusRange": "Status must be between 100 and 599"
+			"statusRange": "Status must be between 100 and 599",
+			"perUserHeaderInvalid": "{{name}} is not a valid header name",
+			"perUserHeaderExtraHeader": "{{name}} is also one of the relay's extra headers"
 		},
 		"proxyUrlIsRequiredForHttpSocks5": "Proxy URL is required for http/socks5",
 		"usernameAndPasswordMustBothBeProvided": "Username and password must both be provided",
