@@ -144,12 +144,21 @@ func (s *RDBConfigStore) DeleteProviderObject(ctx context.Context, id string) er
 	return s.DB().WithContext(ctx).Where("id = ?", id).Delete(&tables.TableProviderObject{}).Error
 }
 
-// UpdateProviderVoiceMetadata updates only an existing voice's metadata, never its owner.
-// 中文：仅更新现有音色的元数据，不创建记录，也不修改其归属。
-func (s *RDBConfigStore) UpdateProviderVoiceMetadata(ctx context.Context, id, metadata string) error {
+// UpdateProviderVoiceMetadata updates the original voice record, not a later import
+// with the same ID. A record that was already removed is not an error.
+// 中文：只更新原始音色记录，不影响相同 ID 的后续导入；原记录已删除时无需再更新。
+func (s *RDBConfigStore) UpdateProviderVoiceMetadata(ctx context.Context, record *tables.TableProviderObject, metadata string) error {
 	return s.DB().WithContext(ctx).Model(&tables.TableProviderObject{}).
-		Where("id = ? AND kind = ?", id, tables.ProviderObjectKindVoice).
+		Where("id = ? AND kind = ? AND virtual_key_id = ? AND created_at = ?", record.ID, tables.ProviderObjectKindVoice, record.VirtualKeyID, record.CreatedAt).
 		Update("voice_metadata", metadata).Error
+}
+
+// DeleteProviderVoice removes only the record observed before upstream deletion.
+// 中文：仅移除请求上游删除前读取到的记录，避免误删后来重新导入的音色。
+func (s *RDBConfigStore) DeleteProviderVoice(ctx context.Context, record *tables.TableProviderObject) error {
+	return s.DB().WithContext(ctx).
+		Where("id = ? AND kind = ? AND virtual_key_id = ? AND created_at = ?", record.ID, tables.ProviderObjectKindVoice, record.VirtualKeyID, record.CreatedAt).
+		Delete(&tables.TableProviderObject{}).Error
 }
 
 // ListProviderObjectsByOwner lists directory entries only for the authenticated owner

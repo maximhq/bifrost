@@ -17,6 +17,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -119,14 +120,22 @@ func (s *voiceDirectoryTestStore) GetSharedTables() *lib.SharedTables { return s
 
 type failingVoiceDeleteStore struct {
 	configstore.ConfigStore
-	fail bool
+	fail         bool
+	failMetadata bool
 }
 
-func (s *failingVoiceDeleteStore) DeleteProviderObject(ctx context.Context, id string) error {
+func (s *failingVoiceDeleteStore) DeleteProviderVoice(ctx context.Context, record *tables.TableProviderObject) error {
 	if s.fail {
 		return errors.New("simulated directory delete failure")
 	}
-	return s.ConfigStore.DeleteProviderObject(ctx, id)
+	return s.ConfigStore.DeleteProviderVoice(ctx, record)
+}
+
+func (s *failingVoiceDeleteStore) UpdateProviderVoiceMetadata(ctx context.Context, record *tables.TableProviderObject, metadata string) error {
+	if s.failMetadata {
+		return errors.New("simulated directory metadata update failure")
+	}
+	return s.ConfigStore.UpdateProviderVoiceMetadata(ctx, record, metadata)
 }
 
 func newVoiceCatalogTest(t *testing.T) liveVoiceCatalog {
@@ -302,6 +311,72 @@ func TestOpenAIVoiceDirectorySync(t *testing.T) {
 	send("DELETE", "/openai/v1/audio/voices/voice_imported", b, "", 404)
 	require.Equal(t, imported, list(b).Custom, "an unconfirmed 404 is not permission to remove the directory record")
 	send("DELETE", "/bifrost/live/voices", b, "", 405)
+}
+
+// TestOpenAIVoiceDirectorySyncReimport checks the interleaving where an old
+// delete request resumes after another request removes and reimports the record.
+// 中文：模拟旧删除请求暂停期间，另一请求清理并重新导入同一音色，再恢复旧请求。
+func TestOpenAIVoiceDirectorySyncReimport(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		owner string
+	}{
+		{name: "new owner", owner: "key-b"},
+		{name: "same owner", owner: "key-a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			logger := bifrost.NewNoOpLogger()
+			store, err := configstore.NewConfigStore(ctx, &configstore.Config{
+				Enabled: true, Type: configstore.ConfigStoreTypeSQLite, Config: &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "voices.db")},
+			}, logger)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
+			cfg := &lib.Config{}
+			require.NoError(t, cfg.AttachLiveStore(livestoretest.New(t)))
+			wrapped := &failingVoiceDeleteStore{ConfigStore: store, fail: true}
+			d := &voiceDirectory{store: wrapped, logger: logger, builtIn: newVoiceCatalogTest(t), deleted: cfg.GetSharedTables().LiveVoiceDeleted}
+
+			original := voiceDirectoryRecord{savedLiveVoice: savedLiveVoice{ID: "voice_reimported", Name: "Original", KeyID: "original-key"}}
+			metadata, err := sonic.MarshalString(original)
+			require.NoError(t, err)
+			id := tables.ProviderObjectID(tables.ProviderObjectKindVoice, string(schemas.OpenAI), original.ID)
+			require.NoError(t, store.UpsertProviderObject(ctx, &tables.TableProviderObject{
+				ID: id, Kind: tables.ProviderObjectKindVoice, Provider: string(schemas.OpenAI),
+				ObjectID: original.ID, VirtualKeyID: "key-a", VoiceMetadata: metadata, CreatedAt: time.Unix(100, 0).UTC(),
+			}))
+			rows, err := store.GetProviderObjectsByIDs(ctx, []string{id})
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			old := rows[0]
+
+			// The first request has received a confirmed upstream delete, but its local
+			// cleanup failed. Before it saves the marker, a second request replaces the row.
+			// 中文：首次删除已获上游确认，但本地清理失败；在写入标记前另一请求完成重导入。
+			require.Error(t, wrapped.DeleteProviderVoice(ctx, old))
+			wrapped.fail = false
+			require.NoError(t, wrapped.DeleteProviderVoice(ctx, old))
+			replacement := savedLiveVoice{ID: original.ID, Name: "Reimported", KeyID: "replacement-key"}
+			require.Nil(t, d.save(ctx, schemas.OpenAI, tc.owner, replacement))
+			require.NoError(t, d.rememberDeletion(ctx, old, original))
+
+			// Both a failed metadata write (memory fallback) and a delayed database delete
+			// must also be restricted to the original record.
+			// 中文：内存备用删除标记及延迟执行的数据库删除也只能作用于原始记录。
+			wrapped.failMetadata = true
+			require.Error(t, d.rememberDeletion(ctx, old, original))
+			require.True(t, d.confirmedDeleted(old, original))
+			require.NoError(t, wrapped.DeleteProviderVoice(ctx, old))
+			result, denied := d.list(ctx, schemas.OpenAI, tc.owner)
+			require.Nil(t, denied)
+			require.Equal(t, []savedLiveVoice{replacement}, result.Custom)
+			if tc.owner != old.VirtualKeyID {
+				result, denied = d.list(ctx, schemas.OpenAI, old.VirtualKeyID)
+				require.Nil(t, denied)
+				require.Empty(t, result.Custom)
+			}
+		})
+	}
 }
 
 // A transport stub intercepts only the two real documentation URLs; no model

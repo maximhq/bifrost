@@ -44,8 +44,9 @@ type SharedTables struct {
 	RealtimeKeys *livestore.Table[string, RealtimeKeyMapping]
 	// LiveVoiceCatalog holds the last validated public documentation snapshot.
 	LiveVoiceCatalog *livestore.Table[string, []string]
-	// LiveVoiceDeleted holds confirmed deletes only while their database marker cannot be saved.
-	// 中文：仅在数据库无法保存删除确认时，临时记录上游已确认删除的音色。
+	// LiveVoiceDeleted holds confirmed deletes by original record identity only while
+	// their database marker cannot be saved.
+	// 中文：数据库无法保存删除确认时，按原始记录身份临时保存上游删除标记。
 	LiveVoiceDeleted *livestore.Table[string, bool]
 }
 
