@@ -1194,6 +1194,7 @@ type ConfigStore interface {
 	// objectID under any provider name, in no particular order.
 	GetProviderObjectsByObjectID(ctx context.Context, kind, objectID string) ([]*tables.TableProviderObject, error)
 	ListProviderObjectsByOwner(ctx context.Context, kind, provider, owner string) ([]*tables.TableProviderObject, error)
+	UpdateProviderVoiceMetadata(ctx context.Context, id, metadata string) error
 	DeleteProviderObject(ctx context.Context, id string) error
 	// DeleteProviderObjectsByObjectIDSuffix forgets the provider objects of kind on
 	// provider that virtualKeyID created and whose provider-side id ends in

@@ -41,6 +41,14 @@ type savedLiveVoice struct {
 	KeyID     string `json:"key_id,omitempty"`
 }
 
+// voiceDirectoryRecord is stored only in the gateway database. The deletion flag
+// is set by a confirmed upstream response, never by an import or a caller.
+// 中文：删除标记仅保存在网关数据库中，由上游确认删除后写入，不接受客户端设置。
+type voiceDirectoryRecord struct {
+	savedLiveVoice
+	Deleted bool `json:"deleted,omitempty"`
+}
+
 type liveVoiceDirectoryResponse struct {
 	BuiltIn  []string         `json:"built_in"`
 	Custom   []savedLiveVoice `json:"custom"`
@@ -136,6 +144,42 @@ func voiceIDValid(id string) bool {
 	return true
 }
 
+// confirmedDeleted checks the database first; memory is only a fallback when the
+// database cannot save the confirmation yet.
+// 中文：优先读取持久化删除标记；数据库暂时不可写时才使用内存中的确认记录。
+func (d *voiceDirectory) confirmedDeleted(id string, record voiceDirectoryRecord) bool {
+	if record.Deleted {
+		return true
+	}
+	if d.deleted != nil {
+		confirmed, _ := d.deleted.Get(id)
+		return confirmed
+	}
+	return false
+}
+
+// rememberDeletion preserves proof of an upstream deletion when removing the row fails.
+// The original creator and provider key stay unchanged for subsequent requests.
+// 中文：删除数据库行失败时，保存上游已删除的凭据；保留原来的归属及上游 key。
+func (d *voiceDirectory) rememberDeletion(ctx *schemas.BifrostContext, id string, record voiceDirectoryRecord) error {
+	if record.Deleted {
+		return nil
+	}
+	record.Deleted = true
+	metadata, err := sonic.MarshalString(record)
+	if err == nil {
+		err = d.store.UpdateProviderVoiceMetadata(ctx, id, metadata)
+	}
+	if d.deleted != nil {
+		if err != nil {
+			d.deleted.Put(id, true)
+		} else {
+			d.deleted.Delete(id)
+		}
+	}
+	return err
+}
+
 func (d *voiceDirectory) list(ctx *schemas.BifrostContext, provider schemas.ModelProvider, owner string) (*liveVoiceDirectoryResponse, *schemas.BifrostError) {
 	result := &liveVoiceDirectoryResponse{BuiltIn: d.builtIn.list(), Custom: []savedLiveVoice{}, Writable: d.store != nil}
 	if d.store == nil {
@@ -147,25 +191,25 @@ func (d *voiceDirectory) list(ctx *schemas.BifrostContext, provider schemas.Mode
 		return nil, voiceDirectoryError(500, "failed to list saved voices")
 	}
 	for _, record := range records {
-		// A successful upstream delete can be reconciled on the next directory read,
-		// without another provider call. Never drop an unconfirmed voice.
-		// 中文：上游已确认删除后，下次读取目录可独立重试数据库清理，不再请求上游。
-		if d.deleted != nil {
-			if confirmed, _ := d.deleted.Get(record.ID); confirmed {
-				if err := d.store.DeleteProviderObject(ctx, record.ID); err == nil {
-					d.deleted.Delete(record.ID)
-				} else {
-					d.logger.Warn("voice directory: failed to reconcile deletion %s: %v", record.ID, err)
-				}
-				continue
-			}
-		}
-		var voice savedLiveVoice
+		var voice voiceDirectoryRecord
 		if err := sonic.UnmarshalString(record.VoiceMetadata, &voice); err != nil {
 			d.logger.Error("voice directory: failed to read record %s: %v", record.ID, err)
 			return nil, voiceDirectoryError(500, "failed to read saved voice metadata")
 		}
-		result.Custom = append(result.Custom, voice)
+		// Reconcile confirmed deletions on directory reads, without another upstream call.
+		// 中文：只清理已经确认删除的记录，无需再次请求上游；清理失败也不再展示该音色。
+		if d.confirmedDeleted(record.ID, voice) {
+			if err := d.store.DeleteProviderObject(ctx, record.ID); err != nil {
+				d.logger.Warn("voice directory: failed to reconcile deletion %s: %v", record.ID, err)
+				if err := d.rememberDeletion(ctx, record.ID, voice); err != nil {
+					d.logger.Warn("voice directory: failed to persist deletion %s: %v", record.ID, err)
+				}
+			} else if d.deleted != nil {
+				d.deleted.Delete(record.ID)
+			}
+			continue
+		}
+		result.Custom = append(result.Custom, voice.savedLiveVoice)
 	}
 	return result, nil
 }
@@ -254,6 +298,7 @@ func (d *voiceDirectory) execute(ctx *schemas.BifrostContext, provider schemas.M
 		return nil, denied
 	}
 	var deletionKey string
+	var deletionRecord voiceDirectoryRecord
 	if remove {
 		enforce := true
 		if settings, ok := d.handlerStore.(interface{ ShouldEnforceVKObjectOwnership() bool }); ok {
@@ -265,14 +310,13 @@ func (d *voiceDirectory) execute(ctx *schemas.BifrostContext, provider schemas.M
 		}
 		if record != nil {
 			deletionKey = record.ID
-			var voice savedLiveVoice
-			if err := sonic.UnmarshalString(record.VoiceMetadata, &voice); err != nil {
+			if err := sonic.UnmarshalString(record.VoiceMetadata, &deletionRecord); err != nil {
 				return nil, voiceDirectoryError(500, "failed to read voice routing metadata")
 			}
-			if voice.KeyID != "" {
+			if deletionRecord.KeyID != "" {
 				// Select from exactly the original upstream project, through normal key admission.
 				// 中文：复用正常选 key 流程，固定到原先创建音色的上游项目。
-				ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, voice.KeyID)
+				ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, deletionRecord.KeyID)
 			}
 		}
 	}
@@ -281,11 +325,11 @@ func (d *voiceDirectory) execute(ctx *schemas.BifrostContext, provider schemas.M
 		return resp, upstreamErr
 	}
 	confirmedDeletion := false
-	if remove && resp.StatusCode == http.StatusNotFound && deletionKey != "" && d.deleted != nil {
+	if remove && resp.StatusCode == http.StatusNotFound && deletionKey != "" {
 		// A 404 alone is not proof of deletion (it may be a different upstream project).
 		// Only reconcile a previously confirmed deletion, preserving the new upstream response.
 		// 中文：不能仅凭 404 删除本地记录；仅重试已经确认过的删除，原样返回本次上游响应。
-		confirmedDeletion, _ = d.deleted.Get(deletionKey)
+		confirmedDeletion = d.confirmedDeleted(deletionKey, deletionRecord)
 	}
 	if !confirmedDeletion && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 		return resp, nil
@@ -314,8 +358,11 @@ func (d *voiceDirectory) execute(ctx *schemas.BifrostContext, provider schemas.M
 		if confirmedDeletion || (sonic.Unmarshal(resp.Body, &result) == nil && result.ID == id && result.Deleted) {
 			if err := d.store.DeleteProviderObject(ctx, tables.ProviderObjectID(tables.ProviderObjectKindVoice, string(provider), id)); err != nil {
 				directoryErr = voiceDirectoryError(500, "upstream deleted voice "+id+" but directory update failed")
-				if deletionKey != "" && d.deleted != nil {
-					d.deleted.Put(deletionKey, true)
+				if deletionKey != "" {
+					if err := d.rememberDeletion(ctx, deletionKey, deletionRecord); err != nil {
+						d.logger.Warn("voice directory: failed to persist deletion %s: %v", deletionKey, err)
+						directoryErr = voiceDirectoryError(500, "upstream deleted voice "+id+" but directory update failed and deletion confirmation could not be persisted")
+					}
 				}
 			} else if deletionKey != "" && d.deleted != nil {
 				d.deleted.Delete(deletionKey)

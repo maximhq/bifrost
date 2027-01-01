@@ -36,7 +36,7 @@ type fakeOpenAI struct {
 	sessions           map[string]*fakeSession
 	waiters            map[string]chan *fakeSession // marker → the session that carries it
 	ticketAnswers      map[string]string
-	beforeTicketAnswer func(*fakeSession)
+	beforeTicketAnswer func(*fakeSession, *webrtc.PeerConnection)
 	voices             map[string]string
 }
 
@@ -568,7 +568,7 @@ func (f *fakeOpenAI) serveWebRTCCreate(w http.ResponseWriter, r *http.Request, u
 		beforeAnswer := f.beforeTicketAnswer
 		f.mu.Unlock()
 		if beforeAnswer != nil {
-			beforeAnswer(s)
+			beforeAnswer(s, pc)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "expires_at": time.Now().Add(time.Minute).Unix(), "transport": map[string]any{"type": "webrtc", "sdp": pc.LocalDescription().SDP}})
 		return

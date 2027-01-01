@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { LiveHTTPError } from "@/lib/live/protocol";
 import type { SavedVoice, VoiceDirectory } from "@/lib/live/voices";
 import LiveVoiceLibrary from "./liveVoiceLibrary";
 
@@ -96,5 +97,36 @@ describe("Live voice library", () => {
 		expect(onRemove).toHaveBeenCalledWith(voice.id);
 		expect(onUpdate).toHaveBeenLastCalledWith(directory);
 		expect(document.body.textContent).toContain("directory unavailable");
+	});
+
+	it("preserves the raw directory error after a confirmed creation", async () => {
+		await show();
+		await fill("voice-create-name", voice.name);
+		await fill("voice-create-prompt", voice.prompt!);
+		http.mockResolvedValueOnce(new Response(JSON.stringify(voice), { status: 201 }));
+		const raw = '{"error":{"message":"database offline","future":123}}';
+		refresh.mockRejectedValueOnce(new LiveHTTPError(500, raw));
+		await click("live-voice-create");
+		expect(document.body.textContent).toContain(voice.id);
+		expect(document.body.textContent).toContain("HTTP 500");
+		expect(document.body.textContent).toContain(raw);
+		expect(http).toHaveBeenCalledTimes(1);
+	});
+
+	it("preserves the deletion warning and raw directory refresh error", async () => {
+		await show([voice]);
+		await click("live-voice-delete");
+		http.mockResolvedValueOnce(
+			new Response(JSON.stringify({ id: voice.id, deleted: true }), {
+				headers: { "x-bifrost-voice-directory-warning": "directory unavailable" },
+			}),
+		);
+		const raw = '{"error":{"message":"database offline","future":123}}';
+		refresh.mockRejectedValueOnce(new LiveHTTPError(500, raw));
+		await click("live-voice-delete-confirm");
+		expect(onRemove).toHaveBeenCalledWith(voice.id);
+		expect(document.body.textContent).toContain("directory unavailable");
+		expect(document.body.textContent).toContain("HTTP 500");
+		expect(document.body.textContent).toContain(raw);
 	});
 });

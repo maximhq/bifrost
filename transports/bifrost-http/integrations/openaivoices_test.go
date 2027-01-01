@@ -274,15 +274,26 @@ func TestOpenAIVoiceDirectorySync(t *testing.T) {
 	send("DELETE", "/openai/v1/audio/voices/voice_stream_tutor", a, "", 200)
 	require.Contains(t, warning, "directory update failed")
 	require.Empty(t, list(a).Custom, "a confirmed deletion must not be listed even while database cleanup fails")
-	wrapped.fail = false
+	// Restart both the database connection and the in-memory LiveStore while cleanup still fails.
+	// 中文：清理仍失败时重建数据库连接与内存表，确认删除状态不依赖进程内存。
+	require.NoError(t, store.Close(context.Background()))
+	store = openStore()
+	wrapped.ConfigStore = store
+	config = &lib.Config{}
+	require.NoError(t, config.AttachLiveStore(livestoretest.New(t)))
+	r = newRouter()
 	beforeRetry := calls.Load()
-	require.Empty(t, list(a).Custom, "a directory read can reconcile deletion without another provider call")
+	require.Empty(t, list(a).Custom, "confirmed deletion survives restart")
 	require.Equal(t, beforeRetry, calls.Load())
 	retry := send("DELETE", "/openai_passthrough/v1/audio/voices/voice_stream_tutor", a, "", 404)
 	require.JSONEq(t, `{"error":{"message":"voice not found"}}`, string(retry))
-	require.Empty(t, warning)
+	require.Contains(t, warning, "directory update failed", "a persisted confirmation allows cleanup after a 404")
+	wrapped.fail = false
+	beforeRetry = calls.Load()
+	require.Empty(t, list(a).Custom, "a directory read can reconcile deletion without another provider call")
+	require.Equal(t, beforeRetry, calls.Load())
 	require.Empty(t, list(a).Custom)
-	send("POST", "/bifrost/live/voices", b, `{"id":"voice_imported","name":"Imported","key_id":"untrusted"}`, 200)
+	send("POST", "/bifrost/live/voices", b, `{"id":"voice_imported","name":"Imported","key_id":"untrusted","deleted":true}`, 200)
 	imported := list(b).Custom
 	require.Len(t, imported, 1)
 	require.Equal(t, "voice_imported", imported[0].ID)

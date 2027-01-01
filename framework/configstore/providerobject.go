@@ -144,6 +144,14 @@ func (s *RDBConfigStore) DeleteProviderObject(ctx context.Context, id string) er
 	return s.DB().WithContext(ctx).Where("id = ?", id).Delete(&tables.TableProviderObject{}).Error
 }
 
+// UpdateProviderVoiceMetadata updates only an existing voice's metadata, never its owner.
+// 中文：仅更新现有音色的元数据，不创建记录，也不修改其归属。
+func (s *RDBConfigStore) UpdateProviderVoiceMetadata(ctx context.Context, id, metadata string) error {
+	return s.DB().WithContext(ctx).Model(&tables.TableProviderObject{}).
+		Where("id = ? AND kind = ?", id, tables.ProviderObjectKindVoice).
+		Update("voice_metadata", metadata).Error
+}
+
 // ListProviderObjectsByOwner lists directory entries only for the authenticated owner
 // and provider. An empty owner refers to unauthenticated requests on an open gateway.
 // 中文：目录只读取当前归属及供应商的数据；空归属表示未开启鉴权的网关上的匿名请求。

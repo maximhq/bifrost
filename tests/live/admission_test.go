@@ -542,67 +542,99 @@ func TestAdmission_LiveWebRTCInstantConnect(t *testing.T) {
 }
 
 // TestAdmission_LiveTicketRevocationDuringPreparation holds the provider response
-// while the caller is removed, so the race is exercised without relying on sleeps.
+// while the caller is removed, covering both a new ticket and a 201 replacement.
+// 中文：在上游返回 SDP 之前撤销调用方，覆盖新建票据和 201 替换票据两条路径。
 func TestAdmission_LiveTicketRevocationDuringPreparation(t *testing.T) {
 	requireFake(t)
-	vk := createVirtualKey(t, virtualKeySpec{})
-	session := sessionFor(t, "openai/"+voiceModel, "", nil)
-	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = pc.Close() })
-	_, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
-	require.NoError(t, err)
-	_, err = pc.CreateDataChannel("oai-events", nil)
-	require.NoError(t, err)
-	offer, err := pc.CreateOffer(nil)
-	require.NoError(t, err)
-	gathered := webrtc.GatheringCompletePromise(pc)
-	require.NoError(t, pc.SetLocalDescription(offer))
-	<-gathered
-	body := map[string]any{"session": session, "transport": map[string]any{"type": "webrtc", "sdp": pc.LocalDescription().SDP}}
-	prepared := make(chan *fakeSession, 1)
-	release := make(chan struct{})
-	fake.mu.Lock()
-	fake.beforeTicketAnswer = func(s *fakeSession) {
-		if s.marker == session["instructions"].(string) {
-			prepared <- s
-			<-release
-		}
+	for _, mode := range []string{"create", "replacement"} {
+		t.Run(mode, func(t *testing.T) {
+			vk := createVirtualKey(t, virtualKeySpec{})
+			session := sessionFor(t, "openai/"+voiceModel, "", nil)
+			originalSession := sessionFor(t, "openai/"+voiceModel, "", map[string]any{"instructions": session["instructions"].(string) + "-original"})
+			offerBody := func(session map[string]any) map[string]any {
+				pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = pc.Close() })
+				_, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+				require.NoError(t, err)
+				_, err = pc.CreateDataChannel("oai-events", nil)
+				require.NoError(t, err)
+				offer, err := pc.CreateOffer(nil)
+				require.NoError(t, err)
+				gathered := webrtc.GatheringCompletePromise(pc)
+				require.NoError(t, pc.SetLocalDescription(offer))
+				<-gathered
+				return map[string]any{"session": session, "transport": map[string]any{"type": "webrtc", "sdp": pc.LocalDescription().SDP}}
+			}
+			prepared := make(chan *fakeSession, 1)
+			release := make(chan struct{})
+			fake.mu.Lock()
+			fake.beforeTicketAnswer = func(s *fakeSession, pc *webrtc.PeerConnection) {
+				if s.marker == originalSession["instructions"].(string) || s.marker == session["instructions"].(string) {
+					// The provider's waiting peer never opens a data channel, so the test owns its cleanup.
+					// 中文：测试中上游等待连接没有打开数据通道，由测试释放其资源。
+					t.Cleanup(func() { _ = pc.Close() })
+				}
+				if s.marker == session["instructions"].(string) {
+					prepared <- s
+					<-release
+				}
+			}
+			fake.mu.Unlock()
+			defer func() {
+				close(release)
+				fake.mu.Lock()
+				fake.beforeTicketAnswer = nil
+				fake.mu.Unlock()
+			}()
+			path := "/v1/live/connections"
+			var original *fakeSession
+			if mode == "replacement" {
+				status, raw, err := apiCall(http.MethodPost, path, offerBody(originalSession), vkHeaders(vk))
+				require.NoError(t, err)
+				require.Equal(t, http.StatusCreated, status, "%s", raw)
+				id := gjson.GetBytes(raw, "id").Str
+				require.NotEmpty(t, id)
+				path += "/" + id
+				original = fake.WaitSession(t, originalSession["instructions"].(string))
+				// Only the provider expires the ticket, so the refresh returns 201 rather than 200.
+				// 中文：仅让模拟上游的票据失效，网关仍持有原等待连接，刷新时返回 201。
+				original.Drop()
+			}
+			body := offerBody(session)
+			type response struct {
+				status int
+				raw    []byte
+				err    error
+			}
+			result := make(chan response, 1)
+			go func() {
+				status, raw, err := apiCall(http.MethodPost, path, body, vkHeaders(vk))
+				result <- response{status, raw, err}
+			}()
+			var upstream *fakeSession
+			select {
+			case upstream = <-prepared:
+			case <-time.After(frameTimeout):
+				t.Fatal("provider did not prepare the ticket")
+			}
+			require.Zero(t, upstream.Connections())
+			mustAPI(t, http.MethodDelete, "/api/governance/virtual-keys/"+vk.ID, nil)
+			// Let the pending SDP response complete only after the key removal has returned.
+			// 中文：确认密钥撤销完成后，才允许上游返回 SDP。
+			release <- struct{}{}
+			select {
+			case res := <-result:
+				require.NoError(t, res.err)
+				require.Equal(t, http.StatusForbidden, res.status, "%s", res.raw)
+				require.Contains(t, string(res.raw), "authorization was revoked")
+			case <-time.After(frameTimeout):
+				t.Fatal("gateway did not respond to the revoked caller")
+			}
+			require.Zero(t, upstream.Connections(), "the revoked caller never activates upstream")
+			if original != nil {
+				require.Zero(t, original.Connections(), "the replaced ticket must not activate")
+			}
+		})
 	}
-	fake.mu.Unlock()
-	defer func() {
-		close(release)
-		fake.mu.Lock()
-		fake.beforeTicketAnswer = nil
-		fake.mu.Unlock()
-	}()
-	type response struct {
-		status int
-		raw    []byte
-		err    error
-	}
-	result := make(chan response, 1)
-	go func() {
-		status, raw, err := apiCall(http.MethodPost, "/v1/live/connections", body, vkHeaders(vk))
-		result <- response{status, raw, err}
-	}()
-	var upstream *fakeSession
-	select {
-	case upstream = <-prepared:
-	case <-time.After(frameTimeout):
-		t.Fatal("provider did not prepare the ticket")
-	}
-	require.Zero(t, upstream.Connections())
-	mustAPI(t, http.MethodDelete, "/api/governance/virtual-keys/"+vk.ID, nil)
-	// Let the pending SDP response complete only after the key removal has returned.
-	release <- struct{}{}
-	select {
-	case res := <-result:
-		require.NoError(t, res.err)
-		require.Equal(t, http.StatusForbidden, res.status, "%s", res.raw)
-		require.Contains(t, string(res.raw), "authorization was revoked")
-	case <-time.After(frameTimeout):
-		t.Fatal("gateway did not respond to the revoked caller")
-	}
-	require.Zero(t, upstream.Connections(), "the revoked caller never activates upstream")
 }

@@ -9,6 +9,12 @@ import { createVoice, deleteVoice, importVoice, VOICE_CREATION_MODELS, type Save
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
+// Keep original provider/gateway error bodies visible, including during directory retries.
+// 中文：保留上游或网关的原始错误正文，包括目录刷新失败的情况。
+function formatVoiceError(error: unknown) {
+	return error instanceof LiveHTTPError ? `HTTP ${error.status}\n${error.body}` : String(error);
+}
+
 export default function LiveVoiceLibrary({
 	virtualKey,
 	provider,
@@ -53,9 +59,7 @@ export default function LiveVoiceLibrary({
 		try {
 			await action();
 		} catch (error) {
-			// Keep the original provider/gateway body visible rather than inventing a generic error.
-			// 显示上游或网关的原始错误正文，不替换成笼统的失败消息。
-			setIssue(error instanceof LiveHTTPError ? `HTTP ${error.status}\n${error.body}` : String(error));
+			setIssue(formatVoiceError(error));
 		} finally {
 			setBusy(false);
 		}
@@ -91,7 +95,7 @@ export default function LiveVoiceLibrary({
 			try {
 				await refreshCreated(confirmed);
 			} catch (error) {
-				throw new Error(`${voice.id}: ${String(error)}`);
+				throw new Error(`${voice.id}: ${formatVoiceError(error)}`);
 			}
 		});
 	const remove = (voice: SavedVoice) =>
@@ -102,7 +106,7 @@ export default function LiveVoiceLibrary({
 			try {
 				onUpdate(await onRefresh());
 			} catch (error) {
-				if (warning) throw new Error(`${warning}\n${String(error)}`);
+				if (warning) throw new Error(`${warning}\n${formatVoiceError(error)}`);
 				throw error;
 			}
 			if (warning) setIssue(warning);
