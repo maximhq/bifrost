@@ -1224,7 +1224,7 @@
 		"rotatedWithGrace": "Chiave virtuale ruotata con successo. La chiave precedente resta valida fino a {{when}}.",
 		"editDescriptionLong": "Aggiorna configurazione e permessi della chiave virtuale.",
 		"createDescriptionLong": "Crea una nuova chiave virtuale con permessi, budget e rate limit specifici.",
-		"managedEditHelp": "Questa chiave virtuale appartiene a un profilo di accesso. Cosa può raggiungere e quanto può spendere lo decide il profilo: la chiave porta solo nome e descrizione.",
+		"managedEditHelp": "Questa chiave virtuale appartiene a un profilo di accesso. Il profilo decide cosa può raggiungere e quanto può spendere. Puoi comunque rinominarla, disattivarla e modificarne la registrazione dei contenuti e i metadati.",
 		"managedCreateHelp": "Questa chiave virtuale sarà gestita dal tuo profilo di accesso. Imposta nome e descrizione; provider, budget, rate limit e accesso MCP arrivano dal profilo alla creazione.",
 		"managedCreateHelpNamed": "Questa chiave virtuale sarà gestita dal profilo di accesso <name>{{name}}</name>. Imposta nome e descrizione; provider, budget, rate limit e accesso MCP arrivano dal profilo alla creazione.",
 		"teamLockedHelp": "Creazione di questa chiave virtuale sotto il team <name>{{name}}</name>. L'assegnazione al team è preimpostata; gli altri campi sono modificabili.",
@@ -1394,7 +1394,6 @@
 		"leavesGoverningOwnerUser": "Se l'utente a cui la assegni ha un profilo di accesso, quel profilo prende in carico la chiave e questa continua a funzionare; altrimenti configurala qui sotto, o rifiuterà le richieste.",
 		"leavesGoverningOwnerUnassigned": "Configurala qui sotto, altrimenti rifiuterà le richieste una volta riassegnata.",
 		"ownerProfileNoticeUnnamed": "Governata dal profilo di accesso di questo {{owner}}. I relativi budget, limiti di frequenza e provider si applicano a questa chiave.",
-		"managedByProfileToggleHint": "Questa chiave virtuale è gestita da un profilo di accesso. Abilitala o disabilitala dal profilo.",
 		"noUpdatePermission": "Non hai il permesso di aggiornare le chiavi virtuali."
 	},
 	"modelLimits": {

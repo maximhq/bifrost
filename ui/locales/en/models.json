@@ -1224,7 +1224,7 @@
 		"rotatedWithGrace": "Virtual key rotated successfully. The previous key remains valid until {{when}}.",
 		"editDescriptionLong": "Update the virtual key configuration and permissions.",
 		"createDescriptionLong": "Create a new virtual key with specific permissions, budgets, and rate limits.",
-		"managedEditHelp": "This virtual key belongs to an access profile. What it can reach, and what it can spend, are the profile's: the key itself carries only a name and a description.",
+		"managedEditHelp": "This virtual key belongs to an access profile. The profile sets what it can reach and what it can spend. You can still rename the key, deactivate it, and change its content logging and metadata.",
 		"managedCreateHelp": "This virtual key will be managed by your access profile. Set a name and description; providers, budgets, rate limits, and MCP access are applied from the profile on creation.",
 		"managedCreateHelpNamed": "This virtual key will be managed by your access profile <name>{{name}}</name>. Set a name and description; providers, budgets, rate limits, and MCP access are applied from the profile on creation.",
 		"teamLockedHelp": "Creating this virtual key under team <name>{{name}}</name>. Team assignment is pre-set; all other fields are editable.",
@@ -1394,7 +1394,6 @@
 			"removeAria": "Remove virtual key"
 		},
 		"ownerProfileNoticeUnnamed": "Governed by the access profile of this {{owner}}. Its budgets, rate limits and providers apply to this key.",
-		"managedByProfileToggleHint": "This virtual key is managed by an access profile. Enable or disable it from the profile.",
 		"noUpdatePermission": "You don't have permission to update virtual keys."
 	},
 	"modelLimits": {

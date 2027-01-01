@@ -1192,13 +1192,14 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 			return;
 		}
 		try {
-			// Managed VKs only allow name + description updates; all other fields are owned by the access profile.
+			// A managed key's update carries only the key's own fields; the server refuses the rest, which the profile owns.
 			if (isManagedByProfile && virtualKey) {
 				await updateVirtualKey({
 					vkId: virtualKey.id,
 					data: {
 						name: data.name,
 						description: data.description,
+						is_active: data.isActive,
 						// Content logging is the key's own privacy setting, not profile-governed access, so a
 						// managed key keeps it editable and the save must carry it (null clears to inherit).
 						disable_content_logging: contentLoggingValue(data.contentLogging),
@@ -1617,23 +1618,27 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 									)}
 								/>
 							</div>
+							{/* Whether the key is active is the key's own state, so a managed key keeps it. A create the profile
+							    will govern has no key to deactivate yet. */}
+							{(isEditing || !isManagedByProfile) && (
+								<FormField
+									control={form.control}
+									name="isActive"
+									render={({ field }) => (
+										<FormItem>
+											<Toggle
+												label={t("virtualKeys.isActive")}
+												val={field.value}
+												setVal={field.onChange}
+												data-testid="vk-is-active-toggle"
+											/>
+										</FormItem>
+									)}
+								/>
+							)}
 							{!isManagedByProfile && (
 								<div className="space-y-4">
 									<div className="space-y-4">
-										<FormField
-											control={form.control}
-											name="isActive"
-											render={({ field }) => (
-												<FormItem>
-													<Toggle
-														label={t("virtualKeys.isActive")}
-														val={field.value}
-														setVal={field.onChange}
-														data-testid="vk-is-active-toggle"
-													/>
-												</FormItem>
-											)}
-										/>
 										<FormField
 											control={form.control}
 											name="expiresAt"

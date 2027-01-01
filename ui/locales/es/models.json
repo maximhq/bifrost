@@ -1224,7 +1224,7 @@
 		"rotatedWithGrace": "La clave virtual rota con éxito. La clave anterior sigue siendo válida hasta{{when}}.",
 		"editDescriptionLong": "Actualizar la configuración y permisos de clave virtual.",
 		"createDescriptionLong": "Cree una nueva clave virtual con permisos específicos, presupuestos y límites de tarifas.",
-		"managedEditHelp": "Esta clave virtual pertenece a un perfil de acceso. Lo que puede alcanzar, y lo que puede pasar, son de perfil: la clave en sí solo lleva un nombre y una descripción.",
+		"managedEditHelp": "Esta clave virtual pertenece a un perfil de acceso. El perfil define a qué puede acceder y cuánto puede gastar. Aún puedes cambiarle el nombre, desactivarla y modificar su registro de contenido y sus metadatos.",
 		"managedCreateHelp": "Esta clave virtual será gestionada por su perfil de acceso. Establece un nombre y descripción; proveedores, presupuestos, límites de tarifas y acceso MCP se aplican desde el perfil de creación.",
 		"managedCreateHelpNamed": "Esta clave virtual será gestionada por su perfil de acceso<name>{{name}}</name>. Establecer un nombre y descripción; proveedores, presupuestos, límites de tarifas y acceso MCP se aplican desde el perfil en la creación.",
 		"teamLockedHelp": "Creando esta clave virtual en el equipo<name>{{name}}</name>. La asignación de equipo es preestablecida; todos los demás campos son editables.",
@@ -1394,7 +1394,6 @@
 		"leavesGoverningOwnerUser": "Si el usuario al que la asignas tiene un perfil de acceso, ese perfil pasará a regir la clave y esta seguirá funcionando. De lo contrario, configúrala abajo o rechazará las solicitudes.",
 		"leavesGoverningOwnerUnassigned": "Configúrala abajo o rechazará las solicitudes cuando se desasigne.",
 		"ownerProfileNoticeUnnamed": "Este {{owner}} rige la clave mediante su perfil de acceso. Sus presupuestos, límites de solicitudes y proveedores se aplican a esta clave.",
-		"managedByProfileToggleHint": "Esta clave virtual la gestiona un perfil de acceso. Actívala o desactívala desde el perfil.",
 		"noUpdatePermission": "No tienes permiso para actualizar claves virtuales."
 	},
 	"modelLimits": {

@@ -1224,7 +1224,7 @@
 		"rotatedWithGrace": "Rotation de la clé virtuelle réussie. La clé précédente reste valide jusqu'à {{when}}.",
 		"editDescriptionLong": "Mettez à jour la configuration et les autorisations de la clé virtuelle.",
 		"createDescriptionLong": "Créez une nouvelle clé virtuelle avec des autorisations, des budgets et des limites de débit spécifiques.",
-		"managedEditHelp": "Cette clé virtuelle appartient à un profil d'accès. Ce à quoi elle peut accéder et ce qu'elle peut dépenser relèvent du profil : la clé elle-même ne comporte qu'un nom et une description.",
+		"managedEditHelp": "Cette clé virtuelle appartient à un profil d'accès. Le profil définit ce à quoi elle peut accéder et ce qu'elle peut dépenser. Vous pouvez toujours la renommer, la désactiver et modifier la journalisation de son contenu et ses métadonnées.",
 		"managedCreateHelp": "Cette clé virtuelle sera gérée par votre profil d'accès. Définissez un nom et une description ; les fournisseurs, budgets, limites de débit et accès MCP sont appliqués à partir du profil lors de la création.",
 		"managedCreateHelpNamed": "Cette clé virtuelle sera gérée par votre profil d'accès <name>{{name}}</name>. Définissez un nom et une description ; les fournisseurs, budgets, limites de débit et accès MCP sont appliqués à partir du profil lors de la création.",
 		"teamLockedHelp": "Création de cette clé virtuelle au sein de l'équipe <name>{{name}}</name>. L'attribution à l'équipe est prédéfinie ; tous les autres champs sont modifiables.",
@@ -1394,7 +1394,6 @@
 		"ownerProfileNoticeUnnamed": "Géré par le profil d’accès de ce/cette {{owner}}. Ses budgets, limites de débit et fournisseurs s’appliquent à cette clé.",
 		"relayAccess": "Accès aux relais",
 		"noRelaysGranted": "Aucun relais autorisé",
-		"managedByProfileToggleHint": "Cette clé virtuelle est gérée par un profil d'accès. Activez-la ou désactivez-la depuis le profil.",
 		"noUpdatePermission": "Vous n'avez pas l'autorisation de modifier les clés virtuelles."
 	},
 	"modelLimits": {
