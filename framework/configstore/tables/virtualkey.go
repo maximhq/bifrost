@@ -318,9 +318,10 @@ type TableVirtualKey struct {
 	// "unassigned". Never persisted; set by the governance read paths.
 	AssigneeResolved bool `gorm:"-" json:"-"`
 
-	// BusinessUnit names the business unit that owns this key, the counterpart of the Team and
-	// Customer relations. Business units are an enterprise table, so it cannot be preloaded: the
-	// governance read paths fill it from a downstream resolver, and it stays nil in OSS.
+	// Team, Customer and BusinessUnit are the owner record in its older per-kind shape, filled by the
+	// governance read paths. Deprecated: read Owner.
+	Team         *TeamView               `gorm:"-" json:"team,omitempty"`
+	Customer     *CustomerView           `gorm:"-" json:"customer,omitempty"`
 	BusinessUnit *VirtualKeyBusinessUnit `gorm:"-" json:"business_unit,omitempty"`
 
 	// OwnerType and OwnerID name the one record that owns this row: an entity type slug and the
@@ -400,6 +401,9 @@ func (vk *TableVirtualKey) VaultStoreSelfManaged() {}
 // and is dropped otherwise. Without that, an unresolved assignee would serialize as null
 // and be indistinguishable from a genuinely unassigned key, so the UI would render "no
 // assignee" for a key that has one instead of refetching it.
+//
+// The deprecated team_id, customer_id and business_unit_id are derived from the owner pair here, so
+// every response that carries a key carries them.
 func (vk TableVirtualKey) MarshalJSON() ([]byte, error) {
 	type Alias TableVirtualKey
 	if vk.RelayConfigs != nil {
@@ -407,10 +411,12 @@ func (vk TableVirtualKey) MarshalJSON() ([]byte, error) {
 	}
 	b, err := json.Marshal(&struct {
 		Alias
+		RetiredOwnerIDs
 		Value string `json:"value"`
 	}{
-		Alias: Alias(vk),
-		Value: vk.Value.GetValue(),
+		Alias:           Alias(vk),
+		RetiredOwnerIDs: RetiredOwnerIDsOf(vk.OwnerType, vk.OwnerID),
+		Value:           vk.Value.GetValue(),
 	})
 	if err != nil || vk.AssigneeResolved {
 		return b, err

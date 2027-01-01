@@ -2,6 +2,7 @@ package governance
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -287,4 +288,43 @@ func TestGetGovernanceDataHoldsTheRecords(t *testing.T) {
 	require.Contains(t, snapshot.Budgets, budget.ID)
 	assert.Equal(t, 12.5, snapshot.Budgets[budget.ID].CurrentUsage, "budgets carry live usage")
 	assert.Contains(t, snapshot.RateLimits, rateLimit.ID)
+}
+
+// TestGovernanceDataServesTheDeprecatedTeamsAndCustomersMaps checks that the JSON keeps the teams and
+// customers maps beside the entity maps, follows Entities when a caller's view is cut down, and
+// always writes both maps as objects.
+func TestGovernanceDataServesTheDeprecatedTeamsAndCustomersMaps(t *testing.T) {
+	// decode marshals the snapshot the way a handler does and reads the two deprecated maps back.
+	decode := func(t *testing.T, data GovernanceData) (teams, customers map[string]map[string]any, all map[string]json.RawMessage) {
+		t.Helper()
+		// A handler sends the pointer, so the method has to apply to both forms.
+		raw, err := json.Marshal(&data)
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(raw, &all))
+		require.NoError(t, json.Unmarshal(all["teams"], &teams))
+		require.NoError(t, json.Unmarshal(all["customers"], &customers))
+		return teams, customers, all
+	}
+	data := GovernanceData{Entities: map[string]map[string]*configstoreTables.TableEntity{
+		schemas.EntityTypeTeam:     {"team-1": buildTeam("team-1", "Platform", nil), "team-2": buildTeam("team-2", "Data", nil)},
+		schemas.EntityTypeCustomer: {"cust-1": buildCustomer("cust-1", "Acme", nil)},
+		"squad":                    {"squad-1": {ID: "squad-1", EntityType: "squad", Name: "Squad"}},
+	}}
+
+	teams, customers, all := decode(t, data)
+	require.Len(t, teams, 2, "only teams are teams")
+	assert.Equal(t, "Platform", teams["team-1"]["name"])
+	require.Len(t, customers, 1, "only customers are customers")
+	assert.Equal(t, "Acme", customers["cust-1"]["name"])
+	for _, field := range []string{"virtual_keys", "entities", "budgets", "rate_limits", "model_configs"} {
+		assert.Contains(t, all, field, "the snapshot's own fields stay")
+	}
+
+	delete(data.Entities[schemas.EntityTypeTeam], "team-2")
+	teams, _, _ = decode(t, data)
+	assert.NotContains(t, teams, "team-2", "a record cut from the caller's view leaves the old map too")
+
+	_, _, all = decode(t, GovernanceData{})
+	assert.JSONEq(t, `{}`, string(all["teams"]))
+	assert.JSONEq(t, `{}`, string(all["customers"]))
 }

@@ -2094,7 +2094,8 @@ func GenerateRateLimitHash(rl tables.TableRateLimit) (string, error) {
 }
 
 // generateRetiredCustomerHash hashes a row of the retired customer table the way config.json sync did
-// before customers became entity records, for the migrations that rehash those rows.
+// before customers became entity records, for the migrations that rehash those rows and for telling a
+// row stored under it from a changed one.
 func generateRetiredCustomerHash(c retiredCustomerConfig) (string, error) {
 	hash := sha256.New()
 
@@ -2215,6 +2216,38 @@ func generateRetiredTeamHash(t retiredTeamConfig) (string, error) {
 	}
 
 	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// RetiredEntityHashes returns the hashes config.json sync stored a team or customer under before it was
+// an entity record, nil for any other type. Those hashes covered the budgets the entry declared, and
+// for some stored rows also the listed budgets it owned, so both are returned.
+func RetiredEntityHashes(e EntityConfig, listedBudgetIDs []string) ([]string, error) {
+	hash := func(budgets []tables.TableBudget) (string, error) {
+		if e.Type == tables.EntityTypeCustomer {
+			return generateRetiredCustomerHash(retiredCustomerConfig{ID: e.ID, Name: e.Name, Budgets: budgets, AccessProfile: e.AccessProfile})
+		}
+		team := retiredTeamConfig{ID: e.ID, Name: e.Name, Budgets: budgets, Profile: e.Profile, ParsedProfile: e.ParsedProfile, Config: e.Config, ParsedConfig: e.ParsedConfig,
+			Claims: e.Claims, ParsedClaims: e.ParsedClaims, AccessProfile: e.AccessProfile, DisableContentLogging: e.DisableContentLogging}
+		for _, p := range e.Parents {
+			if p.Type == tables.EntityTypeCustomer && p.Primary {
+				team.CustomerID = new(p.ID)
+			}
+		}
+		return generateRetiredTeamHash(team)
+	}
+	if e.Type != tables.EntityTypeTeam && e.Type != tables.EntityTypeCustomer {
+		return nil, nil
+	}
+	declared, err := hash(e.Budgets)
+	if err != nil {
+		return nil, err
+	}
+	all := slices.Clone(e.Budgets)
+	for _, id := range listedBudgetIDs {
+		all = append(all, tables.TableBudget{ID: id})
+	}
+	withListed, err := hash(all)
+	return []string{declared, withListed}, err
 }
 
 // GenerateEntityHash hashes everything a config.json record declares, so the merge can tell a changed
