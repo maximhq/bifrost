@@ -195,6 +195,15 @@ Records of every type travel with a request's telemetry:
 
 In Enterprise, the **org chart** (`/api/governance/org-chart/*`) draws records and users as a tree with usage and budgets. The roots are records of types nothing holds; opening a record shows what it holds. Records without a parent and users in no record are grouped at the top as **Unassigned**, and if you have no root records at all (only teams, for example), records without a parent appear at the top themselves. The **Structure** tab shows the types themselves and how they connect.
 
+The chart reads from top to bottom: an arrow points from a record down to what it holds. It is also where records are edited:
+
+- Click a card to open the record in place, with its name, budgets, limits, members, keys and activity.
+- Drag the dot below one card onto another to put the second under the first. Drop it on empty canvas to create a record there.
+- Click the **×** on a line to take a record or a member out. You can undo it from the message that follows.
+- Use **Add** at the bottom to create a record on its own, and the list button to search the records of one type.
+
+A member that SCIM, SSO or an attribute rule added has no **×**, since the next sync would add it again.
+
 ---
 
 ## Permissions (Enterprise)

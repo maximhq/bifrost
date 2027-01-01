@@ -64,6 +64,7 @@ import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { entityTypeIcon } from "@/components/entities/entityTypeIcon";
 import { useEntityRbac } from "@/hooks/useEntityRbac";
 import { useEntityTypes } from "@/hooks/useEntityTypes";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { FEATURE_FLAGS } from "@/lib/constants/featureFlags";
 import { useGetCoreConfigQuery } from "@/lib/store";
@@ -182,7 +183,12 @@ export function useNavItems(): NavItem[] {
 	// One Governance entry per entity type, in the type list's order. Until the list loads (or when it
 	// cannot be read) the built-in Team and Customer entries stand in.
 	const { types: entityTypes } = useEntityTypes();
+	// The org chart is where every type's records are seen and edited, so a viewer who has it needs no
+	// entry per type. It needs a wide screen, so phones keep the entries.
+	const isMobile = useIsMobile();
+	const showsEntitiesOnChart = IS_ENTERPRISE && hasOrgUnitsAccess && !isMobile;
 	const entityNavItems = useMemo((): NavItem[] => {
+		if (showsEntitiesOnChart) return [];
 		const builtInIds: Record<string, string> = { team: "teams", customer: "customers", business_unit: "business-units" };
 		const listed =
 			entityTypes.length > 0
@@ -199,7 +205,7 @@ export function useNavItems(): NavItem[] {
 			testId: builtInIds[slug] ?? `entities-${slug}`,
 			hasAccess: canViewEntityType(slug),
 		}));
-	}, [entityTypes, canViewEntityType, t]);
+	}, [showsEntitiesOnChart, entityTypes, canViewEntityType, t]);
 	const { data: coreConfig } = useGetCoreConfigQuery({});
 	const isDbConnected = coreConfig?.is_db_connected ?? false;
 

@@ -1755,6 +1755,7 @@
                   "GET /api/governance/org-chart/summary",
                   "GET /api/governance/org-chart/children",
                   "GET /api/governance/org-chart/search",
+                  "GET /api/governance/org-chart/locate",
                   "GET /api/governance/org-chart/cycles"
                 ]
               },

@@ -3,11 +3,15 @@ import { createFileRoute, redirect } from "@tanstack/react-router";
 // The old per-kind route; the list now lives under the generic entity route.
 export const Route = createFileRoute("/workspace/governance/teams")({
 	beforeLoad: ({ search }) => {
-		const record = (search as Record<string, unknown>).team;
+		const { team: record, search: query, sort_by, order } = search as Record<string, unknown>;
 		throw redirect({
 			to: "/workspace/governance/entities/$slug",
 			params: { slug: "team" },
-			search: typeof record === "string" && record ? { record } : {},
+			search: {
+				...(typeof record === "string" && record ? { record } : {}),
+				...(query ? { search: query } : {}),
+				...(sort_by ? { sort_by, order } : {}),
+			},
 			replace: true,
 		});
 	},

@@ -248,6 +248,59 @@ org-chart-search:
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
 
+org-chart-locate:
+  get:
+    operationId: locateOrgChartNode
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `OrgUnits:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Find one node on the org chart
+    description: |
+      Returns one record or user by its ID, with the records above it and the nodes to open to reach it.
+    tags:
+      - Governance
+    parameters:
+      - name: kind
+        in: query
+        required: true
+        description: An entity type, or `user`
+        schema:
+          type: string
+      - name: id
+        in: query
+        required: true
+        description: The ID of the record or user
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/OrgChartSearchResult"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
+        $ref: "../../openapi.yaml#/components/responses/NotFound"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
 org-chart-cycles:
   get:
     operationId: getOrgChartCycles

@@ -61,6 +61,8 @@ export interface GetEntitiesParams {
 	offset?: number;
 	parentType?: string;
 	parentId?: string;
+	sortBy?: string;
+	order?: string;
 }
 
 export interface GetEntitiesResponse {

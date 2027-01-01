@@ -2,16 +2,6 @@ import { NoPermissionView } from "@/components/noPermissionView";
 import PageTitle from "@/components/pageTitle";
 import { RateLimitDisplay } from "@/components/rateLimitDisplay";
 import { PIN_SHADOW_RIGHT } from "@/components/table/columnPinning";
-import {
-	AlertDialog,
-	AlertDialogAction,
-	AlertDialogCancel,
-	AlertDialogContent,
-	AlertDialogDescription,
-	AlertDialogFooter,
-	AlertDialogHeader,
-	AlertDialogTitle,
-} from "@/components/ui/alertDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdownMenu";
@@ -23,8 +13,7 @@ import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { getLocale } from "@/lib/i18n";
 import { parseAsSafeString } from "@/lib/queryParamsParser";
 import { getErrorMessage } from "@/lib/store";
-import { useDeleteEntityMutation, useGetEntitiesQuery, useLazyGetEntitiesQuery } from "@/lib/store/apis/entitiesApi";
-import { isSavedNotApplied } from "@/lib/store/apis/baseApi";
+import { useGetEntitiesQuery, useLazyGetEntitiesQuery } from "@/lib/store/apis/entitiesApi";
 import { pollWhileVisible } from "@/lib/store/polling";
 import type { EntityRecord, EntityType } from "@/lib/types/entities";
 import { entityLogSearch, entityRbacResource, entityTestIdPrefix } from "@/lib/utils/entityRbac";
@@ -36,12 +25,12 @@ import { ChevronLeft, ChevronRight, Loader2, MoreHorizontal, Plus, ScrollText, S
 import { parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { toast } from "sonner";
 import { CreateEntitySheet } from "./createEntitySheet";
+import { DeleteEntityDialog } from "./deleteEntityDialog";
 import { EntitiesEmptyState } from "./entitiesEmptyState";
+import { EntitySortHeader } from "./entitySortHeader";
 import { BudgetSummary, ParentBadges } from "./entityRecordCells";
 import { typePlural } from "@/lib/utils/entityTypeName";
-import { toastWriteError } from "@/lib/utils/writeError";
 
 const PAGE_SIZE = 20;
 const POLLING_INTERVAL = 5000;
@@ -63,6 +52,8 @@ export function EntityListView({ entityType }: { entityType: string }) {
 			search: parseAsSafeString.withDefault(""),
 			page: parseAsInteger.withDefault(1),
 			record: parseAsString.withDefault(""),
+			sort_by: parseAsString.withDefault(""),
+			order: parseAsString.withDefault(""),
 		},
 		{ history: "push" },
 	);
@@ -70,14 +61,27 @@ export function EntityListView({ entityType }: { entityType: string }) {
 	const [confirmDelete, setConfirmDelete] = useState<EntityRecord | null>(null);
 	useActionParam("create", () => setIsCreateOpen(true), { isOpen: isCreateOpen, enabled: canCreate });
 
-	const listArgs = { entityType, limit: PAGE_SIZE, offset: (urlState.page - 1) * PAGE_SIZE, search: urlState.search || undefined };
+	const listArgs = {
+		entityType,
+		limit: PAGE_SIZE,
+		offset: (urlState.page - 1) * PAGE_SIZE,
+		search: urlState.search || undefined,
+		sortBy: urlState.sort_by || undefined,
+		order: urlState.order || undefined,
+	};
+	const sort = {
+		prefix,
+		sortBy: urlState.sort_by,
+		order: urlState.order,
+		onSortChange: (sortBy: string, order: string) =>
+			void setUrlState({ sort_by: sortBy || null, order: order || null, page: 1 }, { history: "replace" }),
+	};
 	const { data, isLoading, error } = useGetEntitiesQuery(listArgs, {
 		skip: !canView,
 		// Hold the poll and the focus refetch while a sheet is open so a refetch cannot reset an edit in progress.
 		...pollWhileVisible(urlState.record || isCreateOpen ? 0 : POLLING_INTERVAL),
 	});
 	const [fetchPage] = useLazyGetEntitiesQuery();
-	const [deleteEntity, { isLoading: isDeleting }] = useDeleteEntityMutation();
 	// A record governed by an access profile has no limits of its own; its row shows the profile's.
 	const profileLimits = useEntityProfileLimits(entityType, canView);
 
@@ -122,18 +126,6 @@ export function EntityListView({ entityType }: { entityType: string }) {
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 		[selectedIndex, records, urlState, hasMore, setUrlState, fetchPage, entityType],
 	);
-
-	const handleDelete = useCallback(async () => {
-		if (isDeleting || !confirmDelete) return;
-		try {
-			await deleteEntity({ entityType, entityId: confirmDelete.id }).unwrap();
-			toast.success(t("entities.deleted", { name: confirmDelete.name }));
-			setConfirmDelete(null);
-		} catch (err) {
-			toastWriteError(err, t("entities.deleteFailed", { message: getErrorMessage(err) }));
-			if (isSavedNotApplied(err)) setConfirmDelete(null);
-		}
-	}, [isDeleting, confirmDelete, deleteEntity, entityType, t]);
 
 	const typeName = type?.name ?? entityType;
 	const plural = typePlural(type, typeName);
@@ -196,13 +188,25 @@ export function EntityListView({ entityType }: { entityType: string }) {
 								<Table className="min-w-[1100px]">
 									<TableHeader className="bg-muted sticky top-0">
 										<TableRow>
-											<TableHead>{t("entities.columns.name")}</TableHead>
-											<TableHead className="w-28 text-center">{t("entities.columns.members")}</TableHead>
+											<TableHead>
+												<EntitySortHeader column="name" {...sort} />
+											</TableHead>
+											<TableHead className="w-28 text-center">
+												<EntitySortHeader column="members" {...sort} />
+											</TableHead>
 											<TableHead className="w-56">{t("entities.columns.belongsTo")}</TableHead>
-											<TableHead className="w-28 text-center">{t("entities.columns.virtualKeys")}</TableHead>
-											<TableHead className="w-48">{t("entities.columns.budget")}</TableHead>
-											<TableHead className="w-52">{t("entities.columns.rateLimits")}</TableHead>
-											<TableHead className="w-36">{t("entities.columns.created")}</TableHead>
+											<TableHead className="w-28 text-center">
+												<EntitySortHeader column="virtualKeys" {...sort} />
+											</TableHead>
+											<TableHead className="w-48">
+												<EntitySortHeader column="budget" {...sort} />
+											</TableHead>
+											<TableHead className="w-52">
+												<EntitySortHeader column="rateLimits" {...sort} />
+											</TableHead>
+											<TableHead className="w-36">
+												<EntitySortHeader column="created" {...sort} />
+											</TableHead>
 											<TableHead className={`bg-muted ${ACTIONS_COLUMN_CLASS}`} />
 										</TableRow>
 									</TableHeader>
@@ -352,27 +356,12 @@ export function EntityListView({ entityType }: { entityType: string }) {
 				hasNext={selectedIndex >= 0 && (selectedIndex < records.length - 1 || hasMore)}
 			/>
 
-			<AlertDialog open={!!confirmDelete} onOpenChange={(open) => !open && setConfirmDelete(null)}>
-				<AlertDialogContent data-testid={`${prefix}-delete-dialog`}>
-					<AlertDialogHeader>
-						<AlertDialogTitle>{t("entities.deleteTitle", { name: typeName })}</AlertDialogTitle>
-						<AlertDialogDescription>
-							{confirmDelete && t("entities.deleteDescription", { name: confirmDelete.name })}
-						</AlertDialogDescription>
-					</AlertDialogHeader>
-					<AlertDialogFooter>
-						<AlertDialogCancel data-testid={`${prefix}-delete-cancel-btn`}>{t("cancel", { ns: "common" })}</AlertDialogCancel>
-						<AlertDialogAction
-							data-testid={`${prefix}-delete-confirm-btn`}
-							onClick={handleDelete}
-							disabled={isDeleting}
-							className="bg-destructive hover:bg-destructive/90"
-						>
-							{isDeleting ? t("entities.deleting") : t("entities.deleteTitle", { name: typeName })}
-						</AlertDialogAction>
-					</AlertDialogFooter>
-				</AlertDialogContent>
-			</AlertDialog>
+			<DeleteEntityDialog
+				entityType={entityType}
+				typeName={typeName}
+				record={confirmDelete}
+				onOpenChange={(open) => !open && setConfirmDelete(null)}
+			/>
 		</>
 	);
 }

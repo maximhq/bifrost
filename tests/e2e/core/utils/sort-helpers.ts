@@ -6,7 +6,7 @@ import { expect, Page, Response } from '@playwright/test'
  */
 export async function rowNames(page: Page, rowIdPrefix: string, namePrefix: string): Promise<string[]> {
   const ids = await page
-    .locator(`tr[data-testid^="${rowIdPrefix}${namePrefix}"]`)
+    .locator(`[data-testid^="${rowIdPrefix}${namePrefix}"]`)
     .evaluateAll((rows) => rows.map((row) => row.getAttribute('data-testid') ?? ''))
   return ids.map((id) => id.slice(rowIdPrefix.length))
 }

@@ -29,7 +29,7 @@ export const entitiesApi = baseApi.injectEndpoints({
 		}),
 
 		getEntities: builder.query<GetEntitiesResponse, GetEntitiesParams>({
-			query: ({ entityType, search, limit, offset, parentType, parentId }) => ({
+			query: ({ entityType, search, limit, offset, parentType, parentId, sortBy, order }) => ({
 				url: entityUrl(entityType),
 				params: {
 					...(search && { search }),
@@ -37,6 +37,7 @@ export const entitiesApi = baseApi.injectEndpoints({
 					...(offset !== undefined && { offset }),
 					...(parentType && { parent_type: parentType }),
 					...(parentId && { parent_id: parentId }),
+					...(sortBy && { sort_by: sortBy, order: order || "asc" }),
 				},
 			}),
 			providesTags: (_r, _e, { entityType }) => ["Entities", { type: "Entities", id: entityType }],

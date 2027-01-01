@@ -988,6 +988,8 @@ paths:
     $ref: "./paths/management/orgchart.yaml#/org-chart-children"
   /api/governance/org-chart/search:
     $ref: "./paths/management/orgchart.yaml#/org-chart-search"
+  /api/governance/org-chart/locate:
+    $ref: "./paths/management/orgchart.yaml#/org-chart-locate"
   /api/governance/org-chart/cycles:
     $ref: "./paths/management/orgchart.yaml#/org-chart-cycles"
 
