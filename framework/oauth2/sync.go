@@ -37,10 +37,10 @@ type OAuthTokenRefreshWorker struct {
 	logger    schemas.Logger
 
 	// onTokenRefreshed, when set, is invoked after each successful proactive
-	// refresh with the token's owning MCP client ID and auth mode. Stored as
-	// an atomic pointer because the worker goroutine reads it while the
-	// serving layer installs it after the worker has already started.
-	onTokenRefreshed atomic.Pointer[func(mcpClientID, authMode string)]
+	// refresh with the token's target and auth mode. Stored as an atomic
+	// pointer because the worker goroutine reads it while the serving layer
+	// installs it after the worker has already started.
+	onTokenRefreshed atomic.Pointer[func(target schemas.CredentialTarget, authMode string)]
 
 	// shouldRefresh, when set, gates whether a sweep tick actually queries and
 	// refreshes tokens (see SetShouldRefreshGate's doc comment). Stored as an
@@ -68,13 +68,13 @@ func NewOAuthTokenRefreshWorker(provider *OAuth2Provider, logger schemas.Logger)
 }
 
 // SetOnTokenRefreshed registers a callback invoked after each successful
-// proactive token refresh, with the owning MCP client ID and the token's
-// auth mode. It lets the serving layer react to a freshened credential, for
+// proactive token refresh, with the token's target (kind and ID) and auth
+// mode. It lets the serving layer react to a freshened credential, for
 // example by recycling a connection that captured the old one. Tokens with
-// no MCP client ID (legacy rows) never fire the callback. Safe to call at
-// any time, including while the worker is running; passing nil clears the
+// no target ID (legacy rows) never fire the callback. Safe to call at any
+// time, including while the worker is running; passing nil clears the
 // callback.
-func (w *OAuthTokenRefreshWorker) SetOnTokenRefreshed(cb func(mcpClientID, authMode string)) {
+func (w *OAuthTokenRefreshWorker) SetOnTokenRefreshed(cb func(target schemas.CredentialTarget, authMode string)) {
 	if w == nil {
 		return
 	}
@@ -175,11 +175,11 @@ func (w *OAuthTokenRefreshWorker) refreshExpiredTokens(ctx context.Context) {
 		// rejections are already surfaced by the token's Status flipping to
 		// "needs_reauth" inside RefreshAccessToken.
 		if err := w.provider.RefreshAccessToken(ctx, token.ID); err != nil {
-			w.logger.Debug("Failed to refresh token: token_id: %s, mcp_client_id: %s, error: %s", token.ID, token.TargetID, err.Error())
+			w.logger.Debug("Failed to refresh token: token_id: %s, target: %s/%s, error: %s", token.ID, token.TargetKind, token.TargetID, err.Error())
 		} else {
 			w.logger.Debug("Successfully refreshed token: %s", token.ID)
 			if cb := w.onTokenRefreshed.Load(); cb != nil && token.TargetID != "" {
-				(*cb)(token.TargetID, token.AuthMode)
+				(*cb)(token.Target(), token.AuthMode)
 			}
 		}
 	}

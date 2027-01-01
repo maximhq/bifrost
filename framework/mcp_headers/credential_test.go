@@ -31,7 +31,7 @@ func TestGetCredentialByMode_AdminMode_EmptyIdentityReachesStore(t *testing.T) {
 	}
 	provider := newTestProvider(store)
 
-	cred, err := provider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeAdmin, "", "client-1")
+	cred, err := provider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeAdmin, "", schemas.MCPClientCredentialTarget("client-1"))
 	require.NoError(t, err)
 	require.NotNil(t, cred)
 	assert.Equal(t, "cred-admin", cred.ID)
@@ -59,7 +59,7 @@ func TestGetCredentialByMode_UserMode_EmptyIdentityStillRejected(t *testing.T) {
 	}
 	provider := newTestProvider(store)
 
-	cred, err := provider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeUser, "", "client-1")
+	cred, err := provider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeUser, "", schemas.MCPClientCredentialTarget("client-1"))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, schemas.ErrHeadersCredentialNotFound)
 	assert.Nil(t, cred)

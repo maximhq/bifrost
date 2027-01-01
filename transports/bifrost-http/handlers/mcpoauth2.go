@@ -232,10 +232,13 @@ func (h *OAuthHandler) discoverAfterOAuthSignIn(parent context.Context, completi
 	}
 	ctx, cancel := context.WithTimeout(parent, signInDiscoveryTimeout)
 	defer cancel()
-	config, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, completion.MCPClientID)
+	if completion.Target.Kind != schemas.CredentialTargetMCPClient {
+		return ""
+	}
+	config, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, completion.Target.ID)
 	if err != nil || config == nil {
 		if err != nil {
-			logger.Warn("[oauth] failed to load MCP client %s to discover after a per-user sign-in: %v", completion.MCPClientID, err)
+			logger.Warn("[oauth] failed to load MCP client %s to discover after a per-user sign-in: %v", completion.Target.ID, err)
 		}
 		return ""
 	}
@@ -248,7 +251,7 @@ func (h *OAuthHandler) discoverAfterOAuthSignIn(parent context.Context, completi
 		return ""
 	}
 	token := func(ctx context.Context) (string, error) {
-		return h.oauthProvider.GetUserAccessTokenByMode(ctx, mode, identity, config.ID)
+		return h.oauthProvider.GetUserAccessTokenByMode(ctx, mode, identity, config.CredentialTarget())
 	}
 	accessToken, err := token(ctx)
 	if err != nil {
@@ -301,7 +304,7 @@ func (h *OAuthHandler) redirectCallbackFailure(ctx *fasthttp.RequestCtx, state, 
 			logger.Error("[oauth] failed to look up oauth flow by state for callback error: err=%v", err)
 		case flow != nil:
 			isAdminTestFlow = flow.FlowMode == "admin"
-			origin, mcpClientID, returnURL = flow.Origin, flow.TargetID, flow.ReturnURL
+			origin, mcpClientID, returnURL = flow.Origin, mcpClientIDOf(flow.Target()), flow.ReturnURL
 			if isAdminTestFlow {
 				flow.Status = "failed"
 				if updateErr := h.store.ConfigStore.UpdateOauthUserSession(ctx, flow); updateErr != nil {
@@ -335,7 +338,7 @@ func (h *OAuthHandler) flowOrigin(ctx context.Context, state string) (origin, mc
 	if flow == nil {
 		return "", "", ""
 	}
-	return flow.Origin, flow.TargetID, flow.ReturnURL
+	return flow.Origin, mcpClientIDOf(flow.Target()), flow.ReturnURL
 }
 
 // oauthReturnURLRequest is the optional body of a route that starts an OAuth sign-in.

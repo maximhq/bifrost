@@ -78,7 +78,7 @@ func seedSessionTokenFor(store *testConfigStore, tokenURL string) {
 
 // sessionAccessToken is the lookup a tool call for sess-1 on mcp-1 makes.
 func sessionAccessToken(p *OAuth2Provider) (string, error) {
-	return p.GetUserAccessTokenByMode(context.Background(), schemas.MCPAuthModeSession, "sess-1", "mcp-1")
+	return p.GetUserAccessTokenByMode(context.Background(), schemas.MCPAuthModeSession, "sess-1", schemas.MCPClientCredentialTarget("mcp-1"))
 }
 
 // forceRefreshSession is what a tool call does after the upstream rejects

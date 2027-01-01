@@ -331,7 +331,7 @@ func (s *testConfigStore) GetOauthUserSessionByModeIdentityAndTarget(_ context.C
 	}
 	var best *tables.TableMCPOauthFlow
 	for _, flow := range s.oauthFlows {
-		if flow.TargetID != target.ID {
+		if flow.TargetKind != target.Kind || flow.TargetID != target.ID {
 			continue
 		}
 		var match bool
@@ -1216,13 +1216,17 @@ func TestTokenRefreshWorker_400UnauthorizedClient_MarksNeedsReauth(t *testing.T)
 
 // newRecordingRefreshHook returns a hook callback plus an accessor for the
 // (mcpClientID, authMode) pairs it has recorded, safe for concurrent use.
-func newRecordingRefreshHook() (func(string, string), func() [][2]string) {
+func newRecordingRefreshHook() (func(schemas.CredentialTarget, string), func() [][2]string) {
 	var mu sync.Mutex
 	var calls [][2]string
-	hook := func(mcpClientID, authMode string) {
+	hook := func(target schemas.CredentialTarget, authMode string) {
 		mu.Lock()
 		defer mu.Unlock()
-		calls = append(calls, [2]string{mcpClientID, authMode})
+		label := target.ID
+		if target.Kind != schemas.CredentialTargetMCPClient {
+			label = string(target.Kind) + "/" + target.ID
+		}
+		calls = append(calls, [2]string{label, authMode})
 	}
 	get := func() [][2]string {
 		mu.Lock()
@@ -1373,7 +1377,7 @@ func TestInitiateUserOAuthFlow_AdminMode_CreatesFlowWithNoIdentity(t *testing.T)
 	provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	ctx := context.Background()
 
-	initiation, flowID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "", "")
+	initiation, flowID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, schemas.MCPClientCredentialTarget("mcp-client-1"), "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "", "")
 	require.NoError(t, err)
 	require.NotEmpty(t, flowID)
 	require.NotNil(t, initiation)
@@ -1403,12 +1407,12 @@ func TestInitiateUserOAuthFlow_AdminMode_ReusesPendingRow(t *testing.T) {
 	provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	ctx := context.Background()
 
-	_, flowID1, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "", "")
+	_, flowID1, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, schemas.MCPClientCredentialTarget("mcp-client-1"), "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "", "")
 	require.NoError(t, err)
 	require.Len(t, store.oauthFlows, 1, "exactly one flow row after first initiation")
 	firstState := store.oauthFlows[flowID1].State
 
-	_, flowID2, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "", "")
+	_, flowID2, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, schemas.MCPClientCredentialTarget("mcp-client-1"), "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "", "")
 	require.NoError(t, err)
 
 	assert.Equal(t, flowID1, flowID2, "second initiation for the same binding while pending must reuse the same row")
@@ -1417,10 +1421,36 @@ func TestInitiateUserOAuthFlow_AdminMode_ReusesPendingRow(t *testing.T) {
 
 	// A different mcp_client_id is a different binding — it must get its own
 	// row, not reuse mcp-client-1's.
-	_, flowID3, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-2", "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "", "")
+	_, flowID3, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, schemas.MCPClientCredentialTarget("mcp-client-2"), "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "", "")
 	require.NoError(t, err)
 	assert.NotEqual(t, flowID1, flowID3, "a different mcp_client_id must not reuse another client's admin flow row")
 	assert.Len(t, store.oauthFlows, 2)
+}
+
+// TestInitiateUserOAuthFlow_KeepsTheTargetsKind pins that a sign-in for a relay records the relay
+// on its flow row and never reuses the pending flow of an MCP client with the same ID, and that an
+// admin-mode flow exists for MCP clients only.
+func TestInitiateUserOAuthFlow_KeepsTheTargetsKind(t *testing.T) {
+	store := newTestConfigStore()
+	oauthConfigID := "user-oauth-config"
+	seedAdminOauthConfig(store, oauthConfigID)
+	provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-1")
+	relay := schemas.CredentialTarget{Kind: schemas.CredentialTargetRelay, ID: "shared-id"}
+
+	_, mcpFlowID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, schemas.MCPClientCredentialTarget("shared-id"), "http://localhost/api/oauth/callback", schemas.MCPAuthModeVK, "", "")
+	require.NoError(t, err)
+	_, relayFlowID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, relay, "http://localhost/api/oauth/callback", schemas.MCPAuthModeVK, "", "")
+	require.NoError(t, err)
+
+	assert.NotEqual(t, mcpFlowID, relayFlowID, "a relay sign-in must not reuse an MCP client's pending flow")
+	assert.Equal(t, schemas.CredentialTargetRelay, store.oauthFlows[relayFlowID].TargetKind)
+	assert.Equal(t, "shared-id", store.oauthFlows[relayFlowID].TargetID)
+	assert.Equal(t, schemas.CredentialTargetMCPClient, store.oauthFlows[mcpFlowID].TargetKind)
+
+	_, _, err = provider.InitiateUserOAuthFlow(ctx, oauthConfigID, relay, "http://localhost/api/oauth/callback", schemas.MCPAuthModeAdmin, "", "")
+	require.Error(t, err, "an admin-mode flow for a relay must be refused")
 }
 
 // TestInitiateUserOAuthFlow_RecordsTheOriginOfTheLatestSignIn pins that a sign-in records the
@@ -1435,13 +1465,13 @@ func TestInitiateUserOAuthFlow_RecordsTheOriginOfTheLatestSignIn(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
 
-	_, flowID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeUser, tables.MCPOauthFlowOriginHome, "https://app.example.com/mcp/done")
+	_, flowID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, schemas.MCPClientCredentialTarget("mcp-client-1"), "http://localhost/api/oauth/callback", schemas.MCPAuthModeUser, tables.MCPOauthFlowOriginHome, "https://app.example.com/mcp/done")
 	require.NoError(t, err)
 	assert.Equal(t, tables.MCPOauthFlowOriginHome, store.oauthFlows[flowID].Origin)
 	assert.Equal(t, "https://app.example.com/mcp/done", store.oauthFlows[flowID].ReturnURL)
 	state, verifier, expiresAt := store.oauthFlows[flowID].State, store.oauthFlows[flowID].CodeVerifier, store.oauthFlows[flowID].ExpiresAt
 
-	_, reusedID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeUser, "", "")
+	_, reusedID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, schemas.MCPClientCredentialTarget("mcp-client-1"), "http://localhost/api/oauth/callback", schemas.MCPAuthModeUser, "", "")
 	require.NoError(t, err)
 
 	require.Equal(t, flowID, reusedID, "the pending row is reused")
@@ -1451,7 +1481,7 @@ func TestInitiateUserOAuthFlow_RecordsTheOriginOfTheLatestSignIn(t *testing.T) {
 	assert.Equal(t, verifier, store.oauthFlows[reusedID].CodeVerifier, "nor its PKCE verifier")
 	assert.True(t, expiresAt.Equal(store.oauthFlows[reusedID].ExpiresAt), "nor move its expiry")
 
-	_, movedID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "mcp-client-1", "http://localhost/api/oauth/callback", schemas.MCPAuthModeUser, "", "https://other.example.com/back")
+	_, movedID, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, schemas.MCPClientCredentialTarget("mcp-client-1"), "http://localhost/api/oauth/callback", schemas.MCPAuthModeUser, "", "https://other.example.com/back")
 	require.NoError(t, err)
 	require.Equal(t, flowID, movedID)
 	assert.Equal(t, "https://other.example.com/back", store.oauthFlows[flowID].ReturnURL)
@@ -1468,7 +1498,7 @@ func TestInitiateUserOAuthFlow_DestinationWriteLeavesAClaimedFlowAlone(t *testin
 	ctx := perUserFlowCtx(schemas.MCPAuthModeUser, "alice")
 	const redirectURI = "http://localhost/api/oauth/callback"
 
-	first, flowID, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", "mcp-client-1", redirectURI, schemas.MCPAuthModeUser, "", "https://app.example.com/a")
+	first, flowID, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", schemas.MCPClientCredentialTarget("mcp-client-1"), redirectURI, schemas.MCPAuthModeUser, "", "https://app.example.com/a")
 	require.NoError(t, err)
 
 	// The callback claims the row right after the next start has read it as pending.
@@ -1476,7 +1506,7 @@ func TestInitiateUserOAuthFlow_DestinationWriteLeavesAClaimedFlowAlone(t *testin
 		store.afterFlowLookup = nil
 		store.oauthFlows[flowID].Status = "claiming"
 	}
-	again, againID, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", "mcp-client-1", redirectURI, schemas.MCPAuthModeUser, "", "https://app.example.com/b")
+	again, againID, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", schemas.MCPClientCredentialTarget("mcp-client-1"), redirectURI, schemas.MCPAuthModeUser, "", "https://app.example.com/b")
 	require.NoError(t, err)
 
 	assert.Equal(t, flowID, againID)
@@ -1517,12 +1547,12 @@ func TestInitiateUserOAuthFlow_KeepsPendingPerUserAttempt(t *testing.T) {
 		t.Run("repeated start keeps the attempt, "+string(mode), func(t *testing.T) {
 			store, provider := newProvider()
 			ctx := perUserFlowCtx(mode, "id-1")
-			first, flowID, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", "mcp-client-1", redirectURI, mode, "", "")
+			first, flowID, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", schemas.MCPClientCredentialTarget("mcp-client-1"), redirectURI, mode, "", "")
 			require.NoError(t, err)
 			row := *store.oauthFlows[flowID]
 
 			for range 3 {
-				again, againID, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", "mcp-client-1", redirectURI, mode, "", "")
+				again, againID, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", schemas.MCPClientCredentialTarget("mcp-client-1"), redirectURI, mode, "", "")
 				require.NoError(t, err)
 				assert.Equal(t, flowID, againID)
 				assert.Equal(t, first.State, again.State)
@@ -1534,7 +1564,7 @@ func TestInitiateUserOAuthFlow_KeepsPendingPerUserAttempt(t *testing.T) {
 			assert.True(t, row.ExpiresAt.Equal(store.oauthFlows[flowID].ExpiresAt))
 
 			// Another identity never gets this attempt.
-			_, otherID, err := provider.InitiateUserOAuthFlow(perUserFlowCtx(mode, "id-2"), "cfg-1", "mcp-client-1", redirectURI, mode, "", "")
+			_, otherID, err := provider.InitiateUserOAuthFlow(perUserFlowCtx(mode, "id-2"), "cfg-1", schemas.MCPClientCredentialTarget("mcp-client-1"), redirectURI, mode, "", "")
 			require.NoError(t, err)
 			assert.NotEqual(t, flowID, otherID)
 			assert.NotEqual(t, row.State, store.oauthFlows[otherID].State)
@@ -1544,11 +1574,11 @@ func TestInitiateUserOAuthFlow_KeepsPendingPerUserAttempt(t *testing.T) {
 	rotates := func(t *testing.T, change func(store *testConfigStore, flowID string) (configID, redirect string)) {
 		store, provider := newProvider()
 		ctx := perUserFlowCtx(schemas.MCPAuthModeUser, "alice")
-		_, flowID, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", "mcp-client-1", redirectURI, schemas.MCPAuthModeUser, "", "")
+		_, flowID, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", schemas.MCPClientCredentialTarget("mcp-client-1"), redirectURI, schemas.MCPAuthModeUser, "", "")
 		require.NoError(t, err)
 		state := store.oauthFlows[flowID].State
 		configID, redirect := change(store, flowID)
-		_, againID, err := provider.InitiateUserOAuthFlow(ctx, configID, "mcp-client-1", redirect, schemas.MCPAuthModeUser, "", "")
+		_, againID, err := provider.InitiateUserOAuthFlow(ctx, configID, schemas.MCPClientCredentialTarget("mcp-client-1"), redirect, schemas.MCPAuthModeUser, "", "")
 		require.NoError(t, err)
 		assert.Equal(t, flowID, againID, "the pending row is still updated in place")
 		assert.NotEqual(t, state, store.oauthFlows[flowID].State)
@@ -1570,18 +1600,18 @@ func TestInitiateUserOAuthFlow_KeepsPendingPerUserAttempt(t *testing.T) {
 	t.Run("a claiming row is left alone and the pending one beside it is kept", func(t *testing.T) {
 		store, provider := newProvider()
 		ctx := perUserFlowCtx(schemas.MCPAuthModeUser, "alice")
-		_, claimingID, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", "mcp-client-1", redirectURI, schemas.MCPAuthModeUser, "", "")
+		_, claimingID, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", schemas.MCPClientCredentialTarget("mcp-client-1"), redirectURI, schemas.MCPAuthModeUser, "", "")
 		require.NoError(t, err)
 		store.oauthFlows[claimingID].Status = "claiming"
 		claimingState := store.oauthFlows[claimingID].State
 
-		_, pendingID, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", "mcp-client-1", redirectURI, schemas.MCPAuthModeUser, "", "")
+		_, pendingID, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", schemas.MCPClientCredentialTarget("mcp-client-1"), redirectURI, schemas.MCPAuthModeUser, "", "")
 		require.NoError(t, err)
 		require.NotEqual(t, claimingID, pendingID, "a claiming row is never reused")
 		pendingState := store.oauthFlows[pendingID].State
 
 		for range 5 {
-			_, againID, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", "mcp-client-1", redirectURI, schemas.MCPAuthModeUser, "", "")
+			_, againID, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", schemas.MCPClientCredentialTarget("mcp-client-1"), redirectURI, schemas.MCPAuthModeUser, "", "")
 			require.NoError(t, err)
 			require.Equal(t, pendingID, againID, "the pending row wins over the claiming one")
 		}
@@ -1600,13 +1630,13 @@ func BenchmarkInitiateUserOAuthFlowRepeatedStart(b *testing.B) {
 			seedAdminOauthConfig(store, "cfg-1")
 			provider := NewOAuth2Provider(store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 			ctx := perUserFlowCtx(mode, "id-1")
-			if _, _, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", "mcp-client-1", "http://localhost/api/oauth/callback", mode, "", ""); err != nil {
+			if _, _, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", schemas.MCPClientCredentialTarget("mcp-client-1"), "http://localhost/api/oauth/callback", mode, "", ""); err != nil {
 				b.Fatal(err)
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				if _, _, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", "mcp-client-1", "http://localhost/api/oauth/callback", mode, "", ""); err != nil {
+				if _, _, err := provider.InitiateUserOAuthFlow(ctx, "cfg-1", schemas.MCPClientCredentialTarget("mcp-client-1"), "http://localhost/api/oauth/callback", mode, "", ""); err != nil {
 					b.Fatal(err)
 				}
 			}

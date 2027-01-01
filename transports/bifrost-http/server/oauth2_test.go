@@ -102,11 +102,15 @@ type staleOAuthRecorder struct {
 	release                             chan struct{}
 }
 
-func (r *staleOAuthRecorder) EvictOauthTokenCacheByMCPClient(_ context.Context, mcpClientID string) {
+func (r *staleOAuthRecorder) EvictOauthTokenCacheByTarget(_ context.Context, target schemas.CredentialTarget) {
 	if r.release != nil {
 		<-r.release
 	}
-	r.evicted = append(r.evicted, mcpClientID)
+	label := target.ID
+	if target.Kind != schemas.CredentialTargetMCPClient {
+		label = string(target.Kind) + "/" + target.ID
+	}
+	r.evicted = append(r.evicted, label)
 }
 
 func (r *staleOAuthRecorder) EvictMCPPerUserDiscoveryCacheByMCPClient(_ context.Context, mcpClientID string) {

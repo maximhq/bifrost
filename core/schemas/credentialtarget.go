@@ -44,3 +44,53 @@ func (t CredentialTarget) IsSet() bool {
 func (t CredentialTarget) AllowsMode(mode MCPAuthMode) bool {
 	return slices.Contains(t.AllowedModes, mode)
 }
+
+// CallerIdentity returns the auth mode and identity the caller on ctx holds a credential for this
+// target under: the mode ctx resolves to (user, then virtual key, then session) and its identity.
+// The identity is "" when the caller has none or the target does not allow that mode.
+func (t CredentialTarget) CallerIdentity(ctx *BifrostContext) (MCPAuthMode, string) {
+	mode := ctx.MCPAuthMode()
+	if !t.AllowsMode(mode) {
+		return mode, ""
+	}
+	return mode, ctx.MCPIdentity(mode)
+}
+
+// CallerAuthRequiredError says a caller has no usable credential of their own for a target and
+// must connect one first. Kind is MCPAuthRequiredKindOAuth (sign in at AuthorizeURL) or
+// MCPAuthRequiredKindHeaders (submit RequiredHeaderKeys at SubmitURL); SessionID is the pending
+// flow row's ID. Each consumer turns it into the error its callers receive (ToMCP for an MCP client).
+type CallerAuthRequiredError struct {
+	Target             CredentialTarget
+	Kind               string
+	AuthorizeURL       string
+	SubmitURL          string
+	SessionID          string
+	RequiredHeaderKeys []string
+	// Message names the target and carries the URL, for clients that read only the message.
+	Message string
+}
+
+// Error returns the message, which carries the URL to visit.
+func (e *CallerAuthRequiredError) Error() string {
+	return e.Message
+}
+
+// ToMCP is the error an MCP client's caller receives for e. adminHeaderKeys are the names of the
+// client's static headers, shown beside a headers submission.
+func (e *CallerAuthRequiredError) ToMCP(adminHeaderKeys []string) *MCPAuthRequiredError {
+	out := &MCPAuthRequiredError{
+		Kind:          e.Kind,
+		MCPClientID:   e.Target.ID,
+		MCPClientName: e.Target.Name,
+		AuthorizeURL:  e.AuthorizeURL,
+		SessionID:     e.SessionID,
+		SubmitURL:     e.SubmitURL,
+		Message:       e.Message,
+	}
+	if e.Kind == MCPAuthRequiredKindHeaders {
+		out.RequiredHeaderKeys = append([]string(nil), e.RequiredHeaderKeys...)
+		out.AdminHeaderKeys = adminHeaderKeys
+	}
+	return out
+}

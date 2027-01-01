@@ -76,7 +76,7 @@ func (s *testConfigStore) GetMCPPerUserHeaderFlowByModeIdentityAndTarget(_ conte
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, flow := range s.headerFlows {
-		if flow.FlowMode != string(mode) || flow.TargetID != target.ID {
+		if flow.FlowMode != string(mode) || flow.TargetKind != target.Kind || flow.TargetID != target.ID {
 			continue
 		}
 		switch mode {
@@ -171,7 +171,7 @@ func TestInitiateUserSubmissionFlow_TempTokenGatedByClientConfig(t *testing.T) {
 		provider := newTestProvider(store)
 		provider.SetTempTokenService(newTempTokenService(t, store))
 
-		initiation, err := provider.InitiateUserSubmissionFlow(context.Background(), schemas.MCPAuthModeUser, identity, mcpClientID, baseURL)
+		initiation, err := provider.InitiateUserSubmissionFlow(context.Background(), schemas.MCPAuthModeUser, identity, schemas.MCPClientCredentialTarget(mcpClientID), baseURL)
 		require.NoError(t, err)
 		assert.NotContains(t, initiation.FrontendURL, "#t=", "temp-token fragment must not be appended when toggle is off")
 		assert.Empty(t, store.tempTokens, "Mint must not be called when toggle is off")
@@ -185,7 +185,7 @@ func TestInitiateUserSubmissionFlow_TempTokenGatedByClientConfig(t *testing.T) {
 		provider := newTestProvider(store)
 		provider.SetTempTokenService(newTempTokenService(t, store))
 
-		initiation, err := provider.InitiateUserSubmissionFlow(context.Background(), schemas.MCPAuthModeVK, identity, mcpClientID, baseURL)
+		initiation, err := provider.InitiateUserSubmissionFlow(context.Background(), schemas.MCPAuthModeVK, identity, schemas.MCPClientCredentialTarget(mcpClientID), baseURL)
 		require.NoError(t, err)
 		assert.Contains(t, initiation.FrontendURL, "#t=", "temp-token fragment must be appended when toggle is on")
 		require.Len(t, store.tempTokens, 1, "Mint must be called exactly once when toggle is on")
@@ -205,7 +205,7 @@ func TestInitiateUserSubmissionFlow_TempTokenGatedByClientConfig(t *testing.T) {
 		provider := newTestProvider(store)
 		provider.SetTempTokenService(newTempTokenService(t, store))
 
-		initiation, err := provider.InitiateUserSubmissionFlow(context.Background(), schemas.MCPAuthModeUser, identity, mcpClientID, baseURL)
+		initiation, err := provider.InitiateUserSubmissionFlow(context.Background(), schemas.MCPAuthModeUser, identity, schemas.MCPClientCredentialTarget(mcpClientID), baseURL)
 		require.NoError(t, err)
 		assert.NotContains(t, initiation.FrontendURL, "#t=", "user-mode flows must not carry a temp-token fragment")
 		assert.Empty(t, store.tempTokens, "Mint must not be called for user-mode flows")
@@ -216,7 +216,7 @@ func TestInitiateUserSubmissionFlow_TempTokenGatedByClientConfig(t *testing.T) {
 		store.clientConfig = &configstore.ClientConfig{MCPEnableTempTokenAuth: true}
 		provider := newTestProvider(store) // SetTempTokenService not called
 
-		initiation, err := provider.InitiateUserSubmissionFlow(context.Background(), schemas.MCPAuthModeUser, identity, mcpClientID, baseURL)
+		initiation, err := provider.InitiateUserSubmissionFlow(context.Background(), schemas.MCPAuthModeUser, identity, schemas.MCPClientCredentialTarget(mcpClientID), baseURL)
 		require.NoError(t, err)
 		assert.NotContains(t, initiation.FrontendURL, "#t=", "no fragment when temp-token service is unavailable")
 	})
@@ -229,7 +229,7 @@ func TestInitiateUserSubmissionFlow_TempTokenGatedByClientConfig(t *testing.T) {
 		provider.configStore = store // swap in the wrapper so GetClientConfig errors
 		provider.SetTempTokenService(newTempTokenService(t, store.testConfigStore))
 
-		initiation, err := provider.InitiateUserSubmissionFlow(context.Background(), schemas.MCPAuthModeUser, identity, mcpClientID, baseURL)
+		initiation, err := provider.InitiateUserSubmissionFlow(context.Background(), schemas.MCPAuthModeUser, identity, schemas.MCPClientCredentialTarget(mcpClientID), baseURL)
 		require.NoError(t, err, "flow init must still succeed even when client-config read fails")
 		assert.NotContains(t, initiation.FrontendURL, "#t=", "no fragment when client-config read errors")
 	})
@@ -257,9 +257,30 @@ func TestInitiateUserSubmissionFlow_URLShape(t *testing.T) {
 	store := newTestConfigStore()
 	provider := newTestProvider(store)
 
-	initiation, err := provider.InitiateUserSubmissionFlow(context.Background(), schemas.MCPAuthModeUser, "u", "client", "http://localhost:8080/")
+	initiation, err := provider.InitiateUserSubmissionFlow(context.Background(), schemas.MCPAuthModeUser, "u", schemas.MCPClientCredentialTarget("client"), "http://localhost:8080/")
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(initiation.FrontendURL, "http://localhost:8080/workspace/mcp-sessions/auth?flow="))
 	assert.Contains(t, initiation.FrontendURL, "&kind=headers")
 	assert.WithinDuration(t, time.Now().Add(SubmissionFlowTTL), initiation.ExpiresAt, time.Second)
+}
+
+// TestInitiateUserSubmissionFlowKeepsTheTargetsKind pins that a submission flow for a relay records
+// the relay on its row and never reuses the pending flow of an MCP client with the same ID.
+func TestInitiateUserSubmissionFlowKeepsTheTargetsKind(t *testing.T) {
+	store := newTestConfigStore()
+	provider := newTestProvider(store)
+	ctx := context.Background()
+	relay := schemas.CredentialTarget{Kind: schemas.CredentialTargetRelay, ID: "shared-id"}
+
+	mcpFlow, err := provider.InitiateUserSubmissionFlow(ctx, schemas.MCPAuthModeVK, "vk-1", schemas.MCPClientCredentialTarget("shared-id"), "http://localhost:8080")
+	require.NoError(t, err)
+	relayFlow, err := provider.InitiateUserSubmissionFlow(ctx, schemas.MCPAuthModeVK, "vk-1", relay, "http://localhost:8080")
+	require.NoError(t, err)
+
+	assert.NotEqual(t, mcpFlow.FlowID, relayFlow.FlowID, "a relay submission must not reuse an MCP client's pending flow")
+	assert.Equal(t, schemas.CredentialTargetRelay, store.headerFlows[relayFlow.FlowID].TargetKind)
+	assert.Equal(t, schemas.CredentialTargetMCPClient, store.headerFlows[mcpFlow.FlowID].TargetKind)
+
+	_, err = provider.InitiateUserSubmissionFlow(ctx, schemas.MCPAuthModeVK, "vk-1", schemas.CredentialTarget{ID: "shared-id"}, "http://localhost:8080")
+	require.Error(t, err, "a target without a kind must be refused")
 }

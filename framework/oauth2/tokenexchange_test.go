@@ -1693,7 +1693,7 @@ func TestIDJAGExchange_ReusesGrantUntilExpiry(t *testing.T) {
 
 	// The upstream token lapsed: the held grant is re-presented and the
 	// identity provider is not asked again, nor is the stored session loaded.
-	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", cfg.ID)
+	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", schemas.MCPClientCredentialTarget(cfg.ID))
 	call(1, 2, "re-present held grant")
 	if resolver.calls.Load() != 1 {
 		t.Fatalf("subject resolved %d times, want once: reusing the grant must not load the stored session", resolver.calls.Load())
@@ -1702,7 +1702,7 @@ func TestIDJAGExchange_ReusesGrantUntilExpiry(t *testing.T) {
 	// An expired grant is replaced.
 	held, _ := p.idjagGrants.load(key)
 	held.expiresAt = time.Now().Add(-time.Second)
-	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", cfg.ID)
+	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", schemas.MCPClientCredentialTarget(cfg.ID))
 	call(2, 3, "expired grant")
 
 	// A forced refresh after an upstream rejection drops the grant so the
@@ -1711,7 +1711,7 @@ func TestIDJAGExchange_ReusesGrantUntilExpiry(t *testing.T) {
 	call(3, 4, "forced refresh")
 
 	// Client- and user-level evictions drop the grant too.
-	p.EvictUserTokensByMCPClient(cfg.ID)
+	p.EvictUserTokensByTarget(schemas.MCPClientCredentialTarget(cfg.ID))
 	if _, ok := p.idjagGrants.load(key); ok {
 		t.Fatal("client eviction must drop the held grant")
 	}
@@ -1734,7 +1734,7 @@ func TestIDJAGExchange_RejectedGrantIsReplaced(t *testing.T) {
 
 	// The upstream refuses the held grant: one fresh grant is tried, and when
 	// that is refused too nothing stays held.
-	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", cfg.ID)
+	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", schemas.MCPClientCredentialTarget(cfg.ID))
 	l.asStatus = http.StatusBadRequest
 	var rejected *schemas.TokenExchangeRejectedError
 	if _, err := p.GetExchangedAccessToken(ctx, cfg); !errors.As(err, &rejected) {
@@ -1901,7 +1901,7 @@ func TestIDJAGExchange_DiscoversUpstreamTokenEndpoint(t *testing.T) {
 	// Deleting or updating the client drops its cached endpoint, so the next
 	// exchange discovers again and sees the upstream no longer offers the grant.
 	l.asGrantTypes = []string{"authorization_code"}
-	p.EvictUserTokensByMCPClient("client-xaa")
+	p.EvictUserTokensByTarget(schemas.MCPClientCredentialTarget("client-xaa"))
 	if _, err := p.GetExchangedAccessToken(ctx, l.idjagClientConfig(false)); err == nil || !strings.Contains(err.Error(), "jwt-bearer") {
 		t.Fatalf("err = %v, want rediscovery after the client is evicted", err)
 	}
@@ -1987,7 +1987,7 @@ func TestIDJAGExchange_EvictionDuringIssueWins(t *testing.T) {
 	l := newIDJAGLegs(t)
 	p := l.newIDJAGProvider(subjectResolver("t", schemas.TokenTypeIDToken))
 	cfg := l.idjagClientConfig(true)
-	l.duringIdP = func() { p.EvictUserTokensByMCPClient(cfg.ID) }
+	l.duringIdP = func() { p.EvictUserTokensByTarget(schemas.MCPClientCredentialTarget(cfg.ID)) }
 	if _, err := p.GetExchangedAccessToken(idjagUserContext(), cfg); err != nil {
 		t.Fatalf("GetExchangedAccessToken: %v", err)
 	}

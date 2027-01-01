@@ -359,7 +359,7 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 			// baked into its transport) knows about it. Through the cache
 			// manager rather than the provider, so a clustered deployment's
 			// override reaches its peers.
-			h.mcpCredentialCacheManager.EvictOauthTokenCacheByMCPClient(ctx, clientConfig.ID)
+			h.mcpCredentialCacheManager.EvictOauthTokenCacheByTarget(ctx, schemas.MCPClientCredentialTarget(clientConfig.ID))
 			// The cascade deleted every caller's discovery of the client too.
 			if clientConfig.PerUserDiscovery != nil && *clientConfig.PerUserDiscovery {
 				h.mcpCredentialCacheManager.EvictMCPPerUserDiscoveryCacheByMCPClient(ctx, clientConfig.ID)
@@ -431,7 +431,7 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 // status endpoint answers from the flow row instead, which stays "pending"
 // until the callback actually completes.
 func (h *MCPHandler) startAdminSignIn(ctx *fasthttp.RequestCtx, clientConfig *schemas.MCPClientConfig, redirectURI, returnURL, initiateFailure, completeStep string) (map[string]any, string, error) {
-	flowInitiation, flowID, err := h.store.OAuthProvider.InitiateUserOAuthFlow(ctx, *clientConfig.OauthConfigID, clientConfig.ID, redirectURI, schemas.MCPAuthModeAdmin, "", returnURL)
+	flowInitiation, flowID, err := h.store.OAuthProvider.InitiateUserOAuthFlow(ctx, *clientConfig.OauthConfigID, clientConfig.CredentialTarget(), redirectURI, schemas.MCPAuthModeAdmin, "", returnURL)
 	if err != nil {
 		return nil, initiateFailure, err
 	}
@@ -929,10 +929,10 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 	// until this endpoint is retried (repair).
 	if keepsAdminDiscovery && h.store.MCPHeadersProvider != nil {
 		if err := h.store.MCPHeadersProvider.UpsertCredential(ctx, &schemas.MCPHeadersUserCredential{
-			MCPClientID: clientConfig.ID,
-			AuthMode:    schemas.MCPAuthModeAdmin,
-			Headers:     canonUserHeaders,
-			Status:      schemas.MCPHeadersUserCredentialStatusActive,
+			Target:   clientConfig.CredentialTarget(),
+			AuthMode: schemas.MCPAuthModeAdmin,
+			Headers:  canonUserHeaders,
+			Status:   schemas.MCPHeadersUserCredentialStatusActive,
 		}); err != nil {
 			logger.Warn(fmt.Sprintf("failed to retain admin header credential for MCP client %s: %v", clientConfig.ID, err))
 		}
@@ -3077,10 +3077,10 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		// admin credential: each caller discovers with their own.
 		if h.store.MCPHeadersProvider != nil && !perUserDiscoveryOn(schemasConfig) {
 			if err := h.store.MCPHeadersProvider.UpsertCredential(ctx, &schemas.MCPHeadersUserCredential{
-				MCPClientID: schemasConfig.ID,
-				AuthMode:    schemas.MCPAuthModeAdmin,
-				Headers:     canonUserHeaders,
-				Status:      schemas.MCPHeadersUserCredentialStatusActive,
+				Target:   schemasConfig.CredentialTarget(),
+				AuthMode: schemas.MCPAuthModeAdmin,
+				Headers:  canonUserHeaders,
+				Status:   schemas.MCPHeadersUserCredentialStatusActive,
 			}); err != nil {
 				logger.Warn(fmt.Sprintf("failed to retain admin header credential for MCP client %s: %v", schemasConfig.ID, err))
 			}
@@ -4393,8 +4393,8 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		// applied and brings the runtime up to it.
 		if perUserDiscoveryChanged {
 			if perUserDiscovery != nil && *perUserDiscovery {
-				h.mcpCredentialCacheManager.EvictOauthTokenCacheByMCPClient(ctx, id)
-				h.mcpCredentialCacheManager.EvictMCPHeaderCredentialCacheByMCPClient(ctx, id)
+				h.mcpCredentialCacheManager.EvictOauthTokenCacheByTarget(ctx, schemas.MCPClientCredentialTarget(id))
+				h.mcpCredentialCacheManager.EvictHeaderCredentialCacheByTarget(ctx, schemas.MCPClientCredentialTarget(id))
 			}
 			stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, id)
 			if err != nil {
@@ -4563,7 +4563,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		if rotated {
-			h.mcpCredentialCacheManager.EvictOauthTokenCacheByMCPClient(ctx, id)
+			h.mcpCredentialCacheManager.EvictOauthTokenCacheByTarget(ctx, schemas.MCPClientCredentialTarget(id))
 			// Rotation just cascaded every token bound to this oauth_config to
 			// needs_reauth in the DB, but the in-memory client above only had
 			// its ExecutionConfig replaced — its live connection, if any, is
@@ -4602,7 +4602,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		// (RequiresPerCallConnection), so the call would unconditionally hit
 		// its early-return no-op — there's no shared connection to close and
 		// no clientState.State that anything reads for this auth type.
-		h.mcpCredentialCacheManager.EvictOauthTokenCacheByMCPClient(ctx, existingConfig.ID)
+		h.mcpCredentialCacheManager.EvictOauthTokenCacheByTarget(ctx, schemas.MCPClientCredentialTarget(existingConfig.ID))
 	}
 
 	// If the per-user-headers schema now requires additional keys, flip every
@@ -4625,7 +4625,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		} else {
 			// Cached copies still carry the pre-flip status and values; drop
 			// them so the next lookup reads the needs_update rows.
-			h.mcpCredentialCacheManager.EvictMCPHeaderCredentialCacheByMCPClient(ctx, existingConfig.ID)
+			h.mcpCredentialCacheManager.EvictHeaderCredentialCacheByTarget(ctx, schemas.MCPClientCredentialTarget(existingConfig.ID))
 		}
 	}
 
@@ -4732,8 +4732,8 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			}
 			// Reconciliation may have orphaned or reactivated token and
 			// credential rows; cached copies no longer reflect the database.
-			h.mcpCredentialCacheManager.EvictOauthTokenCacheByMCPClient(ctx, id)
-			h.mcpCredentialCacheManager.EvictMCPHeaderCredentialCacheByMCPClient(ctx, id)
+			h.mcpCredentialCacheManager.EvictOauthTokenCacheByTarget(ctx, schemas.MCPClientCredentialTarget(id))
+			h.mcpCredentialCacheManager.EvictHeaderCredentialCacheByTarget(ctx, schemas.MCPClientCredentialTarget(id))
 		}
 	}
 
