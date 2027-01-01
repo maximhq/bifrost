@@ -703,6 +703,45 @@ func TestBedrockContentBlock_AnthropicImageNormalized(t *testing.T) {
 	assert.Equal(t, pngBase64Fixture, *block.Image.Source.Bytes)
 }
 
+// TestInvokeRequest_UnforwardableImageIsRejected checks that an image block
+// InvokeModel cannot take fails the decode and that the error does not echo the
+// image URL.
+func TestInvokeRequest_UnforwardableImageIsRejected(t *testing.T) {
+	const secretURL = "https://example.com/cat.png?X-Amz-Signature=secret"
+	cases := map[string]struct {
+		block   string
+		message string
+	}{
+		"url source":          {`{"type":"image","source":{"type":"url","url":"` + secretURL + `"}}`, "url source is not supported"},
+		"file source":         {`{"type":"image","source":{"type":"file","file_id":"file_1"}}`, `unsupported image source type "file"`},
+		"missing source":      {`{"type":"image"}`, "image block requires a source"},
+		"base64 without data": {`{"type":"image","source":{"type":"base64","media_type":"image/png"}}`, "requires source.data"},
+		"nested in tool_result": {`{"type":"tool_result","tool_use_id":"t1","content":[` +
+			`{"type":"image","source":{"type":"url","url":"` + secretURL + `"}}]}`, "url source is not supported"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var req BedrockInvokeRequest
+			err := sonic.Unmarshal([]byte(`{"messages":[{"role":"user","content":[`+
+				`{"type":"text","text":"Describe the image."},`+tc.block+`]}]}`), &req)
+			require.Error(t, err, "an image that cannot be forwarded must fail the request, not be dropped: %+v", req.Messages)
+			assert.Contains(t, err.Error(), tc.message)
+			assert.NotContains(t, err.Error(), "secret", "the error must not echo the image URL")
+		})
+	}
+}
+
+func TestBedrockContentBlock_AnthropicImageWithoutSourceTypeStillDecodes(t *testing.T) {
+	raw := `{"type":"image","source":{"media_type":"image/png","data":"` + pngBase64Fixture + `"}}`
+
+	var block BedrockContentBlock
+	require.NoError(t, sonic.Unmarshal([]byte(raw), &block))
+	require.NotNil(t, block.Image)
+	assert.Equal(t, "png", block.Image.Format)
+	require.NotNil(t, block.Image.Source.Bytes)
+	assert.Equal(t, pngBase64Fixture, *block.Image.Source.Bytes)
+}
+
 func TestBedrockContentBlock_AnthropicToolUseNormalized(t *testing.T) {
 	raw := `{"type":"tool_use","id":"toolu_xyz789","name":"get_time","input":{}}`
 
