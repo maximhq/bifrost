@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -15,8 +16,10 @@ import (
 	"unicode"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/dbcredentials"
 	"golang.org/x/sync/singleflight"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -260,12 +263,16 @@ func BuildDSN(config *Config) string {
 // pool does not: configstore and logstore build their migration DSN by forcing
 // default_query_exec_mode=simple_protocol, and that is how Open tells the two
 // apart (see runtimeSessionSettingsSQL).
+//
+// A user or password that is a vault reference is followed when it rotates (see
+// dbcredentials).
 func Open(dsn string, config *Config, logger gormlogger.Interface) (*gorm.DB, error) {
 	sessionSQL, err := runtimeSessionSettingsSQL(dsn, config)
 	if err != nil {
 		return nil, err
 	}
-	if config.PasswordCommand == nil && sessionSQL == "" {
+	fromVault := config.User.IsFromVault() || config.Password.IsFromVault()
+	if config.PasswordCommand == nil && sessionSQL == "" && !fromVault {
 		return gorm.Open(postgres.New(postgres.Config{DSN: dsn}), &gorm.Config{
 			Logger: logger,
 		})
@@ -301,8 +308,59 @@ func Open(dsn string, config *Config, logger gormlogger.Interface) (*gorm.DB, er
 		}))
 	}
 	connector := stdlib.GetConnector(*pgxConfig, options...)
+	if fromVault {
+		connector = newVaultConnector(connector.Driver(), pgxConfig, config, options)
+	}
 	sqlDB := sql.OpenDB(poolConnector{connector})
 	return openGormFromSQLDB(sqlDB, logger)
+}
+
+// vaultConnector opens connections with the login the vault holds now.
+type vaultConnector struct {
+	driver      driver.Driver
+	credentials *dbcredentials.Credentials
+}
+
+// credentialsPairKey is the PgConn custom data key holding the pair a connection logged in with.
+const credentialsPairKey = "bifrost_credentials_pair"
+
+// newVaultConnector returns a connector that applies options to every connection and has
+// database/sql replace a pooled one whose login was rotated out.
+func newVaultConnector(d driver.Driver, pgxConfig *pgx.ConnConfig, config *Config, options []stdlib.OptionOpenDB) driver.Connector {
+	c := &vaultConnector{driver: d}
+	options = append(options, stdlib.OptionResetSession(func(_ context.Context, conn *pgx.Conn) error {
+		if pair, ok := conn.PgConn().CustomData()[credentialsPairKey].(dbcredentials.Pair); ok && c.credentials.Stale(pair) {
+			return driver.ErrBadConn
+		}
+		return nil
+	}))
+	c.credentials = dbcredentials.New(config.User, config.Password, isLoginRefused, func(ctx context.Context, pair dbcredentials.Pair) (driver.Conn, error) {
+		connConfig := pgxConfig.Copy()
+		connConfig.User, connConfig.Password = pair.Username, pair.Password
+		return stdlib.GetConnector(*connConfig, options...).Connect(ctx)
+	})
+	return c
+}
+
+// Connect opens a connection and records the pair it logged in with.
+func (c *vaultConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, pair, err := c.credentials.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if sc, ok := conn.(*stdlib.Conn); ok {
+		sc.Conn().PgConn().CustomData()[credentialsPairKey] = pair
+	}
+	return conn, nil
+}
+
+// Driver returns the pgx driver the connections belong to.
+func (c *vaultConnector) Driver() driver.Driver { return c.driver }
+
+// isLoginRefused reports whether Postgres rejected the user or password.
+func isLoginRefused(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && (pgErr.Code == "28P01" || pgErr.Code == "28000")
 }
 
 // poolConnector opens a pool's connections. The driver it reports carries it,

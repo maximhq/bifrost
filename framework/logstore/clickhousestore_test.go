@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/ClickHouse/clickhouse-go/v2"
+	"maps"
 	"os"
 	"reflect"
 	"regexp"
@@ -3737,4 +3738,97 @@ func TestClickHouseUsageIndexMustBeOnIncNumber(t *testing.T) {
 	}
 	require.NoError(t, ch.CheckUsageIndexes(ctx))
 	restored = true
+}
+
+// TestClickHouseVaultCredentialsRotate checks that the first write and read after a rotation
+// succeed on a pool whose login comes from the vault, over both wire protocols.
+func TestClickHouseVaultCredentialsRotate(t *testing.T) {
+	const userRef, passwordRef = "vault.ch#username", "vault.ch#password"
+	admin := trySetupClickHouseStore(t)
+	ctx := context.Background()
+
+	for _, protocol := range []string{clickHouseProtocolNative, clickHouseProtocolHTTP} {
+		cfg := clickhouseTestConfig()
+		cfg.Username, cfg.Password = schemas.NewSecretVar(userRef), schemas.NewSecretVar(passwordRef)
+		if protocol == clickHouseProtocolHTTP {
+			cfg.Protocol = protocol
+			cfg.Port = schemas.NewSecretVar(chTestEnv("BIFROST_TEST_CLICKHOUSE_HTTP_PORT", "8123"))
+		}
+		newUser := func(t *testing.T, password string) string {
+			t.Helper()
+			user := fmt.Sprintf("bf_rot_%d", time.Now().UnixNano())
+			if err := admin.db.Exec(fmt.Sprintf("CREATE USER %s IDENTIFIED BY '%s'", user, password)).Error; err != nil {
+				if os.Getenv("CI") != "" {
+					t.Fatalf("cannot create a user (is CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT set?): %v", err)
+				}
+				t.Skipf("cannot create a user: %v", err)
+			}
+			t.Cleanup(func() { _ = admin.db.Exec("DROP USER IF EXISTS " + user).Error })
+			require.NoError(t, admin.db.Exec("GRANT CURRENT GRANTS ON *.* TO "+user).Error)
+			return user
+		}
+		// openStore returns a store on the vault's current login, plus the function that rotates
+		// the backend only: nothing but a refused login can tell the store about it.
+		openStore := func(t *testing.T, user, password string) (*ClickHouseLogStore, func(user, password string)) {
+			t.Helper()
+			var mu sync.Mutex
+			backend := map[string]string{userRef: user, passwordRef: password}
+			cached := maps.Clone(backend)
+			prevResolve, prevRefresh := schemas.VaultResolveHook, schemas.VaultRefreshHook
+			schemas.VaultResolveHook = func(_ context.Context, value *string) error {
+				mu.Lock()
+				defer mu.Unlock()
+				*value = cached[*value]
+				return nil
+			}
+			schemas.VaultRefreshHook = func(context.Context, ...string) error {
+				mu.Lock()
+				defer mu.Unlock()
+				cached = maps.Clone(backend)
+				return nil
+			}
+			t.Cleanup(func() { schemas.VaultResolveHook, schemas.VaultRefreshHook = prevResolve, prevRefresh })
+			storeCfg := *cfg
+			storeCfg.Username, storeCfg.Password = schemas.NewSecretVar(userRef), schemas.NewSecretVar(passwordRef)
+			store, err := newClickHouseLogStore(ctx, &storeCfg, 0, testLogger{})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close(ctx) })
+			return store.(*ClickHouseLogStore), func(user, password string) {
+				mu.Lock()
+				defer mu.Unlock()
+				backend = map[string]string{userRef: user, passwordRef: password}
+			}
+		}
+		writeAndRead := func(t *testing.T, store *ClickHouseLogStore) {
+			t.Helper()
+			id := fmt.Sprintf("rotated-%d", time.Now().UnixNano())
+			require.NoError(t, store.Create(ctx, chTestLog(id, time.Now().UTC())))
+			got, err := store.FindByID(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, id, got.ID)
+		}
+
+		t.Run(protocol+"/password changed", func(t *testing.T) {
+			user := newUser(t, "one")
+			store, rotate := openStore(t, user, "one")
+			writeAndRead(t, store)
+			require.NoError(t, admin.db.Exec(fmt.Sprintf("ALTER USER %s IDENTIFIED BY 'two'", user)).Error)
+			rotate(user, "two")
+			writeAndRead(t, store)
+
+			sqlDB, err := store.db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxIdleConns(-1)
+			writeAndRead(t, store)
+		})
+
+		t.Run(protocol+"/user replaced", func(t *testing.T) {
+			first, second := newUser(t, "one"), newUser(t, "two")
+			store, rotate := openStore(t, first, "one")
+			writeAndRead(t, store)
+			require.NoError(t, admin.db.Exec("DROP USER "+first).Error)
+			rotate(second, "two")
+			writeAndRead(t, store)
+		})
+	}
 }

@@ -1,15 +1,20 @@
 package postgresconn
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
 
@@ -110,4 +115,172 @@ func getenvDefault(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+// fakeVault serves vault references from a cached copy that lags its backend until refreshed.
+type fakeVault struct {
+	mu        sync.Mutex
+	backend   map[string]string
+	cached    map[string]string
+	refreshes int
+	down      bool
+}
+
+// installFakeVault wires a fakeVault holding secrets as the process-wide vault for the test.
+func installFakeVault(t *testing.T, secrets map[string]string) *fakeVault {
+	t.Helper()
+	v := &fakeVault{backend: map[string]string{}, cached: map[string]string{}}
+	v.rotate(secrets)
+	v.sweep()
+	prevResolve, prevRefresh := schemas.VaultResolveHook, schemas.VaultRefreshHook
+	schemas.VaultResolveHook = func(_ context.Context, value *string) error {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		if v.down {
+			return errors.New("vault unreachable")
+		}
+		*value = v.cached[*value]
+		return nil
+	}
+	schemas.VaultRefreshHook = func(context.Context, ...string) error {
+		v.mu.Lock()
+		v.refreshes++
+		down := v.down
+		v.mu.Unlock()
+		if down {
+			return errors.New("vault unreachable")
+		}
+		v.sweep()
+		return nil
+	}
+	t.Cleanup(func() { schemas.VaultResolveHook, schemas.VaultRefreshHook = prevResolve, prevRefresh })
+	return v
+}
+
+// rotate changes secrets in the backend only.
+func (v *fakeVault) rotate(secrets map[string]string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for ref, value := range secrets {
+		v.backend[ref] = value
+	}
+}
+
+// sweep copies the backend into the cache, as a background refresh does.
+func (v *fakeVault) sweep() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for ref, value := range v.backend {
+		v.cached[ref] = value
+	}
+}
+
+// setDown makes every vault call fail, or work again.
+func (v *fakeVault) setDown(down bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.down = down
+}
+
+// refreshCount returns how many times the backend was asked for fresh values.
+func (v *fakeVault) refreshCount() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.refreshes
+}
+
+// TestVaultCredentialsRotateOnRealPostgres checks that a pool whose login comes from the vault
+// follows a rotation without being reopened.
+func TestVaultCredentialsRotateOnRealPostgres(t *testing.T) {
+	const userRef, passwordRef = "vault.db#username", "vault.db#password"
+	adminCfg := localPostgresConfig()
+	admin := openLocalPostgres(t, BuildDSN(adminCfg), adminCfg)
+
+	newRole := func(t *testing.T, password string) string {
+		t.Helper()
+		role := fmt.Sprintf("bf_rot_%d", time.Now().UnixNano())
+		if err := admin.Exec(fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s'", role, password)).Error; err != nil {
+			t.Skipf("cannot create a role: %v", err)
+		}
+		t.Cleanup(func() { _ = admin.Exec("DROP ROLE IF EXISTS " + role).Error })
+		return role
+	}
+	setPassword := func(t *testing.T, role, password string) {
+		t.Helper()
+		require.NoError(t, admin.Exec(fmt.Sprintf("ALTER ROLE %s PASSWORD '%s'", role, password)).Error)
+	}
+	// open returns a one-connection pool; maxIdle 0 makes every query log in again.
+	open := func(t *testing.T, maxIdle int) *gorm.DB {
+		t.Helper()
+		cfg := localPostgresConfig()
+		cfg.User, cfg.Password = schemas.NewSecretVar(userRef), schemas.NewSecretVar(passwordRef)
+		db, err := Open(BuildDSN(cfg), cfg, gormlogger.Discard)
+		require.NoError(t, err)
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sqlDB.Close() })
+		sqlDB.SetMaxOpenConns(1)
+		sqlDB.SetMaxIdleConns(maxIdle)
+		require.NoError(t, db.Exec("SELECT 1").Error)
+		return db
+	}
+
+	t.Run("a refused login fetches the new password", func(t *testing.T) {
+		role := newRole(t, "one")
+		vault := installFakeVault(t, map[string]string{userRef: role, passwordRef: "one"})
+		db := open(t, 0)
+		vault.rotate(map[string]string{passwordRef: "two"})
+		setPassword(t, role, "two")
+		require.NoError(t, db.Exec("SELECT 1").Error)
+	})
+
+	t.Run("the last working password is used while the server still wants it", func(t *testing.T) {
+		role := newRole(t, "one")
+		vault := installFakeVault(t, map[string]string{userRef: role, passwordRef: "one"})
+		db := open(t, 0)
+		vault.rotate(map[string]string{passwordRef: "two"})
+		vault.sweep()
+		for range 30 {
+			require.NoError(t, db.Exec("SELECT 1").Error)
+			time.Sleep(100 * time.Millisecond)
+		}
+		setPassword(t, role, "two")
+		require.NoError(t, db.Exec("SELECT 1").Error)
+	})
+
+	t.Run("a pooled connection moves to the new user", func(t *testing.T) {
+		first, second := newRole(t, "one"), newRole(t, "two")
+		vault := installFakeVault(t, map[string]string{userRef: first, passwordRef: "one"})
+		db := open(t, 1)
+		vault.rotate(map[string]string{userRef: second, passwordRef: "two"})
+		vault.sweep()
+		require.Eventually(t, func() bool {
+			var user string
+			return db.Raw("SELECT current_user").Scan(&user).Error == nil && user == second
+		}, 15*time.Second, 100*time.Millisecond)
+	})
+
+	t.Run("an unreachable vault leaves the pool working", func(t *testing.T) {
+		role := newRole(t, "one")
+		vault := installFakeVault(t, map[string]string{userRef: role, passwordRef: "one"})
+		db := open(t, 0)
+		vault.setDown(true)
+		for range 30 {
+			require.NoError(t, db.Exec("SELECT 1").Error)
+			time.Sleep(100 * time.Millisecond)
+		}
+	})
+
+	t.Run("a password nobody accepts is reported without hammering the vault", func(t *testing.T) {
+		role := newRole(t, "one")
+		vault := installFakeVault(t, map[string]string{userRef: role, passwordRef: "one"})
+		db := open(t, 0)
+		setPassword(t, role, "unknown")
+		for range 20 {
+			var pgErr *pgconn.PgError
+			require.ErrorAs(t, db.Exec("SELECT 1").Error, &pgErr)
+			require.Equal(t, "28P01", pgErr.Code)
+		}
+		require.Equal(t, 1, vault.refreshCount())
+	})
 }

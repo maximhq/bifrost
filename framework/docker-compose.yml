@@ -42,6 +42,7 @@ services:
       CLICKHOUSE_DB: bifrost
       CLICKHOUSE_USER: bifrost
       CLICKHOUSE_PASSWORD: bifrost_password
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
     ports:
       - "9001:9000"
       - "8123:8123"
