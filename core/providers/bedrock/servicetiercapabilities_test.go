@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 )
 
 func TestBedrockConvertersGateServiceTierByModelCapability(t *testing.T) {
@@ -186,6 +187,59 @@ func TestConverseEgressEchoesServiceTier(t *testing.T) {
 			}
 			if resp.ServiceTier == nil || resp.ServiceTier.Type != *tt.want {
 				t.Errorf("serviceTier = %v, want %q", resp.ServiceTier, *tt.want)
+			}
+		})
+	}
+}
+
+// TestCountTokensDropsServiceTier covers /bedrock/model/{id}/count-tokens: it shares
+// the Converse ingress, so a client that reuses its converse body there sends
+// serviceTier too. CountTokens takes no serviceTier, so the tier must not reach it.
+func TestCountTokensDropsServiceTier(t *testing.T) {
+	schemas.SetCapabilityResolver(func(provider schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+		if provider == schemas.Bedrock && model == "us.amazon.nova-pro-v1:0" {
+			return &schemas.ModelCapabilities{ServiceTiers: []string{"default", "flex", "priority"}}
+		}
+		return nil
+	})
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	for _, tier := range []BedrockServiceTierType{BedrockServiceTierTypePriority, BedrockServiceTierTypeFlex} {
+		t.Run(string(tier), func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ingress := &BedrockCountTokensRequest{ModelID: "bedrock/us.amazon.nova-pro-v1:0"}
+			ingress.Input.Converse = &BedrockConverseRequest{
+				ModelID:     "bedrock/us.amazon.nova-pro-v1:0",
+				ServiceTier: &BedrockServiceTier{Type: tier},
+				Messages: []BedrockMessage{{
+					Role:    BedrockMessageRoleUser,
+					Content: []BedrockContentBlock{{Text: schemas.Ptr("hi")}},
+				}},
+			}
+			bifrostReq, err := ingress.ToBifrostResponsesRequest(ctx)
+			if err != nil {
+				t.Fatalf("ingress conversion failed: %v", err)
+			}
+
+			// The same request on the converse route does send the tier, so the
+			// body below is clean because count-tokens drops it, not the gate.
+			converse, err := ToBedrockResponsesRequest(ctx, bifrostReq)
+			if err != nil {
+				t.Fatalf("converse conversion failed: %v", err)
+			}
+			if converse.ServiceTier == nil || converse.ServiceTier.Type != tier {
+				t.Fatalf("converse service tier = %v, want %q", converse.ServiceTier, tier)
+			}
+
+			body, err := (&BedrockProvider{}).buildCountTokensBody(ctx, bifrostReq)
+			if err != nil {
+				t.Fatalf("count-tokens body failed: %v", err)
+			}
+			if !gjson.GetBytes(body, "input.converse.messages").Exists() {
+				t.Fatalf("expected a converse count body, got %s", body)
+			}
+			if gjson.GetBytes(body, "input.converse.serviceTier").Exists() {
+				t.Errorf("count-tokens body carries serviceTier: %s", body)
 			}
 		})
 	}

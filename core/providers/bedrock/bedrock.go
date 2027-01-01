@@ -4351,6 +4351,8 @@ func (provider *BedrockProvider) buildCountTokensBody(ctx *schemas.BifrostContex
 	if err != nil {
 		return nil, err
 	}
+	// CountTokens takes no serviceTier, and the tier does not change the count.
+	converseReq.ServiceTier = nil
 	countTokensReq.Input.Converse = converseReq
 	body, err := providerUtils.MarshalSorted(countTokensReq)
 	if err != nil {
