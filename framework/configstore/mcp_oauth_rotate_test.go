@@ -549,7 +549,7 @@ func TestRecordOAuthFlowDestination(t *testing.T) {
 	seedRotateOauthConfig(t, s, "cfg-flow", "client", "secret")
 	uid := "user-1"
 	flow := &tables.TableMCPOauthFlow{
-		ID: "flow-1", MCPClientID: "mcp-1", OauthConfigID: "cfg-flow", State: "state-1", CodeVerifier: "verifier-1",
+		ID: "flow-1", TargetKind: schemas.CredentialTargetMCPClient, TargetID: "mcp-1", OauthConfigID: "cfg-flow", State: "state-1", CodeVerifier: "verifier-1",
 		FlowMode: "user", UserID: &uid, Status: "pending", ExpiresAt: time.Now().Add(time.Minute),
 	}
 	require.NoError(t, s.CreateOauthUserSession(ctx, flow))

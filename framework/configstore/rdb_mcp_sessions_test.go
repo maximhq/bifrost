@@ -278,7 +278,8 @@ func TestGetOauthUserSessionByModeIdentityAndTarget_PrefersPending(t *testing.T)
 		{ID: "flow-b-pending-old", State: "state-b", Status: "pending", ExpiresAt: now.Add(time.Hour)},
 		{ID: "flow-c-pending-new", State: "state-c", Status: "pending", ExpiresAt: now.Add(2 * time.Hour)},
 	} {
-		flow.MCPClientID, flow.OauthConfigID, flow.FlowMode, flow.UserID = "mcp-1", "cfg-1", "user", &uid
+		flow.TargetKind, flow.TargetID = schemas.CredentialTargetMCPClient, "mcp-1"
+		flow.OauthConfigID, flow.FlowMode, flow.UserID = "cfg-1", "user", &uid
 		require.NoError(t, store.CreateOauthUserSession(ctx, flow))
 	}
 
