@@ -226,6 +226,12 @@ type MCPSessionsFilterParams struct {
 	// filter ORs `{table}.user_id IN (matched)` into the search WHERE.
 	// Only consulted when Search is non-empty.
 	MatchedUserIDs []string
+	// TargetKind picks the kind of target whose rows are listed. Empty lists
+	// MCP client rows, so a row held for another kind never shows up as one.
+	TargetKind schemas.CredentialTargetKind
+	// TargetIDs exact-matches target_id, for a kind other than MCP client
+	// (MCPClientIDs filters MCP client rows).
+	TargetIDs []string
 }
 
 // MCPPerUserDiscoveryBinding names one caller's discovery on one MCP client:

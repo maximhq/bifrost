@@ -2237,6 +2237,30 @@ export function mcpClientDescriptionIssue(value: string): "tooLong" | "notOneLin
 	return null;
 }
 
+// The OAuth client an MCP client or a relay signs in with. Every field is optional: what is left out is
+// discovered from the server, and a missing client ID is registered dynamically.
+export const oauthConfigFormSchema = z.object({
+	client_id: secretVarSchema.optional(),
+	client_secret: secretVarSchema.optional(),
+	authorize_url: z
+		.string()
+		.optional()
+		.refine((val) => !val || /^https?:\/\/.+$/.test(val), { error: () => i18n.t("validation.authorizeUrlMustStartWithHttpOrHttps") }),
+	token_url: z
+		.string()
+		.optional()
+		.refine((val) => !val || /^https?:\/\/.+$/.test(val), { error: () => i18n.t("validation.tokenUrlMustStartWithHttpOrHttps") }),
+	registration_url: z
+		.string()
+		.optional()
+		.refine((val) => !val || /^https?:\/\/.+$/.test(val), {
+			error: () => i18n.t("validation.registrationUrlMustStartWithHttpOrHttps"),
+		}),
+	scopes: z.array(z.string()).optional(),
+	resource: z.string().optional(),
+	use_client_metadata_document: z.boolean().optional(),
+});
+
 export const mcpClientUpdateSchema = z
 	.object({
 		is_code_mode_client: z.boolean().optional(),
@@ -2337,29 +2361,7 @@ export const mcpClientUpdateSchema = z
 				},
 				{ error: () => i18n.t("validation.wildcardCannotBeCombinedWithSpecificHeaderNames") },
 			),
-		oauth_config: z
-			.object({
-				client_id: secretVarSchema.optional(),
-				client_secret: secretVarSchema.optional(),
-				authorize_url: z
-					.string()
-					.optional()
-					.refine((val) => !val || /^https?:\/\/.+$/.test(val), { error: () => i18n.t("validation.authorizeUrlMustStartWithHttpOrHttps") }),
-				token_url: z
-					.string()
-					.optional()
-					.refine((val) => !val || /^https?:\/\/.+$/.test(val), { error: () => i18n.t("validation.tokenUrlMustStartWithHttpOrHttps") }),
-				registration_url: z
-					.string()
-					.optional()
-					.refine((val) => !val || /^https?:\/\/.+$/.test(val), {
-						error: () => i18n.t("validation.registrationUrlMustStartWithHttpOrHttps"),
-					}),
-				scopes: z.array(z.string()).optional(),
-				resource: z.string().optional(),
-				use_client_metadata_document: z.boolean().optional(),
-			})
-			.optional(),
+		oauth_config: oauthConfigFormSchema.optional(),
 		token_exchange: z
 			.object({
 				audience: z.string().trim().min(1, msg("validation.audienceIsRequired")),
