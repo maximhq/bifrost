@@ -8,6 +8,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -177,9 +178,35 @@ func ToolResultMediaPlaceholder(block ChatContentBlock) string {
 	return MediaPlaceholder(kind, len(data))
 }
 
+// Base64PayloadSize returns the decoded size of valid padded or unpadded base64.
+func Base64PayloadSize(payload string) int {
+	digits := len(payload)
+	for i := 0; i < len(payload); i++ {
+		switch payload[i] {
+		case '\r', '\n', '=':
+			digits--
+		}
+	}
+	return base64.RawStdEncoding.DecodedLen(digits)
+}
+
 // ResponsesToolResultMediaPlaceholder names a Responses media block (image, file or audio); false if block is not media.
 func ResponsesToolResultMediaPlaceholder(block ResponsesMessageContentBlock) (string, bool) {
 	switch {
+	case block.HasFlatAudio() && block.Audio == nil:
+		if block.AudioURL != nil {
+			if mimeType, isBase64, payload, ok := ParseDataURL(*block.AudioURL); ok && isBase64 {
+				digits := 0
+				for _, r := range payload {
+					if r != '=' && !unicode.IsSpace(r) {
+						digits++
+					}
+				}
+				size := base64.RawStdEncoding.DecodedLen(digits)
+				return fmt.Sprintf("[%s, %s returned by the tool, not shown]", mimeType, byteSize(size)), true
+			}
+		}
+		return MediaPlaceholder("audio", 0), true
 	case block.ResponsesInputMessageContentBlockImage != nil:
 		kind, data := "image", ""
 		if url := block.ResponsesInputMessageContentBlockImage.ImageURL; url != nil {

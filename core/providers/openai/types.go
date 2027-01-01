@@ -612,7 +612,7 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 					}
 					block = openAIChatFileContentBlock(block)
 					stripBlockCacheControl := block.CacheControl != nil && !keepCacheControl
-					needsBlockCopy := stripBlockCacheControl || block.Citations != nil || (block.File != nil && (block.File.FileURL != nil || fileNeedsWireRewrite(block.File.FileData, block.File.Filename, block.File.FileType)))
+					needsBlockCopy := stripBlockCacheControl || block.Citations != nil || (block.File != nil && (block.File.FileURL != nil || fileNeedsWireRewrite(block.File.FileData, block.File.Filename, block.File.FileType))) || audioURLShadowedByData(block.InputAudio)
 					if needsBlockCopy {
 						blockCopy := block
 						if stripBlockCacheControl {
@@ -633,6 +633,11 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 							fileCopy.FileData, fileCopy.Filename = openAIWireFile(fileCopy.FileData, fileCopy.Filename, fileCopy.FileType)
 							fileCopy.FileType = nil
 							blockCopy.File = &fileCopy
+						}
+						if audioURLShadowedByData(blockCopy.InputAudio) {
+							audioCopy := *blockCopy.InputAudio
+							audioCopy.URL = ""
+							blockCopy.InputAudio = &audioCopy
 						}
 						contentCopy.ContentBlocks = append(contentCopy.ContentBlocks, blockCopy)
 					} else {
@@ -957,7 +962,7 @@ func (r *OpenAIResponsesRequestInput) MarshalJSON() ([]byte, error) {
 						hasContentModification = true
 					}
 
-					needsBlockCopy := block.CacheControl != nil || block.Citations != nil || block.MediaResolution != nil || block.VideoMetadata != nil || (block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType)) || (block.ResponsesOutputMessageContentText != nil && len(block.ResponsesOutputMessageContentText.Annotations) > 0)
+					needsBlockCopy := block.CacheControl != nil || block.Citations != nil || block.MediaResolution != nil || block.VideoMetadata != nil || (block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType)) || (block.ResponsesOutputMessageContentText != nil && len(block.ResponsesOutputMessageContentText.Annotations) > 0) || responsesAudioURLShadowedByData(block.Audio)
 					if needsBlockCopy {
 						hasContentModification = true
 						blockCopy := block
@@ -988,6 +993,11 @@ func (r *OpenAIResponsesRequestInput) MarshalJSON() ([]byte, error) {
 							fileCopy.FileData, fileCopy.Filename = openAIWireFile(fileCopy.FileData, fileCopy.Filename, fileCopy.FileType)
 							fileCopy.FileType = nil
 							blockCopy.ResponsesInputMessageContentBlockFile = &fileCopy
+						}
+						if responsesAudioURLShadowedByData(blockCopy.Audio) {
+							audioCopy := *blockCopy.Audio
+							audioCopy.URL = ""
+							blockCopy.Audio = &audioCopy
 						}
 						contentCopy.ContentBlocks = append(contentCopy.ContentBlocks, blockCopy)
 					} else {
@@ -1070,7 +1080,7 @@ func (r *OpenAIResponsesRequestInput) MarshalJSON() ([]byte, error) {
 					// Strip CacheControl and FileType from tool message output blocks if needed
 					hasToolModification := hadToolReferences || rewroteFileContent
 					for _, block := range outputBlocks {
-						if block.CacheControl != nil || block.Citations != nil || block.MediaResolution != nil || block.VideoMetadata != nil || responsesBlockHasFileContent(&block) || (block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType)) {
+						if block.CacheControl != nil || block.Citations != nil || block.MediaResolution != nil || block.VideoMetadata != nil || responsesBlockHasFileContent(&block) || (block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType)) || responsesAudioURLShadowedByData(block.Audio) {
 							hasToolModification = true
 							break
 						}
@@ -1080,7 +1090,7 @@ func (r *OpenAIResponsesRequestInput) MarshalJSON() ([]byte, error) {
 						outputCopy := *msg.ResponsesToolMessage.Output
 						outputCopy.ResponsesFunctionToolCallOutputBlocks = make([]schemas.ResponsesMessageContentBlock, len(outputBlocks))
 						for j, block := range outputBlocks {
-							needsBlockCopy := block.CacheControl != nil || block.Citations != nil || block.MediaResolution != nil || block.VideoMetadata != nil || (block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType))
+							needsBlockCopy := block.CacheControl != nil || block.Citations != nil || block.MediaResolution != nil || block.VideoMetadata != nil || (block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType)) || responsesAudioURLShadowedByData(block.Audio)
 							if needsBlockCopy {
 								blockCopy := block
 								blockCopy.CacheControl = nil
@@ -1094,6 +1104,11 @@ func (r *OpenAIResponsesRequestInput) MarshalJSON() ([]byte, error) {
 									fileCopy.FileData, fileCopy.Filename = openAIWireFile(fileCopy.FileData, fileCopy.Filename, fileCopy.FileType)
 									fileCopy.FileType = nil
 									blockCopy.ResponsesInputMessageContentBlockFile = &fileCopy
+								}
+								if responsesAudioURLShadowedByData(blockCopy.Audio) {
+									audioCopy := *blockCopy.Audio
+									audioCopy.URL = ""
+									blockCopy.Audio = &audioCopy
 								}
 								outputCopy.ResponsesFunctionToolCallOutputBlocks[j] = blockCopy
 							} else {
@@ -1296,6 +1311,9 @@ func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl, keepThou
 			if block.File != nil && fileNeedsWireRewrite(block.File.FileData, block.File.Filename, block.File.FileType) {
 				return true
 			}
+			if audioURLShadowedByData(block.InputAudio) {
+				return true
+			}
 			if chatBlockHasFileContent(&block) {
 				return true
 			}
@@ -1320,6 +1338,21 @@ func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl, keepThou
 	return false
 }
 
+// audioURLShadowedByData reports an input_audio block that carries both inline data and a url.
+// Data wins on every route that reads the url (the Gemini resolver only fetches URL-only audio),
+// so the url is dropped from the OpenAI wire, which has no such field: a client that sends both
+// keeps sending OpenAI exactly what it did before input_audio.url existed. URL-only audio is left
+// as it is, like file_url, so the upstream answers for a reference it cannot take.
+func audioURLShadowedByData(audio *schemas.ChatInputAudio) bool {
+	return audio != nil && audio.Data != "" && audio.URL != ""
+}
+
+// responsesAudioURLShadowedByData is audioURLShadowedByData for Responses input_audio blocks:
+// OpenAI's Responses input_audio takes only data and format, so a url beside data is dropped.
+func responsesAudioURLShadowedByData(audio *schemas.ResponsesInputMessageContentBlockAudio) bool {
+	return audio != nil && audio.Data != "" && audio.URL != ""
+}
+
 // Helper function to check if a responses message has any CacheControl fields or FileType in file blocks
 func hasFieldsToStripInResponsesMessage(msg schemas.ResponsesMessage) bool {
 	// Check message-level CacheControl (used by Anthropic for function_call/function_call_output messages)
@@ -1336,6 +1369,9 @@ func hasFieldsToStripInResponsesMessage(msg schemas.ResponsesMessage) bool {
 			}
 			// Gemini's per-part media resolution and video metadata; OpenAI 400s on the unknown parameters.
 			if block.MediaResolution != nil || block.VideoMetadata != nil {
+				return true
+			}
+			if responsesAudioURLShadowedByData(block.Audio) {
 				return true
 			}
 			if block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType) {
@@ -1388,6 +1424,9 @@ func hasFieldsToStripInResponsesMessage(msg schemas.ResponsesMessage) bool {
 					return true
 				}
 				if block.MediaResolution != nil || block.VideoMetadata != nil {
+					return true
+				}
+				if responsesAudioURLShadowedByData(block.Audio) {
 					return true
 				}
 				if block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType) {

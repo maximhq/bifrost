@@ -2,12 +2,14 @@ package gemini
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"reflect"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -5612,6 +5614,192 @@ func convertResponsesToolChoiceToGemini(toolChoice *schemas.ResponsesToolChoice)
 	return config
 }
 
+// ResponsesMessageDropsContentAudio reports whether converting msg for Gemini
+// (generateContent when interactions is false, Interactions when true) discards
+// audio blocks in msg.Content. Audio resolvers and Vertex's gs:// pass skip
+// these messages so a dead or untypeable URL never fails a request that would
+// not send it. ctx and model choose the model family, as WithoutClaudeReasoningItems does.
+func ResponsesMessageDropsContentAudio(ctx *schemas.BifrostContext, model string, msg *schemas.ResponsesMessage, interactions bool) bool {
+	if msg == nil {
+		return true
+	}
+	if providerUtils.IsClaudeReasoningItem(msg) {
+		// Both converters first remove Claude-signed reasoning, including items with no type,
+		// unless the model is Claude. The Interactions converter has no ctx, so it reads the
+		// family from the model name alone.
+		familyCtx := ctx
+		if interactions {
+			familyCtx = nil
+		}
+		if !schemas.IsAnthropicModelFamily(familyCtx, model) {
+			return true
+		}
+	}
+	if interactions {
+		// Only ordinary messages send msg.Content as blocks. Every other item, such as a
+		// function_call, is built from its own fields.
+		return interactionsKeepsOnlyText(msg) || (msg.Type != nil && *msg.Type != schemas.ResponsesMessageTypeMessage)
+	}
+	// generateContent handles reasoning (with ResponsesReasoning != nil) before
+	// system/developer, and system/developer before tool outputs. A reasoning item
+	// with nil ResponsesReasoning falls through to ordinary content conversion.
+	if msg.Type != nil && *msg.Type == schemas.ResponsesMessageTypeReasoning && msg.ResponsesReasoning != nil {
+		return true
+	}
+	if msg.Role != nil && (*msg.Role == schemas.ResponsesInputMessageRoleSystem || *msg.Role == schemas.ResponsesInputMessageRoleDeveloper) {
+		return false
+	}
+	return isFunctionOutputMessage(msg)
+}
+
+// ResolveResponsesAudioURLs returns request with URL-only audio in message content
+// replaced by inline data. It does network I/O, so provider methods call it before
+// ToGeminiResponsesRequest and the converter stays pure. A request with no URL-only
+// audio comes back unchanged, with no allocation. Function tool output audio, reasoning
+// items with ResponsesReasoning and trailing items the converter trims are left alone:
+// Gemini never gets their content audio, so a dead URL must not fail the request.
+func ResolveResponsesAudioURLs(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, error) {
+	return resolveResponsesRequestAudioURLs(ctx, request, false)
+}
+
+// resolveInteractionsAudioURLs is ResolveResponsesAudioURLs for an Interactions body. It
+// skips messages whose content audio the Interactions converter drops, so a dead URL
+// there cannot fail a request that would never send it.
+func resolveInteractionsAudioURLs(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, error) {
+	return resolveResponsesRequestAudioURLs(ctx, request, true)
+}
+
+func resolveResponsesRequestAudioURLs(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, interactions bool) (*schemas.BifrostResponsesRequest, error) {
+	if request == nil || !responsesInputHasAudioURL(ctx, request.Model, request.Input, interactions) {
+		return request, nil
+	}
+	// The converter normalizes Model in place and callers read it back for the
+	// upstream URL, so it has to change on their request and not only on the copy.
+	request.Model = NormalizeModelName(request.Model)
+	retained := len(request.Input)
+	if !interactions {
+		retained = RetainedResponsesInputLen(ctx, request)
+		if !responsesInputHasAudioURL(ctx, request.Model, request.Input[:retained], interactions) {
+			return request, nil
+		}
+	}
+	input, err := resolveResponsesAudioURLs(ctx, request.Model, request.Input, retained, NewAudioURLBudget(), interactions)
+	if err != nil {
+		return nil, err
+	}
+	resolved := *request
+	resolved.Input = input
+	return &resolved, nil
+}
+
+func isFunctionOutputMessage(msg *schemas.ResponsesMessage) bool {
+	return msg.Type != nil && *msg.Type == schemas.ResponsesMessageTypeFunctionCallOutput && msg.ResponsesToolMessage != nil
+}
+
+func responsesBlocksHaveAudioURL(blocks []schemas.ResponsesMessageContentBlock) bool {
+	for i := range blocks {
+		if audio := blocks[i].Audio; blocks[i].Type == schemas.ResponsesInputMessageContentBlockTypeAudio && audio != nil && audio.Data == "" && audio.URL != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func responsesInputHasAudioURL(ctx *schemas.BifrostContext, model string, input []schemas.ResponsesMessage, interactions bool) bool {
+	for i := range input {
+		msg := &input[i]
+		if !ResponsesMessageDropsContentAudio(ctx, model, msg, interactions) && msg.Content != nil && responsesBlocksHaveAudioURL(msg.Content.ContentBlocks) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveResponsesAudioURLs returns a copy of messages with URL-only audio
+// downloaded into Data, charging every download to budget. Only the messages that
+// change are copied, and nested content is copied before it changes, so a retry
+// still sees the original request. Messages past limit and messages whose content
+// audio the converter drops are skipped.
+func resolveResponsesAudioURLs(ctx *schemas.BifrostContext, model string, messages []schemas.ResponsesMessage, limit int, budget *AudioURLBudget, interactions bool) ([]schemas.ResponsesMessage, error) {
+	resolved := slices.Clone(messages)
+	for msgIndex := range resolved[:limit] {
+		msg := &resolved[msgIndex]
+		if ResponsesMessageDropsContentAudio(ctx, model, msg, interactions) {
+			continue
+		}
+		if msg.Content != nil && responsesBlocksHaveAudioURL(msg.Content.ContentBlocks) {
+			blocks, err := resolveResponsesAudioBlocks(ctx, msg.Content.ContentBlocks, budget, fmt.Sprintf("input[%d].content", msgIndex))
+			if err != nil {
+				return nil, err
+			}
+			content := *msg.Content
+			content.ContentBlocks = blocks
+			msg.Content = &content
+		}
+	}
+	return resolved, nil
+}
+
+func resolveResponsesAudioBlocks(ctx context.Context, blocks []schemas.ResponsesMessageContentBlock, budget *AudioURLBudget, location string) ([]schemas.ResponsesMessageContentBlock, error) {
+	resolved := slices.Clone(blocks)
+	for blockIndex := range resolved {
+		block := &resolved[blockIndex]
+		if block.Type != schemas.ResponsesInputMessageContentBlockTypeAudio || block.Audio == nil || block.Audio.Data != "" || block.Audio.URL == "" {
+			continue
+		}
+		audio := *block.Audio
+		audioData, audioType, err := budget.fetch(ctx, audio.URL, fmt.Sprintf("%s[%d]", location, blockIndex))
+		if err != nil {
+			return nil, err
+		}
+		audio.Data = audioData
+		// Without a format the converter labels the audio audio/mpeg; the download knows better.
+		if strings.TrimSpace(audio.Format) == "" && audioType != "" {
+			audio.Format = audioType
+		}
+		block.Audio = &audio
+	}
+	return resolved, nil
+}
+
+// trimTrailingResponsesInput applies every trailing trim generateContent needs for provider.
+func trimTrailingResponsesInput(messages []schemas.ResponsesMessage, provider schemas.ModelProvider, caps schemas.ModelCaps) []schemas.ResponsesMessage {
+	messages = trimTrailingAssistantPrefill(messages, caps)
+	if provider == schemas.Vertex {
+		messages = trimVertexOrphanedReasoning(messages, caps)
+	}
+	return messages
+}
+
+// generateContentInput returns the items of request.Input that reach the generateContent
+// converter's trailing trims, in order: effort-only system items and Claude-signed
+// reasoning are dropped first.
+func generateContentInput(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) []schemas.ResponsesMessage {
+	return providerUtils.WithoutClaudeReasoningItems(ctx, NormalizeModelName(request.Model), request.HoistPerMessageEffort().Input)
+}
+
+// RetainedResponsesInputLen returns the prefix length of request.Input that the
+// generateContent converter keeps after its trailing trims. ResolveResponsesAudioURLs and
+// Vertex's gs:// pass use it to skip items the converter discards. The converter drops some
+// items before it trims, so the trim runs on what is left and the result is mapped back to
+// an index in request.Input.
+func RetainedResponsesInputLen(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) int {
+	if request == nil {
+		return 0
+	}
+	caps := schemas.ResolveModelCaps(request.Provider, NormalizeModelName(schemas.ResolveCanonicalModel(ctx, NormalizeModelName(request.Model))))
+	input := generateContentInput(ctx, request)
+	retained := len(trimTrailingResponsesInput(input, request.Provider, caps))
+	if len(input) == len(request.Input) {
+		return retained
+	}
+	prefix := *request
+	return sort.Search(len(request.Input), func(n int) bool {
+		prefix.Input = request.Input[:n]
+		return len(generateContentInput(ctx, &prefix)) >= retained
+	})
+}
+
 // convertResponsesMessagesToGeminiContents converts Responses messages to Gemini contents.
 // model is used to gate features that are only valid on Gemini 3+ (e.g. multimodal function
 // responses, where a tool returns images/files nested in functionResponse.parts). provider
@@ -5830,10 +6018,7 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 	// ToBedrockResponsesRequest; this is that trim for Gemini. The gate differs: Bedrock keys on
 	// IsAnthropicModelFamily because a Bedrock target may be a Claude model, which is never true
 	// here, so the default is a flat false and only a datasheet record can turn it back on.
-	messages = trimTrailingAssistantPrefill(messages, caps)
-	if provider == schemas.Vertex {
-		messages = trimVertexOrphanedReasoning(messages, caps)
-	}
+	messages = trimTrailingResponsesInput(messages, provider, caps)
 
 	// if only system / developer message is there, convert it to user message (since openai allows it)
 	if len(messages) == 1 && messages[0].Role != nil && (*messages[0].Role == schemas.ResponsesInputMessageRoleSystem || *messages[0].Role == schemas.ResponsesInputMessageRoleDeveloper) {
@@ -5990,7 +6175,7 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 		}
 
 		// Check if this is a function call output message
-		isFunctionOutput := msg.Type != nil && *msg.Type == schemas.ResponsesMessageTypeFunctionCallOutput && msg.ResponsesToolMessage != nil
+		isFunctionOutput := isFunctionOutputMessage(&msg)
 
 		// If we have pending function responses and current message is NOT a function output,
 		// flush the pending responses as a single Content (for parallel function calling)
@@ -6140,8 +6325,12 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 								textParts = append(textParts, *block.Text)
 								continue
 							}
-							if !supportsMultimodalToolOutput {
-								// Older models reject media here; name it instead.
+							// Older models reject media here, and no model takes audio in
+							// functionResponse.parts (images, PDF and plain text only); name it instead.
+							// Audio is judged by the block's type, so an image block that also carries
+							// a stray input_audio field still goes out as the image.
+							isAudio := (block.Type == schemas.ResponsesInputMessageContentBlockTypeAudio && block.Audio != nil) || block.HasFlatAudio()
+							if !supportsMultimodalToolOutput || isAudio {
 								if placeholder, isMedia := schemas.ResponsesToolResultMediaPlaceholder(block); isMedia {
 									textParts = append(textParts, placeholder)
 								}
@@ -6417,6 +6606,9 @@ func buildGeminiPartFromContentBlock(block schemas.ResponsesMessageContentBlock,
 	case schemas.ResponsesInputMessageContentBlockTypeAudio:
 		// Either input_audio shape: the nested object, or a flat audio_url data URL.
 		if audioData, audioFormat, ok := block.InlineAudio(); ok {
+			if audioData == "" && block.Audio != nil && block.Audio.URL != "" {
+				return nil, errUnresolvedAudioURL
+			}
 			// Decode base64 audio data (handles both standard and URL-safe base64)
 			decodedData, err := decodeBase64StringToBytes(audioData)
 			if err != nil {

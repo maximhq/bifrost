@@ -285,3 +285,34 @@ func TestPromptAndResourceForLog(t *testing.T) {
 	assert.Equal(t, placeholder, blobs[1].(mcp.BlobResourceContents).Blob)
 	assert.Equal(t, MediaPlaceholder(MCPAppsMimeType, len("not base64!")), blobs[2].(mcp.BlobResourceContents).Blob)
 }
+
+func TestFlatToolAudioPlaceholderExcludesPadding(t *testing.T) {
+	block := ResponsesMessageContentBlock{
+		Type:     ResponsesInputMessageContentBlockTypeAudio,
+		AudioURL: Ptr("data:audio/wav;base64,UklGRg=="),
+	}
+	got, ok := ResponsesToolResultMediaPlaceholder(block)
+	require.True(t, ok)
+	assert.Equal(t, "[audio/wav, 4 bytes returned by the tool, not shown]", got)
+}
+
+func TestFlatToolAudioPlaceholderWrappedSize(t *testing.T) {
+	for payload, size := range map[string]int{
+		"QUJD":                                 3,
+		"Q U\tJ\r\nD ":                         3,
+		"QUI=":                                 2,
+		"Q\tU I\f=\n":                          2,
+		"QQ==":                                 1,
+		"Q Q\t=\r\n =\t":                       1,
+		"\t \v\u00a0":                          0,
+		"Uk\r\nlGRg=\r\n=\n":                   4,
+		"-_8":                                  2,
+		"\r\n":                                 0,
+		strings.Repeat("A", 1366) + "=\r\n=\n": 1024,
+	} {
+		block := ResponsesMessageContentBlock{Type: ResponsesInputMessageContentBlockTypeAudio, AudioURL: Ptr("data:audio/wav;base64," + payload)}
+		got, ok := ResponsesToolResultMediaPlaceholder(block)
+		require.True(t, ok)
+		assert.Equal(t, "[audio/wav, "+byteSize(size)+" returned by the tool, not shown]", got)
+	}
+}

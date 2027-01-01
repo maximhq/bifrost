@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -11,6 +12,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -285,8 +287,12 @@ func TestFetchAndEncodeURL_UsesProviderProxy(t *testing.T) {
 
 	t.Run("the size limit applies to the decoded resource", func(t *testing.T) {
 		_, _, err := FetchAndEncodeURL(proxyCtx(t), "http://203.0.113.10/huge-gzip.png")
-		if err == nil || !strings.Contains(err.Error(), "limit") {
-			t.Fatalf("expected the decoded size to be refused by the limit, got %v", err)
+		if err == nil || !errors.Is(err, ErrFetchedBodyTooLarge) {
+			t.Fatalf("expected ErrFetchedBodyTooLarge, got %v", err)
+		}
+		want := fmt.Sprintf("resource at %q exceeds %d-byte limit", "http://203.0.113.10/huge-gzip.png", maxFetchBytes)
+		if err.Error() != want {
+			t.Fatalf("err.Error() = %q, want %q", err.Error(), want)
 		}
 	})
 
@@ -339,6 +345,216 @@ func TestFetchAndEncodeURL_UsesProviderProxy(t *testing.T) {
 		_, _, err := FetchAndEncodeURL(t.Context(), proxy.URL+"/img.png")
 		if err == nil || !strings.Contains(err.Error(), "non-public address") {
 			t.Fatalf("expected the loopback proxy address itself to be refused as a direct target, got %v", err)
+		}
+	})
+}
+
+// TestFetchAndEncodeURLWithLimit pins that a caller-supplied byte limit applies to both
+// plain and gzip-encoded bodies, stops reading on the wire once exceeded, caps limits
+// above maxFetchBytes at maxFetchBytes, refuses non-positive limits before dialing, and
+// returns an error matching ErrFetchedBodyTooLarge without disturbing non-2xx or redirects.
+func TestFetchAndEncodeURLWithLimit(t *testing.T) {
+	const smallLimit = 1024
+	var hits atomic.Int32
+
+	gzipOf := func(payload []byte) []byte {
+		var b bytes.Buffer
+		gz := gzip.NewWriter(&b)
+		_, _ = gz.Write(payload)
+		_ = gz.Close()
+		return b.Bytes()
+	}
+	incompressible := func(n int) []byte {
+		b := make([]byte, n)
+		rng := rand.New(rand.NewPCG(7, 11))
+		for i := range b {
+			b[i] = byte(rng.Uint32())
+		}
+		return b
+	}
+
+	proxy := proxytest.ForwardProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/exact-plain":
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write(bytes.Repeat([]byte("a"), smallLimit))
+		case "/over-plain":
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write(bytes.Repeat([]byte("a"), smallLimit+1))
+		case "/exact-gzip":
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(gzipOf(bytes.Repeat([]byte("b"), smallLimit)))
+		case "/over-decoded-gzip":
+			// Small on the wire, larger than smallLimit once decoded.
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(gzipOf(bytes.Repeat([]byte("b"), smallLimit+1)))
+		case "/over-wire-gzip":
+			// Incompressible payload so the wire form itself exceeds smallLimit.
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(gzipOf(incompressible(smallLimit + 512)))
+		case "/over-max-gzip":
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(gzipOf(make([]byte, maxFetchBytes+1)))
+		case "/not-found":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write(bytes.Repeat([]byte("not found\n"), 200))
+		case "/redirect-large-body":
+			w.Header().Set("Location", "http://203.0.113.10/exact-plain")
+			w.WriteHeader(http.StatusFound)
+			_, _ = w.Write(bytes.Repeat([]byte("redirecting...\n"), 200))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	proxyCtx := func(t *testing.T) context.Context {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		t.Cleanup(cancel)
+		return context.WithValue(ctx, schemas.BifrostContextKeyProviderProxyConfig, &schemas.ProxyConfig{
+			Type: schemas.HTTPProxy,
+			URL:  schemas.NewSecretVar(proxy.URL),
+		})
+	}
+
+	t.Run("plain body at limit succeeds", func(t *testing.T) {
+		mediaType, encoded, err := FetchAndEncodeURLWithLimit(proxyCtx(t), "http://203.0.113.10/exact-plain", smallLimit)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if mediaType != "audio/wav" {
+			t.Fatalf("mediaType = %q, want audio/wav", mediaType)
+		}
+		if want := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("a"), smallLimit)); encoded != want {
+			t.Fatalf("encoded body mismatch")
+		}
+	})
+
+	t.Run("plain body one byte over limit fails with ErrFetchedBodyTooLarge", func(t *testing.T) {
+		_, _, err := FetchAndEncodeURLWithLimit(proxyCtx(t), "http://203.0.113.10/over-plain", smallLimit)
+		if !errors.Is(err, ErrFetchedBodyTooLarge) {
+			t.Fatalf("err = %v, want ErrFetchedBodyTooLarge", err)
+		}
+		if want := fmt.Sprintf("resource at %q exceeds %d-byte limit", "http://203.0.113.10/over-plain", smallLimit); err.Error() != want {
+			t.Fatalf("err.Error() = %q, want %q", err.Error(), want)
+		}
+	})
+
+	t.Run("chunked plain body over limit stops reading on the wire", func(t *testing.T) {
+		var wireWritten atomic.Int64
+		// proxytest.ForwardProxy buffers handler output in httptest.ResponseRecorder,
+		// so drive the CONNECT tunnel directly to measure real wire bytes sent before
+		// the client closes the socket.
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect {
+				http.Error(w, "expected CONNECT", http.StatusMethodNotAllowed)
+				return
+			}
+			conn, buffered, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = conn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
+			if _, err := http.ReadRequest(bufio.NewReader(io.MultiReader(buffered.Reader, conn))); err != nil {
+				return
+			}
+			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nTransfer-Encoding: chunked\r\n\r\n"))
+			chunk := "400\r\n" + strings.Repeat("x", 1024) + "\r\n"
+			for range 8192 { // 8 MiB total if never closed
+				n, err := io.WriteString(conn, chunk)
+				wireWritten.Add(int64(n))
+				if err != nil {
+					return
+				}
+			}
+			_, _ = io.WriteString(conn, "0\r\n\r\n")
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		ctx = context.WithValue(ctx, schemas.BifrostContextKeyProviderProxyConfig, &schemas.ProxyConfig{
+			Type: schemas.HTTPProxy,
+			URL:  schemas.NewSecretVar(srv.URL),
+		})
+		_, _, err := FetchAndEncodeURLWithLimit(ctx, "http://203.0.113.10/streamed-plain", smallLimit)
+		if !errors.Is(err, ErrFetchedBodyTooLarge) {
+			t.Fatalf("err = %v, want ErrFetchedBodyTooLarge", err)
+		}
+		if written := wireWritten.Load(); written >= 2<<20 {
+			t.Fatalf("server wrote %d bytes of 8 MiB stream; expected client to stop reading near %d-byte limit", written, smallLimit)
+		}
+	})
+
+	t.Run("gzip body at decoded limit succeeds", func(t *testing.T) {
+		_, encoded, err := FetchAndEncodeURLWithLimit(proxyCtx(t), "http://203.0.113.10/exact-gzip", smallLimit)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if want := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("b"), smallLimit)); encoded != want {
+			t.Fatalf("encoded body mismatch")
+		}
+	})
+
+	t.Run("gzip body over decoded limit fails with ErrFetchedBodyTooLarge", func(t *testing.T) {
+		_, _, err := FetchAndEncodeURLWithLimit(proxyCtx(t), "http://203.0.113.10/over-decoded-gzip", smallLimit)
+		if !errors.Is(err, ErrFetchedBodyTooLarge) {
+			t.Fatalf("err = %v, want ErrFetchedBodyTooLarge", err)
+		}
+		if want := fmt.Sprintf("resource at %q exceeds %d-byte limit", "http://203.0.113.10/over-decoded-gzip", smallLimit); err.Error() != want {
+			t.Fatalf("err.Error() = %q, want %q", err.Error(), want)
+		}
+	})
+
+	t.Run("gzip body over wire limit fails with ErrFetchedBodyTooLarge", func(t *testing.T) {
+		_, _, err := FetchAndEncodeURLWithLimit(proxyCtx(t), "http://203.0.113.10/over-wire-gzip", smallLimit)
+		if !errors.Is(err, ErrFetchedBodyTooLarge) {
+			t.Fatalf("err = %v, want ErrFetchedBodyTooLarge", err)
+		}
+	})
+
+	t.Run("limit above maxFetchBytes is capped at maxFetchBytes", func(t *testing.T) {
+		_, _, err := FetchAndEncodeURLWithLimit(proxyCtx(t), "http://203.0.113.10/over-max-gzip", int(maxFetchBytes)*2)
+		if !errors.Is(err, ErrFetchedBodyTooLarge) {
+			t.Fatalf("err = %v, want ErrFetchedBodyTooLarge", err)
+		}
+		if want := fmt.Sprintf("resource at %q exceeds %d-byte limit", "http://203.0.113.10/over-max-gzip", maxFetchBytes); err.Error() != want {
+			t.Fatalf("err.Error() = %q, want %q", err.Error(), want)
+		}
+	})
+
+	t.Run("non-positive limit refuses before dialing", func(t *testing.T) {
+		hits.Store(0)
+		for _, limit := range []int{0, -10} {
+			_, _, err := FetchAndEncodeURLWithLimit(proxyCtx(t), "http://203.0.113.10/exact-plain", limit)
+			if !errors.Is(err, ErrFetchedBodyTooLarge) {
+				t.Fatalf("limit=%d: err = %v, want ErrFetchedBodyTooLarge", limit, err)
+			}
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("proxy saw %d hits for non-positive limit, want 0", hits.Load())
+		}
+	})
+
+	t.Run("non-2xx response with body larger than small limit keeps non-2xx error", func(t *testing.T) {
+		_, _, err := FetchAndEncodeURLWithLimit(proxyCtx(t), "http://203.0.113.10/not-found", 16)
+		if err == nil || !strings.Contains(err.Error(), "non-2xx status 404") {
+			t.Fatalf("err = %v, want non-2xx status 404", err)
+		}
+	})
+
+	t.Run("redirect with body larger than small limit still follows redirect", func(t *testing.T) {
+		_, encoded, err := FetchAndEncodeURLWithLimit(proxyCtx(t), "http://203.0.113.10/redirect-large-body", smallLimit)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if want := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("a"), smallLimit)); encoded != want {
+			t.Fatalf("encoded body mismatch after redirect")
 		}
 	})
 }
