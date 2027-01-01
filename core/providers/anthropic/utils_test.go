@@ -505,7 +505,8 @@ func TestNormalizeSchemaForAnthropic(t *testing.T) {
 // TestNormalizeSchemaForAnthropicMovesTypeKeywordsIntoBranches covers a type
 // list split into anyOf: keywords that apply to one type (items, properties,
 // minLength, ...) go into that type's branch, since Anthropic refuses them
-// beside anyOf ("For 'anyOf', 'items' is not supported"). Both the map-based
+// beside anyOf ("For 'anyOf', 'items' is not supported"). A node that has its
+// own anyOf keeps it, and the keywords go into its branches. Both the map-based
 // and the raw normalizer must give the same result.
 func TestNormalizeSchemaForAnthropicMovesTypeKeywordsIntoBranches(t *testing.T) {
 	tests := []struct {
@@ -554,6 +555,34 @@ func TestNormalizeSchemaForAnthropicMovesTypeKeywordsIntoBranches(t *testing.T) 
 				`"properties":{"ids":{"type":["array","null"],"items":{"type":"string"}}}}`,
 			expected: `{"type":"object","additionalProperties":false,"required":["ids"],` +
 				`"properties":{"ids":{"anyOf":[{"type":"array","items":{"type":"string"}},{"type":"null"}]}}}`,
+		},
+		{
+			name: "node with its own anyOf keeps it and moves items into the array branch",
+			input: `{"type":["array","null"],"items":{"type":"string"},` +
+				`"anyOf":[{"type":"array"},{"type":"null"}]}`,
+			expected: `{"anyOf":[{"type":"array","items":{"type":"string"}},{"type":"null"}]}`,
+		},
+		{
+			name: "own anyOf branches keep their keywords and take the enum of their type",
+			input: `{"type":["string","null"],"enum":["a","b",null],"maxLength":5,"pattern":"^.$",` +
+				`"anyOf":[{"type":"string","pattern":"^[ab]$"},{"type":"null"}]}`,
+			expected: `{"anyOf":[` +
+				`{"type":"string","pattern":"^[ab]$","maxLength":5,"enum":["a","b"]},` +
+				`{"type":"null"}]}`,
+		},
+		{
+			name: "own anyOf branch with a type list is split after taking the keywords",
+			input: `{"type":["array","null"],"items":{"type":["integer","null"]},` +
+				`"anyOf":[{"type":["array","null"],"minItems":1}]}`,
+			expected: `{"anyOf":[{"anyOf":[` +
+				`{"type":"array","minItems":1,"items":{"anyOf":[{"type":"integer"},{"type":"null"}]}},` +
+				`{"type":"null"}]}]}`,
+		},
+		{
+			name: "own anyOf with a branch that declares no type leaves the keywords on the node",
+			input: `{"type":["array","null"],"items":{"type":"string"},` +
+				`"anyOf":[{"$ref":"#/$defs/ids"},{"type":"null"}]}`,
+			expected: `{"items":{"type":"string"},"anyOf":[{"$ref":"#/$defs/ids"},{"type":"null"}]}`,
 		},
 	}
 
