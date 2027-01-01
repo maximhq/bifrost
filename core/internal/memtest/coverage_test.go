@@ -166,7 +166,13 @@ var reviewedSites = map[string]siteReview{
 	"anthropic.NormalizeSchemaForAnthropicRaw": {
 		status: elementSized,
 		reason: "writes accumulate into small local values (a single schema branch, an enum array), " +
-			"never the request body; the quadratic term is in enum cardinality, which is schema-bounded",
+			"never the request body; the quadratic term is in enum cardinality, which is schema-bounded. " +
+			"The schema node itself is rewritten only in loops over the fixed type-specific keyword lists",
+	},
+	"anthropic.typeKeywordsIntoOwnAnyOfRaw": {
+		status: elementSized,
+		reason: "each write goes into a copy of one anyOf branch, its enum array or the local branch list, " +
+			"never the schema node or the request body",
 	},
 	"mistral.normalizeMistralStreamContent": {
 		status: elementSized,
