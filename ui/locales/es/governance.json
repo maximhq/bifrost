@@ -656,6 +656,7 @@
 		"updated": "Se guardó {{name}}",
 		"detailTitle": "Detalles de {{name}}",
 		"detailDescription": "El nombre de {{name}} y los límites con los que se financia.",
+		"parentHelp": "Opcional. Los presupuestos y límites de tasa de {{parent}} también se aplican a {{name}}.",
 		"budgetLimits": "Límites de presupuesto",
 		"calendarAlignHelp": "Al activar la alineación con el calendario, el uso del presupuesto de este registro se restablecerá a <bold0>$0.00</bold0> y los contadores de límite de tasa de tokens/solicitudes a <bold1>0</bold1>; después, cada fecha de restablecimiento se ajustará al inicio de su período actual (p. ej., inicio del día, la semana, el mes o el año). El restablecimiento del uso no se puede deshacer, pero la alineación con el calendario se puede desactivar más adelante. Esto se aplicará al guardar.",
 		"save": "Guardar"

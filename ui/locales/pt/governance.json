@@ -656,6 +656,7 @@
 		"updated": "{{name}} guardado",
 		"detailTitle": "Detalhes de {{name}}",
 		"detailDescription": "O nome de {{name}} e os limites com que se financia.",
+		"parentHelp": "Opcional. Os orçamentos e limites de taxa de {{parent}} também se aplicam a {{name}}.",
 		"budgetLimits": "Limites de orçamento",
 		"calendarAlignHelp": "Ativar o alinhamento ao calendário redefine a utilização do orçamento para <bold0>$0.00</bold0> e os contadores de limite de taxa de tokens/pedidos para <bold1>0</bold1> para este registo, e depois ajusta cada data de reinício ao início do respetivo período atual (ex.: início do dia, da semana, do mês ou do ano). A reposição da utilização não pode ser anulada, mas o alinhamento ao calendário pode ser desativado mais tarde. Isto entra em vigor quando guardar.",
 		"save": "Guardar"

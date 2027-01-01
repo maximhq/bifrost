@@ -656,6 +656,7 @@
 		"updated": "Salvato: {{name}}",
 		"detailTitle": "Dettagli: {{name}}",
 		"detailDescription": "Il nome e i limiti propri di questo elemento {{name}}.",
+		"parentHelp": "Facoltativo. I budget e i limiti di frequenza di {{parent}} si applicano anche a {{name}}.",
 		"budgetLimits": "Limiti di budget",
 		"calendarAlignHelp": "L'attivazione dell'allineamento al calendario reimposterà l'utilizzo del budget a <bold0>$0.00</bold0> e i contatori dei limiti di frequenza di token/richieste a <bold1>0</bold1> per questo record, quindi allineerà ciascuna data di reimpostazione all'inizio del relativo periodo corrente (ad es. inizio del giorno, della settimana, del mese o dell'anno). La reimpostazione dell'utilizzo non può essere annullata, ma l'allineamento al calendario può essere disattivato in seguito. Questa modifica avrà effetto quando salvi.",
 		"save": "Salva"

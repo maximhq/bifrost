@@ -656,6 +656,7 @@
 		"updated": "Saved {{name}}",
 		"detailTitle": "{{name}} Details",
 		"detailDescription": "The {{name}}'s name and the limits it funds itself with.",
+		"parentHelp": "Optional. The {{parent}}'s budgets and rate limits also apply to this {{name}}.",
 		"budgetLimits": "Budget Limits",
 		"calendarAlignHelp": "Enabling calendar alignment will reset budget usage to <bold0>$0.00</bold0> and token/request rate-limit counters to <bold1>0</bold1> for this record, then snap each reset date to the start of its current period (e.g. start of day, week, month, or year). The usage reset cannot be undone, but calendar alignment can be turned off later. This will take effect when you save.",
 		"save": "Save"

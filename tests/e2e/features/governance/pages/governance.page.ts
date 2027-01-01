@@ -152,7 +152,7 @@ export class GovernancePage extends BasePage {
     await this.saveOssDetailSheet(type)
   }
 
-  /** Saves the OSS detail form, keeping usage when a changed budget asks about it. */
+  /** Saves the OSS detail form, keeping usage when a changed budget asks about it. Saving closes the sheet. */
   private async saveOssDetailSheet(type: BuiltInType): Promise<void> {
     const prefix = PREFIX[type]
     const sheet = this.detailSheet(type)
@@ -163,11 +163,22 @@ export class GovernancePage extends BasePage {
     await preserve.or(this.getToast('success')).first().waitFor()
     if (await preserve.isVisible()) await preserve.click()
     await this.waitForSuccessToast()
+    await expect(sheet).not.toBeVisible({ timeout: 10000 })
   }
 
-  /** Links the open team into a customer from its Customers tab (enterprise detail sheet). */
+  /** Links the open team into a customer: from its Customers tab in enterprise, from the detail form otherwise. */
   async linkTeamToCustomer(customerName: string): Promise<void> {
     const sheet = this.teamDetailSheet
+    if (!(await this.isEnterpriseDetailSheet('team'))) {
+      const picker = sheet.getByTestId('team-parent-customer-selector').getByRole('combobox').first()
+      await picker.click()
+      await this.page.getByPlaceholder('Search customers...').fill(customerName)
+      await this.page.getByRole('option').filter({ hasText: customerName }).first().click()
+      await picker.click()
+      await expect(picker).toHaveAttribute('aria-expanded', 'false')
+      await this.saveOssDetailSheet('team')
+      return
+    }
     await sheet.getByTestId('entity-tab-in-customer').click()
     await sheet.getByTestId('entity-link-into-customer-btn').click()
     const search = this.page.getByPlaceholder('Search customers...')
@@ -194,9 +205,11 @@ export class GovernancePage extends BasePage {
       await this.setBudgetInDetailSheet('team', config.budget.maxLimit)
     }
     if (config.contentLogging && config.contentLogging !== 'inherit') {
+      await this.reopenDetail('team', config.name)
       await this.setTeamContentLogging(config.contentLogging)
     }
     if (config.customerName !== undefined) {
+      await this.reopenDetail('team', config.name)
       await this.linkTeamToCustomer(config.customerName)
     }
     await this.closeDetailSheet('team')
@@ -245,15 +258,22 @@ export class GovernancePage extends BasePage {
     await expect(this.detailSheet(type)).toBeVisible({ timeout: 10000 })
   }
 
+  /** Opens the detail sheet again when a save closed it. */
+  private async reopenDetail(type: BuiltInType, name: string): Promise<void> {
+    if (!(await this.detailSheet(type).isVisible())) await this.openDetail(type, name)
+  }
+
   async editTeam(name: string, updates: Partial<TeamConfig>): Promise<void> {
     await this.openDetail('team', name)
     if (updates.budget?.maxLimit !== undefined) {
       await this.setBudgetInDetailSheet('team', updates.budget.maxLimit)
     }
     if (updates.contentLogging) {
+      await this.reopenDetail('team', name)
       await this.setTeamContentLogging(updates.contentLogging)
     }
     if (updates.customerName !== undefined) {
+      await this.reopenDetail('team', name)
       await this.linkTeamToCustomer(updates.customerName)
     }
     await this.closeDetailSheet('team')

@@ -228,7 +228,7 @@ test.describe('Governance - Teams', () => {
     expect(await governancePage.getTeamContentLogging(teamData.name)).toBe('enabled')
   })
 
-  test('should create team with customer assignment', async ({ governancePage }) => {
+  test('should create team with customer assignment', async ({ governancePage, request }) => {
     await governancePage.gotoTeams()
     // 1. Create a customer (UI)
     const customerData = createCustomerData({ name: `E2E Customer For Team ${Date.now()}` })
@@ -236,18 +236,14 @@ test.describe('Governance - Teams', () => {
     await governancePage.gotoCustomers()
     await governancePage.createCustomer(customerData)
 
-    // 2. Go to Teams and create a team, assign the customer from the create-team dropdown (UI)
+    // 2. Go to Teams and create a team, assign the customer from its details (UI)
     await governancePage.gotoTeams()
     const teamData = createTeamData({
       name: `E2E Team With Customer ${Date.now()}`,
       customerName: customerData.name,
     })
     createdTeams.push(teamData.name)
-    // Only the enterprise detail sheet has a Belongs to tab; OSS builds link records over the API alone.
     await governancePage.createRecord('team', teamData.name)
-    if (!(await governancePage.isEnterpriseDetailSheet('team'))) {
-      test.skip(true, 'Linking a team into a customer from the UI needs the enterprise detail sheet')
-    }
     await governancePage.linkTeamToCustomer(customerData.name)
     await governancePage.closeDetailSheet('team')
 
@@ -255,6 +251,9 @@ test.describe('Governance - Teams', () => {
     await expect(governancePage.getTeamRow(teamData.name)).toBeVisible({ timeout: 10000 })
     const customerCell = governancePage.getTeamRowCustomerCell(teamData.name)
     await expect(customerCell).toContainText(customerData.name)
+    // The team API still names the customer, which is its primary parent.
+    const teams = await (await request.get(`/api/governance/teams?search=${encodeURIComponent(teamData.name)}`)).json()
+    expect(teams.teams[0].customer?.name).toBe(customerData.name)
   })
 
   test('customer picker reaches customers past the first page', async ({ governancePage, virtualKeysPage, request }) => {

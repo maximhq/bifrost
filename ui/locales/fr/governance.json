@@ -656,6 +656,7 @@
 		"updated": "Enregistré : {{name}}",
 		"detailTitle": "Détails : {{name}}",
 		"detailDescription": "Le nom et les limites propres de cet élément {{name}}.",
+		"parentHelp": "Facultatif. Les budgets et limites de débit de {{parent}} s'appliquent aussi à {{name}}.",
 		"budgetLimits": "Limites de budget",
 		"calendarAlignHelp": "L’activation de l’alignement calendaire réinitialisera l’usage budgétaire à <bold0>$0.00</bold0> et les compteurs de limite de débit jetons/requêtes à <bold1>0</bold1> pour cet enregistrement, puis calera chaque date de réinitialisation sur le début de sa période en cours (par ex. début du jour, de la semaine, du mois ou de l’année). La réinitialisation de l’usage est irréversible, mais l’alignement calendaire peut être désactivé plus tard. Cela prendra effet à l’enregistrement.",
 		"save": "Enregistrer"

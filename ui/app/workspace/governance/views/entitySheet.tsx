@@ -12,6 +12,7 @@ import {
 	AlertDialogTitle,
 } from "@/components/ui/alertDialog";
 import { CopyableId } from "@/components/copyableId";
+import { EntityRecordSelector } from "@/components/entitySelectors/entityRecordSelector";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -26,7 +27,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { resetDurationOptions, supportsCalendarAlignment } from "@/lib/constants/governance";
 import { getErrorMessage } from "@/lib/store";
 import { isSavedNotApplied } from "@/lib/store/apis/baseApi";
-import { useUpdateEntityMutation } from "@/lib/store/apis/entitiesApi";
+import { useLinkEntityMutation, useUnlinkEntityMutation, useUpdateEntityMutation } from "@/lib/store/apis/entitiesApi";
 import type { EntityRecord, UpdateEntityRequest } from "@/lib/types/entities";
 import type { CreateBudgetRequest } from "@/lib/types/governance";
 import { entityRbacResource, entityRenameable, entityTestIdPrefix } from "@/lib/utils/entityRbac";
@@ -37,6 +38,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { EntityContentLoggingField } from "./entityContentLoggingField";
+import { parentChanges, parentIdsByType } from "./entityParents.utils";
 
 interface EntitySheetProps {
 	open: boolean;
@@ -81,7 +83,8 @@ const createInitialState = (record?: EntityRecord | null): Omit<EntityFormData, 
 // as the record's detail; a record is created by name first and gets its limits here.
 export default function EntitySheet({ open, onOpenChange, entityType, typeName, record, onSuccess }: EntitySheetProps) {
 	const renameable = entityRenameable(entityType);
-	const { typeOf } = useEntityTypes();
+	const { types, typeOf } = useEntityTypes();
+	const parentTypes = types.filter((type) => (type.member_types ?? []).includes(entityType));
 	const holdsPeople = typeOf(entityType)?.attachment === "users";
 	const prefix = entityTestIdPrefix(entityType);
 	const { t } = useTranslation("governance");
@@ -92,13 +95,20 @@ export default function EntitySheet({ open, onOpenChange, entityType, typeName, 
 		isDirty: false,
 	});
 	const [nameError, setNameError] = useState<string | null>(null);
+	// Parents are links, saved through their own routes rather than on the record.
+	const [initialParents, setInitialParents] = useState(() => parentIdsByType(record));
+	const [parents, setParents] = useState(initialParents);
+	const parentsDirty = !deepEqual(initialParents, parents);
 
 	const [showCalendarAlignWarning, setShowCalendarAlignWarning] = useState(false);
 	// Defers the save until the operator says whether to clear accumulated spend.
 	const resetPrompt = useBudgetUsageResetPrompt<boolean>();
 
 	const hasPermission = useRbac(entityRbacResource(entityType), RbacOperation.Update);
-	const [updateEntity, { isLoading: loading }] = useUpdateEntityMutation();
+	const [updateEntity, { isLoading: updating }] = useUpdateEntityMutation();
+	const [linkEntity, { isLoading: linking }] = useLinkEntityMutation();
+	const [unlinkEntity, { isLoading: unlinking }] = useUnlinkEntityMutation();
+	const loading = updating || linking || unlinking;
 
 	// Keyed on the record *id*, not the object: the list behind this sheet is
 	// polled, so an unchanged record still arrives as a fresh object and an
@@ -109,6 +119,8 @@ export default function EntitySheet({ open, onOpenChange, entityType, typeName, 
 		setInitialState(init);
 		setFormData({ ...init, isDirty: false });
 		setNameError(null);
+		setInitialParents(parentIdsByType(record));
+		setParents(parentIdsByType(record));
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [open, record?.id]);
 
@@ -191,7 +203,7 @@ export default function EntitySheet({ open, onOpenChange, entityType, typeName, 
 		() =>
 			new Validator([
 				Validator.required(formData.name.trim(), t("entities.nameRequired")),
-				Validator.custom(formData.isDirty, t("sheet.noChanges")),
+				Validator.custom(formData.isDirty || parentsDirty, t("sheet.noChanges")),
 				Validator.custom(!hasDuplicateDuration, t("sheet.uniqueResetPeriod")),
 				...(formData.budgets.some((b) => b.max_limit !== undefined && b.max_limit !== null && b.max_limit < 0.01)
 					? [Validator.custom(false, t("sheet.budgetMaxLimit"))]
@@ -209,7 +221,7 @@ export default function EntitySheet({ open, onOpenChange, entityType, typeName, 
 						]
 					: []),
 			]),
-		[formData, hasDuplicateDuration, tokenMaxLimitNum, requestMaxLimitNum, t],
+		[formData, parentsDirty, hasDuplicateDuration, tokenMaxLimitNum, requestMaxLimitNum, t],
 	);
 
 	const updateField = <K extends keyof EntityFormData>(field: K, value: EntityFormData[K]) => {
@@ -276,7 +288,26 @@ export default function EntitySheet({ open, onOpenChange, entityType, typeName, 
 				// Naming neither maximum removes the rate limit.
 				updateData.rate_limit = { token_max_limit: null, request_max_limit: null };
 			}
-			await updateEntity(updateData).unwrap();
+			// A write that saved but did not load yet must not stop the ones after it; it is reported once all ran.
+			let notApplied: unknown;
+			const save = async (write: () => Promise<unknown>) => {
+				try {
+					await write();
+				} catch (error) {
+					if (!isSavedNotApplied(error)) throw error;
+					notApplied = error;
+				}
+			};
+			if (formData.isDirty) await save(() => updateEntity(updateData).unwrap());
+			if (parentsDirty) {
+				const { link, unlink } = parentChanges(record, initialParents, parents);
+				const ref = { entityType, entityId: record.id };
+				for (const { type, id } of unlink) await save(() => unlinkEntity({ ...ref, parentType: type, parentId: id }).unwrap());
+				for (const { type, id, primary } of link) {
+					await save(() => linkEntity({ ...ref, parent_type: type, parent_id: id, is_primary: primary }).unwrap());
+				}
+			}
+			if (notApplied) throw notApplied;
 			toast.success(t("entities.updated", { name: formData.name.trim() }));
 			onOpenChange(false);
 			onSuccess?.();
@@ -336,6 +367,25 @@ export default function EntitySheet({ open, onOpenChange, entityType, typeName, 
 									{nameError && <p className="text-destructive text-sm">{nameError}</p>}
 								</div>
 							</div>
+
+							{parentTypes.map((parentType) => (
+								<div key={parentType.slug} className="space-y-2" data-testid={`${prefix}-parent-${parentType.slug}-selector`}>
+									<Label>{parentType.name}</Label>
+									<EntityRecordSelector
+										entityType={parentType.slug}
+										multiple
+										value={parents[parentType.slug] ?? []}
+										onChange={(ids) => setParents((prev) => ({ ...prev, [parentType.slug]: ids }))}
+										fallbackOptions={(record.parents ?? [])
+											.filter((parent) => parent.entity_type === parentType.slug)
+											.map((parent) => ({ value: parent.id, label: parent.name || parent.id }))}
+										disabled={!hasPermission || loading}
+									/>
+									<p className="text-muted-foreground text-xs">
+										{t("entities.parentHelp", { parent: parentType.name.toLowerCase(), name: typeName.toLowerCase() })}
+									</p>
+								</div>
+							))}
 
 							<>
 								<MultiBudgetLines

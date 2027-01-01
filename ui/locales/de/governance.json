@@ -656,6 +656,7 @@
 		"updated": "{{name}} gespeichert",
 		"detailTitle": "{{name}}-Details",
 		"detailDescription": "Name und eigene Limits dieses Eintrags vom Typ {{name}}.",
+		"parentHelp": "Optional. Budgets und Ratenlimits von {{parent}} gelten auch für {{name}}.",
 		"budgetLimits": "Budgetlimits",
 		"calendarAlignHelp": "Das Aktivieren der Kalenderausrichtung setzt die Budgetnutzung für diesen Eintrag auf <bold0>$0.00</bold0> und die Token-/Anfrage-Ratenlimit-Zähler auf <bold1>0</bold1> zurück. Anschließend wird jedes Rücksetzdatum an den Beginn des aktuellen Zeitraums angepasst (z. B. Beginn des Tages, der Woche, des Monats oder des Jahres). Das Zurücksetzen der Nutzung kann nicht rückgängig gemacht werden, die Kalenderausrichtung kann jedoch später deaktiviert werden. Dies wird wirksam, sobald du speicherst.",
 		"save": "Speichern"
