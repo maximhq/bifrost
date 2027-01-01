@@ -1812,7 +1812,7 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 		lookupID = v
 	case schemas.MCPAuthModeAdmin:
 		// No identity dimension, a shared credential's reauth is scoped to
-		// the MCP client alone (see GetOauthUserSessionByModeIdentityAndMCPClient's
+		// the MCP client alone (see GetOauthUserSessionByModeIdentityAndTarget's
 		// admin branch). lookupID stays "" and vkId/uid/sessionID all stay
 		// nil/empty; the row this creates/reuses is found again purely by
 		// (flow_mode='admin', mcp_client_id).
