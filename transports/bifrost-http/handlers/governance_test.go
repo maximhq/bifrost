@@ -843,6 +843,15 @@ func TestCreateVirtualKeyWithNullContentLoggingInherits(t *testing.T) {
 	assert.Nil(t, stored.DisableContentLogging, "null on create must store inherit, like omitting the field")
 }
 
+// applyVirtualKeyOwnershipUpdate settles an update's owner fields and applies them, as the update does.
+func applyVirtualKeyOwnershipUpdate(vk *configstoreTables.TableVirtualKey, req *UpdateVirtualKeyRequest) error {
+	change, err := req.VirtualKeyOwnerFields.Change()
+	if err == nil {
+		change.Apply(vk)
+	}
+	return err
+}
+
 func TestApplyVirtualKeyOwnershipUpdatePreservesOmittedAssociation(t *testing.T) {
 	vk := &configstoreTables.TableVirtualKey{ID: "vk-1", OwnerType: schemas.Ptr("team"), OwnerID: schemas.Ptr("team-1")}
 	var req UpdateVirtualKeyRequest
@@ -5118,6 +5127,11 @@ func (s *ownerNamingStore) AttachVirtualKeyOwners(_ context.Context, keys []conf
 	return nil
 }
 
+// GetEntities fails, so the older per-kind shapes fall back to the owner's id and name.
+func (s *ownerNamingStore) GetEntities(context.Context, configstore.EntitiesQueryParams, ...*gorm.DB) ([]configstoreTables.TableEntity, int64, error) {
+	return nil, 0, errors.New("records unreadable")
+}
+
 // TestApplyOwners covers the hook that names each virtual key's owner record on the read
 // responses, which replaced the business unit, team and customer relations.
 func TestApplyOwners(t *testing.T) {
@@ -5147,6 +5161,9 @@ func TestApplyOwners(t *testing.T) {
 		}
 		if vks[2].Owner == nil || vks[2].Owner.Name != "Platform" {
 			t.Fatalf("expected vk-2 to name its team, got %#v", vks[2].Owner)
+		}
+		if vks[0].BusinessUnit == nil || vks[0].BusinessUnit.Name != "Payments" || vks[2].Team == nil || vks[2].Team.Name != "Platform" {
+			t.Fatalf("expected the per-kind shapes to fall back to the owner, got %#v / %#v", vks[0].BusinessUnit, vks[2].Team)
 		}
 		if vks[3].Owner != nil || vks[4].Owner != nil {
 			t.Fatalf("expected unknown and unowned keys to carry no owner, got %#v / %#v", vks[3].Owner, vks[4].Owner)

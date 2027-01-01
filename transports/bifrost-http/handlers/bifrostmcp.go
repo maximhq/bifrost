@@ -397,8 +397,9 @@ func buildBifrostMCPServer(data []byte, specURL string, opts BifrostMCPOptions) 
 	}
 	doc.Operations = kept
 	// Bifrost's spec writes dynamic query names as <placeholder> (metadata_<key>),
-	// a convention openapimcp only expands when asked to.
-	syn, err := openapimcp.Synthesize(doc, openapimcp.SynthesizeOptions{TemplateParams: true})
+	// a convention openapimcp only expands when asked to. The deprecated operations left in doc are
+	// the ones the spec opted in.
+	syn, err := openapimcp.Synthesize(doc, openapimcp.SynthesizeOptions{TemplateParams: true, IncludeDeprecated: true})
 	if err != nil {
 		return nil, report, fmt.Errorf("synthesizing tools: %w", err)
 	}
@@ -480,8 +481,15 @@ func bifrostMCPWrite(op openapimcp.Operation) bool {
 	return op.Method != http.MethodGet && strings.HasPrefix(op.Path, "/api/")
 }
 
+// bifrostMCPKeepsDeprecated reports whether a deprecated operation stays a tool: the spec opts it in
+// with x-bifrost-mcp, and it is not an alias of another operation, which would offer the tool twice.
+func bifrostMCPKeepsDeprecated(op openapimcp.Operation) bool {
+	_, alias := op.Extensions["x-bifrost-successor"]
+	return op.Extensions["x-bifrost-mcp"] == true && !alias
+}
+
 // curateBifrostMCPOperations keeps the operations that become tools: not
-// deprecated, not on a denied route, routed by this gateway and, when writes are
+// deprecated unless the spec opts them in, not on a denied route, routed by this gateway and, when writes are
 // off, not a non-GET /api operation. It also returns how many were left out
 // because the gateway does not route them; on an OSS gateway that is what drops
 // the enterprise-only operations of a full spec.
@@ -492,7 +500,7 @@ func curateBifrostMCPOperations(ops []openapimcp.Operation, opts BifrostMCPOptio
 		if bifrostMCPDeniedRoutes[bifrostMCPRouteKey(op.Method, op.Path)] {
 			continue
 		}
-		if op.Deprecated || (!opts.AllowWrites && bifrostMCPWrite(op)) {
+		if (op.Deprecated && !bifrostMCPKeepsDeprecated(op)) || (!opts.AllowWrites && bifrostMCPWrite(op)) {
 			continue
 		}
 		if opts.Served != nil && !opts.Served(op.Method, op.Path) {

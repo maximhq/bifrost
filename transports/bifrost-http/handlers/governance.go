@@ -353,6 +353,11 @@ type GovernanceRouteRegistrar func(r *router.Router, middlewares ...schemas.Bifr
 type GovernanceRouteOverrides struct {
 	// Extensions registers an edition's own governance routes beside the shared ones.
 	Extensions GovernanceRouteRegistrar
+	// RecordExtensions registers an edition's own routes that write records through the shared writes.
+	RecordExtensions func(r *router.Router, records RecordWriter, middlewares ...schemas.BifrostHTTPMiddleware)
+	// ListTeams and GetTeam replace the deprecated team reads.
+	ListTeams fasthttp.RequestHandler
+	GetTeam   fasthttp.RequestHandler
 }
 
 // NewGovernanceHandler creates a new governance handler instance.
@@ -432,8 +437,7 @@ type CreateVirtualKeyRequest struct {
 		MCPClientName  string            `json:"mcp_client_name" validate:"required"`
 		ToolsToExecute schemas.WhiteList `json:"tools_to_execute,omitempty"`
 	} `json:"mcp_configs,omitempty"` // Empty means no MCP clients allowed (deny-by-default)
-	// Owner names the record of any entity type that owns the key.
-	Owner             *VirtualKeyOwnerRef     `json:"owner,omitempty"`
+	VirtualKeyOwnerFields
 	Budgets           []CreateBudgetRequest   `json:"budgets,omitempty"` // Multi-budget: each must have a unique reset_duration
 	RateLimit         *CreateRateLimitRequest `json:"rate_limit,omitempty"`
 	IsActive          *bool                   `json:"is_active,omitempty"`
@@ -506,15 +510,14 @@ type UpdateVirtualKeyRequest struct {
 		MCPClientName  string            `json:"mcp_client_name" validate:"required"`
 		ToolsToExecute schemas.WhiteList `json:"tools_to_execute,omitempty"`
 	} `json:"mcp_configs,omitempty"`
-	// Owner names the owning record of any entity type; null removes the owner.
-	Owner             schemas.OptionalJSON[VirtualKeyOwnerRef] `json:"owner,omitempty"`
-	Budgets           []CreateBudgetRequest                    `json:"budgets,omitempty"` // Multi-budget: replaces all VK-level budgets
-	RateLimit         *UpdateRateLimitRequest                  `json:"rate_limit,omitempty"`
-	IsActive          *bool                                    `json:"is_active,omitempty"`
-	CalendarAligned   *bool                                    `json:"calendar_aligned,omitempty"`    // When true, all budgets reset at clean calendar boundaries
-	AllowAllProviders *bool                                    `json:"allow_all_providers,omitempty"` // When true, all providers are allowed; nil means leave unchanged
-	ResetBudgetUsage  *bool                                    `json:"reset_budget_usage,omitempty"`
-	ExpiresAt         *string                                  `json:"expires_at,omitempty"` // RFC3339 timestamp sets a new expiry, "" clears it, omitted leaves it unchanged
+	VirtualKeyOwnerFields
+	Budgets           []CreateBudgetRequest   `json:"budgets,omitempty"` // Multi-budget: replaces all VK-level budgets
+	RateLimit         *UpdateRateLimitRequest `json:"rate_limit,omitempty"`
+	IsActive          *bool                   `json:"is_active,omitempty"`
+	CalendarAligned   *bool                   `json:"calendar_aligned,omitempty"`    // When true, all budgets reset at clean calendar boundaries
+	AllowAllProviders *bool                   `json:"allow_all_providers,omitempty"` // When true, all providers are allowed; nil means leave unchanged
+	ResetBudgetUsage  *bool                   `json:"reset_budget_usage,omitempty"`
+	ExpiresAt         *string                 `json:"expires_at,omitempty"` // RFC3339 timestamp sets a new expiry, "" clears it, omitted leaves it unchanged
 	// DeleteAfterExpire is tri-state on the wire: omitted leaves the current value, null
 	// clears it back to inheriting client.delete_expired_virtual_keys, true/false set it.
 	// A value requires an expiry.
@@ -566,26 +569,6 @@ func applyVirtualKeyDeleteAfterExpireUpdate(vk *configstoreTables.TableVirtualKe
 	if vk.ExpiresAt == nil {
 		vk.DeleteAfterExpire = nil
 	}
-	return nil
-}
-
-// applyVirtualKeyOwnershipUpdate applies a presence-aware owner change: omitted leaves the owner, null
-// removes a record owner (a user owner is the user routes' to change), a value replaces it.
-func applyVirtualKeyOwnershipUpdate(vk *configstoreTables.TableVirtualKey, req *UpdateVirtualKeyRequest) error {
-	if !req.Owner.Set {
-		return nil
-	}
-	if req.Owner.Null {
-		if vk.OwnerType != nil && *vk.OwnerType != "user" {
-			vk.OwnerType, vk.OwnerID = nil, nil
-		}
-		return nil
-	}
-	owner, err := normalizeOwnerRef(&req.Owner.Value)
-	if err != nil {
-		return err
-	}
-	vk.OwnerType, vk.OwnerID = new(owner.Type), new(owner.ID)
 	return nil
 }
 
@@ -1767,31 +1750,6 @@ func (h *GovernanceHandler) applyAssignees(ctx context.Context, vks []*configsto
 	}
 }
 
-// applyOwners names each virtual key's owner record, in one batched read per owner type. An error
-// logs and leaves the owner unnamed.
-func (h *GovernanceHandler) applyOwners(ctx context.Context, vks []*configstoreTables.TableVirtualKey) {
-	if len(vks) == 0 {
-		return
-	}
-	keys := make([]configstoreTables.TableVirtualKey, 0, len(vks))
-	for _, vk := range vks {
-		if vk != nil {
-			keys = append(keys, *vk)
-		}
-	}
-	if err := h.configStore.AttachVirtualKeyOwners(ctx, keys); err != nil {
-		logger.Error("failed to name the owners of %d virtual keys: %v", len(vks), err)
-		return
-	}
-	i := 0
-	for _, vk := range vks {
-		if vk != nil {
-			vk.Owner = keys[i].Owner
-			i++
-		}
-	}
-}
-
 // virtualKeyPtrs adapts a slice of virtual keys to the pointer slice applyAssignees
 // writes through, so the store's value slices are updated in place.
 func virtualKeyPtrs(vks []configstoreTables.TableVirtualKey) []*configstoreTables.TableVirtualKey {
@@ -1870,8 +1828,12 @@ func (h *GovernanceHandler) RegisterRoutesWithOverrides(r *router.Router, overri
 
 	// Organization records of every entity type, and an edition's own routes beside them.
 	h.registerEntityRoutes(r, middlewares...)
+	h.registerRetiredRecordRoutes(r, overrides, middlewares...)
 	if overrides.Extensions != nil {
 		overrides.Extensions(r, middlewares...)
+	}
+	if overrides.RecordExtensions != nil {
+		overrides.RecordExtensions(r, h, middlewares...)
 	}
 
 	// Budget and Rate Limit GET operations
@@ -1958,6 +1920,7 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		// assigned_user would read as "assigned to nobody" rather than "unknown".
 		h.applyAssignees(ctx, hydratedVKs)
 		// Owners are already named: the store's snapshot names each key's owner record from memory.
+		h.applyRetiredOwners(ctx, hydratedVKs)
 		if redactValuesRequested(ctx) {
 			maskVirtualKeyValues(hydratedVKs)
 		}
@@ -2224,13 +2187,13 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	// The owner must be a record that exists; a user is assigned through the user routes.
-	var owner *VirtualKeyOwnerRef
-	if req.Owner != nil {
-		var err error
-		if owner, err = normalizeOwnerRef(req.Owner); err != nil {
-			SendError(ctx, 400, err.Error())
-			return
-		}
+	ownerChange, err := req.VirtualKeyOwnerFields.Change()
+	if err != nil {
+		SendError(ctx, 400, err.Error())
+		return
+	}
+	owner := ownerChange.Owner
+	if owner != nil {
 		if _, err := h.configStore.GetEntity(ctx, owner.Type, owner.ID); err != nil {
 			if errors.Is(err, configstore.ErrNotFound) {
 				SendError(ctx, 400, "owner record not found")
@@ -2719,6 +2682,11 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 			return
 		}
 	}
+	ownerChange, err := req.VirtualKeyOwnerFields.Change()
+	if err != nil {
+		SendError(ctx, 400, err.Error())
+		return
+	}
 	// provider_configs is the full desired set (configs it leaves out are deleted), so checking the
 	// request alone covers what the key will hold.
 	updateProviders := make([]string, 0, len(req.ProviderConfigs))
@@ -2802,15 +2770,9 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 		if req.Metadata != nil {
 			vk.Metadata = *req.Metadata
 		}
-		if err := applyVirtualKeyOwnershipUpdate(vk, &req); err != nil {
-			if errors.Is(err, errInvalidVirtualKeyOwner) {
-				return &badRequestError{err: err}
-			}
-			return err
-		}
-		// Looked up as stored, after applyVirtualKeyOwnershipUpdate normalized it.
-		if req.Owner.Set && !req.Owner.Null && vk.OwnerType != nil && vk.OwnerID != nil {
-			if _, err := h.configStore.GetEntity(ctx, *vk.OwnerType, *vk.OwnerID, tx); err != nil {
+		ownerChange.Apply(vk)
+		if owner := ownerChange.Owner; owner != nil {
+			if _, err := h.configStore.GetEntity(ctx, owner.Type, owner.ID, tx); err != nil {
 				if errors.Is(err, configstore.ErrNotFound) {
 					return &badRequestError{err: errors.New("owner record not found")}
 				}
@@ -3490,7 +3452,7 @@ func (h *GovernanceHandler) getBudgets(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	SendJSON(ctx, map[string]interface{}{
-		"budgets": budgets,
+		"budgets": configstoreTables.BudgetViews(budgets),
 		"count":   len(budgets),
 	})
 }
@@ -5290,55 +5252,4 @@ func (h *GovernanceHandler) getVirtualKeyQuota(ctx *fasthttp.RequestCtx) {
 		"provider_configs": vk.ProviderConfigs,
 		"model_configs":    models,
 	})
-}
-
-// VirtualKeyOwnerRef names a key's owning record by entity type and id.
-type VirtualKeyOwnerRef struct {
-	Type string `json:"type"`
-	ID   string `json:"id"`
-}
-
-// errInvalidVirtualKeyOwner refuses an owner without a type and id, or a user, whom another route assigns.
-var errInvalidVirtualKeyOwner = errors.New("owner needs a type and an id, and users are assigned through the user routes")
-
-// normalizeOwnerRef trims an owner and refuses one without a type and id, or a user.
-func normalizeOwnerRef(owner *VirtualKeyOwnerRef) (*VirtualKeyOwnerRef, error) {
-	ownerType, id := strings.TrimSpace(owner.Type), strings.TrimSpace(owner.ID)
-	if ownerType == "" || id == "" || ownerType == "user" {
-		return nil, errInvalidVirtualKeyOwner
-	}
-	return &VirtualKeyOwnerRef{Type: ownerType, ID: id}, nil
-}
-
-// virtualKeyOwnerFilters turns the key list's owner query parameters into owner filters: owner_type
-// with owner_id, and the shorthands team_id, customer_id and business_unit_id.
-func virtualKeyOwnerFilters(customerID, teamID, businessUnitID, ownerType, ownerID string) []configstore.OwnerRef {
-	var owners []configstore.OwnerRef
-	for _, o := range []configstore.OwnerRef{
-		{Type: schemas.EntityTypeCustomer, ID: customerID},
-		{Type: schemas.EntityTypeTeam, ID: teamID},
-		{Type: schemas.EntityTypeBusinessUnit, ID: businessUnitID},
-		{Type: ownerType, ID: ownerID},
-	} {
-		if o.Type != "" && o.ID != "" {
-			owners = append(owners, o)
-		}
-	}
-	return owners
-}
-
-// ownerTypeOf returns an owner's type for the owner pair, or nil.
-func ownerTypeOf(owner *VirtualKeyOwnerRef) *string {
-	if owner == nil {
-		return nil
-	}
-	return new(owner.Type)
-}
-
-// ownerIDOf returns an owner's id for the owner pair, or nil.
-func ownerIDOf(owner *VirtualKeyOwnerRef) *string {
-	if owner == nil {
-		return nil
-	}
-	return new(owner.ID)
 }
