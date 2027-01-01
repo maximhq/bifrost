@@ -3627,12 +3627,131 @@ func TestGetMCPClients_APerUserDiscoveryClientListsTheToolNamesItsCallersSee(t *
 	assert.Nil(t, listed[wiki.ID].CallersByTool)
 }
 
-// TestGetMCPClients_APageReturnsItsOwnRowsWithTools: GET /api/mcp/clients with a server filter and
-// limit=1 answers that one client with its live tools, prompts and state. The catalogs of the
-// other connected clients are neither returned nor read to build the page (issue #11839), and a
-// page with no rows reads none at all.
-func TestGetMCPClients_APageReturnsItsOwnRowsWithTools(t *testing.T) {
-	ctx := context.Background()
+// listingDiscoveryStore serves installed discoveries and counts how many times
+// each client's was read, so a listing request can be shown not to walk off-page
+// catalogs. The previous eager GetMCPClients() path increments every connected
+// client, including ones the page does not return.
+type listingDiscoveryStore struct {
+	mu    sync.Mutex
+	byID  map[string]*schemas.MCPDiscovery
+	reads map[string]int
+}
+
+func newListingDiscoveryStore() *listingDiscoveryStore {
+	return &listingDiscoveryStore{byID: map[string]*schemas.MCPDiscovery{}, reads: map[string]int{}}
+}
+
+func (s *listingDiscoveryStore) GetDiscovery(_ context.Context, client *schemas.MCPClientConfig) *schemas.MCPDiscovery {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reads[client.ID]++
+	return s.byID[client.ID]
+}
+
+func (s *listingDiscoveryStore) SetDiscovery(_ context.Context, client *schemas.MCPClientConfig, discovery *schemas.MCPDiscovery) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.byID[client.ID] = discovery
+	return nil
+}
+
+func (s *listingDiscoveryStore) DeleteDiscovery(_ context.Context, client *schemas.MCPClientConfig) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.byID, client.ID)
+	return nil
+}
+
+func (s *listingDiscoveryStore) readsOf(id string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reads[id]
+}
+
+func (s *listingDiscoveryStore) totalReads() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, v := range s.reads {
+		n += v
+	}
+	return n
+}
+
+func (s *listingDiscoveryStore) resetReads() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reads = map[string]int{}
+}
+
+func alphaListingTools() []schemas.MCPClientTool {
+	return []schemas.MCPClientTool{
+		{ChatToolFunction: schemas.ChatToolFunction{Name: "index"}},
+		{ChatToolFunction: schemas.ChatToolFunction{Name: "zeta"}},
+	}
+}
+
+func alphaListingDiscovery() *schemas.MCPDiscovery {
+	return &schemas.MCPDiscovery{
+		Tools: map[string]schemas.ChatTool{
+			"alpha-zeta":  {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "alpha-zeta"}},
+			"alpha-index": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "alpha-index"}},
+		},
+		Prompts: []mcpgo.Prompt{mcpgo.NewPrompt("alpha-review")},
+	}
+}
+
+func betaListingDiscovery(n int) *schemas.MCPDiscovery {
+	tools := make(map[string]schemas.ChatTool, n)
+	for i := range n {
+		name := fmt.Sprintf("beta-%04d", i)
+		tools[name] = schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: name}}
+	}
+	if n == 1 {
+		tools = map[string]schemas.ChatTool{
+			"beta-only": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "beta-only"}},
+		}
+	}
+	return &schemas.MCPDiscovery{
+		Tools:   tools,
+		Prompts: []mcpgo.Prompt{mcpgo.NewPrompt("beta-review")},
+	}
+}
+
+type mcpClientsList struct {
+	Clients    []MCPClientResponse `json:"clients"`
+	Count      int                 `json:"count"`
+	TotalCount int                 `json:"total_count"`
+}
+
+func getMCPClientsList(t testing.TB, h *MCPHandler, uri string) mcpClientsList {
+	t.Helper()
+	rctx := getCtx(uri)
+	h.getMCPClients(rctx)
+	require.Equal(t, fasthttp.StatusOK, rctx.Response.StatusCode(), string(rctx.Response.Body()))
+	var got mcpClientsList
+	require.NoError(t, json.Unmarshal(rctx.Response.Body(), &got), string(rctx.Response.Body()))
+	return got
+}
+
+func newListingHandler(t testing.TB, shared *listingDiscoveryStore, clients ...*schemas.MCPClientConfig) *MCPHandler {
+	t.Helper()
+	runtime := newVerificationRuntimeWithDiscovery(t, shared, newListingDiscoveryStore(), clients...)
+	for _, client := range clients {
+		if client.ID == "client-alpha" {
+			runtime.SetClientDiscovery(client.ID, alphaListingDiscovery())
+			continue
+		}
+		runtime.SetClientDiscovery(client.ID, betaListingDiscovery(1))
+	}
+	h, _ := newVerificationHandler(t, runtime)
+	for _, client := range clients {
+		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(context.Background(), client, nil))
+	}
+	return h
+}
+
+func listingClients() (*schemas.MCPClientConfig, *schemas.MCPClientConfig) {
 	alpha := &schemas.MCPClientConfig{
 		ID: "client-alpha", Name: "alpha", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:1"), Disabled: true, ToolsToExecute: schemas.WhiteList{"*"},
@@ -3641,56 +3760,42 @@ func TestGetMCPClients_APageReturnsItsOwnRowsWithTools(t *testing.T) {
 		ID: "client-beta", Name: "beta", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:2"), Disabled: true, ToolsToExecute: schemas.WhiteList{"*"},
 	}
-	runtime := newVerificationRuntime(t, alpha, beta)
-	// Disabled clients hold no connection, so the test installs their discoveries directly.
-	runtime.SetClientDiscovery(alpha.ID, &schemas.MCPDiscovery{
-		Tools: map[string]schemas.ChatTool{
-			"alpha-zeta":  {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "alpha-zeta"}},
-			"alpha-index": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "alpha-index"}},
-		},
-		Prompts: []mcpgo.Prompt{mcpgo.NewPrompt("alpha-review")},
-	})
-	runtime.SetClientDiscovery(beta.ID, &schemas.MCPDiscovery{
-		Tools: map[string]schemas.ChatTool{
-			"beta-only": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "beta-only"}},
-		},
-		Prompts: []mcpgo.Prompt{mcpgo.NewPrompt("beta-review")},
-	})
-	h, _ := newVerificationHandler(t, runtime)
-	for _, client := range []*schemas.MCPClientConfig{alpha, beta} {
-		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
-	}
+	return alpha, beta
+}
 
-	type list struct {
-		Clients    []MCPClientResponse `json:"clients"`
-		Count      int                 `json:"count"`
-		TotalCount int                 `json:"total_count"`
-	}
-	get := func(uri string) list {
-		t.Helper()
-		rctx := getCtx(uri)
-		h.getMCPClients(rctx)
-		require.Equal(t, fasthttp.StatusOK, rctx.Response.StatusCode(), string(rctx.Response.Body()))
-		var got list
-		require.NoError(t, json.Unmarshal(rctx.Response.Body(), &got), string(rctx.Response.Body()))
-		return got
-	}
+// TestGetMCPClients_APageReturnsItsOwnRowsWithTools: GET /api/mcp/clients with a server filter and
+// limit=1 answers that one client with its live tools, prompts and state. The catalogs of the
+// other connected clients are neither returned nor read to build the page (issue #11839), and a
+// page with no rows reads none at all. Growing beta's catalog must not add discovery reads while
+// alpha's page stays fixed; the previous eager GetMCPClients() path would fail those assertions.
+func TestGetMCPClients_APageReturnsItsOwnRowsWithTools(t *testing.T) {
+	alpha, beta := listingClients()
+	shared := newListingDiscoveryStore()
+	h := newListingHandler(t, shared, alpha, beta)
 
+	shared.resetReads()
+	// The previous eager listing reads every connected catalog before selecting
+	// the page, so it would increment beta here. The handler must not.
+	_, err := h.client.GetMCPClients()
+	require.NoError(t, err)
+	require.Greater(t, shared.readsOf(beta.ID), 0, "GetMCPClients reads off-page catalogs; the handler path below must not")
+	require.Greater(t, shared.readsOf(alpha.ID), 0)
+
+	shared.resetReads()
 	// The dashboards' per-server count read: one row, only that client's catalog.
-	page := get("/api/mcp/clients?server=" + alpha.ID + "&limit=1")
+	page := getMCPClientsList(t, h, "/api/mcp/clients?server="+alpha.ID+"&limit=1")
 	require.Equal(t, 1, page.TotalCount)
 	require.Len(t, page.Clients, 1)
 	got := page.Clients[0]
 	assert.Equal(t, alpha.ID, got.Config.ID)
-	assert.Equal(t, []schemas.MCPClientTool{
-		{ChatToolFunction: schemas.ChatToolFunction{Name: "index"}},
-		{ChatToolFunction: schemas.ChatToolFunction{Name: "zeta"}},
-	}, got.Tools, "only alpha's tools, prefix trimmed and sorted")
+	assert.Equal(t, alphaListingTools(), got.Tools, "only alpha's tools, prefix trimmed and sorted")
 	assert.Equal(t, []mcpgo.Prompt{mcpgo.NewPrompt("alpha-review")}, got.Prompts)
 	assert.NotContains(t, fmt.Sprint(got), "beta-only")
+	assert.Equal(t, 1, shared.readsOf(alpha.ID), "alpha's page reads only alpha")
+	assert.Zero(t, shared.readsOf(beta.ID), "off-page catalogs are not read")
 
 	// Every row in one page carries its own catalog, not a shared one.
-	all := get("/api/mcp/clients")
+	all := getMCPClientsList(t, h, "/api/mcp/clients")
 	require.Len(t, all.Clients, 2)
 	byID := map[string]MCPClientResponse{}
 	for _, c := range all.Clients {
@@ -3700,10 +3805,92 @@ func TestGetMCPClients_APageReturnsItsOwnRowsWithTools(t *testing.T) {
 	require.Len(t, byID[beta.ID].Tools, 1)
 	assert.Equal(t, "only", byID[beta.ID].Tools[0].Name)
 
-	// A page with no rows is answered without reading any client.
-	none := get("/api/mcp/clients?server=client-missing")
+	// Growing beta's catalog must not change alpha's page or cause a beta read.
+	h.client.SetClientDiscovery(beta.ID, betaListingDiscovery(200))
+	shared.resetReads()
+	page = getMCPClientsList(t, h, "/api/mcp/clients?server="+alpha.ID+"&limit=1")
+	require.Len(t, page.Clients, 1)
+	assert.Equal(t, alphaListingTools(), page.Clients[0].Tools)
+	assert.Equal(t, 1, shared.readsOf(alpha.ID))
+	assert.Zero(t, shared.readsOf(beta.ID), "a larger off-page catalog is still not read")
+
+	shared.resetReads()
+	none := getMCPClientsList(t, h, "/api/mcp/clients?server=client-missing")
 	assert.Empty(t, none.Clients)
 	assert.Zero(t, none.TotalCount)
+	assert.Zero(t, shared.totalReads(), "an empty page reads no discovery")
+}
+
+// TestAttachMCPPageCatalogs_KeepsTheFilterSnapshot: catalogs overlay tools onto
+// the state snapshot used for filtering. A later read's State and LastFailure
+// are ignored, a client that appeared only in the catalog read is not added,
+// and a client that disappeared from it keeps the snapshot membership.
+func TestAttachMCPPageCatalogs_KeepsTheFilterSnapshot(t *testing.T) {
+	healthyFailure := &schemas.MCPConnectionFailure{Message: "snapshot"}
+	laterFailure := &schemas.MCPConnectionFailure{Message: "later"}
+	alphaCfg := &schemas.MCPClientConfig{ID: "alpha"}
+	betaCfg := &schemas.MCPClientConfig{ID: "beta"}
+	gammaCfg := &schemas.MCPClientConfig{ID: "gamma"}
+	states := map[string]schemas.MCPClient{
+		"alpha": {Config: alphaCfg, State: schemas.MCPConnectionStateHealthy, LastFailure: healthyFailure},
+		"beta":  {Config: betaCfg, State: schemas.MCPConnectionStateHealthy},
+	}
+	catalogs := []schemas.MCPClient{
+		{
+			Config:      alphaCfg,
+			State:       schemas.MCPConnectionStateUnstable,
+			LastFailure: laterFailure,
+			Tools:       []schemas.MCPClientTool{{ChatToolFunction: schemas.ChatToolFunction{Name: "zeta"}}},
+			Prompts:     []mcpgo.Prompt{mcpgo.NewPrompt("alpha-review")},
+		},
+		{
+			Config: gammaCfg,
+			State:  schemas.MCPConnectionStateHealthy,
+			Tools:  []schemas.MCPClientTool{{ChatToolFunction: schemas.ChatToolFunction{Name: "new"}}},
+		},
+	}
+
+	attachMCPPageCatalogs(states, catalogs)
+
+	require.Contains(t, states, "alpha")
+	require.Contains(t, states, "beta")
+	assert.NotContains(t, states, "gamma", "a client added between reads is not connected")
+	assert.Equal(t, schemas.MCPConnectionStateHealthy, states["alpha"].State)
+	assert.Same(t, healthyFailure, states["alpha"].LastFailure)
+	assert.Equal(t, []schemas.MCPClientTool{{ChatToolFunction: schemas.ChatToolFunction{Name: "zeta"}}}, states["alpha"].Tools)
+	assert.Equal(t, []mcpgo.Prompt{mcpgo.NewPrompt("alpha-review")}, states["alpha"].Prompts)
+	assert.Equal(t, schemas.MCPConnectionStateHealthy, states["beta"].State)
+	assert.Empty(t, states["beta"].Tools, "a client missing from the catalog read keeps snapshot membership")
+}
+
+const listingBenchOffPageTools = 2500
+
+// BenchmarkGetMCPClients_OneServerLimit1 is the dashboard's per-server count
+// read (GET /api/mcp/clients?server=<id>&limit=1) with a large catalog on the
+// client that is not on the page. Allocations must stay those of the listed
+// client, not of the off-page catalog.
+func BenchmarkGetMCPClients_OneServerLimit1(b *testing.B) {
+	alpha, beta := listingClients()
+	shared := newListingDiscoveryStore()
+	runtime := newVerificationRuntimeWithDiscovery(b, shared, newListingDiscoveryStore(), alpha, beta)
+	runtime.SetClientDiscovery(alpha.ID, alphaListingDiscovery())
+	runtime.SetClientDiscovery(beta.ID, betaListingDiscovery(listingBenchOffPageTools))
+	h, _ := newVerificationHandler(b, runtime)
+	for _, client := range []*schemas.MCPClientConfig{alpha, beta} {
+		if err := h.store.ConfigStore.CreateMCPClientConfig(context.Background(), client, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+	uri := "/api/mcp/clients?server=" + alpha.ID + "&limit=1"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		rctx := getCtx(uri)
+		h.getMCPClients(rctx)
+		if rctx.Response.StatusCode() != fasthttp.StatusOK {
+			b.Fatalf("status %d: %s", rctx.Response.StatusCode(), rctx.Response.Body())
+		}
+	}
 }
 
 // verificationRecorder stands in for the runtime on the admin verification
@@ -3824,7 +4011,7 @@ func (recordFailingStore) ClearMCPClientPendingVerification(context.Context, str
 // providers the verification routes use and runtime as its engine. Its live
 // store is loaded from that store's database, as at boot, so the reloads after
 // a write read the row back.
-func newVerificationHandler(t *testing.T, runtime *bifrost.Bifrost) (*MCPHandler, *verificationRecorder) {
+func newVerificationHandler(t testing.TB, runtime *bifrost.Bifrost) (*MCPHandler, *verificationRecorder) {
 	t.Helper()
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
@@ -3902,12 +4089,23 @@ func (a mcpClientsAccount) GetConfigForAgent(string) (*schemas.AgentRegistration
 }
 
 // newVerificationRuntime returns an engine holding clients.
-func newVerificationRuntime(t *testing.T, clients ...*schemas.MCPClientConfig) *bifrost.Bifrost {
+func newVerificationRuntime(t testing.TB, clients ...*schemas.MCPClientConfig) *bifrost.Bifrost {
 	t.Helper()
+	return newVerificationRuntimeWithDiscovery(t, nil, nil, clients...)
+}
+
+// newVerificationRuntimeWithDiscovery is newVerificationRuntime with the manager's
+// discovery stores already installed, so a listing test can count catalog reads.
+func newVerificationRuntimeWithDiscovery(t testing.TB, shared, perUser schemas.MCPDiscoveryStore, clients ...*schemas.MCPClientConfig) *bifrost.Bifrost {
+	t.Helper()
+	mcpCfg := &schemas.MCPConfig{
+		SharedDiscoveryStore:  shared,
+		PerUserDiscoveryStore: perUser,
+	}
 	runtime, err := bifrost.Init(t.Context(), schemas.BifrostConfig{
 		Account:   mcpClientsAccount{Account: wsSpanTestAccount{}, clients: clients},
 		Logger:    bifrost.NewDefaultLogger(schemas.LogLevelError),
-		MCPConfig: &schemas.MCPConfig{},
+		MCPConfig: mcpCfg,
 	})
 	require.NoError(t, err)
 	t.Cleanup(runtime.Shutdown)
