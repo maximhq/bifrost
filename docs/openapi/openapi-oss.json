@@ -58633,6 +58633,919 @@
         }
       }
     },
+    "/api/governance/teams": {
+      "get": {
+        "operationId": "listTeams",
+        "deprecated": true,
+        "x-bifrost-mcp": true,
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Entities:team:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "List teams",
+        "description": "Deprecated: use `/api/governance/entities/team` instead.\n\nReturns a list of all teams.\n\n**Pagination:** without `limit`, `offset`, `search` or `sort_by`, the response holds\nevery team. Any of the four switches to the paged path: one page of at most 100\nteams, 25 by default, ordered by `sort_by` when it is set and by `created_at`\nascending otherwise. A `limit` above 100 is clamped to 100 without an error. Page\nwith `offset` until `offset >= total_count`.\n",
+        "tags": [
+          "Governance"
+        ],
+        "parameters": [
+          {
+            "name": "customer_id",
+            "in": "query",
+            "description": "Filter teams by customer ID",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 0 to 100 (default 25). Values above 100 are clamped to 100 without an error, and 0 uses the default, so read `limit` back from the response. Page with `offset` until `offset >= total_count`.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 25
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Number of teams to skip",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "Case-insensitive substring match against the team name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "description": "Field to sort by. `member_count` and `customer_count` need Enterprise. `budget_used` is the fullest budget's share of its limit plus any active override, `budget_spent` the most spent on one budget, `budget_limit` the largest limit with any active override, `rate_limit_used` the fuller of the token and request windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used, and `rate_limit_token_limit` / `rate_limit_request_limit` the largest token or request limit. Usage sorts compare an access profile's limits when one governs the team, and rows with nothing to compare come last in either order. Each row still shows the team's own budgets and rate limit.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "name",
+                "created_at",
+                "virtual_key_count",
+                "member_count",
+                "customer_count",
+                "budget_used",
+                "budget_spent",
+                "budget_limit",
+                "rate_limit_used",
+                "rate_limit_tokens",
+                "rate_limit_requests",
+                "rate_limit_token_limit",
+                "rate_limit_request_limit"
+              ]
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "Sort direction",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListTeamsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createTeam",
+        "deprecated": true,
+        "x-bifrost-mcp": true,
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Entities:team:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Create team",
+        "description": "Deprecated: use `/api/governance/entities/team` instead.\n\nCreates a new team.\n",
+        "tags": [
+          "Governance"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTeamRequest"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Team created successfully",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TeamResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/governance/teams/{team_id}": {
+      "get": {
+        "operationId": "getTeam",
+        "deprecated": true,
+        "x-bifrost-mcp": true,
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Entities:team:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Get team",
+        "description": "Deprecated: use `/api/governance/entities/team/{entity_id}` instead.\n\nReturns a specific team by ID.\n",
+        "tags": [
+          "Governance"
+        ],
+        "parameters": [
+          {
+            "name": "team_id",
+            "in": "path",
+            "required": true,
+            "description": "Team ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "team": {
+                      "$ref": "#/components/schemas/Team"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Team not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "updateTeam",
+        "deprecated": true,
+        "x-bifrost-mcp": true,
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Entities:team:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Update team",
+        "description": "Deprecated: use `/api/governance/entities/team/{entity_id}` instead.\n\nUpdates an existing team.\n",
+        "tags": [
+          "Governance"
+        ],
+        "parameters": [
+          {
+            "name": "team_id",
+            "in": "path",
+            "required": true,
+            "description": "Team ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTeamRequest"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Team updated successfully",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TeamResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Team not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteTeam",
+        "deprecated": true,
+        "x-bifrost-mcp": true,
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Entities:team:Delete` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Delete team",
+        "description": "Deprecated: use `/api/governance/entities/team/{entity_id}` instead.\n\nDeletes a team.\n",
+        "tags": [
+          "Governance"
+        ],
+        "parameters": [
+          {
+            "name": "team_id",
+            "in": "path",
+            "required": true,
+            "description": "Team ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Team deleted successfully",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Team not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/governance/customers": {
+      "get": {
+        "operationId": "listCustomers",
+        "deprecated": true,
+        "x-bifrost-mcp": true,
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Entities:customer:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "List customers",
+        "description": "Deprecated: use `/api/governance/entities/customer` instead.\n\nReturns a list of all customers.\n\n**Pagination:** without `limit`, `offset`, `search` or `sort_by`, the response holds\nevery customer. Any of the four switches to the paged path: one page of at most 100\ncustomers, 25 by default, ordered by `sort_by` when it is set and by `created_at`\nascending otherwise. A `limit` above 100 is clamped to 100 without an error. Page\nwith `offset` until `offset >= total_count`.\n",
+        "tags": [
+          "Governance"
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 0 to 100 (default 25). Values above 100 are clamped to 100 without an error, and 0 uses the default, so read `limit` back from the response. Page with `offset` until `offset >= total_count`.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 25
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Number of customers to skip",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "Case-insensitive substring match against the customer name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "description": "Field to sort by. `budget_used` is the fullest budget's share of its limit plus any active override, `budget_spent` the most spent on one budget, `budget_limit` the largest limit with any active override, `rate_limit_used` the fuller of the token and request windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used, and `rate_limit_token_limit` / `rate_limit_request_limit` the largest token or request limit. Usage sorts compare an access profile's limits when one governs the customer, and rows with nothing to compare come last in either order. Each row still shows the customer's own budgets and rate limit.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "name",
+                "created_at",
+                "team_count",
+                "virtual_key_count",
+                "budget_used",
+                "budget_spent",
+                "budget_limit",
+                "rate_limit_used",
+                "rate_limit_tokens",
+                "rate_limit_requests",
+                "rate_limit_token_limit",
+                "rate_limit_request_limit"
+              ]
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "Sort direction",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListCustomersResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createCustomer",
+        "deprecated": true,
+        "x-bifrost-mcp": true,
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Entities:customer:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Create customer",
+        "description": "Deprecated: use `/api/governance/entities/customer` instead.\n\nCreates a new customer.\n",
+        "tags": [
+          "Governance"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCustomerRequest"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Customer created successfully",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomerResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/governance/customers/{customer_id}": {
+      "get": {
+        "operationId": "getCustomer",
+        "deprecated": true,
+        "x-bifrost-mcp": true,
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Entities:customer:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Get customer",
+        "description": "Deprecated: use `/api/governance/entities/customer/{entity_id}` instead.\n\nReturns a specific customer by ID.\n",
+        "tags": [
+          "Governance"
+        ],
+        "parameters": [
+          {
+            "name": "customer_id",
+            "in": "path",
+            "required": true,
+            "description": "Customer ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "customer": {
+                      "$ref": "#/components/schemas/Customer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Customer not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "updateCustomer",
+        "deprecated": true,
+        "x-bifrost-mcp": true,
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Entities:customer:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Update customer",
+        "description": "Deprecated: use `/api/governance/entities/customer/{entity_id}` instead.\n\nUpdates an existing customer.\n",
+        "tags": [
+          "Governance"
+        ],
+        "parameters": [
+          {
+            "name": "customer_id",
+            "in": "path",
+            "required": true,
+            "description": "Customer ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateCustomerRequest"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Customer updated successfully",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomerResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Customer not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteCustomer",
+        "deprecated": true,
+        "x-bifrost-mcp": true,
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Entities:customer:Delete` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Delete customer",
+        "description": "Deprecated: use `/api/governance/entities/customer/{entity_id}` instead.\n\nDeletes a customer.\n",
+        "tags": [
+          "Governance"
+        ],
+        "parameters": [
+          {
+            "name": "customer_id",
+            "in": "path",
+            "required": true,
+            "description": "Customer ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Customer deleted successfully",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Customer not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/governance/budgets": {
       "get": {
         "operationId": "listBudgets",
@@ -59769,6 +60682,463 @@
             }
           }
         }
+      }
+    },
+    "/api/teams": {
+      "get": {
+        "operationId": "listTeamsLegacy",
+        "deprecated": true,
+        "x-bifrost-mcp": true,
+        "x-mint": {
+          "content": "<Warning>\n  This path is deprecated and will be removed in the following major release.\n  Use `/api/governance/teams` instead.\n</Warning>\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Entities:team:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n",
+          "metadata": {
+            "tag": "Removing soon"
+          }
+        },
+        "summary": "List teams (deprecated path)",
+        "description": "Legacy alias that lists teams one page at a time. `page` is 1-based and `limit`\ndefaults to 20 with a maximum of 100. Use `/api/governance/teams` for new\nintegrations.\n",
+        "tags": [
+          "Governance"
+        ],
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Legacy 1-based page number",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Number of teams per page (max 100)",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "Search by team name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "description": "Set to `business_unit` to include business-unit associations",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "business_unit"
+              ]
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Legacy paginated response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "teams",
+                    "total",
+                    "page",
+                    "limit"
+                  ],
+                  "properties": {
+                    "teams": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Team"
+                      }
+                    },
+                    "total": {
+                      "type": "integer"
+                    },
+                    "page": {
+                      "type": "integer"
+                    },
+                    "limit": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        },
+        "x-bifrost-successor": "/api/governance/teams",
+        "x-bifrost-removal": "following-major-release"
+      },
+      "post": {
+        "operationId": "createTeamLegacy",
+        "deprecated": true,
+        "x-bifrost-mcp": true,
+        "x-mint": {
+          "content": "<Warning>\n  This path is deprecated and will be removed in the following major release.\n  Use `/api/governance/teams` instead.\n</Warning>\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Entities:team:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n",
+          "metadata": {
+            "tag": "Removing soon"
+          }
+        },
+        "summary": "Create team (deprecated path)",
+        "description": "Deprecated: use `/api/governance/entities/team` instead.\n\nCreates a new team.\n",
+        "tags": [
+          "Governance"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTeamRequest"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Team created successfully",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TeamResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        },
+        "x-bifrost-successor": "/api/governance/teams",
+        "x-bifrost-removal": "following-major-release"
+      }
+    },
+    "/api/teams/{team_id}": {
+      "get": {
+        "operationId": "getTeamLegacy",
+        "deprecated": true,
+        "x-bifrost-mcp": true,
+        "x-mint": {
+          "content": "<Warning>\n  This path is deprecated and will be removed in the following major release.\n  Use `/api/governance/teams/{team_id}` instead.\n</Warning>\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Entities:team:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n",
+          "metadata": {
+            "tag": "Removing soon"
+          }
+        },
+        "summary": "Get team (deprecated path)",
+        "description": "Deprecated: use `/api/governance/entities/team/{entity_id}` instead.\n\nReturns a specific team by ID.\n",
+        "tags": [
+          "Governance"
+        ],
+        "parameters": [
+          {
+            "name": "team_id",
+            "in": "path",
+            "required": true,
+            "description": "Team ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "team": {
+                      "$ref": "#/components/schemas/Team"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Team not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        },
+        "x-bifrost-successor": "/api/governance/teams/{team_id}",
+        "x-bifrost-removal": "following-major-release"
+      },
+      "put": {
+        "operationId": "updateTeamLegacy",
+        "deprecated": true,
+        "x-bifrost-mcp": true,
+        "x-mint": {
+          "content": "<Warning>\n  This path is deprecated and will be removed in the following major release.\n  Use `/api/governance/teams/{team_id}` instead.\n</Warning>\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Entities:team:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n",
+          "metadata": {
+            "tag": "Removing soon"
+          }
+        },
+        "summary": "Update team (deprecated path)",
+        "description": "Deprecated: use `/api/governance/entities/team/{entity_id}` instead.\n\nUpdates an existing team.\n",
+        "tags": [
+          "Governance"
+        ],
+        "parameters": [
+          {
+            "name": "team_id",
+            "in": "path",
+            "required": true,
+            "description": "Team ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTeamRequest"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Team updated successfully",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TeamResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Team not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        },
+        "x-bifrost-successor": "/api/governance/teams/{team_id}",
+        "x-bifrost-removal": "following-major-release"
+      },
+      "delete": {
+        "operationId": "deleteTeamLegacy",
+        "deprecated": true,
+        "x-bifrost-mcp": true,
+        "x-mint": {
+          "content": "<Warning>\n  This path is deprecated and will be removed in the following major release.\n  Use `/api/governance/teams/{team_id}` instead.\n</Warning>\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Entities:team:Delete` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n",
+          "metadata": {
+            "tag": "Removing soon"
+          }
+        },
+        "summary": "Delete team (deprecated path)",
+        "description": "Deprecated: use `/api/governance/entities/team/{entity_id}` instead.\n\nDeletes a team.\n",
+        "tags": [
+          "Governance"
+        ],
+        "parameters": [
+          {
+            "name": "team_id",
+            "in": "path",
+            "required": true,
+            "description": "Team ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Team deleted successfully",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Team not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error. When `error.code` is `saved_not_applied`, the change was saved\nbut the gateway could not apply it yet, and `error.message` names the change, for\nexample `Team updated in database but failed to reload in-memory state`. The saved\nchange is kept, not rolled back. Until it is applied, the gateway can keep serving the\nprevious state of what the change touched; saving the affected record again, or\nrestarting Bifrost, applies it. A configuration the gateway itself refuses to build (a\nplugin whose configuration does not load, such as a semantic cache whose dimension does\nnot match its namespace, or a relay endpoint that does not compile) keeps failing the\nsame way on a restart, until it is changed. A plugin that did not load because something\nit depends on could not be reached (its vector store, for example) loads on a restart\nonce that is reachable again.\n",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        },
+        "x-bifrost-successor": "/api/governance/teams/{team_id}",
+        "x-bifrost-removal": "following-major-release"
       }
     },
     "/api/mcp/virtual-mcps": {
@@ -124116,6 +125486,27 @@
             "type": "string",
             "description": "ID of the owning record or user, set together with owner_type."
           },
+          "team_id": {
+            "type": "string",
+            "deprecated": true,
+            "description": "Deprecated: use owner. Set when a team owns the key."
+          },
+          "customer_id": {
+            "type": "string",
+            "deprecated": true,
+            "description": "Deprecated: use owner. Set when a customer owns the key."
+          },
+          "business_unit_id": {
+            "type": "string",
+            "deprecated": true,
+            "description": "Deprecated: use owner. Set when a business unit owns the key."
+          },
+          "team": {
+            "$ref": "#/components/schemas/Team"
+          },
+          "customer": {
+            "$ref": "#/components/schemas/Customer"
+          },
           "agent_grants": {
             "type": "array",
             "description": "Agents this key may use. With no grants, the key may use no agent.",
@@ -124764,6 +126155,21 @@
           "owner": {
             "$ref": "#/components/schemas/VirtualKeyOwnerRef"
           },
+          "team_id": {
+            "type": "string",
+            "deprecated": true,
+            "description": "Deprecated: use owner. Owning team. At most one of team_id, customer_id and business_unit_id may be set, and it must agree with owner when both are sent."
+          },
+          "customer_id": {
+            "type": "string",
+            "deprecated": true,
+            "description": "Deprecated: use owner. Owning customer. At most one of team_id, customer_id and business_unit_id may be set, and it must agree with owner when both are sent."
+          },
+          "business_unit_id": {
+            "type": "string",
+            "deprecated": true,
+            "description": "Deprecated: use owner. Owning business unit. At most one of team_id, customer_id and business_unit_id may be set, and it must agree with owner when both are sent."
+          },
           "agent_grants": {
             "type": "array",
             "description": "Agents this virtual key may use (empty or omitted means no agents allowed, deny-by-default). Duplicate or unknown agent names are rejected with 400.",
@@ -125031,6 +126437,30 @@
                 "type": "null"
               }
             ]
+          },
+          "team_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "deprecated": true,
+            "description": "Deprecated: use owner. Owning team. null or an empty string clears the owner when the key's owner is of this kind."
+          },
+          "customer_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "deprecated": true,
+            "description": "Deprecated: use owner. Owning customer. null or an empty string clears the owner when the key's owner is of this kind."
+          },
+          "business_unit_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "deprecated": true,
+            "description": "Deprecated: use owner. Owning business unit. null or an empty string clears the owner when the key's owner is of this kind."
           },
           "agent_grants": {
             "type": "array",
@@ -126413,6 +127843,343 @@
           }
         }
       },
+      "Team": {
+        "type": "object",
+        "description": "Team configuration",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "customer_id": {
+            "type": "string"
+          },
+          "customer": {
+            "$ref": "#/components/schemas/Customer"
+          },
+          "budgets": {
+            "type": "array",
+            "description": "Budgets owned by this team",
+            "items": {
+              "$ref": "#/components/schemas/Budget"
+            }
+          },
+          "virtual_keys": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Virtual keys assigned to this team. This field may be omitted or returned as null in some responses (for example, when a team is embedded inside a virtual-key response) to avoid nested `virtual_keys` recursion.\n",
+            "items": {
+              "$ref": "#/components/schemas/VirtualKey"
+            }
+          },
+          "profile": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "config": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "claims": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "disable_content_logging": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The team's own content-logging decision. Absent or null inherits. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. A team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
+          },
+          "config_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "TeamResponse": {
+        "type": "object",
+        "description": "Team operation response",
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "team": {
+            "$ref": "#/components/schemas/Team"
+          }
+        }
+      },
+      "ListTeamsResponse": {
+        "type": "object",
+        "description": "List teams response",
+        "properties": {
+          "teams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Team"
+            }
+          },
+          "count": {
+            "type": "integer",
+            "description": "Number of teams in this response"
+          },
+          "total_count": {
+            "type": "integer",
+            "description": "Number of teams matching the query before `limit` and `offset`. Equals `count` on the unpaged path."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Page size applied after clamping (default 25, maximum 100). On the unpaged path, the number of teams returned."
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Offset applied; 0 on the unpaged path."
+          }
+        }
+      },
+      "CreateTeamRequest": {
+        "type": "object",
+        "description": "Create team request",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "customer_id": {
+            "type": "string"
+          },
+          "disable_content_logging": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Omit or set null to inherit. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. A team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
+          },
+          "budgets": {
+            "type": "array",
+            "description": "Budgets to create for this team; reset durations must be unique",
+            "items": {
+              "$ref": "#/components/schemas/CreateBudgetRequest"
+            }
+          },
+          "rate_limit": {
+            "$ref": "#/components/schemas/CreateRateLimitRequest"
+          },
+          "calendar_aligned": {
+            "type": "boolean",
+            "default": false,
+            "description": "Team-wide setting that snaps all team budget and rate-limit resets to calendar boundaries."
+          }
+        }
+      },
+      "UpdateTeamRequest": {
+        "type": "object",
+        "description": "Update team request",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "customer_id": {
+            "type": "string"
+          },
+          "budgets": {
+            "type": "array",
+            "description": "Replacement set of budgets for this team; reset durations must be unique",
+            "items": {
+              "$ref": "#/components/schemas/CreateBudgetRequest"
+            }
+          },
+          "rate_limit": {
+            "$ref": "#/components/schemas/UpdateRateLimitRequest",
+            "description": "Team rate limit. Send every cap the team keeps; a cap sent without its reset duration keeps its stored duration only when it already has one; a newly added cap needs its own. A rate limit with neither token_max_limit nor request_max_limit removes it, whatever exclude_cached_read_tokens says."
+          },
+          "calendar_aligned": {
+            "type": "boolean",
+            "description": "Team-wide calendar alignment for budget and rate-limit resets. Omit to leave unchanged."
+          },
+          "disable_content_logging": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Tri-state. Omit to leave the current decision unchanged, null to clear it back to inheriting, true to force content off, false to force it on. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. A team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
+          },
+          "reset_budget_usage": {
+            "type": "boolean",
+            "description": "When true, zeroes current usage on the budgets reconciled by this update. The reset window is left alone: last_reset only ever advances, and never as a side effect of a configuration write, so the current window keeps its existing start and end.\n"
+          }
+        }
+      },
+      "Customer": {
+        "type": "object",
+        "description": "Customer configuration",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "budget_id": {
+            "type": "string"
+          },
+          "budget": {
+            "$ref": "#/components/schemas/Budget"
+          },
+          "teams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Team"
+            }
+          },
+          "virtual_keys": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Virtual keys owned by this customer. Omitted or returned as null by the paginated list endpoint (`GET /api/governance/customers` with `limit`/`offset`/`search`), which reports `virtual_key_count` instead; use the single-customer endpoint to retrieve the keys themselves.\n",
+            "items": {
+              "$ref": "#/components/schemas/VirtualKey"
+            }
+          },
+          "virtual_key_count": {
+            "type": "integer",
+            "description": "Number of virtual keys owned by this customer. Always populated."
+          },
+          "config_hash": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "CustomerResponse": {
+        "type": "object",
+        "description": "Customer operation response",
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "customer": {
+            "$ref": "#/components/schemas/Customer"
+          }
+        }
+      },
+      "ListCustomersResponse": {
+        "type": "object",
+        "description": "List customers response",
+        "properties": {
+          "customers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Customer"
+            }
+          },
+          "count": {
+            "type": "integer",
+            "description": "Number of customers in this response"
+          },
+          "total_count": {
+            "type": "integer",
+            "description": "Number of customers matching the query before `limit` and `offset`. Equals `count` on the unpaged path."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Page size applied after clamping (default 25, maximum 100). On the unpaged path, the number of customers returned."
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Offset applied; 0 on the unpaged path."
+          }
+        }
+      },
+      "CreateCustomerRequest": {
+        "type": "object",
+        "description": "Create customer request",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "budgets": {
+            "type": "array",
+            "description": "Budgets to create for this customer; reset durations must be unique. Cannot be combined with the deprecated `budget`.",
+            "items": {
+              "$ref": "#/components/schemas/CreateBudgetRequest"
+            }
+          },
+          "budget": {
+            "$ref": "#/components/schemas/CreateBudgetRequest",
+            "deprecated": true,
+            "description": "Deprecated single budget; use `budgets`."
+          },
+          "rate_limit": {
+            "$ref": "#/components/schemas/CreateRateLimitRequest"
+          },
+          "calendar_aligned": {
+            "type": "boolean",
+            "default": false,
+            "description": "Snap all customer budget and rate-limit resets to calendar boundaries."
+          }
+        }
+      },
+      "UpdateCustomerRequest": {
+        "type": "object",
+        "description": "Update customer request",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "budgets": {
+            "type": "array",
+            "description": "Replacement set of budgets for this customer; reset durations must be unique. Omit to leave unchanged, send [] to remove all. Cannot be combined with the deprecated `budget`.",
+            "items": {
+              "$ref": "#/components/schemas/CreateBudgetRequest"
+            }
+          },
+          "budget": {
+            "$ref": "#/components/schemas/UpdateBudgetRequest",
+            "deprecated": true,
+            "description": "Deprecated single budget; use `budgets`."
+          },
+          "rate_limit": {
+            "$ref": "#/components/schemas/UpdateRateLimitRequest",
+            "description": "Customer rate limit. Send every cap the customer keeps; a cap sent without its reset duration keeps its stored duration only when it already has one; a newly added cap needs its own. A rate limit with neither token_max_limit nor request_max_limit removes it, whatever exclude_cached_read_tokens says."
+          },
+          "calendar_aligned": {
+            "type": "boolean",
+            "description": "Customer-wide calendar alignment for budget and rate-limit resets. Omit to leave unchanged."
+          },
+          "reset_budget_usage": {
+            "type": "boolean",
+            "description": "When true, zeroes current usage on the budgets reconciled by this update. The reset window is left alone: last_reset only ever advances, and never as a side effect of a configuration write, so the current window keeps its existing start and end.\n"
+          }
+        }
+      },
       "Budget": {
         "type": "object",
         "description": "Budget configuration",
@@ -126490,6 +128257,21 @@
           "owner_id": {
             "type": "string",
             "description": "ID of the record that owns this budget, set together with owner_type"
+          },
+          "team_id": {
+            "type": "string",
+            "deprecated": true,
+            "description": "Deprecated: use owner_type and owner_id. Team that owns this budget."
+          },
+          "customer_id": {
+            "type": "string",
+            "deprecated": true,
+            "description": "Deprecated: use owner_type and owner_id. Customer that owns this budget."
+          },
+          "business_unit_id": {
+            "type": "string",
+            "deprecated": true,
+            "description": "Deprecated: use owner_type and owner_id. Business unit that owns this budget."
           },
           "virtual_key_id": {
             "type": "string",

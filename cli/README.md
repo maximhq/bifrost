@@ -95,6 +95,7 @@ bifrost credentials list openai
 bifrost virtual-keys list --query search=developer
 bifrost entity-types list
 bifrost entities list team               # records of any entity type
+bifrost teams list                       # deprecated: teams, customers and business-units still work
 bifrost users list                       # Enterprise
 bifrost resources list                   # discover every first-class resource
 bifrost resources describe access-profiles
