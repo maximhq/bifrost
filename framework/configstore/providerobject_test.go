@@ -323,3 +323,23 @@ func BenchmarkGetProviderObjectsByIDs(b *testing.B) {
 		}
 	}
 }
+
+func TestLiveSessionRoutePreservesOwner(t *testing.T) {
+	store := setupProviderObjectTestStore(t)
+	ctx := context.Background()
+	object := &tables.TableProviderObject{
+		ID:   tables.ProviderObjectID(tables.ProviderObjectKindLiveSession, "openai", "live_history"),
+		Kind: tables.ProviderObjectKindLiveSession, Provider: "openai", ObjectID: "live_history", VirtualKeyID: "vk-a",
+	}
+	require.NoError(t, store.UpsertProviderObject(ctx, object))
+	object.LiveRoute = `{"model":"gpt-live-1.2","key_id":"key-a"}`
+	require.NoError(t, store.UpsertProviderObject(ctx, object))
+	route := object.LiveRoute
+	object.VirtualKeyID, object.LiveRoute = "vk-b", `{"model":"different"}`
+	require.NoError(t, store.UpsertProviderObject(ctx, object))
+	rows, err := store.GetProviderObjectsByIDs(ctx, []string{object.ID})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "vk-a", rows[0].VirtualKeyID)
+	assert.Equal(t, route, rows[0].LiveRoute)
+}

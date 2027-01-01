@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -279,6 +280,10 @@ func TestLiveRelaySessionUpdateChecksBackendModel(t *testing.T) {
 	sendFrame(t, refused.app, `{"type":"session.update","session":{"delegation":{"type":"responses","responses":{"model":"gpt-5.6-sol"}}}}`)
 	errFrame := readFrame(t, refused.app)
 	assert.Contains(t, errFrame, "does not support model gpt-5.6-sol")
+	sendFrame(t, refused.app, `{"type":"session.update","session":{"delegation":{"responses":{"model":"allowed","model":"other"}}}}`)
+	assert.Contains(t, readFrame(t, refused.app), "duplicate session routing")
+	sendFrame(t, refused.app, `{"type":"future.event","type":"session.update","session":{}}`)
+	assert.Contains(t, readFrame(t, refused.app), "duplicate event type")
 	marker := `{"type":"session.input_audio.append","audio":"CCCC"}`
 	sendFrame(t, refused.app, marker)
 	assert.Equal(t, marker, readFrame(t, refused.openai), "the refused update never reached the provider")
@@ -438,12 +443,15 @@ func TestLiveDialMapsProviderRefusals(t *testing.T) {
 	_, bifrostErr := h.dial(ctx, fakeLiveDialProvider{url: base + "/ls_secret/attach"}, schemas.OpenAI, key, schemas.LiveConnectionSideband, "ls_secret")
 	require.NotNil(t, bifrostErr)
 	assert.Equal(t, fasthttp.StatusNotFound, *bifrostErr.StatusCode, "the provider's 404 is the client's 404")
-	assert.Contains(t, bifrostErr.Error.Message, "sideband needs a WebRTC or SIP session")
+	require.NotNil(t, bifrostErr.LiveHTTPResponse)
+	assert.Equal(t, fasthttp.StatusNotFound, bifrostErr.LiveHTTPResponse.StatusCode)
 	assert.NotContains(t, bifrostErr.Error.Message, "ls_secret", "the provider's session id stays behind the handle")
 
 	_, bifrostErr = h.dial(ctx, fakeLiveDialProvider{url: base}, schemas.OpenAI, key, schemas.LiveConnectionPrimary, "")
 	require.NotNil(t, bifrostErr)
-	assert.Equal(t, fasthttp.StatusBadGateway, *bifrostErr.StatusCode)
+	assert.Equal(t, fasthttp.StatusServiceUnavailable, *bifrostErr.StatusCode)
+	require.NotNil(t, bifrostErr.LiveHTTPResponse)
+	assert.Equal(t, fasthttp.StatusServiceUnavailable, bifrostErr.LiveHTTPResponse.StatusCode)
 	assert.NotContains(t, bifrostErr.Error.Message, ln.Addr().String())
 }
 
@@ -556,6 +564,16 @@ func TestLiveSidebandRelayReportsHowItEnded(t *testing.T) {
 		err := wait(t, ended)
 		require.NotNil(t, err, "the row records the failure the client was told about")
 		assert.Equal(t, 502, *err.StatusCode)
+	})
+	t.Run("upstream abnormal close frame", func(t *testing.T) {
+		app, openai, ended := start(t)
+		require.NoError(t, openai.WriteControl(ws.CloseMessage, ws.FormatCloseMessage(ws.CloseInternalServerErr, "provider failed"), time.Now().Add(time.Second)))
+		_, _, closeErr := app.ReadMessage()
+		require.True(t, ws.IsCloseError(closeErr, ws.CloseInternalServerErr))
+		require.Contains(t, closeErr.Error(), "provider failed")
+		failure := wait(t, ended)
+		require.NotNil(t, failure)
+		assert.Equal(t, 502, *failure.StatusCode)
 	})
 	t.Run("client leaves", func(t *testing.T) {
 		app, _, ended := start(t)
@@ -884,4 +902,51 @@ func TestLiveRelayClosesEveryLaneWhenABackendPostHookPanicsAtSessionEnd(t *testi
 		}
 	}
 	assert.True(t, ended, "the voice unit still records the session end")
+}
+
+// TestLiveWebSocketHandshakeError verifies the original HTTP response and the event adapter
+// after a downstream upgrade, including future JSON fields and binary/truncated bodies.
+// 中文：验证 HTTP 拒绝和升级后的错误事件，不重写上游 JSON 字段或泄露 Cookie。
+func TestLiveWebSocketHandshakeError(t *testing.T) {
+	raw := []byte(`{"error":{"type":"rate_limit_error","code":"quota","message":"try later","future":42},"another":"value"}`)
+	handshake := &bfws.HandshakeError{StatusCode: 429, Body: raw, Headers: http.Header{
+		"Content-Type": {"application/json"}, "Retry-After": {"7"}, "Set-Cookie": {"private"},
+	}}
+	rejection := liveHandshakeError(handshake)
+	var ctx fasthttp.RequestCtx
+	sendLiveHTTPError(&ctx, rejection)
+	assert.Equal(t, 429, ctx.Response.StatusCode())
+	assert.Equal(t, raw, ctx.Response.Body())
+	assert.Equal(t, "7", string(ctx.Response.Header.Peek("Retry-After")))
+	assert.Empty(t, string(ctx.Response.Header.Peek("Set-Cookie")))
+	event := liveHandshakeEvent(rejection)
+	assert.JSONEq(t, `{"type":"error","error":{"type":"rate_limit_error","code":"quota","message":"try later","future":42},"another":"value","http_status":429}`, string(event))
+	handshake.Body, handshake.Truncated = []byte{0xff, 0x00}, true
+	event = liveHandshakeEvent(liveHandshakeError(handshake))
+	assert.Contains(t, string(event), `"upstream_body_base64":"/wA="`)
+	assert.Contains(t, string(event), `"upstream_body_truncated":true`)
+}
+
+// TestLiveStartRouting does not decode application configuration just to select a provider.
+// 中文：只解析实际需要路由的字段，已知字段未来采用新的格式时也交给 OpenAI 验证。
+func TestLiveStartRouting(t *testing.T) {
+	raw := []byte(`{"session":{"model":"openai/gpt-live-1.2","audio":{"format":"possible-future-format"},"delegation":{"type":"responses","responses":{"model":"openai/backend","tools":{"future":true}}},"future":{"a":7}}}`)
+	session, err := liveStartRouting(raw)
+	require.NoError(t, err)
+	require.NotNil(t, session)
+	assert.Equal(t, "openai/gpt-live-1.2", session.Model)
+	assert.Equal(t, "openai/backend", session.Delegation.Responses.Model)
+	assert.Nil(t, session.Audio, "application fields stay on the original raw body")
+	_, err = liveStartRouting([]byte(`{"session":`))
+	require.Error(t, err)
+	for _, duplicate := range []string{
+		`{"session":{"model":"allowed","model":"other"}}`,
+		`{"session":{"model":"allowed"},"session":{"model":"other"}}`,
+		`{"session":{"delegation":{"responses":{"model":"allowed","model":"other"}}}}`,
+		`{"session":{"client":{"data_channel":{"allowed_client_events":"all","allowed_client_events":[]}}}}`,
+		`{"transport":{"sdp":"first","sdp":"second"}}`,
+	} {
+		_, err := liveStartRouting([]byte(duplicate))
+		require.ErrorContains(t, err, "duplicate", duplicate)
+	}
 }

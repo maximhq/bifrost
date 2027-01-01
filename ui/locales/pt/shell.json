@@ -3,6 +3,7 @@
 	"languageEnglish": "English",
 	"languageChinese": "简体中文",
 	"nav": {
+		"livePlayground": "Área de testes GPT-Live",
 		"home": "Início",
 		"observability": "Observabilidade",
 		"dashboard": "Painel",
@@ -93,6 +94,7 @@
 		"skillsSettings": "Definições de competências"
 	},
 	"navDesc": {
+		"livePlayground": "Converse com o GPT-Live através do seu gateway Bifrost.",
 		"relayLogs": "Chamadas de relay e o respetivo custo",
 		"relays": "Encaminhe APIs não LLM com preços por rota",
 		"home": "A sua utilização, chaves, orçamentos e acesso",

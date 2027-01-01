@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,10 +12,12 @@ import (
 	"github.com/fasthttp/router"
 	ws "github.com/fasthttp/websocket"
 	bifrost "github.com/maximhq/bifrost/core"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -51,6 +54,11 @@ func (h *WSLiveHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.
 	r.GET("/v1/live/sessions", primary)
 	for _, path := range integrations.OpenAILivePaths("/openai") {
 		r.GET(path, primary)
+	}
+	fork := lib.ChainMiddlewares(h.handleFork, middlewares...)
+	r.GET("/v1/live/sessions/{session_id}/fork", fork)
+	for _, path := range integrations.OpenAILiveSessionPaths("/openai", "fork") {
+		r.GET(path, fork)
 	}
 	attach := lib.ChainMiddlewares(h.handleAttach, middlewares...)
 	r.GET("/v1/live/sessions/{session_id}/attach", attach)
@@ -101,6 +109,17 @@ func (h *WSLiveHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	})
 }
 
+// handleFork creates a new primary on a stored conversation, not a sideband on the old one.
+func (h *WSLiveHandler) handleFork(ctx *fasthttp.RequestCtx) {
+	up, ok := h.gateway.prepareRequest(ctx)
+	if !ok || !h.gateway.resolveSession(ctx, up) {
+		return
+	}
+	h.upgrade(ctx, up, func(clientConn *realtimeClientConn) {
+		h.serveSession(clientConn, up.preReqCtx, up.setupHeaders, up.path, up.middlewareValues, up)
+	})
+}
+
 // handleAttach joins a sideband to a running session. The sideband bills nothing, the primary does.
 func (h *WSLiveHandler) handleAttach(ctx *fasthttp.RequestCtx) {
 	up, ok := h.gateway.prepareRequest(ctx)
@@ -112,7 +131,7 @@ func (h *WSLiveHandler) handleAttach(ctx *fasthttp.RequestCtx) {
 	relay, bifrostErr := h.openSideband(up)
 	if bifrostErr != nil {
 		up.cancel()
-		SendBifrostError(ctx, bifrostErr)
+		sendLiveHTTPError(ctx, bifrostErr)
 		return
 	}
 	if !h.upgrade(ctx, up, func(clientConn *realtimeClientConn) { h.serveSideband(relay, clientConn) }) {
@@ -182,18 +201,25 @@ func (h *WSLiveHandler) serveSideband(relay *liveSidebandRelay, clientConn *real
 }
 
 // serveSession runs one live session: bootstrap, admission, dial, relay, close.
-func (h *WSLiveHandler) serveSession(clientConn *realtimeClientConn, preReqCtx *schemas.BifrostContext, setupHeaders *sessionHeaders, path string, middlewareValues map[any]any) {
+func (h *WSLiveHandler) serveSession(clientConn *realtimeClientConn, preReqCtx *schemas.BifrostContext, setupHeaders *sessionHeaders, path string, middlewareValues map[any]any, fork ...*liveRequest) {
 	clientConn.startHeartbeat()
 	defer clientConn.stopHeartbeat()
 
-	startFrame, start, err := readLiveSessionStart(clientConn)
+	isFork := len(fork) > 0
+	startFrame, start, err := readLiveSessionStart(clientConn, isFork)
 	if err != nil {
 		clientConn.writeRealtimeError(newRealtimeWireBifrostError(400, "invalid_request_error", err.Error()))
 		return
 	}
 	// The model arrives in-band, so the pre-request pipeline runs after the upgrade, still before
 	// a session slot or an upstream connection exists.
-	target, bifrostErr := h.gateway.resolveTarget(preReqCtx, path, start)
+	var target liveTarget
+	var bifrostErr *schemas.BifrostError
+	if isFork {
+		target, bifrostErr = h.gateway.resolveForkTarget(fork[0], startFrame, start)
+	} else {
+		target, bifrostErr = h.gateway.resolveTarget(preReqCtx, path, start)
+	}
 	if bifrostErr != nil {
 		clientConn.writeRealtimeError(bifrostErr)
 		return
@@ -218,17 +244,25 @@ func (h *WSLiveHandler) serveSession(clientConn *realtimeClientConn, preReqCtx *
 
 	// A failure before the session runs is the session's outcome: abort posts it to the plugins
 	// and makes the deferred finish a no-op, so no transport minimum is billed as a success.
-	startFrame, err = rewriteLiveModels(startFrame, start, admission.key, target.voiceModel, target.backendModel)
+	if isFork {
+		startFrame, err = rewriteLiveForkModels(startFrame, start, admission)
+	} else {
+		startFrame, err = rewriteLiveModels(startFrame, start, admission.key, target.voiceModel, target.backendModel)
+	}
 	if err != nil {
 		bifrostErr := newRealtimeWireBifrostError(500, "server_error", "failed to prepare session.start: "+err.Error())
 		admission.meter.abort(bifrostErr)
 		clientConn.writeRealtimeError(bifrostErr)
 		return
 	}
-	upstream, bifrostErr := h.dial(admission.ctx, admission.provider, admission.providerKey, admission.key, schemas.LiveConnectionPrimary, "")
+	kind, sourceID := schemas.LiveConnectionPrimary, ""
+	if isFork {
+		kind, sourceID = schemas.LiveConnectionFork, fork[0].sessionID
+	}
+	upstream, bifrostErr := h.dial(admission.ctx, admission.provider, admission.providerKey, admission.key, kind, sourceID)
 	if bifrostErr != nil {
 		admission.meter.abort(bifrostErr)
-		clientConn.writeRealtimeError(bifrostErr)
+		_ = clientConn.WriteMessage(ws.TextMessage, liveHandshakeEvent(bifrostErr))
 		return
 	}
 	// A live socket is one session; it is never returned to the pool for reuse.
@@ -242,6 +276,7 @@ func (h *WSLiveHandler) serveSession(clientConn *realtimeClientConn, preReqCtx *
 
 	relay := &liveWSRelay{clientConn: clientConn, upstream: upstream}
 	relay.liveSessionController = admission.controller(h.gateway, relay)
+	relay.storeHistory = providerUtils.GetJSONField(startFrame, "session.store").Bool() || isFork && !providerUtils.JSONFieldExists(startFrame, "session.store")
 	relay.run()
 }
 
@@ -261,19 +296,74 @@ func (h *WSLiveHandler) dial(ctx *schemas.BifrostContext, provider schemas.LiveP
 	}
 	upstream, err := h.pool.Get(bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: wsURL}, mapToHTTPHeader(headers), proxyConfig)
 	if err != nil {
-		// Only the status reaches the client; the URL and body stay in the server log.
-		logger.Warn("live %s dial failed: %v", kind, err)
 		var handshake *bfws.HandshakeError
-		if errors.As(err, &handshake) && handshake.StatusCode == fasthttp.StatusNotFound {
-			return nil, newRealtimeWireBifrostError(404, "invalid_request_error", "live session not found, or it does not accept this connection (a sideband needs a WebRTC or SIP session)")
+		if errors.As(err, &handshake) && handshake.StatusCode >= 400 && handshake.StatusCode <= 599 {
+			// Do not log the captured provider body; it may contain caller data.
+			// 中文：错误原文提供给调用方，不在网关日志中额外复制敏感正文。
+			logger.Warn("live %s dial rejected with HTTP status %d", kind, handshake.StatusCode)
+			return nil, liveHandshakeError(handshake)
 		}
+		logger.Warn("live %s dial failed", kind)
 		return nil, newRealtimeWireBifrostError(502, "server_error", fmt.Sprintf("failed to open the %s live connection at the provider", kind))
 	}
 	return upstream, nil
 }
 
+// liveHandshakeError saves only representation and diagnostic headers, never authentication or
+// hop-by-hop ones. HTTP sidebands can then answer the original status without rebuilding JSON.
+// 中文：上游握手失败时只保留内容及诊断头；鉴权、Cookie、逐跳连接头不能跨连接转发。
+func liveHandshakeError(handshake *bfws.HandshakeError) *schemas.BifrostError {
+	err := newRealtimeWireBifrostError(handshake.StatusCode, "upstream_connection_error", "upstream live websocket handshake rejected")
+	response := &schemas.LiveHTTPErrorResponse{
+		StatusCode: handshake.StatusCode, Body: handshake.Body, Truncated: handshake.Truncated,
+		Headers: make(map[string]string),
+	}
+	for key, values := range handshake.Headers {
+		name := strings.ToLower(key)
+		switch name {
+		case "content-type", "content-encoding", "retry-after", "x-request-id", "openai-request-id":
+			response.Headers[name] = strings.Join(values, ", ")
+		default:
+			if strings.HasPrefix(name, "x-ratelimit-") {
+				response.Headers[name] = strings.Join(values, ", ")
+			}
+		}
+	}
+	err.LiveHTTPResponse = response
+	return err
+}
+
+// liveHandshakeEvent adapts an HTTP rejection only when the downstream is already upgraded.
+// Preserve the raw JSON error object and extensions, and carry HTTP status separately. Non-JSON
+// or truncated bytes use base64 so even invalid UTF-8 survives; no fabricated upstream error.
+// 中文：主 WS 已升级，不能再发 HTTP 状态行。保留原始 error 对象及扩展字段，
+// 其他正文用 base64 无损携带，并注明截断状态。
+func liveHandshakeEvent(err *schemas.BifrostError) []byte {
+	payload := newRealtimeTurnErrorEventPayload(err)
+	if err == nil || err.LiveHTTPResponse == nil {
+		return payload
+	}
+	raw := err.LiveHTTPResponse
+	// SetRawJSONField uses raw JSON rather than parsing and serializing the provider's object.
+	providerError := providerUtils.GetJSONField(raw.Body, "error")
+	if !raw.Truncated && gjson.ValidBytes(raw.Body) && providerError.IsObject() {
+		if updated, setErr := providerUtils.SetRawJSONField(raw.Body, "type", []byte(`"error"`)); setErr == nil {
+			payload = updated
+		}
+	} else {
+		body, _ := schemas.Marshal(base64.StdEncoding.EncodeToString(raw.Body))
+		payload, _ = providerUtils.SetRawJSONField(payload, "upstream_body_base64", body)
+		if raw.Truncated {
+			payload, _ = providerUtils.SetRawJSONField(payload, "upstream_body_truncated", []byte("true"))
+		}
+	}
+	status, _ := schemas.Marshal(raw.StatusCode)
+	payload, _ = providerUtils.SetRawJSONField(payload, "http_status", status)
+	return payload
+}
+
 // readLiveSessionStart reads the bootstrap frame, which must be session.start.
-func readLiveSessionStart(clientConn *realtimeClientConn) ([]byte, *schemas.LiveSession, error) {
+func readLiveSessionStart(clientConn *realtimeClientConn, fork ...bool) ([]byte, *schemas.LiveSession, error) {
 	clientConn.conn.SetReadLimit(liveMaxFrameBytes)
 	if err := clientConn.conn.SetReadDeadline(time.Now().Add(liveBootstrapTimeout)); err != nil {
 		return nil, nil, err
@@ -289,14 +379,14 @@ func readLiveSessionStart(clientConn *realtimeClientConn) ([]byte, *schemas.Live
 	if schemas.LiveEventTypeOf(message) != schemas.LiveEventSessionStart {
 		return nil, nil, errors.New("the first event of a live session must be session.start")
 	}
-	event, err := schemas.ParseLiveEvent(message)
+	session, err := liveStartRouting(message)
 	if err != nil {
-		return nil, nil, errors.New("failed to parse session.start JSON")
+		return nil, nil, fmt.Errorf("failed to parse session.start JSON: %w", err)
 	}
-	if event.Session == nil || strings.TrimSpace(event.Session.Model) == "" {
-		return nil, nil, errors.New("session.start requires session.model")
+	if session == nil || (len(fork) == 0 || !fork[0]) && strings.TrimSpace(session.Model) == "" {
+		return nil, nil, errors.New("session.start requires session.model (or a session overrides object for a fork)")
 	}
-	return message, event.Session, nil
+	return message, session, nil
 }
 
 // liveWSRelay carries a live session over WebSockets. Frames pass through untouched; the
@@ -442,6 +532,10 @@ func (r *liveSidebandRelay) pumpClient() {
 			r.clientConn.writeRealtimeError(newRealtimeWireBifrostError(400, "invalid_request_error", "live sessions only accept text messages"))
 			continue
 		}
+		if !liveUniqueFields(gjson.ParseBytes(message), "type") {
+			r.clientConn.writeRealtimeError(newRealtimeWireBifrostError(400, "invalid_request_error", "duplicate event type"))
+			continue
+		}
 		if schemas.LiveEventTypeOf(message) == schemas.LiveEventSessionUpdate {
 			checked, _, bifrostErr := r.check(message)
 			if bifrostErr != nil {
@@ -460,11 +554,19 @@ func (r *liveSidebandRelay) pumpUpstream() *schemas.BifrostError {
 	for {
 		messageType, message, err := r.upstream.ReadMessage()
 		if err != nil {
-			if r.clientGone.Load() || isNormalWebSocketClosure(err) {
+			if r.clientGone.Load() {
+				return nil
+			}
+			forwarded := forwardLiveClose(r.clientConn, err)
+			if isNormalWebSocketClosure(err) {
 				return nil
 			}
 			ended := newRealtimeWireBifrostError(502, "server_error", "the live session's upstream connection ended")
-			r.clientConn.writeRealtimeError(ended)
+			// A forwarded abnormal close still fails the post-hooks.
+			// 中文：原样转发异常关闭帧，但计费、日志等后置钩子仍收到失败。
+			if !forwarded {
+				r.clientConn.writeRealtimeError(ended)
+			}
 			return ended
 		}
 		if r.clientGone.Load() {
@@ -501,7 +603,13 @@ func (r *liveWSRelay) pumpUpstream() {
 	for {
 		messageType, message, err := r.upstream.ReadMessage()
 		if err != nil {
-			r.upstreamEndedEarly()
+			// An unexpected terminal close before session.closed still reports the incomplete
+			// session to the app, followed by the actual provider close if present.
+			// 中文：没有收到 session.closed 时仍提示会话未完成，然后透传真实关闭帧。
+			r.upstreamEndedEarly("")
+			if !r.clientGone.Load() {
+				forwardLiveClose(r.clientConn, err)
+			}
 			return
 		}
 		if messageType != ws.TextMessage {
@@ -516,4 +624,15 @@ func (r *liveWSRelay) pumpUpstream() {
 			return
 		}
 	}
+}
+
+// forwardLiveClose relays a real provider close frame, not local synthetic TCP/TLS failures.
+// 中文：收到真实 Close 帧才传递原关闭码及原因；无帧的异常断开继续发送网关错误。
+func forwardLiveClose(client *realtimeClientConn, err error) bool {
+	var closeErr *ws.CloseError
+	if !errors.As(err, &closeErr) || closeErr.Code == ws.CloseAbnormalClosure || closeErr.Code == ws.CloseTLSHandshake {
+		return false
+	}
+	_ = client.conn.WriteControl(ws.CloseMessage, ws.FormatCloseMessage(closeErr.Code, closeErr.Text), time.Now().Add(realtimeWSWriteTimeout))
+	return true
 }

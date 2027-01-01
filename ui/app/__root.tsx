@@ -1,5 +1,6 @@
 import { ensureNamespaces } from "@/lib/i18n";
 import { routeNamespaces } from "@/lib/i18n/routeNamespaces";
+import { liveDocumentNavigation } from "@/lib/live/documentNavigation";
 import { Outlet, createRootRoute, redirect } from "@tanstack/react-router";
 
 /**
@@ -10,8 +11,12 @@ import { Outlet, createRootRoute, redirect } from "@tanstack/react-router";
  *
  * If/when we consolidate provider setup, the providers can move here.
  */
+const documentPath = typeof window === "undefined" ? "/" : window.location.pathname;
+
 export const Route = createRootRoute({
-	beforeLoad: ({ location }) => {
+	beforeLoad: ({ location, preload }) => {
+		const liveNavigation = liveDocumentNavigation(documentPath, location.href, preload);
+		if (liveNavigation) throw redirect({ href: liveNavigation, reloadDocument: true });
 		// Root index "/" → /login. The old app/page.tsx redirect lived here.
 		if (location.pathname === "/" || location.pathname === "") {
 			throw redirect({ to: "/login" });

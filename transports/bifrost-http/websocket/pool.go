@@ -191,57 +191,45 @@ func (p *Pool) dial(key PoolKey, headers http.Header, proxyConfig *schemas.Proxy
 	return newUpstreamConn(wsConn, key.Provider, key.KeyID, key.Endpoint), nil
 }
 
-// wrapHandshakeError enriches a dial error with the HTTP status and a body
-// snippet from the handshake response so callers get actionable diagnostics.
+// wrapHandshakeError retains the upstream HTTP response for Live's error relay. The WebSocket
+// dependency only exposes up to 1024 bytes on failed upgrades; never claim a truncated body is
+// complete. Other dial callers still get their bounded diagnostic snippet.
+// 中文：保留握手状态、诊断头和可取得的原始字节；底层库只提供最多 1024 字节，
+// 不完整的数据必须显式标记，不能作为完整 HTTP 响应返回。
 func wrapHandshakeError(resp *http.Response, err error) error {
 	if resp == nil {
 		return err
 	}
 	defer resp.Body.Close()
-
+	const handshakeBodyLimit = 1024
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, handshakeBodyLimit))
+	truncated := readErr != nil || resp.ContentLength > int64(len(body)) ||
+		(resp.ContentLength < 0 && len(body) == handshakeBodyLimit)
 	status := strings.TrimSpace(resp.Status)
 	if status == "" {
 		status = fmt.Sprintf("status %d", resp.StatusCode)
 	}
-
-	bodySnippet := readHandshakeBodySnippet(resp.Body)
-	if bodySnippet == "" {
-		return &HandshakeError{StatusCode: resp.StatusCode, Err: fmt.Errorf("upstream handshake failed with %s: %w", status, err)}
+	diagnostic := body[:min(len(body), 512)]
+	return &HandshakeError{
+		StatusCode: resp.StatusCode,
+		Headers:    resp.Header.Clone(),
+		Body:       body,
+		Truncated:  truncated,
+		Err:        fmt.Errorf("upstream handshake failed with %s: %s: %w", status, strings.TrimSpace(string(diagnostic)), err),
 	}
-	return &HandshakeError{StatusCode: resp.StatusCode, Err: fmt.Errorf("upstream handshake failed with %s: %s: %w", status, bodySnippet, err)}
 }
 
 // HandshakeError is an upstream WebSocket handshake the provider answered with an HTTP status.
 type HandshakeError struct {
 	StatusCode int
+	Headers    http.Header
+	Body       []byte
+	Truncated  bool
 	Err        error
 }
 
 func (e *HandshakeError) Error() string { return e.Err.Error() }
 func (e *HandshakeError) Unwrap() error { return e.Err }
-
-// readHandshakeBodySnippet reads up to 512 bytes from body and returns the
-// trimmed result. It is used to attach a short error excerpt to failed
-// WebSocket handshake diagnostics.
-func readHandshakeBodySnippet(body io.Reader) string {
-	if body == nil {
-		return ""
-	}
-
-	const maxSnippetBytes = 512
-
-	limited := io.LimitReader(body, maxSnippetBytes)
-	snippet, err := io.ReadAll(limited)
-	if err != nil {
-		return ""
-	}
-
-	trimmed := strings.TrimSpace(string(snippet))
-	if trimmed == "" {
-		return ""
-	}
-	return trimmed
-}
 
 // isExpired reports whether conn has exceeded the pool's maximum connection
 // lifetime or has been idle longer than the configured idle timeout.

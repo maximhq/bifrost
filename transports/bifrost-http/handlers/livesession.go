@@ -18,6 +18,7 @@ import (
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -42,6 +43,7 @@ type liveTarget struct {
 	providerKey  schemas.ModelProvider
 	voiceModel   string
 	backendModel string // empty for client delegation
+	keyID        string // stored fork: keep the original provider credential
 }
 
 // liveAdmission is an admitted session: its context, key and open billing.
@@ -92,7 +94,7 @@ func (g *liveGateway) prepareRequest(ctx *fasthttp.RequestCtx) (*liveRequest, bo
 	}
 	if authErr := g.refuseAnonymous(preReqCtx); authErr != nil {
 		cancel()
-		SendBifrostError(ctx, authErr)
+		sendLiveHTTPError(ctx, authErr)
 		return nil, false
 	}
 	populateRealtimeRequestContext(ctx, preReqCtx)
@@ -104,7 +106,7 @@ func (g *liveGateway) prepareRequest(ctx *fasthttp.RequestCtx) (*liveRequest, bo
 func (g *liveGateway) resolveSession(ctx *fasthttp.RequestCtx, req *liveRequest) bool {
 	refuse := func(bifrostErr *schemas.BifrostError) bool {
 		req.cancel()
-		SendBifrostError(ctx, bifrostErr)
+		sendLiveHTTPError(ctx, bifrostErr)
 		return false
 	}
 	id, _ := ctx.UserValue("session_id").(string)
@@ -298,6 +300,9 @@ func (g *liveGateway) admit(setupHeaders *sessionHeaders, preReqCtx *schemas.Bif
 		return nil, liveSessionBindError(errLiveSessionNoConfigStore)
 	}
 	ctx, cancel := g.sessionContext(setupHeaders, preReqCtx, middlewareValues, path)
+	if target.keyID != "" {
+		ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, target.keyID)
+	}
 	meter := newLiveMeter(g.client, ctx, target.providerKey, schemas.Key{}, sessionID)
 	meter.bind = func(providerSessionID string) error {
 		return g.bindLiveSession(ctx, opener, target.providerKey, providerSessionID)
@@ -313,7 +318,16 @@ func (g *liveGateway) admit(setupHeaders *sessionHeaders, preReqCtx *schemas.Bif
 		cancel()
 		return nil, bifrostErr
 	}
+	if target.keyID != "" && key.ID != target.keyID {
+		bifrostErr := newRealtimeWireBifrostError(403, "invalid_request_error", "the original provider key is not available for this Live session")
+		meter.abort(bifrostErr)
+		cancel()
+		return nil, bifrostErr
+	}
 	meter.setKey(key)
+	meter.recordHistory = func(id, voiceModel, backendModel string) error {
+		return g.recordLiveHistory(ctx, opener, target.providerKey, id, liveHistoryRoute{Model: voiceModel, Backend: backendModel, KeyID: key.ID})
+	}
 	_, isDirectKey := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
 	return &liveAdmission{liveTarget: target, ctx: ctx, cancel: cancel, key: key, meter: meter, checkKeyModels: !isDirectKey}, nil
 }
@@ -485,6 +499,78 @@ func liveBackendModel(start *schemas.LiveSession, providerKey schemas.ModelProvi
 	return model, nil
 }
 
+// liveStartRouting projects only fields required for provider/key selection and model aliases.
+// Decode once at session establishment, not for every media/event packet. The rest of the JSON
+// remains opaque so added or changed provider configuration fields don't block an otherwise
+// valid request before reaching the provider.
+// 中文：启动时仅提取路由、鉴权和模型别名必需的字段，其余配置不解析、不重组，
+// 由上游按实际模型版本验证；有效的新字段不会因本地旧结构体而被拒绝。
+func liveStartRouting(body []byte) (*schemas.LiveSession, error) {
+	if !gjson.ValidBytes(body) {
+		return nil, errors.New("invalid session JSON")
+	}
+	if !liveRoutingFieldsUnique(body) {
+		return nil, errors.New("duplicate session routing or transport field")
+	}
+	session := providerUtils.GetJSONField(body, "session")
+	if !session.IsObject() {
+		return nil, nil
+	}
+	start := &schemas.LiveSession{Model: session.Get("model").Str}
+	delegation := session.Get("delegation")
+	if delegation.IsObject() {
+		start.Delegation = &schemas.LiveDelegationConfig{Type: schemas.LiveDelegationType(delegation.Get("type").Str)}
+		responses := delegation.Get("responses")
+		if responses.IsObject() {
+			start.Delegation.Responses = &schemas.LiveResponsesDelegation{Model: responses.Get("model").Str}
+		}
+	}
+	return start, nil
+}
+
+// liveUniqueFields checks only fields that Bifrost interprets. JSON decoders disagree
+// on duplicate keys; do not authorize the first value and then send a different last
+// value to the provider. Other fields remain opaque.
+// 中文：只检查网关参与处理的字段，防止重复键使网关和上游使用不同的值；其他字段仍透传。
+func liveUniqueFields(object gjson.Result, fields ...string) bool {
+	if !object.IsObject() {
+		return true
+	}
+	var seen uint64
+	unique := true
+	object.ForEach(func(key, _ gjson.Result) bool {
+		for i, field := range fields {
+			if key.Str == field {
+				bit := uint64(1) << i
+				if seen&bit != 0 {
+					unique = false
+					return false
+				}
+				seen |= bit
+				break
+			}
+		}
+		return true
+	})
+	return unique
+}
+
+func liveRoutingFieldsUnique(body []byte) bool {
+	root := gjson.ParseBytes(body)
+	session := root.Get("session")
+	delegation := session.Get("delegation")
+	client := session.Get("client")
+	return liveUniqueFields(root, "type", "session", "transport") &&
+		liveUniqueFields(session, "model", "delegation", "client", "wake_policy") &&
+		liveUniqueFields(delegation, "type", "responses", "decisions") &&
+		liveUniqueFields(delegation.Get("responses"), "model") &&
+		liveUniqueFields(delegation.Get("decisions"), "model") &&
+		liveUniqueFields(client, "data_channel") &&
+		liveUniqueFields(client.Get("data_channel"), "allowed_client_events", "allowed_server_events") &&
+		liveUniqueFields(session.Get("wake_policy"), "type") &&
+		liveUniqueFields(root.Get("transport"), "type", "sdp", "dcid")
+}
+
 // rewriteLiveModels sends OpenAI the bare, alias-resolved model names; other bytes stay as sent.
 // It serves both the session.start frame and the WebRTC create body, which share these paths.
 func rewriteLiveModels(payload []byte, start *schemas.LiveSession, key schemas.Key, voiceModel, backendModel string) ([]byte, error) {
@@ -544,6 +630,9 @@ type liveUpdatePolicy struct {
 // check returns the frame to forward with model names resolved, and the backend model it
 // switches to, if any.
 func (p liveUpdatePolicy) check(message []byte) ([]byte, string, *schemas.BifrostError) {
+	if !liveRoutingFieldsUnique(message) {
+		return nil, "", newRealtimeWireBifrostError(400, "invalid_request_error", "duplicate session routing or transport field")
+	}
 	sent := providerUtils.GetJSONField(message, "session.delegation.responses.model").Str
 	if strings.TrimSpace(sent) == "" {
 		return message, "", nil
@@ -584,6 +673,8 @@ type liveSessionController struct {
 	drainTimer       *time.Timer
 	transcript       liveTranscript // guarded by upstreamMu
 	startedAt        time.Time      // guarded by upstreamMu; session timeline origin
+	storeHistory     bool           // initial setting; the finalized upstream snapshot takes precedence
+	ticketMinimum    bool           // Instant Connect bills only after the ticket starts a session
 
 	delegationMu    sync.Mutex
 	delegations     map[string]*liveDelegationRecord // a delegation's output so far, until its terminal event
@@ -704,6 +795,10 @@ func (c *liveSessionController) takeDelegation(id string) ([]schemas.ResponsesMe
 // fromClient returns the client frame to forward upstream, or false when it was refused (the
 // client has been told why) and must be dropped.
 func (c *liveSessionController) fromClient(message []byte) ([]byte, bool) {
+	if !liveUniqueFields(gjson.ParseBytes(message), "type") {
+		c.sendError(newRealtimeWireBifrostError(400, "invalid_request_error", "duplicate event type"))
+		return nil, false
+	}
 	switch schemas.LiveEventTypeOf(message) {
 	case schemas.LiveEventSessionUpdate:
 		checked, bifrostErr := c.admitSessionUpdate(message)
@@ -734,6 +829,12 @@ func (c *liveSessionController) fromUpstream(message []byte) bool {
 	switch schemas.LiveEventTypeOf(message) {
 	case schemas.LiveEventSessionStarted:
 		c.startedAt = time.Now()
+		if field := providerUtils.GetJSONField(message, "session.store"); field.Type == gjson.True || field.Type == gjson.False {
+			c.storeHistory = field.Bool()
+		}
+		if c.ticketMinimum {
+			c.meter.setMinimumSeconds(liveWebRTCMinimumSeconds)
+		}
 		if err := c.meter.setProviderSessionID(providerUtils.GetJSONField(message, "session.id").Str); err != nil {
 			// The id is never forwarded: this frame and every later one are withheld, the client is
 			// told the session is ending, and the provider is asked to close it so what was spent is
@@ -755,7 +856,7 @@ func (c *liveSessionController) fromUpstream(message []byte) bool {
 	case schemas.LiveEventOutputTranscriptDelta:
 		c.appendTranscript("assistant", message)
 	case schemas.LiveEventUsageUpdated:
-		if refusal := c.meter.onUsage(providerUtils.GetJSONField(message, "usage.seconds").Float()); refusal != nil {
+		if refusal := c.meter.onUsageSnapshot(liveUsageSnapshot(message)); refusal != nil {
 			c.endForRefusal(refusal)
 		}
 	case schemas.LiveEventResponseEvent:
@@ -798,12 +899,37 @@ func (c *liveSessionController) fromUpstream(message []byte) bool {
 		}
 	case schemas.LiveEventSessionClosed:
 		c.sessionClosed.Store(true)
+		if field := providerUtils.GetJSONField(message, "session.store"); field.Type == gjson.True || field.Type == gjson.False {
+			c.storeHistory = field.Bool()
+		}
+		if c.storeHistory {
+			c.meter.saveHistory(message)
+		}
 		c.meter.setEnding(c.transcript.snapshot())
-		c.meter.finish(providerUtils.GetJSONField(message, "usage.seconds").Float())
+		c.meter.finishUsage(liveUsageSnapshot(message))
 		c.markUpstreamDone()
 		return true
 	}
 	return false
+}
+
+// liveUsageSnapshot reads only the counters required by the meter, leaving the actual event
+// untouched (including unknown fields). Missing optional duration counters stay absent.
+// 中文：只读取内部用量统计所需字段，原始 JSON 事件和未来新增字段仍原样转发。
+func liveUsageSnapshot(message []byte) schemas.LiveSessionUsage {
+	read := func(path string) *float64 {
+		field := providerUtils.GetJSONField(message, path)
+		if field.Type != gjson.Number {
+			return nil
+		}
+		return new(field.Float())
+	}
+	return schemas.LiveSessionUsage{
+		Seconds:       providerUtils.GetJSONField(message, "usage.seconds").Float(),
+		ActiveSeconds: read("usage.active_seconds"),
+		PausedSeconds: read("usage.paused_seconds"),
+		VideoSeconds:  read("usage.video_seconds"),
+	}
 }
 
 // delegationError reads an upstream error frame about the session's delegation; nil for any other.
@@ -863,12 +989,15 @@ func (c *liveSessionController) upstreamEnded() {
 
 // upstreamEndedEarly is upstreamEnded for an upstream that ended without session.closed: a
 // client still connected is told, since nothing else will tell it. Reports whether it was.
-func (c *liveSessionController) upstreamEndedEarly() bool {
+func (c *liveSessionController) upstreamEndedEarly(message string) bool {
 	c.upstreamEnded()
 	if c.clientGone.Load() || c.sessionClosed.Load() || c.startFailed.Load() {
 		return false
 	}
-	c.sendError(newRealtimeWireBifrostError(502, "server_error", "the live session's upstream connection ended before session.closed"))
+	if message == "" {
+		message = "the live session's upstream connection ended before session.closed"
+	}
+	c.sendError(newRealtimeWireBifrostError(502, "server_error", message))
 	return true
 }
 

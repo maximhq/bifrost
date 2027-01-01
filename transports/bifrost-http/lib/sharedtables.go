@@ -42,6 +42,12 @@ type SharedTables struct {
 	GenAIUploads *livestore.Table[string, *gemini.GeminiResumableUploadSession]
 	// RealtimeKeys maps the realtime client secrets Bifrost mints to what each stands for.
 	RealtimeKeys *livestore.Table[string, RealtimeKeyMapping]
+	// LiveVoiceCatalog holds the last validated public documentation snapshot.
+	LiveVoiceCatalog *livestore.Table[string, []string]
+	// LiveVoiceDeleted holds confirmed deletes by original record identity only while
+	// their database marker cannot be saved.
+	// 中文：数据库无法保存删除确认时，按原始记录身份临时保存上游删除标记。
+	LiveVoiceDeleted *livestore.Table[string, bool]
 }
 
 // RealtimeKeyMapping is what a realtime client secret Bifrost minted stands for: the key it was
@@ -109,6 +115,12 @@ func newSharedTables(ctx context.Context, live *livestore.Store) (*SharedTables,
 		return nil, err
 	}
 	if t.RealtimeKeys, err = live.NewTable[string, RealtimeKeyMapping](ctx, realtimeEphemeralKeysTable, livestore.WithWriteTimes()); err != nil {
+		return nil, err
+	}
+	if t.LiveVoiceCatalog, err = live.NewTable[string, []string](ctx, "live-voice-catalog"); err != nil {
+		return nil, err
+	}
+	if t.LiveVoiceDeleted, err = live.NewTable[string, bool](ctx, "live-voice-deleted"); err != nil {
 		return nil, err
 	}
 	return t, nil

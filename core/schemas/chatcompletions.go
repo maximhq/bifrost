@@ -2155,7 +2155,8 @@ type BifrostLLMUsage struct {
 	TotalTokens             int                          `json:"total_tokens"`
 	// AudioSeconds carries duration-based audio usage when a provider reports
 	// seconds instead of tokens.
-	AudioSeconds *float64 `json:"audio_seconds,omitempty"`
+	AudioSeconds *float64          `json:"audio_seconds,omitempty"`
+	LiveUsage    *LiveSessionUsage `json:"live_usage,omitempty"` // Live duration breakdown for billing and logs.
 	// Avatar is billable realtime avatar time, kept from the Responses usage it came from.
 	Avatar *AvatarUsage `json:"avatar,omitempty"`
 	// SearchUnits is the billable unit for rerank: Cohere and Bedrock both define one unit as
@@ -3111,6 +3112,19 @@ func (u *BifrostLLMUsage) DeepCopy() *BifrostLLMUsage {
 	if u.SearchUnits != nil {
 		su := *u.SearchUnits
 		c.SearchUnits = &su
+	}
+	if u.LiveUsage != nil {
+		live := *u.LiveUsage
+		if live.ActiveSeconds != nil {
+			live.ActiveSeconds = new(*live.ActiveSeconds)
+		}
+		if live.PausedSeconds != nil {
+			live.PausedSeconds = new(*live.PausedSeconds)
+		}
+		if live.VideoSeconds != nil {
+			live.VideoSeconds = new(*live.VideoSeconds)
+		}
+		c.LiveUsage = &live
 	}
 	c.ToolUsage = u.ToolUsage.DeepCopy()
 	c.Avatar = u.Avatar.DeepCopy()

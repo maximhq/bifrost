@@ -65,7 +65,7 @@ func serveLiveContent(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostConte
 	content, bifrostErr := client.LiveSessionContentRequest(bifrostCtx, &schemas.BifrostLiveContentRequest{Provider: providerKey, SessionID: sessionID})
 	if bifrostErr != nil {
 		release()
-		SendBifrostError(ctx, bifrostErr)
+		sendLiveHTTPError(ctx, bifrostErr)
 		return
 	}
 	ctx.Response.Header.Set("Content-Type", content.ContentType)

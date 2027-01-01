@@ -551,7 +551,7 @@ func TestWebRTCRealtimeSessionFollowsTheCredential(t *testing.T) {
 			})
 			require.NoError(t, err)
 			t.Cleanup(client.Shutdown)
-			handler, err := NewWebRTCRealtimeHandler(client, config)
+			handler, err := NewWebRTCRealtimeHandler(client, config, nil)
 			require.NoError(t, err)
 			t.Cleanup(handler.Close)
 

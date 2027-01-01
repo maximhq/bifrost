@@ -3,6 +3,7 @@
 	"languageEnglish": "English",
 	"languageChinese": "簡體中文",
 	"nav": {
+		"livePlayground": "GPT-Live 即時體驗",
 		"home": "主頁",
 		"observability": "可觀測性",
 		"dashboard": "儀表板",
@@ -93,6 +94,7 @@
 		"skillsSettings": "技能設定"
 	},
 	"navDesc": {
+		"livePlayground": "透過你的 Bifrost 閘道與 GPT-Live 即時對話。",
 		"relayLogs": "轉送呼叫及其成本",
 		"relays": "以依路由計價的方式轉送非 LLM API",
 		"home": "你的用量、金鑰、預算和存取權限",

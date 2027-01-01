@@ -118,13 +118,17 @@ func TestCreateLiveWebRTCSession(t *testing.T) {
 		return schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	}
 
-	status, reply = http.StatusCreated, `{"session":{"id":"sess_123"},"transport":{"type":"webrtc","sdp":"v=0 answer"}}`
+	status, reply = http.StatusCreated, `{"session":{"id":"sess_123","future_setting":{"enabled":true}},"transport":{"type":"webrtc","sdp":"v=0 answer"},"future_field":[1,2]}`
 	created, bifrostErr := provider.CreateLiveWebRTCSession(newCtx(), key, body)
 	if bifrostErr != nil {
 		t.Fatalf("CreateLiveWebRTCSession() error = %v", bifrostErr.Error)
 	}
 	if created.Session.ID != "sess_123" || created.Transport.SDP != "v=0 answer" {
 		t.Fatalf("CreateLiveWebRTCSession() = %+v", created)
+	}
+
+	if string(created.RawResponse) != reply {
+		t.Fatalf("raw response = %s, want %s", created.RawResponse, reply)
 	}
 
 	status, reply = http.StatusBadRequest, `{"error":{"type":"invalid_request_error","code":"DeploymentNotFound","message":"The deployment does not exist."}}`

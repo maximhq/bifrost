@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 	"github.com/tidwall/gjson"
 )
@@ -28,12 +29,15 @@ type fakeOpenAI struct {
 
 	refuseStatus atomic.Int32 // when set, every primary dial and WebRTC create is refused with it
 
-	mu             sync.Mutex
-	run            string // per-process nonce: ids stay unique across runs against the same gateway
-	nextID         int
-	responsesCalls int
-	sessions       map[string]*fakeSession
-	waiters        map[string]chan *fakeSession // marker → the session that carries it
+	mu                 sync.Mutex
+	run                string // per-process nonce: ids stay unique across runs against the same gateway
+	nextID             int
+	responsesCalls     int
+	sessions           map[string]*fakeSession
+	waiters            map[string]chan *fakeSession // marker → the session that carries it
+	ticketAnswers      map[string]string
+	beforeTicketAnswer func(*fakeSession, *webrtc.PeerConnection)
+	voices             map[string]string
 }
 
 // fakeSession is one live session on the fake: its connections (primary and sidebands) and
@@ -49,6 +53,7 @@ type fakeSession struct {
 	client       bool // client delegation: the app runs the backend itself
 	store        bool
 	clientConfig json.RawMessage
+	startInput   json.RawMessage
 	auth         string
 	createdAt    time.Time
 
@@ -56,6 +61,9 @@ type fakeSession struct {
 	conns   []fakeConn
 	frames  []gjson.Result
 	seconds float64
+	// videoPackets observes at most one pending test packet without blocking the media reader.
+	// 中文：测试只需观察少量数据包，缓冲满时丢弃观测数据，不阻塞实际的媒体读取。
+	videoPackets chan *rtp.Packet
 
 	recordingBytes int           // a recording of this size replaces the one-second default
 	recordingPace  time.Duration // pause between 1 MiB chunks of a large recording
@@ -186,10 +194,12 @@ func TestFakeSessionDisconnectDiscardsBufferedFrames(t *testing.T) {
 
 func startFakeOpenAI(addr string) (*fakeOpenAI, error) {
 	f := &fakeOpenAI{
-		run:      fmt.Sprintf("%x", time.Now().UnixNano()%0xffffff),
-		upgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
-		sessions: map[string]*fakeSession{},
-		waiters:  map[string]chan *fakeSession{},
+		run:           fmt.Sprintf("%x", time.Now().UnixNano()%0xffffff),
+		upgrader:      websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
+		sessions:      map[string]*fakeSession{},
+		waiters:       map[string]chan *fakeSession{},
+		ticketAnswers: map[string]string{},
+		voices:        map[string]string{},
 	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -217,6 +227,73 @@ func (f *fakeOpenAI) route(w http.ResponseWriter, r *http.Request) {
 	}
 	path := strings.TrimPrefix(livePath, "/v1/live/sessions")
 	switch {
+	case livePath == "/v1/audio/voices" && r.Method == http.MethodPost:
+		var input struct {
+			Name   string `json:"name"`
+			Prompt string `json:"prompt"`
+		}
+		if json.NewDecoder(r.Body).Decode(&input) != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid voice")
+			return
+		}
+		f.mu.Lock()
+		f.nextID++
+		id := fmt.Sprintf("voice_stream_%s_%d", f.run, f.nextID)
+		f.voices[id] = r.Header.Get("Authorization")
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"object": "audio.voice", "id": id, "name": input.Name, "prompt": input.Prompt, "type": "prompt"})
+	case strings.HasPrefix(livePath, "/v1/audio/voices/") && r.Method == http.MethodDelete:
+		id := strings.TrimPrefix(livePath, "/v1/audio/voices/")
+		f.mu.Lock()
+		auth, exists := f.voices[id]
+		if exists && auth == r.Header.Get("Authorization") {
+			delete(f.voices, id)
+		}
+		f.mu.Unlock()
+		if !exists || auth != r.Header.Get("Authorization") {
+			writeOpenAIError(w, http.StatusNotFound, "voice_not_found", "unknown voice")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "deleted": true})
+	case livePath == "/v1/live/connections" && r.Method == http.MethodPost:
+		f.serveWebRTCCreate(w, r, upstream)
+	case strings.HasPrefix(livePath, "/v1/live/connections/") && r.Method == http.MethodPost:
+		id := strings.TrimPrefix(livePath, "/v1/live/connections/")
+		f.mu.Lock()
+		answer := f.ticketAnswers[id]
+		f.mu.Unlock()
+		if answer == "" {
+			writeOpenAIError(w, http.StatusNotFound, "not_found", "unknown ticket")
+			return
+		}
+		// A used ticket refresh returns a replacement and honors the new offer.
+		if source := f.lookup(strings.TrimPrefix(id, "ticket_")); source != nil {
+			source.mu.Lock()
+			used := source.closed || len(source.conns) > 0
+			source.mu.Unlock()
+			if used {
+				f.serveWebRTCCreate(w, r, upstream)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "expires_at": time.Now().Add(time.Minute).Unix(), "transport": map[string]any{"type": "webrtc", "sdp": answer}})
+	case strings.HasSuffix(path, "/fork"):
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/"), "/fork")
+		source := f.lookup(id)
+		if source == nil || !source.store || source.upstream != upstream {
+			writeOpenAIError(w, http.StatusNotFound, "session_not_found", "no stored session "+id)
+			return
+		}
+		if r.Method == http.MethodGet {
+			f.servePrimary(w, r, upstream, source)
+		} else if r.Method == http.MethodPost {
+			f.serveWebRTCCreate(w, r, upstream, source)
+		} else {
+			writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request", "invalid fork method")
+		}
 	case path == "" && r.Method == http.MethodGet:
 		f.servePrimary(w, r, upstream)
 	case path == "" && r.Method == http.MethodPost:
@@ -262,8 +339,10 @@ func (f *fakeOpenAI) newSession(transport, upstream, auth string, session gjson.
 		client:       session.Get("delegation.type").Str == "client",
 		store:        session.Get("store").Bool(),
 		clientConfig: json.RawMessage(session.Get("client").Raw),
+		startInput:   json.RawMessage(session.Get("input").Raw),
 		auth:         auth,
 		createdAt:    time.Now(),
+		videoPackets: make(chan *rtp.Packet, 1),
 	}
 	f.sessions[s.id] = s
 	if ch, ok := f.waiters[s.marker]; ok {
@@ -315,7 +394,7 @@ func (f *fakeOpenAI) lookup(id string) *fakeSession {
 }
 
 // servePrimary is the WebSocket a session lives on: session.start first, then the conversation.
-func (f *fakeOpenAI) servePrimary(w http.ResponseWriter, r *http.Request, upstream string) {
+func (f *fakeOpenAI) servePrimary(w http.ResponseWriter, r *http.Request, upstream string, source ...*fakeSession) {
 	if status := int(f.refuseStatus.Load()); status != 0 {
 		writeOpenAIError(w, status, "server_error", "the provider refused the session")
 		return
@@ -339,7 +418,16 @@ func (f *fakeOpenAI) servePrimary(w http.ResponseWriter, r *http.Request, upstre
 		_ = conn.Close()
 		return
 	}
-	s := f.newSession("websocket", upstream, auth, gjson.GetBytes(first, "session"))
+	session := gjson.GetBytes(first, "session")
+	if len(source) > 0 {
+		if session.Get("model").Exists() {
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"error","error":{"code":"invalid_request","message":"fork model must be inherited"}}`))
+			_ = conn.Close()
+			return
+		}
+		session = fakeForkSession(source[0], session)
+	}
+	s := f.newSession("websocket", upstream, auth, session)
 	s.recordFrame(first)
 	c := &wsFakeConn{conn: conn}
 	s.addConn(c)
@@ -377,10 +465,17 @@ const (
 	startupErrorMessage = "Stored Live sessions are not available yet."
 )
 
+// Use deliberately unusual JSON formatting and an unknown field to detect normalization.
+// 中文：刻意保留空白和未知字段，用于检测网关是否改写了错误。
+const rawWebRTCRefusal = "{ \"error\": {\"type\": \"invalid_request_error\", \"code\": \"server_error\", \"message\": \"the provider refused the session\", \"future\": {\"retry\":true}} }\n"
+
 // serveWebRTCCreate answers Bifrost's SDP offer with a pion peer and waits for its data channel.
-func (f *fakeOpenAI) serveWebRTCCreate(w http.ResponseWriter, r *http.Request, upstream string) {
+func (f *fakeOpenAI) serveWebRTCCreate(w http.ResponseWriter, r *http.Request, upstream string, source ...*fakeSession) {
 	if status := int(f.refuseStatus.Load()); status != 0 {
-		writeOpenAIError(w, status, "server_error", "the provider refused the session")
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", "req_live_refusal")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(rawWebRTCRefusal))
 		return
 	}
 	var body struct {
@@ -404,7 +499,16 @@ func (f *fakeOpenAI) serveWebRTCCreate(w http.ResponseWriter, r *http.Request, u
 		writeOpenAIError(w, http.StatusInternalServerError, "server_error", err.Error())
 		return
 	}
-	s := f.newSession("webrtc", upstream, upstreamAuth(r), gjson.ParseBytes(body.Session))
+	session := gjson.ParseBytes(body.Session)
+	if len(source) > 0 {
+		if session.Get("model").Exists() {
+			_ = pc.Close()
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "fork model must be inherited")
+			return
+		}
+		session = fakeForkSession(source[0], session)
+	}
+	s := f.newSession("webrtc", upstream, upstreamAuth(r), session)
 	s.recordFrame([]byte(`{"type":"session.start","session":` + string(body.Session) + `}`))
 	// A provider can create a billable session before its answer fails relay setup.
 	if strings.HasSuffix(s.marker, invalidWebRTCAnswerMarker) {
@@ -419,8 +523,15 @@ func (f *fakeOpenAI) serveWebRTCCreate(w http.ResponseWriter, r *http.Request, u
 	}
 	pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		for {
-			if _, _, err := track.ReadRTP(); err != nil {
+			packet, _, err := track.ReadRTP()
+			if err != nil {
 				return
+			}
+			if track.Kind() == webrtc.RTPCodecTypeVideo {
+				select {
+				case s.videoPackets <- packet:
+				default:
+				}
 			}
 		}
 	})
@@ -450,6 +561,18 @@ func (f *fakeOpenAI) serveWebRTCCreate(w http.ResponseWriter, r *http.Request, u
 	<-gathered
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
+	if strings.HasPrefix(r.URL.Path, "/v1/live/connections") {
+		id := "ticket_" + s.id
+		f.mu.Lock()
+		f.ticketAnswers[id] = pc.LocalDescription().SDP
+		beforeAnswer := f.beforeTicketAnswer
+		f.mu.Unlock()
+		if beforeAnswer != nil {
+			beforeAnswer(s, pc)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "expires_at": time.Now().Add(time.Minute).Unix(), "transport": map[string]any{"type": "webrtc", "sdp": pc.LocalDescription().SDP}})
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"session":   map[string]any{"id": s.id, "model": s.model},
 		"transport": map[string]any{"type": "webrtc", "sdp": pc.LocalDescription().SDP},
@@ -603,6 +726,9 @@ func (s *fakeSession) sessionFrameLocked(typ string) []byte {
 // sessionObjectLocked is the resolved session as OpenAI echoes it on started, updated and closed.
 func (s *fakeSession) sessionObjectLocked() map[string]any {
 	session := map[string]any{"id": s.id, "model": s.model, "expires_at": s.createdAt.Add(time.Hour).Unix(), "instructions": s.marker, "store": s.store}
+	if len(s.startInput) > 0 {
+		session["input"] = s.startInput
+	}
 	if len(s.clientConfig) > 0 {
 		session["client"] = s.clientConfig
 	}
@@ -859,4 +985,19 @@ func (s *fakeSession) Transcript(role, delta string, startMs, endMs int) {
 	}
 	quoted, _ := json.Marshal(delta)
 	s.Emit(fmt.Sprintf(`{"type":%q,"delta":%s,"start_ms":%d,"end_ms":%d}`, typ, quoted, startMs, endMs))
+}
+
+// fakeForkSession inherits the source config while honoring the documented override fields.
+func fakeForkSession(source *fakeSession, overrides gjson.Result) gjson.Result {
+	source.mu.Lock()
+	config := source.sessionObjectLocked()
+	source.mu.Unlock()
+	delete(config, "client")
+	for _, name := range []string{"store", "delegation", "client", "audio"} {
+		if field := overrides.Get(name); field.Exists() {
+			config[name] = json.RawMessage(field.Raw)
+		}
+	}
+	raw, _ := json.Marshal(config)
+	return gjson.ParseBytes(raw)
 }

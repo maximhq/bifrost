@@ -99,6 +99,12 @@ func (h *UIHandler) RegisterRoutes(router *router.Router, middlewares ...schemas
 func (h *UIHandler) serveDashboard(ctx *fasthttp.RequestCtx) {
 	// Get the request path
 	requestPath := string(ctx.Path())
+	// Live uses its own HTML document policy; all other dashboard and API
+	// responses keep the original SecurityHeadersMiddleware policy.
+	// Live 专属页面允许申请设备权限，其余管理页面和 API 仍沿用原安全中间件。
+	if isLivePlaygroundPath(requestPath) {
+		defer applyLivePlaygroundPermissions(ctx)
+	}
 
 	// An /api path that reached this catch-all has no handler (for example the
 	// logging plugin is not loaded). Answer with a JSON 404 rather than the SPA

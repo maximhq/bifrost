@@ -36,7 +36,7 @@ var defaultAudioCodec = webrtc.RTPCodecCapability{
 var sdpMaxMessageSizePattern = regexp.MustCompile(`(?m)^a=max-message-size:(\d+)\s*$`)
 
 // webrtcMessageHandler is what an API plugs into a WebRTC relay. The relay owns the peer
-// connections, audio tracks and data-channel queueing; the handler owns the API's events.
+// connections, media tracks and data-channel queueing; the handler owns the API's events.
 type webrtcMessageHandler interface {
 	// fromBrowser and fromProvider receive each data-channel message and decide what is sent on.
 	fromBrowser(relay *webrtcRelay, msg webrtc.DataChannelMessage)
@@ -49,13 +49,23 @@ type webrtcMessageHandler interface {
 
 // webrtcRelaySetup is what establishWebRTCRelay needs from the API it relays.
 type webrtcRelaySetup struct {
+	network          *WebRTCNetwork
 	requestType      schemas.RequestType // the relayed API, for errors
 	handler          webrtcMessageHandler
 	dataChannelLabel string // empty for an API without a data channel
 	browserOffer     string
 	handshakeCtx     context.Context
+	// selectVideoCodec is nil for audio-only APIs. A Live adapter may opt in to one inbound video track.
+	// 中文：纯音频 API 保持 nil；Live 适配器可选择启用一路视频输入并决定支持的编码。
+	selectVideoCodec func([]webrtc.RTPCodecParameters) (webrtc.RTPCodecParameters, bool)
+	videoInputError  *schemas.BifrostError
+	dataChannelID    *uint16 // pre-negotiated channel ID, nil for standard in-band negotiation
 	// exchangeSDP sends the relay's upstream offer to the provider and returns its SDP answer.
 	exchangeSDP func(upstreamOffer string) (string, *schemas.BifrostError)
+	// activateUpstream is set only by Instant Connect. Keep the provider answer unapplied
+	// until the downstream peer actually connects; applying it earlier activates a paid ticket.
+	// 中文：预连接阶段只保存上游 Answer，浏览器真正连接后才启动上游 ICE。
+	activateUpstream func(*webrtcRelay, string)
 	// onCreate registers the relay as soon as it exists, so shutdown can reach it mid-handshake.
 	onCreate func(relay *webrtcRelay)
 	onClose  func()
@@ -63,7 +73,8 @@ type webrtcRelaySetup struct {
 }
 
 // webrtcRelay terminates WebRTC on both sides: one peer connection to the browser, one to the
-// provider. Audio RTP is forwarded as packets and never decoded.
+// provider. Media RTP is forwarded as packets and never decoded.
+// 中文：两段 WebRTC 各自协商和加密，媒体编码数据直接转发，不做解码或转码。
 type webrtcRelay struct {
 	downstreamPC *webrtc.PeerConnection
 	upstreamPC   *webrtc.PeerConnection
@@ -73,9 +84,11 @@ type webrtcRelay struct {
 
 	providerToBrowserTrack *webrtc.TrackLocalStaticRTP
 	browserToProviderTrack *webrtc.TrackLocalStaticRTP
+	videoInput             *webrtcVideoInput
 
 	handler          webrtcMessageHandler
 	dataChannelLabel string
+	dataChannelID    *uint16
 	cancel           context.CancelFunc
 	onClose          func()
 
@@ -84,6 +97,7 @@ type webrtcRelay struct {
 
 	channelMu                sync.Mutex
 	closing                  bool        // guarded by channelMu
+	failure                  string      // first client-safe transport failure, guarded by channelMu
 	upstreamDrainTimer       *time.Timer // terminal transport state waits for the channel reader
 	pendingToUpstream        []queuedDataChannelMessage
 	pendingToDownstream      []queuedDataChannelMessage
@@ -98,10 +112,15 @@ type queuedDataChannelMessage struct {
 // establishWebRTCRelay sets up the bidirectional relay between the browser and the provider and
 // returns the SDP answer for the browser.
 func establishWebRTCRelay(setup webrtcRelaySetup) (string, *schemas.BifrostError) {
-	downstreamPC, err := newWebRTCPeerConnection()
+	downstreamPC, err := setup.network.downstreamAPI(setup.handshakeCtx, setup.activateUpstream != nil).NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return "", setup.fail(fasthttp.StatusInternalServerError, "server_error", "failed to create browser peer connection", err)
 	}
+	// Only browser-facing connections need the published UDP listener. Use ordinary
+	// ICE upstream so separate sessions connecting to the same provider endpoint have
+	// distinct local UDP addresses and cannot overwrite each other's mux routing.
+	// 中文：只有客户端入口需要固定公网端口。上游复用原有 ICE 连接，
+	// 让连接到同一上游 IP:端口的不同会话使用独立本地 UDP 地址，避免串扰。
 	upstreamPC, err := newWebRTCPeerConnection()
 	if err != nil {
 		_ = downstreamPC.Close()
@@ -113,6 +132,7 @@ func establishWebRTCRelay(setup webrtcRelaySetup) (string, *schemas.BifrostError
 		upstreamPC:       upstreamPC,
 		handler:          setup.handler,
 		dataChannelLabel: strings.TrimSpace(setup.dataChannelLabel),
+		dataChannelID:    setup.dataChannelID,
 		cancel:           setup.cancel,
 		onClose:          setup.onClose,
 	}
@@ -149,7 +169,6 @@ func establishWebRTCRelay(setup webrtcRelaySetup) (string, *schemas.BifrostError
 	relay.browserToProviderTrack = browserToProviderTrack
 	go relay.forwardRTCP(browserToProviderSender, downstreamPC)
 
-	relay.installTrackForwarders()
 	if err := relay.installDataChannelRelay(); err != nil {
 		relay.close()
 		return "", setup.fail(fasthttp.StatusInternalServerError, "server_error", "failed to create upstream data channel", err)
@@ -162,6 +181,16 @@ func establishWebRTCRelay(setup webrtcRelaySetup) (string, *schemas.BifrostError
 		relay.close()
 		return "", setup.fail(fasthttp.StatusBadRequest, "invalid_request_error", "invalid browser SDP offer", err)
 	}
+
+	// Inspect the browser offer before creating the upstream offer so both legs agree on video.
+	// 中文：先读取浏览器已协商的媒体能力，再创建上游 Offer，保证两段连接可使用相同的视频编码。
+	if setup.selectVideoCodec != nil {
+		if videoErr := relay.configureVideoInput(setup); videoErr != nil {
+			relay.close()
+			return "", videoErr
+		}
+	}
+	relay.installTrackForwarders()
 
 	upstreamOffer, err := relay.createOffer(upstreamPC)
 	if err != nil {
@@ -176,20 +205,30 @@ func establishWebRTCRelay(setup webrtcRelaySetup) (string, *schemas.BifrostError
 		return "", exchangeErr
 	}
 
-	if err := setRemoteDescription(upstreamPC, webrtc.SessionDescription{
-		Type: webrtc.SDPTypeAnswer,
-		SDP:  upstreamAnswer,
-	}); err != nil {
-		relay.close()
-		return "", setup.fail(fasthttp.StatusBadGateway, "upstream_connection_error", "invalid upstream SDP answer", err)
+	if setup.activateUpstream == nil {
+		if err := setRemoteDescription(upstreamPC, webrtc.SessionDescription{
+			Type: webrtc.SDPTypeAnswer,
+			SDP:  upstreamAnswer,
+		}); err != nil {
+			relay.close()
+			return "", setup.fail(fasthttp.StatusBadGateway, "upstream_connection_error", "invalid upstream SDP answer", err)
+		}
 	}
 
-	waitCtx, waitCancel := context.WithTimeout(setup.handshakeCtx, webrtcHandshakeTimeout)
-	defer waitCancel()
-
-	if err := relay.waitForUpstream(waitCtx); err != nil {
+	if relay.videoInput != nil && !videoAnswerReceives(upstreamAnswer, relay.videoInput.acceptsCodec) {
 		relay.close()
-		return "", setup.fail(fasthttp.StatusBadGateway, "upstream_connection_error", "upstream WebRTC connection failed", err)
+		return "", setup.fail(fasthttp.StatusBadGateway, "upstream_connection_error", "upstream did not accept the video track", nil)
+	}
+
+	if setup.activateUpstream == nil {
+		waitCtx, waitCancel := context.WithTimeout(setup.handshakeCtx, webrtcHandshakeTimeout)
+		defer waitCancel()
+		if err := relay.waitForUpstream(waitCtx); err != nil {
+			relay.close()
+			return "", setup.fail(fasthttp.StatusBadGateway, "upstream_connection_error", "upstream WebRTC connection failed", err)
+		}
+	} else {
+		relay.installTicketActivation(func() { setup.activateUpstream(relay, upstreamAnswer) })
 	}
 
 	browserAnswer, err := relay.createAnswer(downstreamPC)
@@ -251,6 +290,11 @@ func (r *webrtcRelay) onUpstreamState(state webrtc.PeerConnectionState) {
 		default:
 		}
 	case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
+		if state == webrtc.PeerConnectionStateFailed {
+			r.channelMu.Lock()
+			r.recordFailureLocked("upstream WebRTC connection failed")
+			r.channelMu.Unlock()
+		}
 		select {
 		case r.upstreamConnectedOrError <- fmt.Errorf("peer connection state %s", state.String()):
 		default:
@@ -288,19 +332,60 @@ func (r *webrtcRelay) onDownstreamState(state webrtc.PeerConnectionState) {
 	}
 }
 
-func (r *webrtcRelay) installTrackForwarders() {
-	r.downstreamPC.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-		if track.Kind() != webrtc.RTPCodecTypeAudio {
-			return
+// installTicketActivation lets a prepared browser peer wait until its ticket expiry rather than
+// Pion's ordinary initial ICE checking deadline. Once connected, preserve the ordinary
+// disconnected/failed grace period with a timer; RTP forwarding is unchanged.
+// 中文：预连接允许等待用户真正开始通话；连接后仍按原来的断线宽限时间关闭上游。
+func (r *webrtcRelay) installTicketActivation(activate func()) {
+	var once sync.Once
+	var mu sync.Mutex
+	var disconnected *time.Timer
+	var generation uint64
+	r.downstreamPC.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		mu.Lock()
+		generation++
+		if disconnected != nil {
+			disconnected.Stop()
+			disconnected = nil
 		}
-		r.forwardRTPTrack(track, r.browserToProviderTrack)
+		if state == webrtc.PeerConnectionStateDisconnected {
+			current := generation
+			disconnected = time.AfterFunc(webrtcICEFailedTimeout, func() {
+				mu.Lock()
+				stillDisconnected := current == generation
+				mu.Unlock()
+				if stillDisconnected {
+					r.handler.browserGone(r)
+				}
+			})
+		}
+		mu.Unlock()
+		r.onDownstreamState(state)
+		if state == webrtc.PeerConnectionStateConnected {
+			once.Do(activate)
+		}
+	})
+}
+
+func (r *webrtcRelay) installTrackForwarders() {
+	r.downstreamPC.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+		switch track.Kind() {
+		case webrtc.RTPCodecTypeAudio:
+			r.forwardRTPTrack(track, r.browserToProviderTrack, r.upstreamPC)
+		case webrtc.RTPCodecTypeVideo:
+			if r.videoInput != nil {
+				if err := r.videoInput.forwardTrack(track, receiver); err != nil {
+					r.mediaWriteFailed("video", r.upstreamPC, err)
+				}
+			}
+		}
 	})
 
 	r.upstreamPC.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		if track.Kind() != webrtc.RTPCodecTypeAudio {
 			return
 		}
-		r.forwardRTPTrack(track, r.providerToBrowserTrack)
+		r.forwardRTPTrack(track, r.providerToBrowserTrack, r.downstreamPC)
 	})
 }
 
@@ -308,12 +393,26 @@ func (r *webrtcRelay) installDataChannelRelay() error {
 	if r.dataChannelLabel == "" {
 		return nil
 	}
-	upstreamDC, err := r.upstreamPC.CreateDataChannel(r.dataChannelLabel, nil)
+	var options *webrtc.DataChannelInit
+	if r.dataChannelID != nil {
+		options = &webrtc.DataChannelInit{Negotiated: new(true), ID: r.dataChannelID}
+	}
+	upstreamDC, err := r.upstreamPC.CreateDataChannel(r.dataChannelLabel, options)
 	if err != nil {
 		return err
 	}
 	r.bindUpstreamChannel(upstreamDC)
 
+	// Negotiated channels do not fire OnDataChannel. Each leg creates its channel directly.
+	// 中文：预协商通道不会触发 OnDataChannel；两段连接各自主动建立相同编号的通道。
+	if options != nil {
+		downstreamDC, err := r.downstreamPC.CreateDataChannel(r.dataChannelLabel, options)
+		if err != nil {
+			return err
+		}
+		r.bindDownstreamChannel(downstreamDC)
+		return nil
+	}
 	r.downstreamPC.OnDataChannel(func(dc *webrtc.DataChannel) {
 		r.bindDownstreamChannel(dc)
 	})
@@ -334,6 +433,9 @@ func (r *webrtcRelay) bindUpstreamChannel(dc *webrtc.DataChannel) {
 	dc.OnClose(func() { r.close() })
 	dc.OnError(func(err error) {
 		logger.Warn("upstream WebRTC data channel error: %v", err)
+		r.channelMu.Lock()
+		r.recordFailureLocked("upstream WebRTC data channel failed")
+		r.channelMu.Unlock()
 		r.close()
 	})
 }
@@ -408,16 +510,38 @@ func (r *webrtcRelay) waitForUpstream(ctx context.Context) error {
 	}
 }
 
-func (r *webrtcRelay) forwardRTPTrack(track *webrtc.TrackRemote, target *webrtc.TrackLocalStaticRTP) {
+func (r *webrtcRelay) forwardRTPTrack(track *webrtc.TrackRemote, target *webrtc.TrackLocalStaticRTP, targetPC *webrtc.PeerConnection) {
 	for {
 		packet, _, err := track.ReadRTP()
 		if err != nil {
 			return
 		}
 		if err := target.WriteRTP(packet); err != nil {
+			r.mediaWriteFailed("audio", targetPC, err)
 			return
 		}
 	}
+}
+
+// mediaWriteFailed reports a broken relay output rather than silently leaving the
+// browser with a dead audio/video track. An input track ending normally is not a failure.
+// 中文：媒体转发写入失败时通知下游，不让客户端在会话仍连接时无声丢失音视频；
+// 正常关闭摄像头或源轨道 EOF 不属于中转故障。
+func (r *webrtcRelay) mediaWriteFailed(kind string, target *webrtc.PeerConnection, err error) {
+	// Peer teardown already has its own drain path. Don't interrupt final usage
+	// after a browser/provider closes just because an in-flight RTP packet cannot be sent.
+	// 中文：连接关闭本身已有收尾逻辑，不能因为最后一个 RTP 包写入失败而提前终止用量结算。
+	if target != nil {
+		switch target.ConnectionState() {
+		case webrtc.PeerConnectionStateClosed, webrtc.PeerConnectionStateFailed:
+			return
+		}
+	}
+	logger.Warn("WebRTC %s RTP forwarding failed: %v", kind, err)
+	r.channelMu.Lock()
+	r.recordFailureLocked("failed to forward WebRTC " + kind + " RTP")
+	r.channelMu.Unlock()
+	go r.close()
 }
 
 func (r *webrtcRelay) forwardRTCP(sender *webrtc.RTPSender, target *webrtc.PeerConnection) {
@@ -444,11 +568,15 @@ func (r *webrtcRelay) sendUpstream(payload []byte, isString bool) {
 	r.channelMu.Lock()
 	defer r.channelMu.Unlock()
 	if isDataChannelOpen(r.upstreamChannel) {
-		sendDataChannelMessage(r.upstreamChannel, payload, isString)
+		if err := sendDataChannelMessage(r.upstreamChannel, payload, isString); err != nil {
+			r.recordFailureLocked("failed to send a WebRTC event upstream")
+			go r.close()
+		}
 		return
 	}
 	if len(r.pendingToUpstream) >= webrtcMaxPendingMessages {
 		logger.Warn("upstream pending buffer exceeded %d messages, closing relay", webrtcMaxPendingMessages)
+		r.recordFailureLocked("WebRTC upstream event queue is full")
 		go r.close()
 		return
 	}
@@ -459,11 +587,21 @@ func (r *webrtcRelay) sendDownstream(payload []byte, isString bool) {
 	r.channelMu.Lock()
 	defer r.channelMu.Unlock()
 	if isDataChannelOpen(r.downstreamChannel) {
-		sendDataChannelMessage(r.downstreamChannel, payload, isString)
+		if err := sendDataChannelMessage(r.downstreamChannel, payload, isString); err != nil {
+			r.recordFailureLocked("failed to send a WebRTC event downstream")
+			go r.close()
+		}
 		return
 	}
 	if len(r.pendingToDownstream) >= webrtcMaxPendingMessages {
+		// Reserve exactly one extra slot for a final error while closing a full queue.
+		// 中文：下游队列已满时，仅为关闭前的最后一条错误预留一个位置。
+		if r.closing && len(r.pendingToDownstream) == webrtcMaxPendingMessages && dataChannelEventType(payload) == "error" {
+			r.pendingToDownstream = append(r.pendingToDownstream, queuedDataChannelMessage{payload: append([]byte(nil), payload...), isString: isString})
+			return
+		}
 		logger.Warn("downstream pending buffer exceeded %d messages, closing relay", webrtcMaxPendingMessages)
+		r.recordFailureLocked("WebRTC downstream event queue is full")
 		go r.close()
 		return
 	}
@@ -476,16 +614,39 @@ func (r *webrtcRelay) flushPending() {
 
 	if isDataChannelOpen(r.upstreamChannel) && len(r.pendingToUpstream) > 0 {
 		for _, msg := range r.pendingToUpstream {
-			sendDataChannelMessage(r.upstreamChannel, msg.payload, msg.isString)
+			if err := sendDataChannelMessage(r.upstreamChannel, msg.payload, msg.isString); err != nil {
+				r.recordFailureLocked("failed to send a queued WebRTC event upstream")
+				go r.close()
+				break
+			}
 		}
 		r.pendingToUpstream = nil
 	}
 	if isDataChannelOpen(r.downstreamChannel) && len(r.pendingToDownstream) > 0 {
 		for _, msg := range r.pendingToDownstream {
-			sendDataChannelMessage(r.downstreamChannel, msg.payload, msg.isString)
+			if err := sendDataChannelMessage(r.downstreamChannel, msg.payload, msg.isString); err != nil {
+				r.recordFailureLocked("failed to send a queued WebRTC event downstream")
+				go r.close()
+				break
+			}
 		}
 		r.pendingToDownstream = nil
 	}
+}
+
+// recordFailureLocked keeps the first concrete failure rather than replacing it with
+// a later generic connection closed error. The caller holds channelMu.
+// 中文：优先保留最早出现的可公开错误，避免后续的连接关闭信息覆盖真正原因。
+func (r *webrtcRelay) recordFailureLocked(message string) {
+	if r.failure == "" && !r.closing {
+		r.failure = message
+	}
+}
+
+func (r *webrtcRelay) failureReason() string {
+	r.channelMu.Lock()
+	defer r.channelMu.Unlock()
+	return r.failure
 }
 
 func (r *webrtcRelay) close() {
@@ -625,11 +786,17 @@ const (
 	webrtcICEKeepaliveInterval   = 2 * time.Second
 )
 
-// webrtcRelayAPI is shared by every relay: NewAPI still registers pion's default codecs and
+// webrtcRelayAPI is shared by relays using ordinary ICE: NewAPI registers pion's default codecs and
 // interceptors, and each peer connection copies the media engine and builds its own interceptors.
 var webrtcRelayAPI = func() *webrtc.API {
-	var se webrtc.SettingEngine
-	se.SetICETimeouts(webrtcICEDisconnectedTimeout, webrtcICEFailedTimeout, webrtcICEKeepaliveInterval)
+	se := newWebRTCSettingEngine()
+	return webrtc.NewAPI(webrtc.WithSettingEngine(se))
+}()
+
+// Ticket expiry is owned by the Live handler, not the ICE initial checking timeout.
+var webrtcTicketAPI = func() *webrtc.API {
+	se := newWebRTCSettingEngine()
+	se.SetICETimeouts(webrtcICEDisconnectedTimeout, 0, webrtcICEKeepaliveInterval)
 	return webrtc.NewAPI(webrtc.WithSettingEngine(se))
 }()
 
@@ -704,9 +871,9 @@ func constrainSDPMaxMessageSize(upstreamOffer string, browserOffer string) strin
 	return setSDPMaxMessageSize(upstreamOffer, browserMax)
 }
 
-func sendDataChannelMessage(dc *webrtc.DataChannel, payload []byte, isString bool) {
+func sendDataChannelMessage(dc *webrtc.DataChannel, payload []byte, isString bool) error {
 	if dc == nil {
-		return
+		return errors.New("WebRTC data channel is not available")
 	}
 	var err error
 	if isString {
@@ -718,8 +885,9 @@ func sendDataChannelMessage(dc *webrtc.DataChannel, payload []byte, isString boo
 		eventType := dataChannelEventType(payload)
 		if eventType != "" {
 			logger.Warn("failed to send WebRTC data channel message: type=%s size=%d bytes err=%v", eventType, len(payload), err)
-			return
+			return err
 		}
 		logger.Warn("failed to send WebRTC data channel message: size=%d bytes err=%v", len(payload), err)
 	}
+	return err
 }

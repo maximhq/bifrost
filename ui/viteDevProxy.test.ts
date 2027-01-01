@@ -193,9 +193,37 @@ describe("Vite dev proxy", () => {
 		}
 	});
 
+	it("forwards the Client Delegation POST to the gateway", async () => {
+		const url = "/v1/responses";
+		expect(await send("POST", url, { origin: `http://localhost:${vitePort}` })).toBe(200);
+		const [r] = seen(url);
+		expect(r).toBeDefined();
+		expect(originMatchesHost(r)).toBe(true);
+	});
+
+	it("forwards Live signaling and documented custom voice management methods", async () => {
+		for (const [method, path] of [
+			["POST", "/openai/v1/live/sessions"],
+			["POST", "/openai/v1/live/sessions/sess_test/fork"],
+			["POST", "/openai/v1/audio/voices"],
+			["GET", "/bifrost/live/voices"],
+			["POST", "/bifrost/live/voices"],
+			["DELETE", "/openai/v1/audio/voices/voice_test"],
+		]) {
+			expect(await send(method, path)).toBe(200);
+			expect(seen(path).some((request) => request.method === method)).toBe(true);
+		}
+	});
 	it("leaves paths the UI does not call on Vite, answering promptly", async () => {
 		for (const [method, url] of [
 			["GET", "/oauth2/device/verify"],
+			["GET", "/v1/responses"],
+			["GET", "/openai/v1/live/sessions"],
+			["GET", "/openai/v1/live/sessions/sess_test/fork"],
+			["GET", "/openai/v1/audio/voices"],
+			["DELETE", "/bifrost/live/voices"],
+			["GET", "/openai/v1/audio/voices/voice_test"],
+			["POST", "/v1/responses/unknown"],
 			["GET", "/oauth2/unknown"],
 			["POST", "/oauth2/token"],
 			["GET", "/ws/extra"],

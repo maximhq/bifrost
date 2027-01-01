@@ -207,6 +207,50 @@ func TestClientDelegation_AppBackendCallIsItsOwnRequest(t *testing.T) {
 	})
 }
 
+func TestClientDelegation_RoutesDifferentConfiguredProvider(t *testing.T) {
+	requireFake(t)
+	t.Parallel()
+	forEachTransport(t, func(t *testing.T, tr transport) {
+		// Only the voice model is permitted on OpenAI. The app selects a separate
+		// configured provider for text, with the same virtual key.
+		// OpenAI 仅允许语音模型；应用使用同一虚拟密钥调用独立配置的文字供应商。
+		vk := createVirtualKey(t, virtualKeySpec{allowedModels: []string{voiceModel}, alsoProviders: []string{noLiveProvider}})
+		// Both transports must start the voice session on OpenAI, not rely on implicit provider selection.
+		// 两种传输都明确指定 OpenAI 为语音供应商，不依赖网关隐式选择。
+		session := sessionFor(t, "openai/"+voiceModel, "", map[string]any{"delegation": map[string]any{"type": "client"}})
+		c := openLive(t, tr, clientOptions{headers: vkHeaders(vk), session: session})
+		s := fake.WaitSession(t, session["instructions"].(string))
+		s.Transcript("user", "What is the weather in Paris?", 0, 1500)
+		s.DelegateToClient("cross_provider")
+		event := c.WaitFor("session.delegation.created")
+		require.Equal(t, "client", event.Get("delegation.target").Str)
+		require.Equal(t, "cross_provider", event.Get("delegation.id").Str)
+
+		headers := vkHeaders(vk)
+		headers["x-bf-session-id"] = c.ProviderSessionID
+		status, raw, err := apiCall("POST", "/v1/responses", map[string]any{
+			"model":        noLiveProvider + "/" + backendModel,
+			"instructions": "Answer briefly.",
+			"input":        []map[string]any{{"role": "user", "content": "What is the weather in Paris?"}},
+		}, headers)
+		require.NoError(t, err)
+		require.Equal(t, 200, status, "%s", raw)
+		answer := gjson.GetBytes(raw, `output.#(type=="message").content.0.text`).Str
+		require.Equal(t, clientBackendAnswer, answer)
+		c.Commentary(event.Get("delegation.id").Str, answer)
+		commentary := s.WaitInbound(t, "session.commentary.append", 1)
+		assert.Equal(t, "cross_provider", commentary.Get("delegation_id").Str)
+		assert.Equal(t, clientBackendAnswer, commentary.Get("content").Str)
+		c.WaitFor("session.commentary.appended")
+		c.CloseSession()
+
+		backendRow := findSessionRow(t, s.ID(), "responses")
+		assert.Equal(t, noLiveProvider, backendRow.Get("provider").Str)
+		assert.Equal(t, vk.ID, backendRow.Get("virtual_key_id").Str)
+		assert.Equal(t, float64(clientBackendInput+clientBackendOutput), backendRow.Get("token_usage.total_tokens").Float())
+	})
+}
+
 func stringsOf(list gjson.Result) []string {
 	var out []string
 	for _, item := range list.Array() {

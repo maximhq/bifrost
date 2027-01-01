@@ -1,14 +1,23 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -37,8 +46,70 @@ func TestLiveWebRTCCreateRejectsMalformedRequests(t *testing.T) {
 			h.handleCreate(ctx)
 			assert.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode())
 			assert.Contains(t, string(ctx.Response.Body()), tc.want)
+			assert.Equal(t, "gateway", string(ctx.Response.Header.Peek("X-Bifrost-Error-Source")))
 		})
 	}
+}
+
+// TestLiveWebRTCRawHTTPError verifies status, bytes and diagnostic headers are not rebuilt.
+// 中文：验证原始上游状态码、报错字节和诊断头不会被二次封装。
+func TestLiveWebRTCRawHTTPError(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, contentType, body string
+		status                  int
+	}{
+		{"json", "application/json", "{ \"error\": {\"code\": \"rate_limit_exceeded\", \"future\": 2} }\n", 429},
+		{"text", "text/plain", "upstream unavailable\n", 503},
+		{"empty", "application/json", "", 401},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			bifrostErr := newRealtimeWireBifrostError(tc.status, "server_error", "normalized detail")
+			bifrostErr.LiveHTTPResponse = &schemas.LiveHTTPErrorResponse{
+				StatusCode: tc.status,
+				Body:       []byte(tc.body),
+				Headers:    map[string]string{"Content-Type": tc.contentType, "X-Request-Id": "req_123", "Retry-After": "9"},
+			}
+			sendLiveHTTPError(ctx, bifrostErr)
+			assert.Equal(t, tc.status, ctx.Response.StatusCode())
+			assert.Equal(t, tc.body, string(ctx.Response.Body()))
+			assert.Equal(t, tc.contentType, string(ctx.Response.Header.ContentType()))
+			assert.Equal(t, "req_123", string(ctx.Response.Header.Peek("X-Request-Id")))
+			assert.Equal(t, "9", string(ctx.Response.Header.Peek("Retry-After")))
+			assert.Equal(t, "upstream", string(ctx.Response.Header.Peek("X-Bifrost-Error-Source")))
+		})
+	}
+}
+
+// TestLiveWebRTCMediaWriteFailure verifies a local media relay failure becomes a
+// terminal gateway error rather than silently dropping a track.
+// 中文：模拟 RTP 写入失败，确保客户端收到明确的中转报错。
+func TestLiveWebRTCMediaWriteFailure(t *testing.T) {
+	if logger == nil {
+		SetLogger(&mockLogger{})
+	}
+	runner := &fakeLiveRunner{}
+	meter := newTestLiveMeter(runner)
+	require.Nil(t, meter.admit("gpt-live-1", ""))
+	messages := &liveWebRTCMessages{}
+	messages.liveSessionController = newTestLiveController(fakeLiveModels{allowed: true}, meter, messages)
+	closed := make(chan struct{})
+	relay := &webrtcRelay{handler: messages, onClose: func() { close(closed) }}
+	messages.relay = relay
+	require.True(t, relay.markEstablished())
+	relay.mediaWriteFailed("video", nil, errors.New("local write failed"))
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("media relay did not close")
+	}
+	relay.channelMu.Lock()
+	defer relay.channelMu.Unlock()
+	require.Len(t, relay.pendingToDownstream, 1)
+	event := gjson.ParseBytes(relay.pendingToDownstream[0].payload)
+	assert.Equal(t, "error", event.Get("type").Str)
+	assert.Equal(t, "failed to forward WebRTC video RTP", event.Get("error.message").Str)
 }
 
 // fakeLiveWebRTCProvider records the create body and answers with a fixed session.
@@ -404,6 +475,7 @@ func TestLiveWebRTCRelayEndToEnd(t *testing.T) {
 		handler:          messages,
 		dataChannelLabel: liveWebRTCDataChannelLabel,
 		browserOffer:     browserOffer,
+		selectVideoCodec: selectLiveVideoCodec,
 		handshakeCtx:     handshakeCtx,
 		exchangeSDP: func(upstreamOffer string) (string, *schemas.BifrostError) {
 			require.NoError(t, openai.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: upstreamOffer}))
@@ -416,6 +488,7 @@ func TestLiveWebRTCRelayEndToEnd(t *testing.T) {
 		cancel:   cancel,
 	})
 	require.Nil(t, bifrostErr)
+	assert.Nil(t, messages.relay.videoInput, "audio-only offers must not create a video relay")
 	require.NoError(t, browser.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}))
 	browser.waitOpen(t)
 	openai.waitOpen(t)
@@ -428,6 +501,12 @@ func TestLiveWebRTCRelayEndToEnd(t *testing.T) {
 	usage := `{"type":"session.usage.updated","usage":{"seconds":31}}`
 	openai.send(t, usage)
 	assert.Equal(t, usage, browser.next(t))
+
+	// A provider error is forwarded exactly, including fields Bifrost does not recognize.
+	// 中文：上游错误含未知字段也按原始字节交给下游。
+	providerError := `{ "type":"error", "event_id":"evt_123", "error":{"type":"invalid_request_error","code":"future_code","message":"provider detail","future":{"reason":"x"}} }`
+	openai.send(t, providerError)
+	assert.Equal(t, providerError, browser.next(t))
 
 	// A backend switch the session key cannot serve is refused and never reaches OpenAI.
 	browser.send(t, `{"type":"session.update","session":{"delegation":{"type":"responses","responses":{"model":"gpt-5.6-sol"}}}}`)
@@ -793,4 +872,613 @@ func BenchmarkLiveWebRTCFromBrowser(b *testing.B) {
 			}
 		})
 	}
+}
+
+// TestLiveVideoCodecSelection pins the initial codec and packetization policy.
+// 中文：只允许能够直接转发的 H.264 格式，不将 VP8/H.265 或不同封包模式误当成 H.264。
+func TestLiveVideoCodecSelection(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		mime string
+		fmtp string
+		want bool
+	}{
+		{"baseline", webrtc.MimeTypeH264, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", true},
+		{"parameter order", webrtc.MimeTypeH264, "profile-level-id=42E01F; packetization-mode=1", true},
+		{"packetization mode zero", webrtc.MimeTypeH264, "packetization-mode=0;profile-level-id=42e01f", true},
+		{"different profile", webrtc.MimeTypeH264, "packetization-mode=1;profile-level-id=64001f", true},
+		{"VP8", webrtc.MimeTypeVP8, "", false},
+		{"H265", "video/H265", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codec := webrtc.RTPCodecParameters{
+				RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: tc.mime, ClockRate: 90000, SDPFmtpLine: tc.fmtp},
+				PayloadType:        102,
+			}
+			got, ok := selectLiveVideoCodec([]webrtc.RTPCodecParameters{codec})
+			assert.Equal(t, tc.want, ok)
+			if ok {
+				assert.Equal(t, codec, got)
+			}
+		})
+	}
+}
+
+func BenchmarkSelectLiveVideoCodec(b *testing.B) {
+	codecs := []webrtc.RTPCodecParameters{
+		{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}, PayloadType: 96},
+		{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "packetization-mode=1;profile-level-id=42e01f"}, PayloadType: 106},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		selectLiveVideoCodec(codecs)
+	}
+}
+
+func TestLiveVideoAnswerReceives(t *testing.T) {
+	t.Parallel()
+
+	const header = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+	const video = "m=video 9 UDP/TLS/RTP/SAVPF 106\r\nc=IN IP4 0.0.0.0\r\na=rtpmap:106 H264/90000\r\na=fmtp:106 packetization-mode=1;profile-level-id=42e01f\r\n"
+	for _, tc := range []struct {
+		name string
+		sdp  string
+		want bool
+	}{
+		{"recvonly", header + video + "a=recvonly\r\n", true},
+		{"inactive", header + video + "a=inactive\r\n", false},
+		{"sendonly", header + video + "a=sendonly\r\n", false},
+		{"rejected", header + strings.Replace(video, "m=video 9", "m=video 0", 1) + "a=recvonly\r\n", false},
+		{"bundle-only", header + "a=group:BUNDLE a v\r\n" + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:a\r\na=rtpmap:111 opus/48000/2\r\n" + strings.Replace(video, "m=video 9", "m=video 0", 1) + "a=mid:v\r\na=bundle-only\r\na=recvonly\r\n", true},
+		{"bundle-only outside group", header + "a=group:BUNDLE a\r\n" + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:a\r\na=rtpmap:111 opus/48000/2\r\n" + strings.Replace(video, "m=video 9", "m=video 0", 1) + "a=mid:v\r\na=bundle-only\r\na=recvonly\r\n", false},
+		{"session direction", header + "a=inactive\r\n" + video, false},
+		{"incompatible codec", header + strings.Replace(video, "profile-level-id=42e01f", "profile-level-id=64001f", 1) + "a=recvonly\r\n", false},
+		{"no video", header + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := &webrtcVideoInput{codec: webrtc.RTPCodecParameters{RTPCodecCapability: webrtc.RTPCodecCapability{
+				MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "packetization-mode=1;profile-level-id=42e01f",
+			}}}
+			assert.Equal(t, tc.want, videoAnswerReceives(tc.sdp, input.acceptsCodec))
+		})
+	}
+}
+
+// TestLiveWebRTCVideoRTPRelay uses real Pion peers on both sides, but no paid provider.
+// A synthetic H.264 RTP payload is sufficient to prove that the relay does not transcode;
+// it is not an image-quality or OpenAI model test.
+// 中文：使用两个真实的 Pion 对端模拟浏览器和 OpenAI，不消耗 API 额度。
+// 检查实际 RTP 载荷、序号、时间戳及关键帧反馈；这里并不宣称验证了真实图像理解。
+func TestLiveWebRTCVideoRTPRelay(t *testing.T) {
+	t.Run("standard", func(t *testing.T) { testLiveWebRTCVideoRTPRelay(t, false, nil) })
+	t.Run("pre-negotiated camera", func(t *testing.T) { testLiveWebRTCVideoRTPRelay(t, true, nil) })
+	t.Run("fixed UDP port", func(t *testing.T) {
+		port := freeWebRTCUDPPort(t)
+		configureWebRTCNetwork(t, localWebRTCIPv4(t), port, port)
+		network := NewWebRTCNetwork(&mockLogger{})
+		require.NotNil(t, network)
+		t.Cleanup(network.Close)
+		testLiveWebRTCVideoRTPRelay(t, false, network)
+	})
+}
+
+func testLiveWebRTCVideoRTPRelay(t *testing.T, dynamic bool, network *WebRTCNetwork) {
+	SetLogger(&mockLogger{})
+	// Register a browser-specific H.264 payload type rather than using Pion's
+	// default on both relay legs. 中文：浏览器与上游使用不同的 Payload Type。
+	engine := &webrtc.MediaEngine{}
+	require.NoError(t, engine.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2, SDPFmtpLine: "minptime=10;useinbandfec=1"},
+		PayloadType:        111,
+	}, webrtc.RTPCodecTypeAudio))
+	require.NoError(t, engine.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", RTCPFeedback: []webrtc.RTCPFeedback{{Type: "nack", Parameter: "pli"}}},
+		PayloadType:        120,
+	}, webrtc.RTPCodecTypeVideo))
+	pc, err := webrtc.NewAPI(webrtc.WithMediaEngine(engine)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pc.Close() })
+	browser := &webrtcTestPeer{pc: pc, messages: make(chan string, 64), opened: make(chan struct{})}
+	_, err = browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+
+	camera, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{
+		MimeType:     webrtc.MimeTypeH264,
+		ClockRate:    90000,
+		SDPFmtpLine:  "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+		RTCPFeedback: []webrtc.RTCPFeedback{{Type: "nack", Parameter: "pli"}},
+	}, "camera", "live-video-test")
+	require.NoError(t, err)
+	cameraTransceiver, err := browser.pc.AddTransceiverFromTrack(camera, webrtc.RTPTransceiverInit{
+		Direction: webrtc.RTPTransceiverDirectionSendonly,
+	})
+	require.NoError(t, err)
+	cameraSender := cameraTransceiver.Sender()
+	require.NotNil(t, cameraSender)
+	codec, ok := selectLiveVideoCodec(cameraSender.GetParameters().Codecs)
+	require.True(t, ok)
+	require.NoError(t, cameraTransceiver.SetCodecPreferences([]webrtc.RTPCodecParameters{codec}))
+
+	var dcid *uint16
+	var options *webrtc.DataChannelInit
+	if dynamic {
+		dcid = new(uint16(4))
+		options = &webrtc.DataChannelInit{Negotiated: new(true), ID: dcid}
+	}
+	browserDC, err := browser.pc.CreateDataChannel(liveWebRTCDataChannelLabel, options)
+	require.NoError(t, err)
+	browser.bind(browserDC)
+
+	provider := newWebRTCTestPeer(t)
+	if options != nil {
+		dc, err := provider.pc.CreateDataChannel(liveWebRTCDataChannelLabel, options)
+		require.NoError(t, err)
+		provider.bind(dc)
+	} else {
+		provider.pc.OnDataChannel(provider.bind)
+	}
+	received := make(chan *rtp.Packet, 16)
+	var upstreamPayloadType webrtc.PayloadType
+	provider.pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		if track.Kind() != webrtc.RTPCodecTypeVideo {
+			return
+		}
+		for {
+			packet, _, readErr := track.ReadRTP()
+			if readErr != nil {
+				return
+			}
+			select {
+			case received <- packet:
+			default:
+			}
+		}
+	})
+
+	offer, err := browser.pc.CreateOffer(nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	var relay *webrtcRelay
+	answer, bifrostErr := establishWebRTCRelay(webrtcRelaySetup{
+		network:          network,
+		requestType:      schemas.LiveRequest,
+		handler:          newFakeWebRTCHandler(),
+		dataChannelLabel: liveWebRTCDataChannelLabel,
+		browserOffer:     gatheredSDP(t, browser.pc, offer),
+		handshakeCtx:     ctx,
+		selectVideoCodec: selectLiveVideoCodec,
+		dataChannelID:    dcid,
+		exchangeSDP: func(upstreamOffer string) (string, *schemas.BifrostError) {
+			require.Contains(t, upstreamOffer, "m=video ")
+			require.NoError(t, provider.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: upstreamOffer}))
+			for _, transceiver := range provider.pc.GetTransceivers() {
+				if transceiver.Kind() == webrtc.RTPCodecTypeVideo {
+					upstreamCodec, ok := selectLiveVideoCodec(transceiver.Receiver().GetParameters().Codecs)
+					require.True(t, ok)
+					upstreamPayloadType = upstreamCodec.PayloadType
+				}
+			}
+			providerAnswer, answerErr := provider.pc.CreateAnswer(nil)
+			require.NoError(t, answerErr)
+			return gatheredSDP(t, provider.pc, providerAnswer), nil
+		},
+		onCreate: func(r *webrtcRelay) {
+			relay = r
+			t.Cleanup(relay.close)
+		},
+		cancel: cancel,
+	})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, relay.videoInput)
+	require.NoError(t, browser.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}))
+	browser.waitOpen(t)
+	provider.waitOpen(t)
+	if dynamic {
+		// Pion needs an initially bound placeholder track; no RTP is sent until sharing starts.
+		// 中文：Pion 测试先保留占位轨道，实际媒体在用户分享时才开始发送。
+		require.NoError(t, cameraSender.ReplaceTrack(nil))
+		require.NoError(t, cameraSender.ReplaceTrack(camera))
+	}
+
+	// This is a test NAL payload, not a decodable camera frame. Preserve it byte for byte.
+	// 中文：这里用测试 NAL 数据包检查位级一致性，不需要真正的摄像头或编码器。
+	payload := []byte{0x65, 0x88, 0x84, 0x21}
+	ticker := time.NewTicker(30 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	var got *rtp.Packet
+	var sequence uint16
+	for got == nil {
+		select {
+		case got = <-received:
+		case <-ticker.C:
+			sequence++
+			require.NoError(t, camera.WriteRTP(&rtp.Packet{
+				Header: rtp.Header{
+					Version:        2,
+					Marker:         true,
+					SequenceNumber: sequence,
+					Timestamp:      uint32(sequence) * 3000,
+				},
+				Payload: payload,
+			}))
+		case <-deadline.C:
+			t.Fatal("provider did not receive camera RTP")
+		}
+	}
+	assert.NotEqual(t, codec.PayloadType, upstreamPayloadType)
+	assert.Equal(t, uint8(upstreamPayloadType), got.PayloadType)
+	assert.Equal(t, payload, got.Payload)
+	assert.True(t, got.Marker)
+	assert.Positive(t, got.SequenceNumber)
+	assert.Equal(t, uint32(got.SequenceNumber)*3000, got.Timestamp)
+
+	if dynamic {
+		// A new camera/screen source replaces the same negotiated transceiver. Neither
+		// peer exchanges another SDP and the relay need not re-encode the payload.
+		// 中文：同一个已协商轨道停止共享后，替换为新摄像头或屏幕源，不重新交换 SDP。
+		require.NoError(t, cameraSender.ReplaceTrack(nil))
+		replacement, err := webrtc.NewTrackLocalStaticRTP(camera.Codec(), "screen", "live-video-test")
+		require.NoError(t, err)
+		require.NoError(t, cameraSender.ReplaceTrack(replacement))
+		replacementPayload := []byte{0x65, 0x90, 0x11, 0x22}
+		require.Eventually(t, func() bool {
+			sequence++
+			if err := replacement.WriteRTP(&rtp.Packet{Header: rtp.Header{
+				Version: 2, Marker: true, SequenceNumber: sequence, Timestamp: uint32(sequence) * 3000,
+			}, Payload: replacementPayload}); err != nil {
+				return false
+			}
+			select {
+			case packet := <-received:
+				return bytes.Equal(packet.Payload, replacementPayload)
+			default:
+				return false
+			}
+		}, 5*time.Second, 30*time.Millisecond)
+	}
+
+	// Upstream and downstream SSRCs are independent. A PLI must reach the browser's sender.
+	// 中文：上游关键帧请求使用中继轨道的 SSRC，转发到浏览器时必须换成摄像头轨道的 SSRC。
+	feedback := make(chan *rtcp.PictureLossIndication, 1)
+	go func() {
+		for {
+			packets, _, readErr := cameraSender.ReadRTCP()
+			if readErr != nil {
+				return
+			}
+			for _, packet := range packets {
+				if pli, found := packet.(*rtcp.PictureLossIndication); found {
+					select {
+					case feedback <- pli:
+					default:
+					}
+				}
+			}
+		}
+	}()
+	cameraSSRC := uint32(cameraSender.GetParameters().Encodings[0].SSRC)
+	require.NoError(t, provider.pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: got.SSRC}}))
+	select {
+	case pli := <-feedback:
+		assert.Equal(t, cameraSSRC, pli.MediaSSRC)
+	case <-time.After(5 * time.Second):
+		t.Fatal("camera did not receive the translated keyframe request")
+	}
+}
+
+// TestLiveWebRTCAudioRTPRelay makes both audio peers send RTP and verifies that
+// Opus is delivered without decoding, including when no video track is offered.
+// 中文：分别验证麦克风和上游语音两个方向的 Opus 压缩数据直转，纯语音会话不创建视频轨道。
+func TestLiveWebRTCAudioRTPRelay(t *testing.T) {
+	SetLogger(&mockLogger{})
+	browser, provider := newWebRTCTestPeer(t), newWebRTCTestPeer(t)
+	mic, err := webrtc.NewTrackLocalStaticRTP(defaultAudioCodec, "mic", "browser")
+	require.NoError(t, err)
+	voice, err := webrtc.NewTrackLocalStaticRTP(defaultAudioCodec, "voice", "provider")
+	require.NoError(t, err)
+	_, err = browser.pc.AddTrack(mic)
+	require.NoError(t, err)
+	_, err = provider.pc.AddTrack(voice)
+	require.NoError(t, err)
+	browserDC, err := browser.pc.CreateDataChannel(liveWebRTCDataChannelLabel, nil)
+	require.NoError(t, err)
+	browser.bind(browserDC)
+	provider.pc.OnDataChannel(provider.bind)
+
+	receive := func(pc *webrtc.PeerConnection) chan *rtp.Packet {
+		got := make(chan *rtp.Packet, 1)
+		pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+			if track.Kind() == webrtc.RTPCodecTypeAudio {
+				packet, _, readErr := track.ReadRTP()
+				if readErr == nil {
+					got <- packet
+				}
+			}
+		})
+		return got
+	}
+	toBrowser, toProvider := receive(browser.pc), receive(provider.pc)
+
+	offer, err := browser.pc.CreateOffer(nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	var relay *webrtcRelay
+	answer, bifrostErr := establishWebRTCRelay(webrtcRelaySetup{
+		requestType:      schemas.LiveRequest,
+		handler:          newFakeWebRTCHandler(),
+		dataChannelLabel: liveWebRTCDataChannelLabel,
+		browserOffer:     gatheredSDP(t, browser.pc, offer),
+		handshakeCtx:     ctx,
+		selectVideoCodec: selectLiveVideoCodec,
+		exchangeSDP: func(upstreamOffer string) (string, *schemas.BifrostError) {
+			require.NoError(t, provider.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: upstreamOffer}))
+			providerAnswer, answerErr := provider.pc.CreateAnswer(nil)
+			require.NoError(t, answerErr)
+			return gatheredSDP(t, provider.pc, providerAnswer), nil
+		},
+		onCreate: func(r *webrtcRelay) {
+			relay = r
+			t.Cleanup(relay.close)
+		},
+		cancel: cancel,
+	})
+	require.Nil(t, bifrostErr)
+	require.Nil(t, relay.videoInput)
+	require.NoError(t, browser.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}))
+	browser.waitOpen(t)
+	provider.waitOpen(t)
+
+	// One standard 20 ms silence frame is enough to test byte preservation, not
+	// speech quality. Distinct sequence ranges identify the two RTP directions.
+	// 中文：使用 20ms Opus 静音包验证字节保真，两端使用不同的序号区间确认方向。
+	payload := []byte{0xf8, 0xff, 0xfe}
+	write := func(track *webrtc.TrackLocalStaticRTP, seq uint16) {
+		require.NoError(t, track.WriteRTP(&rtp.Packet{
+			Header:  rtp.Header{Version: 2, SequenceNumber: seq, Timestamp: uint32(seq) * 960},
+			Payload: payload,
+		}))
+	}
+	ticker := time.NewTicker(30 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	var gotBrowser, gotProvider *rtp.Packet
+	var sequence uint16
+	for gotBrowser == nil || gotProvider == nil {
+		select {
+		case gotBrowser = <-toBrowser:
+		case gotProvider = <-toProvider:
+		case <-ticker.C:
+			sequence++
+			write(mic, sequence)
+			write(voice, 1000+sequence)
+		case <-deadline.C:
+			t.Fatal("both directions of Opus RTP were not delivered")
+		}
+	}
+	for _, packet := range []*rtp.Packet{gotBrowser, gotProvider} {
+		assert.Equal(t, payload, packet.Payload)
+		assert.Equal(t, uint32(packet.SequenceNumber)*960, packet.Timestamp)
+	}
+	assert.Greater(t, gotBrowser.SequenceNumber, uint16(1000))
+	assert.Less(t, gotProvider.SequenceNumber, uint16(1000))
+}
+
+// TestLiveVideoModelAndDataChannelPolicy exercises exact known model IDs and the official dcid
+// field without narrowing unknown future model IDs. 中文：检查已知版本限制及 dcid 边界。
+func TestLiveVideoModelAndDataChannelPolicy(t *testing.T) {
+	for _, model := range []string{"gpt-live-1", "gpt-live-1.1"} {
+		require.NotNil(t, liveVideoInputError(model))
+	}
+	for _, model := range []string{"gpt-live-1.2", "future-live-model"} {
+		require.Nil(t, liveVideoInputError(model))
+	}
+	for _, raw := range []string{"-1", "65535", "4.5", "null", `"4"`, "true"} {
+		_, err := liveDataChannelID([]byte(`{"transport":{"dcid":` + raw + `}}`))
+		require.NotNil(t, err, raw)
+	}
+	omitted, err := liveDataChannelID([]byte(`{"transport":{}}`))
+	require.Nil(t, err)
+	require.Nil(t, omitted)
+	for _, raw := range []string{"0", "4", "65534"} {
+		id, err := liveDataChannelID([]byte(`{"transport":{"dcid":` + raw + `}}`))
+		require.Nil(t, err)
+		require.NotNil(t, id)
+		assert.Equal(t, raw, strconv.Itoa(int(*id)))
+	}
+}
+
+// TestLiveWebRTCResponsePassthrough protects unknown provider response fields as APIs evolve.
+// 中文：验证新版未知字段在成功建连响应中仍原样保留，只替换 SDP。
+func TestLiveWebRTCResponsePassthrough(t *testing.T) {
+	raw := []byte(`{ "session":{"id":"live_123","future":{"v":7}}, "transport":{"type":"webrtc","sdp":"provider","future":true}, "trace":"keep" }`)
+	answer, err := liveWebRTCClientAnswer(&schemas.LiveCreateResponse{RawResponse: raw}, nil, "browser")
+	require.NoError(t, err)
+	assert.Equal(t, strings.Replace(string(raw), `"provider"`, `"browser"`, 1), string(answer))
+}
+
+// TestLiveWebRTCInstantConnect defers applying the provider answer until the browser starts.
+// It uses the ordinary relay tracks/data channel; no OpenAI API request is made.
+func TestLiveWebRTCInstantConnect(t *testing.T) {
+	SetLogger(&mockLogger{})
+	browser := newWebRTCTestPeer(t)
+	_, err := browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+	dc, err := browser.pc.CreateDataChannel(liveWebRTCDataChannelLabel, nil)
+	require.NoError(t, err)
+	browser.bind(dc)
+	offer, err := browser.pc.CreateOffer(nil)
+	require.NoError(t, err)
+	browserOffer := gatheredSDP(t, browser.pc, offer)
+	upstream := newWebRTCTestPeer(t)
+	upstream.pc.OnDataChannel(upstream.bind)
+
+	runner := &fakeLiveRunner{}
+	meter := newTestLiveMeter(runner)
+	require.Nil(t, meter.admit("gpt-live-1", ""))
+	messages := &liveWebRTCMessages{}
+	messages.liveSessionController = newTestLiveController(fakeLiveModels{allowed: true}, meter, messages)
+	messages.ticketMinimum = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	activated := make(chan struct{})
+	answer, bifrostErr := establishWebRTCRelay(webrtcRelaySetup{
+		handler: messages, dataChannelLabel: liveWebRTCDataChannelLabel,
+		browserOffer: browserOffer, handshakeCtx: ctx,
+		exchangeSDP: func(offer string) (string, *schemas.BifrostError) {
+			require.NoError(t, upstream.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offer}))
+			remoteAnswer, err := upstream.pc.CreateAnswer(nil)
+			require.NoError(t, err)
+			return gatheredSDP(t, upstream.pc, remoteAnswer), nil
+		},
+		onCreate: func(relay *webrtcRelay) { messages.relay = relay },
+		activateUpstream: func(relay *webrtcRelay, answer string) {
+			if err := setRemoteDescription(relay.upstreamPC, webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}); err != nil {
+				t.Error(err)
+			}
+			close(activated)
+		},
+	})
+	require.Nil(t, bifrostErr)
+	t.Cleanup(messages.relay.close)
+	assert.Nil(t, messages.relay.upstreamPC.RemoteDescription())
+	select {
+	case <-activated:
+		t.Fatal("upstream activated without browser applying the ticket")
+	case <-time.After(webrtcICEDisconnectedTimeout + webrtcICEFailedTimeout + time.Second):
+	}
+	assert.Zero(t, meter.minimumSeconds)
+	require.NoError(t, browser.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}))
+	select {
+	case <-activated:
+	case <-time.After(10 * time.Second):
+		t.Fatal("upstream not activated")
+	}
+	browser.waitOpen(t)
+	upstream.waitOpen(t)
+	started := `{"type":"session.started","session":{"id":"live_ticket"}}`
+	upstream.send(t, started)
+	assert.Equal(t, started, browser.next(t))
+	meter.mu.Lock()
+	minimum := meter.minimumSeconds
+	meter.mu.Unlock()
+	assert.Equal(t, liveWebRTCMinimumSeconds, minimum)
+	upstream.send(t, `{"type":"session.closed","usage":{"seconds":20}}`)
+	assert.Contains(t, browser.next(t), "session.closed")
+}
+
+// TestLiveWebRTCUnusedTicketNeverBillsDuration verifies that expiration settles the admission
+// without charging the ordinary WebRTC initialization minimum.
+func TestLiveWebRTCUnusedTicketNeverBillsDuration(t *testing.T) {
+	runner := &fakeLiveRunner{}
+	meter := newTestLiveMeter(runner)
+	require.Nil(t, meter.admit("gpt-live-1", ""))
+	ticket := &liveConnectionTicket{admission: &liveAdmission{meter: meter}}
+	ticket.closePending()
+	_, posts, _ := runner.snapshot()
+	require.Len(t, posts, 1)
+	assert.Nil(t, posts[0].resp, "an unused ticket never becomes a billable voice session")
+	assert.Zero(t, meter.minimumSeconds)
+	assert.Zero(t, meter.lastReportedSeconds())
+}
+
+func TestLiveRejectedVideoSectionDoesNotBlockAudio(t *testing.T) {
+	browser := newWebRTCTestPeer(t)
+	_, err := browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+	_, err = browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	require.NoError(t, err)
+	offer, err := browser.pc.CreateOffer(nil)
+	require.NoError(t, err)
+	offer.SDP = strings.Replace(offer.SDP, "m=video 9 ", "m=video 0 ", 1)
+	require.Contains(t, offer.SDP, "m=video 0 ")
+	downstream := newWebRTCTestPeer(t)
+	require.NoError(t, downstream.pc.SetRemoteDescription(offer))
+	relay := &webrtcRelay{downstreamPC: downstream.pc}
+	for _, model := range []string{"gpt-live-1", "gpt-live-1.1"} {
+		require.Nil(t, relay.configureVideoInput(webrtcRelaySetup{videoInputError: liveVideoInputError(model)}))
+		require.Nil(t, relay.videoInput)
+	}
+}
+
+// A pending ticket follows its upstream expiry, not the retired route's cache lifetime.
+func TestLiveTicketWaitingExpiry(t *testing.T) {
+	live := livestoretest.New(t)
+	table, err := newLiveTicketTable(live)
+	require.NoError(t, err)
+	h := &WebRTCLiveHandler{tickets: table}
+	h.watchTicketEviction()
+	ticket := &liveConnectionTicket{
+		id: "waiting", authorized: func() bool { return true },
+		messages: &liveWebRTCMessages{relay: &webrtcRelay{}},
+		retire: func(current, route *liveConnectionTicket) bool {
+			return livestore.CompareAndSwap(table, route.id, current, route)
+		},
+	}
+	ticket.setExpiry(time.Now().Add(time.Minute).Unix())
+	t.Cleanup(func() { ticket.timer.Stop() })
+	require.True(t, h.publishTicket(ticket))
+	_, expires := table.Expiry(ticket.id)
+	require.False(t, expires, "waiting ticket must not expire on the route-cache schedule")
+	ticket.setExpiry(time.Now().Add(2 * liveTicketRefreshGrace).Unix())
+	current, ok := table.Get(ticket.id)
+	require.True(t, ok)
+	require.Same(t, ticket, current)
+	require.True(t, ticket.retireRoute())
+	deadline, expires := table.Expiry(ticket.id)
+	require.True(t, expires)
+	require.WithinDuration(t, time.Now().Add(liveTicketRefreshGrace), deadline, time.Second)
+}
+
+// Removal between admission and publication must not leave an activatable waiting relay.
+func TestLiveTicketRevokedDuringPreparation(t *testing.T) {
+	live := livestoretest.New(t)
+	key := &registry.VirtualKey{ID: "vk-1", Value: "sk-bf-test", Active: true}
+	require.NoError(t, live.LoadRecords(t.Context(), []livestore.Record{livestore.Rec(live.Collections.VirtualKeys, key)}))
+	table, err := newLiveTicketTable(live)
+	require.NoError(t, err)
+	h := &WebRTCLiveHandler{gateway: &liveGateway{config: &lib.Config{LiveStore: live}}, tickets: table}
+	h.watchTicketEviction()
+	authorized := h.ticketAuthorization(key.ID, key.Value)
+	require.True(t, authorized())
+	require.NoError(t, live.Refresh(t.Context(), []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: key.ID, Remove: true}}))
+	live.DeleteByLabel(registry.CallerLabel(schemas.MCPAuthModeVK, key.ID))
+	closed := make(chan struct{})
+	ticket := &liveConnectionTicket{
+		id: "late", owner: key.ID, authorized: authorized,
+		messages: &liveWebRTCMessages{relay: &webrtcRelay{onClose: func() { close(closed) }}},
+	}
+	require.False(t, h.publishTicket(ticket))
+	_, ok := table.Get(ticket.id)
+	require.False(t, ok)
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("revoked waiting relay was not closed")
+	}
+}
+
+func TestLiveBundleOnlyVideoSectionIsNotRejected(t *testing.T) {
+	browser := newWebRTCTestPeer(t)
+	_, err := browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+	_, err = browser.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+	require.NoError(t, err)
+	offer, err := browser.pc.CreateOffer(nil)
+	require.NoError(t, err)
+	offer.SDP = strings.Replace(offer.SDP, "m=video 9 ", "m=video 0 ", 1)
+	require.Contains(t, offer.SDP, "m=video 0 ")
+	// Keep the existing MID and BUNDLE group, marking only the video section bundle-only.
+	offer.SDP = strings.TrimRight(offer.SDP, "\r\n") + "\r\na=bundle-only\r\n"
+	downstream := newWebRTCTestPeer(t)
+	require.NoError(t, downstream.pc.SetRemoteDescription(offer))
+	relay := &webrtcRelay{downstreamPC: downstream.pc}
+	require.NotNil(t, relay.configureVideoInput(webrtcRelaySetup{videoInputError: liveVideoInputError("gpt-live-1")}),
+		"bundled video still requires a model that accepts video")
 }

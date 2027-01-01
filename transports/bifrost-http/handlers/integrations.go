@@ -3,6 +3,9 @@
 package handlers
 
 import (
+	"context"
+	"net/http"
+
 	"github.com/fasthttp/router"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -13,6 +16,8 @@ import (
 // IntegrationHandler manages HTTP requests for AI provider integrations
 type IntegrationHandler struct {
 	extensions            []integrations.ExtensionRouter
+	liveVoiceRouter       *integrations.OpenAIVoiceRouter
+	stopVoiceCatalog      context.CancelFunc
 	wsResponses           *WSResponsesHandler
 	wsCodexPassthrough    *WSCodexPassthroughHandler
 	wsRealtime            *WSRealtimeHandler
@@ -37,8 +42,10 @@ func NewIntegrationHandler(client *bifrost.Bifrost, handlerStore lib.HandlerStor
 		return nil, MissingDependency("integration", "handlerStore")
 	}
 	// Initialize all available integration routers
+	liveVoiceRouter := integrations.NewOpenAIVoiceRouter(client, handlerStore, accessResolver, logger)
 	extensions := []integrations.ExtensionRouter{
 		integrations.NewOpenAIRouter(client, handlerStore, accessResolver, logger),
+		liveVoiceRouter,
 		integrations.NewAnthropicRouter(client, handlerStore, accessResolver, logger),
 		integrations.NewGenAIRouter(client, handlerStore, accessResolver, logger),
 		integrations.NewLiteLLMRouter(client, handlerStore, accessResolver, logger),
@@ -70,6 +77,7 @@ func NewIntegrationHandler(client *bifrost.Bifrost, handlerStore lib.HandlerStor
 
 	return &IntegrationHandler{
 		extensions:            extensions,
+		liveVoiceRouter:       liveVoiceRouter,
 		wsResponses:           wsResponses,
 		wsCodexPassthrough:    wsCodexPassthrough,
 		wsRealtime:            wsRealtime,
@@ -102,9 +110,19 @@ func (h *IntegrationHandler) RegisterRoutes(r *router.Router, middlewares ...sch
 	}
 }
 
+// StartLiveVoiceCatalog ties the public voice refresh worker to the integration
+// handler's lifecycle, including server shutdown. 中文：复用现有集成处理器生命周期。
+func (h *IntegrationHandler) StartLiveVoiceCatalog(ctx context.Context, client *http.Client, appDir string) {
+	ctx, h.stopVoiceCatalog = context.WithCancel(ctx)
+	h.liveVoiceRouter.StartVoiceCatalogSync(ctx, client, appDir)
+}
+
 func (h *IntegrationHandler) Close() {
 	if h == nil {
 		return
+	}
+	if h.stopVoiceCatalog != nil {
+		h.stopVoiceCatalog()
 	}
 	if h.wsResponses != nil {
 		h.wsResponses.Close()

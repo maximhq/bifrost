@@ -18,6 +18,7 @@ OpenAI is the **baseline schema** for Bifrost. When using OpenAI directly, param
 | Text Completions | ✅ | ✅ | `/v1/completions` |
 | Embeddings | ✅ | - | `/v1/embeddings` |
 | Decisions | ✅ | - | `/v1/decisions` |
+| GPT Live | - | ✅ | `/openai/v1/live/sessions` |
 | Speech (TTS) | ✅ | ✅ | `/v1/audio/speech` |
 | Transcriptions (STT) | ✅ | ✅ | `/v1/audio/transcriptions` |
 | Image Generation | ✅ | ✅ | `/v1/images/generations` |
@@ -251,6 +252,141 @@ OpenAI's [Daybreak](https://developers.openai.com/api/docs/guides/daybreak) prog
 | Code interpreter | `response.code_interpreter_call.in_progress`, `response.code_interpreter_call.interpreting`, `response.code_interpreter_call.completed`, `response.code_interpreter_call_code.delta`, `response.code_interpreter_call_code.done` |
 | Shell | `response.shell_call_command.added`, `response.shell_call_command.delta`, `response.shell_call_command.done`, `response.shell_call_output_content.delta`, `response.shell_call_output_content.done` |
 | Keepalive & errors | `response.ping` (sent by few providers, e.g. Anthropic), `error` |
+
+## GPT Live sessions
+
+Use the OpenAI Live API through Bifrost at `/openai/v1/live/sessions` (WebSocket or WebRTC). Configure an OpenAI provider key with access to the requested model and use a Bifrost virtual key if gateway authentication requires one.
+
+- `gpt-live-1` and `gpt-live-1.1` support voice sessions.
+- `gpt-live-1.2` also supports a camera input with a negotiated H.264 video track over WebRTC. Bifrost relays encoded video and bidirectional Opus audio without transcoding. Both WebRTC connections must be reachable and negotiate compatible codecs.
+- The Live workspace page can start a voice session, share a camera for video-capable models and show session events and reported usage. Browser camera and microphone permissions require a secure context (HTTPS or localhost).
+- The playground offers OpenAI-managed Responses delegation and Client Delegation. In client mode, select any configured Bifrost provider and a text-capable backend model. Automatic delegations use recent conversation transcripts and the original delegation ID; the manual backend button requests the selected model directly and returns a session-wide update. Both use the ordinary `/v1/responses` route with the existing virtual key and `x-bf-session-id` for separate usage and correlated logs. Client mode does not send audio, camera frames, or provider keys to the text backend. The selected provider must support the request, and the virtual key must allow both models. Select the mode before starting a session.
+
+The gateway terminates each WebRTC connection separately; SDP and transport metadata are negotiated per connection, while session fields and events are passed through where possible. Duration accounting uses provider-reported active, standby and video usage when available. See the [OpenAI Live API reference](https://developers.openai.com/api/reference/resources/live/methods/create) for the request and event schema.
+
+### Instant Connect and stored conversations
+
+The following native OpenAI Live signaling routes are available at both `/v1/live` and `/openai/v1/live`. They use the same virtual-key policy, provider key selection and WebRTC media relay as a normal call.
+
+| Method | Path (relative to the Live prefix) | Purpose |
+|---|---|---|
+| POST | `/connections` | Prepare a WebRTC ticket with automatic startup (`session.model` and `transport.sdp`). |
+| POST | `/connections/{connection_id}` | Refresh a ticket. HTTP 200 retains the old peer and SDP answer; HTTP 201 returns a replacement. |
+| GET | `/sessions/{session_id}/content` | Download a finalized, stored recording. |
+| POST | `/sessions/{session_id}/fork` | Start a new WebRTC session from stored conversation state. |
+| WebSocket | `/sessions/{session_id}/fork` | Start a new primary WebSocket session from stored conversation state. |
+
+For [Instant Connect](https://developers.openai.com/api/docs/guides/voice-webrtc#use-instant-connect), create a peer connection with an audio transceiver (and optional video transceiver), gather an SDP offer, and POST it with your session configuration. Keep the peer and the returned `id`, `expires_at`, and `transport.sdp` in memory. Apply the saved answer only when the caller starts the conversation. Bifrost applies its upstream answer only after the browser connects, so an unused ticket never starts a billable voice session. A refresh resubmits the configuration. Once a ticket activates or expires, only its routing identity is retained in memory for 30 minutes to permit replacement refreshes. If the gateway restarts or the original peer is unavailable and the provider still returns 200, create a fresh ticket. Server-start tickets (without `session`) require a separate webhook/sideband admission lifecycle and are not supported by this implementation.
+
+For [stored session continuation](https://developers.openai.com/api/docs/guides/live-conversations#store-and-fork-a-session), send `store: true` on the original session and wait for `session.closed`. Save the provider session ID. For WebRTC, POST a new offer to the fork path, omitting `session` or providing only supported overrides such as `store` or `delegation`. For WebSocket, open the fork path and send `{"type":"session.start","session":{}}`. Do not supply `session.model`: the source model is inherited. A fork receives a new session ID and is billed independently. OpenAI owns the recording and history, subject to its storage policy and retention period. Bifrost records only the finalized source's model, backend model, and provider key ID in its existing provider-object ownership table; no additional audio or video storage is introduced. This requires a config store and a source finalized through the updated gateway. A source created under a custom provider can be addressed using the existing `x-model-provider` header. Earlier recordings without routing metadata can still be downloaded where the provider permits, but cannot be forked through the gateway. There is no new history-list or deletion API.
+
+For text-only continuation, the client can instead provide prior messages in `session.input` when creating a normal session (WebRTC, WebSocket, or an automatic-start Instant Connect ticket). This is an ordinary startup field and is passed through without conversion. It does not require storing a source recording. For example, include the following session object with a new SDP offer or in the WebSocket `session.start` event:
+
+```json
+{
+  "model": "gpt-live-1.2",
+  "input": [
+    {
+      "type": "message",
+      "role": "user",
+      "content": [{ "type": "input_text", "text": "My name is Alex." }]
+    },
+    {
+      "type": "message",
+      "role": "assistant",
+      "content": [{ "type": "output_text", "text": "Hello, Alex." }]
+    }
+  ]
+}
+```
+
+OpenAI accepts up to 128 messages and 8,192 combined tokens in this field. Text continuation starts a new session and can use a different model. The stored-session fork path instead inherits the source model, voice, instructions, and conversation; do not send startup history or these inherited fields in a fork request.
+
+In the Live playground, enable **Store session with OpenAI** before starting if you want native forks. After the call closes, **Save current conversation** explicitly saves a recent text transcript, the source ID and public session settings in the current browser (up to 20 conversations, most recent first). No credential, original instructions, raw events or media are saved by the browser. The list has **Use text history** and **Fork stored session** actions; select one, enter the appropriate virtual key, then start the call. Fork is offered only after confirmed closure and a storage-enabled session; the provider still decides if a recording is available. On a native fork, inherited settings are locked and only the child's explicit `store` choice is sent as a session override. Text history can use new settings. Client delegation uses the selected local text as prior context for its independent backend request. For browser-managed history, recent messages are limited to 128 and a conservative 7,000 UTF-8 bytes; longer or older text may be omitted. Removing a local record does not delete the upstream recording. Local history survives a page refresh but is not synchronized across devices.
+
+The playground exposes the [Live session audio and behavior settings](https://developers.openai.com/api/reference/resources/live/methods/create): built-in voice names, a custom voice ID (sent as `{"id":"voice_..."}`), `speech_eagerness` (`low`, `medium`, or `high`), and optional `audio.output.gain_db` (−12 to +12 dB). The gain is applied by OpenAI, not by the gateway. Speaking pace and the original description of a custom voice are optional natural-language startup instructions, not separate media settings. Leave optional inputs blank to use provider defaults. Voice, gain, and eagerness are startup-only. During a call, the additional instructions input sends the official `session.instructions.append` event with `delegation_id: null` over the existing data channel. Existing event/error display handles the provider's acknowledgments and errors. In the custom voice selector, **Manage voices** creates prompt-designed voices, imports existing voice IDs, and deletes voices.
+
+The [OpenAI custom voice API](https://developers.openai.com/api/docs/guides/custom-voices) documents creation and deletion, but no listing or retrieval endpoint. Bifrost exposes its own directory API, which clients and the Playground both use:
+
+```bash
+curl "$BIFROST_BASE_URL/bifrost/live/voices" \
+  -H "x-bf-vk: $BIFROST_VIRTUAL_KEY"
+```
+
+The response contains both voice categories (built-in list abbreviated here):
+
+```json
+{
+  "built_in": ["alloy", "marin", "verse"],
+  "custom": [
+    {
+      "id": "voice_example",
+      "name": "English Tutor",
+      "prompt": "Warm and clear",
+      "key_id": "registered-upstream-key-id"
+    }
+  ],
+  "writable": true
+}
+```
+
+The built-in catalog combines the [official Live voice table](https://developers.openai.com/api/docs/guides/live-conversations#voice-options) and [session schema suggestions](https://developers.openai.com/api/reference/resources/live/methods/create). Bifrost refreshes their public Markdown versions at startup and every 24 hours in the background through its ordinary non-inference HTTP transport (including the configured global proxy). It adds newly listed names and removes a name only when neither source lists it. Both sources must download and parse successfully before replacing the catalog. The last successful list is cached as `live-built-in-voices.json` in the Bifrost application data directory and reused after restart; the bundled 48-voice snapshot is the initial fallback. This needs no OpenAI key or inference call, and never changes the voice allowlist for inference, custom voices, or active sessions. Clients see the refreshed list on their next directory request; the Playground reads it on loading the voice settings or reopening the voice manager. Set `BIFROST_LIVE_VOICE_SYNC_ENABLED=false` to disable outbound refreshes while retaining the cached or bundled list.
+
+The custom directory is persisted in Bifrost's existing provider-object database (SQLite or PostgreSQL) and scoped to the resolved virtual key (or authenticated user when no virtual key is used) and provider. An unauthenticated gateway has a separate shared anonymous directory. The same credential and provider can therefore see the same rows from different devices and after gateway restarts. Add `x-model-provider` to select an enabled OpenAI-compatible custom provider. If no config store is configured, the API still returns the built-in list with an empty custom list and `writable: false`.
+
+The gateway forwards `POST /v1/audio/voices` and `DELETE /v1/audio/voices/{voice_id}` (also available with the `/openai` prefix) through the existing HTTP passthrough pipeline, including upstream status and body. The Playground uses the official prompt-design JSON request; API clients may also send official multipart audio-sample requests. Successful upstream creates automatically populate the directory, and confirmed upstream deletes remove the entry. There is no local-only removal operation. If a successful upstream operation cannot be reflected in the database, the original response is preserved and the gateway reports the directory error in the `x-bifrost-voice-directory-warning` response header.
+
+A previously created voice can be registered with `POST /bifrost/live/voices` using JSON containing `id`, `name`, and an optional `prompt`. This is a gateway-specific import, not an upstream create or verification; OpenAI has no API for automatically discovering all previously created voices, and older browser-local records must be imported explicitly. The actual resource remains on OpenAI and creation depends on project eligibility. Bifrost records the selected registered upstream key's stable ID (never the secret) on successful creation, and uses it for deletion. When starting a Live session with a saved custom voice, clients can send the returned `key_id` as the `x-bf-api-key-id` request header to pin the original project; the Playground does this automatically. For an imported voice, use a virtual key that routes to the original upstream project.
+
+Virtual-key callers cannot access management routes by default. An operator who intends to grant voice management can add these two rules to the OpenAI provider's existing `passthrough.allowed_routes` configuration (preserve any other required passthrough rules). These rules grant provider-level management access; Bifrost also checks recorded voice ownership using the existing virtual-key object ownership policy. Do not enable them for virtual keys that should only perform inference.
+
+```json
+{
+  "passthrough": {
+    "allowed_routes": [
+      { "methods": ["POST"], "path": "/v1/audio/voices" },
+      { "methods": ["DELETE"], "path": "/v1/audio/voices/*" }
+    ]
+  }
+}
+```
+
+If the signed-in user can view virtual keys, the playground uses the existing searchable governance selector to choose a virtual key by name and resolves its actual value through the authorized detail endpoint. Users without that permission (or users who prefer their own key) may enter a key manually. Neither the selection nor the key is stored in local history.
+
+These controls reuse the existing WebRTC session controller without modifying the encoded audio/video forwarding path.
+
+### WebRTC fixed UDP port (optional)
+
+The shared gateway WebRTC relay supports a fixed UDP listener for browser-facing GPT Live and Realtime connections, independently of the provider. By default WebRTC uses ordinary ICE gathering and dynamic UDP ports. Upstream connections always use ordinary ICE with separate local UDP endpoints to avoid routing collisions when provider sessions share the same remote address and port. Set the following environment variables on the Bifrost server to enable fixed-port mode:
+
+| Variable | Required when enabled | Description |
+|---|---|---|
+| `BIFROST_WEBRTC_FIXED_PORT_ENABLED` | Yes | Set to `true` to opt in (default: disabled). |
+| `BIFROST_WEBRTC_UDP_PORT` | Yes | Local UDP listening port inside the server or container. |
+| `BIFROST_WEBRTC_PUBLIC_ADDRESS` | Yes | Reachable external IPv4/IPv6 address or DNS hostname, without a URL scheme or port. |
+| `BIFROST_WEBRTC_PUBLIC_PORT` | No | External UDP port advertised to WebRTC peers. Defaults to `BIFROST_WEBRTC_UDP_PORT` when unset or empty. |
+
+For example, with Docker bridge networking and an existing HTTPS reverse proxy:
+
+```yaml
+services:
+  bifrost:
+    ports:
+      - "8080:8080/tcp"
+      - "10000:10000/udp"
+    environment:
+      BIFROST_WEBRTC_FIXED_PORT_ENABLED: "true"
+      BIFROST_WEBRTC_UDP_PORT: "10000"
+      BIFROST_WEBRTC_PUBLIC_ADDRESS: "rtc.example.org"
+```
+
+If a different public UDP port is needed, for example a Docker mapping of `20000:10000/udp`, additionally set `BIFROST_WEBRTC_PUBLIC_PORT: "20000"` and allow that external UDP port.
+
+Publish TCP 8080 only where the HTTP reverse proxy can reach it (or remove that TCP mapping if the proxy shares the Docker network). Allow UDP 10000 on the external firewall and any NAT or UDP-capable proxy; the UDP media endpoint is separate from HTTPS/WebSocket signaling. Allow outgoing UDP connections to the provider and associated return traffic as usual. Host networking is also supported when the listening port is reachable at the advertised endpoint. A conventional HTTP reverse proxy cannot forward this UDP traffic.
+
+If the mode is enabled but a required variable is missing, a configured value is invalid, or the socket cannot bind, Bifrost logs a warning and uses ordinary ICE without preventing startup. Hostnames are resolved through the system DNS resolver at each new session, without restarting Bifrost. The resolved addresses are used for the browser-facing ICE candidates. Existing connections keep their negotiated candidates; a changed address applies to new sessions (DNS caching still follows the resolver). A temporary DNS failure is logged and falls back to ordinary ICE for the browser-facing connection. Configure the hostname to resolve to the actual reachable UDP endpoint, not an HTTP-only CDN or proxy.
+
+中文：固定端口模式适用于所有基于该共享中继的 WebRTC API，而非特定云厂商。Docker bridge 模式可独立映射容器与公网 UDP 端口；公网端口未配置时默认等于监听端口，只有内外端口不同时才需额外设置 `BIFROST_WEBRTC_PUBLIC_PORT`。固定端口仅用于客户端连接，上游继续由 Bifrost 使用原有动态 UDP 连接转发，并允许正常出站及应答流量。HTTPS 和 WebSocket 仍走原有 HTTP 服务。域名变化后新会话自动使用新的解析结果，已建立的连接不会强制重新协商，若旧公网 IP 已失效需重新建立会话。配置错误不会导致容器启动失败，日志会说明回退原因。
 
 ## Response Lifecycle
 

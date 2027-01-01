@@ -97,7 +97,11 @@ func TestLiveSessionLogsAsOneRowWithItsDelegations(t *testing.T) {
 	require.NoError(t, err)
 
 	// A full voice window closes.
-	_, _, err = plugin.PostLLMHook(liveUnitCtx("bfsess-1", "unit-1", "voice", false, false), liveVoiceResponse(30, nil), nil)
+	voice := liveVoiceResponse(30, nil)
+	voice.ResponsesResponse.Usage.LiveUsage = &schemas.LiveSessionUsage{
+		Seconds: 30, ActiveSeconds: new(25.0), PausedSeconds: new(5.0), VideoSeconds: new(10.0),
+	}
+	_, _, err = plugin.PostLLMHook(liveUnitCtx("bfsess-1", "unit-1", "voice", false, false), voice, nil)
 	require.NoError(t, err)
 
 	// A delegated backend call closes with what it produced.
@@ -135,7 +139,11 @@ func TestLiveSessionLogsAsOneRowWithItsDelegations(t *testing.T) {
 		{Role: "assistant", Text: "It's sunny in Paris.", StartMs: 4000, EndMs: 5600},
 	}
 	session := &schemas.LiveSessionLog{Transport: "websocket", ProviderSessionID: "live_abc", Transcript: transcript}
-	_, _, err = plugin.PostLLMHook(liveUnitCtx("bfsess-1", "unit-4", "voice", false, true), liveVoiceResponse(7, session), nil)
+	voice = liveVoiceResponse(7, session)
+	voice.ResponsesResponse.Usage.LiveUsage = &schemas.LiveSessionUsage{
+		Seconds: 7, ActiveSeconds: new(4.0), PausedSeconds: new(3.0), VideoSeconds: new(2.0),
+	}
+	_, _, err = plugin.PostLLMHook(liveUnitCtx("bfsess-1", "unit-4", "voice", false, true), voice, nil)
 	require.NoError(t, err)
 	require.NoError(t, plugin.Cleanup())
 
@@ -158,6 +166,9 @@ func TestLiveSessionLogsAsOneRowWithItsDelegations(t *testing.T) {
 	assert.Equal(t, 80, root.TotalTokens)
 	require.NotNil(t, root.TokenUsageParsed.AudioSeconds)
 	assert.Equal(t, 37.0, *root.TokenUsageParsed.AudioSeconds)
+	wantDuration := &schemas.LiveSessionUsage{Seconds: 37, ActiveSeconds: new(29.0), PausedSeconds: new(8.0), VideoSeconds: new(12.0)}
+	assert.Equal(t, wantDuration, root.TokenUsageParsed.LiveUsage)
+	assert.Equal(t, wantDuration, root.LiveSessionParsed.Usage)
 	assert.Equal(t, []string{"get_calendar", "web_search"}, root.ToolCallNames)
 
 	live := root.LiveSessionParsed

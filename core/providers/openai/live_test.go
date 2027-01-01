@@ -107,6 +107,9 @@ func TestCreateLiveWebRTCSession(t *testing.T) {
 			t.Errorf("unexpected request %s %s auth=%q type=%q body=%s", r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("Content-Type"), got)
 		}
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-ID", "req_live_error")
+		w.Header().Set("Retry-After", "9")
+		w.Header().Set("Set-Cookie", "upstream_session=private")
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(reply))
 	}))
@@ -118,20 +121,33 @@ func TestCreateLiveWebRTCSession(t *testing.T) {
 		return schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	}
 
-	status, reply = http.StatusCreated, `{"session":{"id":"live_123"},"transport":{"type":"webrtc","sdp":"v=0 answer"}}`
+	status, reply = http.StatusCreated, `{"session":{"id":"live_123","future":7},"transport":{"type":"webrtc","sdp":"v=0 answer","future":true}}`
 	created, bifrostErr := provider.CreateLiveWebRTCSession(newCtx(), key, body)
 	if bifrostErr != nil {
 		t.Fatalf("CreateLiveWebRTCSession() error = %v", bifrostErr.Error)
 	}
-	if created.Session.ID != "live_123" || created.Transport.SDP != "v=0 answer" {
+	if created.Session.ID != "live_123" || created.Transport.SDP != "v=0 answer" || string(created.RawResponse) != reply {
 		t.Fatalf("CreateLiveWebRTCSession() = %+v", created)
 	}
 
-	status, reply = http.StatusBadRequest, `{"error":{"type":"invalid_request_error","message":"Invalid SDP offer."}}`
+	status, reply = http.StatusBadRequest, `{ "error": {"type":"invalid_request_error","message":"Invalid SDP offer.","future": {"value": 1}} }`+"\n"
 	_, bifrostErr = provider.CreateLiveWebRTCSession(newCtx(), key, body)
 	if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusBadRequest ||
 		bifrostErr.ExtraFields.RequestType != schemas.LiveRequest || bifrostErr.Error.Message != "Invalid SDP offer." {
 		t.Fatalf("upstream error = %+v", bifrostErr)
+	}
+
+	// Raw bytes survive the response pool and retain fields unknown to the parser.
+	// 中文：响应池释放后，原始报错的字节、未知字段和诊断头仍须可用。
+	raw := bifrostErr.LiveHTTPResponse
+	if raw == nil || raw.StatusCode != status || string(raw.Body) != reply ||
+		raw.Headers["X-Request-Id"] != "req_live_error" || raw.Headers["Retry-After"] != "9" ||
+		raw.Headers["Set-Cookie"] != "" {
+		t.Fatalf("original upstream response = %+v", raw)
+	}
+	encoded, err := schemas.Marshal(bifrostErr)
+	if err != nil || bytes.Contains(encoded, []byte("LiveHTTPResponse")) {
+		t.Fatalf("raw transport response leaked into normalized JSON: %s, %v", encoded, err)
 	}
 
 	// A 201 is a created, billable session even when its answer is unusable: the caller settles it.
@@ -337,5 +353,54 @@ func TestLiveSessionContentGzipBodyHasNoStatedLength(t *testing.T) {
 	}
 	if content.ContentLength != 0 {
 		t.Fatalf("ContentLength = %d for a gzip body, want 0 (unknown once decoded)", content.ContentLength)
+	}
+}
+
+// TestLiveWebRTCControlRequests proves the native endpoints share the raw HTTP path with
+// ordinary creation. The provider's ticket status, expiry and unknown fields are retained.
+func TestLiveWebRTCControlRequests(t *testing.T) {
+	for _, tc := range []struct {
+		path, id, reply string
+		status          int
+		fork            bool
+	}{
+		{"/v1/live/connections", "", `{"id":"connection_1","expires_at":1800000000,"transport":{"type":"webrtc","sdp":"answer"},"future":true}`, 201, false},
+		{"/v1/live/connections/connection_1", "connection_1", `{"id":"connection_1","expires_at":1800000001,"transport":{"type":"webrtc","sdp":"answer"}}`, 200, false},
+		{"/v1/live/connections/connection_1", "connection_1", `{"id":"connection_2","expires_at":1800000002,"transport":{"type":"webrtc","sdp":"new answer"}}`, 201, false},
+		{"/v1/live/sessions/live_old/fork", "live_old", `{"session":{"id":"live_new"},"transport":{"type":"webrtc","sdp":"answer"}}`, 201, true},
+		{"/v1/live/connections/connection_1", "connection_1", `{ "error": {"message":"invalid ticket","future":true} }`, 429, false},
+		{"/v1/live/sessions/live_old/fork", "live_old", `{ "error": {"message":"no stored recording","future":true} }`, 404, true},
+	} {
+		t.Run(tc.path+"/"+strconv.Itoa(tc.status), func(t *testing.T) {
+			body := []byte(`{"transport":{"type":"webrtc","sdp":"offer","future":7},"future":true}`)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got, _ := io.ReadAll(r.Body)
+				if r.URL.Path != tc.path || r.Method != "POST" || !bytes.Equal(got, body) {
+					t.Errorf("unexpected request: %s %s %s", r.Method, r.URL.Path, got)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.reply))
+			}))
+			defer srv.Close()
+			provider := &OpenAIProvider{client: &fasthttp.Client{}, networkConfig: schemas.NetworkConfig{BaseURL: srv.URL}}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			key := schemas.Key{Value: *schemas.NewSecretVar("sk-test")}
+			var created *schemas.LiveCreateResponse
+			var err *schemas.BifrostError
+			if tc.fork {
+				created, err = provider.ForkLiveWebRTCSession(ctx, key, tc.id, body)
+			} else {
+				created, err = provider.PrepareLiveWebRTCConnection(ctx, key, tc.id, body)
+			}
+			if tc.status >= 400 {
+				if err == nil || err.LiveHTTPResponse == nil || err.LiveHTTPResponse.StatusCode != tc.status || string(err.LiveHTTPResponse.Body) != tc.reply {
+					t.Fatalf("upstream failure was not retained: %+v", err)
+				}
+				return
+			}
+			if err != nil || created.StatusCode != tc.status || string(created.RawResponse) != tc.reply {
+				t.Fatalf("unexpected response: %+v, %+v", created, err)
+			}
+		})
 	}
 }

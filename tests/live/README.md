@@ -31,6 +31,27 @@ The suite creates its own virtual keys and pricing overrides through the API and
 
 `TestBilling_WebRTCFilteredEvents` checks restricted `session.client.data_channel.allowed_server_events` on both create routes, including an empty list and nested Responses selectors. The fake enforces the upstream filter, while sidebands receive all events. Bifrost requests the events its session controller needs upstream, accounts for them, then applies the browser's original filter before sending or queueing events downstream. The tests verify voice and backend costs, budget debits, transcripts and delegations with zero or two sidebands, and assert that no unrequested event or expanded permission list reaches the browser. Browser command permissions stay unchanged. Omission and `"all"` retain the default behavior documented in [OpenAI's Live create reference](https://developers.openai.com/api/reference/resources/live/methods/create).
 
+### Video input relay (fake provider)
+
+`TestAdmission_LiveWebRTCVideoRTP` covers both Live WebRTC create routes with a synthetic H.264 RTP packet on `gpt-live-1.2`. It checks that the packet reaches the fake provider without changing the encoded payload, sequence number or timestamp. It does not validate camera image recognition or codec performance. The relay preserves encoded RTP payloads, uses compatible H.264 parameters on both legs, and never transcodes. Provider-reported duration breakdowns are accounted separately when supplied; provider charges remain independent.
+
+```bash
+make test-live TESTCASE=TestAdmission_LiveWebRTCVideoRTP
+(cd transports && go test ./bifrost-http/handlers -run 'TestLive(WebRTCVideoRTPRelay|VideoCodecSelection|VideoAnswerReceives)' -count=1)
+(cd transports && go test ./bifrost-http/handlers -run '^$' -bench '^BenchmarkSelectLiveVideoCodec$' -benchmem)
+```
+
+中文：第一条命令通过真实的网关 HTTP 路由、模拟上游和 H.264 RTP 数据包验证视频转发，无需真实 API Key 或摄像头。后两条命令验证中继、编码和上游 SDP，并测量视频协商开销。一路 H.264 输入优先选择 Constrained Baseline，但上下游实际协商的封包模式和 profile/level 必须一致；音频仍使用 Opus 直转。当前未验证真实摄像头理解和网络部署；新版统计记录上游报告的活跃、视频、待机时长。OpenAI 实际账单独立计算。
+
+### Playground client delegation
+
+The browser calls the ordinary Bifrost Responses API for client delegation; the media relay is unchanged. `TestClientDelegation_RoutesDifferentConfiguredProvider` exercises a separate configured provider, a shared virtual key, a delegation result on the existing event channel, and the correlated backend log. The playground controller tests simulate the browser transcript/event flow without paid keys.
+
+```bash
+make test-live TESTCASE=TestClientDelegation_RoutesDifferentConfiguredProvider
+(cd ui && npx vitest run lib/live/session.test.ts viteDevProxy.test.ts)
+```
+
 ### Real mode
 
 Start the gateway with a real OpenAI key in scope (the Python integration profile works), then:
@@ -95,3 +116,68 @@ Every test skips when the gateway does not answer `/health`.
 | `real_test.go` | the paid smoke set: delegation, client delegation and the voice-model guard on both transports, WebRTC recording and sideband; the 15-minute conversation (`LIVE_LONG=1`) |
 | `sdk_test.go`, `python/` | the OpenAI Python SDK's live client through the drop-in route |
 | `fakeopenai_test.go`, `client_test.go`, `gateway_test.go`, `speech_test.go` | the fake upstream, the test client, the gateway API helpers, speech synthesis |
+
+### WebRTC error relay (fake provider)
+
+`TestAdmission_LiveWebRTCErrors` verifies that an upstream HTTP create failure retains
+its original status and body and that an established session forwards provider error
+events without re-serializing them. The gateway uses its own normal error response
+when no upstream HTTP response exists; `X-Bifrost-Error-Source` distinguishes
+`upstream` from `gateway` on session creation. Diagnostic headers such as request ID
+and Retry-After are preserved; hop-by-hop headers, cookies and auth headers are not.
+A terminal transport failure (including a failed RTP output write during an active session)
+is sent before teardown when the downstream channel is still usable. Normal peer teardown
+continues to drain final usage. An explicit `allowed_server_events` list is still respected.
+
+中文：握手阶段保留上游原始状态码与响应内容，并用响应头区分上游和网关错误；
+会话期间按原始字节转发上游错误事件，只遵循客户端明确要求的事件筛选规则。
+连接已经完全断开时无法保证送达。以下测试不消耗 OpenAI 额度。
+
+```bash
+make test-live TESTCASE=TestAdmission_LiveWebRTCErrors
+(cd transports && go test ./bifrost-http/handlers -run 'TestLiveWebRTC(RawHTTPError|RelayEndToEnd|MediaWriteFailure|AudioRTPRelay)|TestWebRTCRelayQueues' -count=1)
+```
+
+
+### Live protocol compatibility
+
+The gateway relays unknown session fields, JSON events and provider create-response fields; only
+model routing, SDP, frontend event permissions and internal accounting require inspection or
+rewriting. Known audio-only GPT-Live 1/1.1 reject video; unknown model IDs go through normal
+negotiation/upstream validation. `transport.dcid` opts into a pre-negotiated channel on both
+WebRTC legs (not a claim of full DTLS 1.3/SPED/SNAP support). The dynamic peer test uses a
+Pion placeholder track with no RTP until sharing starts, then replaces the source without SDP
+renegotiation. The live meter uses normal catalog pricing and known documented OpenAI 1, 1.1 and 1.2
+standby and 1.2 video defaults until separate pricing fields are available. An upstream WS HTTP
+rejection after the downstream upgrade becomes an error event with `http_status`; non-JSON
+bytes are base64 encoded and the WebSocket library's 1024-byte capture limit is marked.
+
+中文：默认透传未知会话参数、事件及建连响应；只改写必须重建的 SDP、模型路由和权限。
+已知旧模型不接受视频，未知模型不被硬编码名单拦截。dcid 是预协商通道支持而非完整 WARP。
+处理 WS 握手错误时保留状态和能够获取的上游原始字节，截断明确标识。
+
+```bash
+make test-live TESTCASE=TestAdmission_LiveVersionMatrix
+make test-live TESTCASE=TestAdmission_LiveWebSocketHandshakeError
+(cd transports && go test ./bifrost-http/handlers -run 'TestLive(WebRTC|WebSocket|Video|Meter)' -count=1)
+```
+
+
+### Instant Connect and stored session continuation
+
+Run the targeted fake-provider scenarios against the gateway built from this checkout:
+
+```sh
+make test-live TESTCASE=TestAdmission_LiveWebRTCInstantConnect
+make test-live TESTCASE=TestContent_ForkStoredConversation
+```
+
+The ticket scenario checks no upstream data channel before activation, 200 refresh with the
+original downstream SDP, owner isolation and 201 replacement after the original ticket was
+used. The stored-session scenario exercises the official WebRTC and WebSocket fork paths,
+inherited model and instructions, fresh session IDs, and cross-key denial. There are also
+provider HTTP envelope, database ownership and delayed-ICE unit tests. These fake scenarios
+do not prove real OpenAI storage policy, browser/NAT behavior or production billing.
+
+
+Text-history regression: `TestAdmission_LiveHistoryInput` exercises the official typed developer/user/assistant messages on both transports, including Unicode. `TestAdmission_LiveWebRTCInstantConnect` covers the same startup input through ticket creation and replacement; `TestContent_ForkStoredConversation` checks that a fresh fork inherits that input without resending it. These use the fake provider only.

@@ -129,6 +129,7 @@ const (
 	HeaderBifrostDroppedUnsupportedTools = "x-bifrost-dropped-unsupported-tools"
 	HeaderBifrostPassthroughPath         = "x-bifrost-passthrough-path"
 	HeaderBifrostErrorType               = "x-bifrost-error-type"
+	HeaderBifrostErrorSource             = "x-bifrost-error-source"
 	HeaderBifrostRetryAfterMs            = "x-bifrost-retry-after-ms"
 )
 
@@ -153,7 +154,7 @@ var ExposedResponseHeaders = strings.Join([]string{
 	HeaderBifrostCacheThreshold, HeaderBifrostCacheProviderUsed, HeaderBifrostCacheModelUsed, HeaderBifrostCacheInputTokens,
 	HeaderBifrostLatency, HeaderBifrostPricingRequestType, HeaderBifrostConvertedRequestType,
 	HeaderBifrostDroppedCompatParams, HeaderBifrostDroppedUnsupportedTools, HeaderBifrostPassthroughPath,
-	HeaderBifrostErrorType, HeaderBifrostRetryAfterMs, HeaderMCPSessionID,
+	HeaderBifrostErrorType, HeaderBifrostErrorSource, HeaderBifrostRetryAfterMs, "Retry-After", HeaderMCPSessionID,
 }, ", ")
 
 // extraFieldsKey is the top-level JSON key every Bifrost response and error carries its metadata under.

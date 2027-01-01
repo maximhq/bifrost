@@ -56,6 +56,7 @@ import {
 	TriangleAlert,
 	UserRoundCheck,
 	Users,
+	Video,
 	Wallet,
 	WalletCards,
 	Waypoints,
@@ -197,6 +198,14 @@ export function useNavItems(): NavItem[] {
 						},
 					]
 				: []),
+			{
+				id: "live-playground",
+				title: t("nav.livePlayground"),
+				url: "/workspace/live",
+				icon: Video,
+				description: t("navDesc.livePlayground"),
+				hasAccess: hasModelProvidersAccess,
+			},
 			{
 				id: "observability",
 				title: t("nav.observability"),

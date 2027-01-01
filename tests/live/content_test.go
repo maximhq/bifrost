@@ -2,6 +2,7 @@ package live
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // Recordings: the stored session's audio, served through the gateway.
@@ -150,4 +152,31 @@ func TestContent_AbandonedDownloadStopsTheUpstreamRead(t *testing.T) {
 	time.Sleep(time.Second)
 	assert.Equal(t, sent, s.RecordingSent(), "the provider is still sending a recording nobody is reading")
 	assert.Less(t, sent, recordingBytes/2, "the gateway pulled most of the abandoned recording")
+}
+
+func TestContent_ForkStoredConversation(t *testing.T) {
+	requireFake(t)
+	forEachTransport(t, func(t *testing.T, tr transport) {
+		vk := createVirtualKey(t, virtualKeySpec{})
+		session := sessionFor(t, "openai/"+voiceModel, backendModel, map[string]any{"store": true, "input": json.RawMessage(liveHistoryInput)})
+		original := openLive(t, tr, clientOptions{headers: vkHeaders(vk), session: session})
+		original.CloseSession()
+		path := "/v1/live/sessions/" + original.ProviderSessionID + "/fork"
+		other := createVirtualKey(t, virtualKeySpec{})
+		_, status, err := dialLive(t, path, vkHeaders(other))
+		require.Error(t, err)
+		assert.Equal(t, http.StatusNotFound, status)
+		fork := openLive(t, tr, clientOptions{path: path, headers: vkHeaders(vk), session: map[string]any{"store": true}})
+		assert.NotEqual(t, original.ProviderSessionID, fork.ProviderSessionID)
+		started := fork.Frames("session.started")
+		require.Len(t, started, 1)
+		assert.Equal(t, voiceModel, started[0].Get("session.model").Str)
+		assert.Equal(t, session["instructions"], started[0].Get("session.instructions").Str)
+		assert.JSONEq(t, liveHistoryInput, started[0].Get("session.input").Raw)
+		fork.CloseSession()
+		status, raw, err := apiCall(http.MethodPost, path, map[string]any{"session": map[string]any{"model": "gpt-live-1.2"}, "transport": map[string]any{"type": "webrtc", "sdp": "offer"}}, vkHeaders(vk))
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusBadRequest, status, "%s", raw)
+		assert.Contains(t, gjson.GetBytes(raw, "error.message").Str, "inherits")
+	})
 }

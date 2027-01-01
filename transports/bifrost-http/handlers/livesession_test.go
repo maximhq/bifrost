@@ -45,7 +45,7 @@ func (s *liveOwnerStore) UpsertProviderObject(_ context.Context, object *tables.
 	if s.objects == nil {
 		s.objects = make(map[string]*tables.TableProviderObject)
 	}
-	if _, exists := s.objects[object.ID]; !exists {
+	if previous, exists := s.objects[object.ID]; !exists || object.LiveRoute != "" && previous.VirtualKeyID == object.VirtualKeyID {
 		copied := *object
 		s.objects[object.ID] = &copied
 	}
@@ -613,12 +613,15 @@ func TestLiveAdmitSelectsAmongGovernanceAllowedKeys(t *testing.T) {
 		name    string
 		allowed []string
 		backend string
+		keyID   string
 		wantKey string
 		wantErr string
 	}{
 		{name: "keys serving one model each refuse a two-model session", allowed: []string{"voice-only", "backend-only"}, backend: "gpt-5.6-luna", wantErr: "no keys found"},
 		{name: "the allowed key serving both models is chosen", allowed: []string{"voice-only", "every-model"}, backend: "gpt-5.6-luna", wantKey: "every-model"},
 		{name: "a voice-only session takes the allowed voice key", allowed: []string{"voice-only"}, wantKey: "voice-only"},
+		{name: "fork pins its original key among two eligible keys", allowed: []string{"voice-only", "every-model"}, keyID: "voice-only", wantKey: "voice-only"},
+		{name: "fork refuses a different allowed key", allowed: []string{"every-model"}, keyID: "voice-only", wantErr: "key"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -639,7 +642,7 @@ func TestLiveAdmitSelectsAmongGovernanceAllowedKeys(t *testing.T) {
 			provider, ok := client.GetProviderByKey(schemas.OpenAI).(schemas.LiveProvider)
 			require.True(t, ok, "the OpenAI provider serves live sessions")
 			g := &liveGateway{client: client}
-			target := liveTarget{provider: provider, providerKey: schemas.OpenAI, voiceModel: "gpt-live-1", backendModel: tc.backend}
+			target := liveTarget{provider: provider, providerKey: schemas.OpenAI, voiceModel: "gpt-live-1", backendModel: tc.backend, keyID: tc.keyID}
 			preReqCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 			admission, bifrostErr := g.admit(nil, preReqCtx, nil, "/v1/live/sessions", target, "live-admit-test")
 			if tc.wantErr != "" {
@@ -1051,4 +1054,43 @@ func BenchmarkLiveSessionControlRoute(b *testing.B) {
 			}
 		})
 	}
+}
+
+// TestLiveSessionHistory records the inherited route only when the upstream closes successfully.
+// 中文：只在上游 session.closed 确认后保留续接所需路由，不把历史内容写入数据库。
+func TestLiveSessionHistory(t *testing.T) {
+	store := &liveOwnerStore{}
+	g := newLiveOwnerTestGateway(t, store)
+	caller := liveCallerCtx(t, "vk-a")
+	target := liveTarget{provider: &fakeLiveWebRTCProvider{}, providerKey: schemas.OpenAI, voiceModel: "gpt-live-1"}
+	admission, bifrostErr := g.admit(&sessionHeaders{}, caller, nil, "/v1/live/sessions", target, "bf-history")
+	require.Nil(t, bifrostErr)
+	t.Cleanup(admission.cancel)
+	controller := admission.controller(g, nopLiveIO{})
+	controller.storeHistory = true
+	controller.fromUpstream([]byte(`{"type":"session.started","session":{"id":"live_history"}}`))
+	id := tables.ProviderObjectID(tables.ProviderObjectKindLiveSession, "openai", "live_history")
+	before, err := store.GetProviderObjectsByIDs(caller, []string{id})
+	require.NoError(t, err)
+	require.Len(t, before, 1)
+	assert.Empty(t, before[0].LiveRoute)
+	controller.fromUpstream([]byte(`{"type":"session.closed","session":{"store":true},"usage":{"seconds":20}}`))
+	req := &liveRequest{preReqCtx: caller, providerKey: schemas.OpenAI, provider: target.provider, sessionID: "live_history"}
+	body := []byte(`{"session":{},"transport":{"type":"webrtc","sdp":"browser"}}`)
+	start, err := liveStartRouting(body)
+	require.NoError(t, err)
+	fork, bifrostErr := g.resolveForkTarget(req, body, start)
+	require.Nil(t, bifrostErr)
+	assert.Equal(t, "gpt-live-1", fork.voiceModel)
+	assert.Equal(t, admission.key.ID, fork.keyID)
+	assert.NotNil(t, g.checkLiveSessionOwner(liveCallerCtx(t, "vk-b"), schemas.OpenAI, "live_history"))
+	rewritten, err := rewriteLiveForkModels(body, start, admission)
+	require.NoError(t, err)
+	assert.Equal(t, body, rewritten)
+	override := []byte(`{"session":{"model":"different"}}`)
+	start, err = liveStartRouting(override)
+	require.NoError(t, err)
+	_, bifrostErr = g.resolveForkTarget(req, override, start)
+	require.NotNil(t, bifrostErr)
+	assert.Equal(t, 400, *bifrostErr.StatusCode)
 }

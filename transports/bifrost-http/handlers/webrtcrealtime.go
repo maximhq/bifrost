@@ -22,6 +22,7 @@ import (
 
 type WebRTCRealtimeHandler struct {
 	webrtcRelayRegistry
+	network      *WebRTCNetwork
 	client       *bifrost.Bifrost
 	config       *lib.Config
 	handlerStore lib.HandlerStore
@@ -29,7 +30,7 @@ type WebRTCRealtimeHandler struct {
 }
 
 // NewWebRTCRealtimeHandler creates the realtime WebRTC handler. client and config are required.
-func NewWebRTCRealtimeHandler(client *bifrost.Bifrost, config *lib.Config) (*WebRTCRealtimeHandler, error) {
+func NewWebRTCRealtimeHandler(client *bifrost.Bifrost, config *lib.Config, network *WebRTCNetwork) (*WebRTCRealtimeHandler, error) {
 	if client == nil {
 		return nil, MissingDependency("webrtc realtime", "client")
 	}
@@ -37,6 +38,7 @@ func NewWebRTCRealtimeHandler(client *bifrost.Bifrost, config *lib.Config) (*Web
 		return nil, MissingDependency("webrtc realtime", "config")
 	}
 	return &WebRTCRealtimeHandler{
+		network:      network,
 		client:       client,
 		config:       config,
 		handlerStore: config,
@@ -512,6 +514,7 @@ func (h *WebRTCRealtimeHandler) establishRelay(
 	exchangeSDP func(ctx *schemas.BifrostContext, upstreamOffer string) (string, *schemas.BifrostError),
 ) (string, *schemas.BifrostError) {
 	return establishWebRTCRelay(webrtcRelaySetup{
+		network:     h.network,
 		requestType: schemas.RealtimeRequest,
 		handler: &realtimeWebRTCMessages{
 			config:               h.config,

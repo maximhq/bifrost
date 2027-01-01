@@ -1,12 +1,17 @@
 package live
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/pion/rtp"
+	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // Admission: what the gateway refuses before a session costs anything, and how it rewrites
@@ -263,4 +268,373 @@ func TestAdmission_ProviderWithoutLiveIsRefusedAsUnsupported(t *testing.T) {
 		}
 		assert.Equal(t, 0, fake.SessionCount(session["instructions"].(string)), "nothing reaches the provider")
 	})
+}
+
+// TestAdmission_LiveWebRTCVideoRTP uses the real gateway HTTP routes and a fake provider.
+// 中文：通过实际的 Bifrost HTTP 接口建立会话，模拟上游接收 RTP，不消耗任何 OpenAI 额度。
+// A received identical payload proves the camera track is not dropped or transcoded by the gateway.
+func TestAdmission_LiveWebRTCVideoRTP(t *testing.T) {
+	requireFake(t)
+	for _, path := range []string{"/v1/live/sessions", "/openai/v1/live/sessions"} {
+		t.Run(path, func(t *testing.T) {
+			vk := createVirtualKey(t, virtualKeySpec{})
+			camera, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{
+				MimeType:    webrtc.MimeTypeH264,
+				ClockRate:   90000,
+				SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+			}, "camera", "live-e2e")
+			require.NoError(t, err)
+			session := sessionFor(t, "openai/gpt-live-1.2", backendModel, nil)
+			c := createWebRTCSession(t, clientOptions{
+				path:    path,
+				headers: vkHeaders(vk),
+				session: session,
+				camera:  camera,
+			})
+			s := fake.WaitSession(t, session["instructions"].(string))
+			assert.Equal(t, "gpt-live-1.2", s.StartModel())
+			s.WaitConnections(t, 1)
+			payload := []byte{0x65, 0xab, 0xcd, 0x10}
+			ticker := time.NewTicker(30 * time.Millisecond)
+			defer ticker.Stop()
+			deadline := time.NewTimer(5 * time.Second)
+			defer deadline.Stop()
+			var got *rtp.Packet
+			var sequence uint16
+			for got == nil {
+				select {
+				case got = <-s.videoPackets:
+				case <-ticker.C:
+					sequence++
+					require.NoError(t, camera.WriteRTP(&rtp.Packet{
+						Header: rtp.Header{
+							Version:        2,
+							Marker:         true,
+							SequenceNumber: sequence,
+							Timestamp:      uint32(sequence) * 3000,
+						},
+						Payload: payload,
+					}))
+				case <-deadline.C:
+					t.Fatal("camera RTP did not reach the fake OpenAI provider")
+				}
+			}
+			assert.Equal(t, payload, got.Payload)
+			assert.True(t, got.Marker)
+			assert.Equal(t, uint32(got.SequenceNumber)*3000, got.Timestamp)
+			c.CloseSession()
+		})
+	}
+}
+
+// TestAdmission_LiveWebRTCErrors checks both HTTP creation and established data-channel errors.
+// 中文：同一测试覆盖会话创建失败与建立后的错误，验证实际网关不重写上游报错。
+func TestAdmission_LiveWebRTCErrors(t *testing.T) {
+	requireFake(t)
+	for _, path := range []string{"/v1/live/sessions", "/openai/v1/live/sessions"} {
+		t.Run(path, func(t *testing.T) {
+			vk := createVirtualKey(t, virtualKeySpec{})
+			opts := clientOptions{path: path, headers: vkHeaders(vk), session: sessionFor(t, voiceModel, backendModel, nil)}
+			fake.SetRefuse(http.StatusTooManyRequests)
+			t.Cleanup(func() { fake.SetRefuse(0) })
+			c, status, body := offerWebRTCSession(t, opts)
+			fake.SetRefuse(0)
+			require.Nil(t, c)
+			require.Equal(t, http.StatusTooManyRequests, status)
+			require.Equal(t, rawWebRTCRefusal, string(body))
+
+			c = createWebRTCSession(t, opts)
+			s := fake.WaitSession(t, opts.session["instructions"].(string))
+			s.WaitConnections(t, 1)
+			event := `{ "type":"error", "event_id":"evt_raw", "error":{"type":"invalid_request_error","code":"future_code","message":"original","unknown":{"value":7}} }`
+			s.Emit(event)
+			require.Equal(t, event, c.WaitFor("error").Raw)
+			s.Drop()
+			// A gateway-detected transport ending also reaches the client before teardown.
+			// 中文：连接非正常结束时，网关会尽力先送达自己的错误事件，再关闭下游。
+			local := c.WaitFor("error")
+			assert.NotEmpty(t, errorMessage(local))
+			assert.NotEqual(t, event, local.Raw)
+			c.WaitGone()
+		})
+	}
+}
+
+// TestAdmission_LiveVersionMatrix keeps the shared voice protocol working across model versions
+// and both route families. 中文：1、1.1、1.2 使用相同音频转发通路，模型号不被替换。
+func TestAdmission_LiveVersionMatrix(t *testing.T) {
+	requireFake(t)
+	for _, model := range []string{"gpt-live-1", "gpt-live-1.1", "gpt-live-1.2"} {
+		t.Run(model, func(t *testing.T) {
+			for _, path := range []string{"/v1/live/sessions", "/openai/v1/live/sessions"} {
+				t.Run(path, func(t *testing.T) {
+					for _, tr := range transports {
+						t.Run(string(tr), func(t *testing.T) {
+							vk := createVirtualKey(t, virtualKeySpec{})
+							extra := map[string]any{"future_config": map[string]any{"enabled": true, "items": []any{1, "keep"}}}
+							if model == "gpt-live-1.2" {
+								extra["speech_eagerness"] = "low"
+								extra["delegation"] = map[string]any{"type": "responses", "responses": map[string]any{
+									"model": backendModel, "include_input_audio": true,
+								}}
+							}
+							opts := clientOptions{path: path, headers: vkHeaders(vk), session: sessionFor(t, "openai/"+model, backendModel, extra)}
+							c := openLive(t, tr, opts)
+							s := fake.WaitSession(t, opts.session["instructions"].(string))
+							assert.Equal(t, model, s.StartModel())
+							start := s.WaitInbound(t, "session.start", 1)
+							assert.JSONEq(t, `{"enabled":true,"items":[1,"keep"]}`, start.Get("session.future_config").Raw)
+							if model == "gpt-live-1.2" {
+								assert.Equal(t, "low", start.Get("session.speech_eagerness").Str)
+								assert.True(t, start.Get("session.delegation.responses.include_input_audio").Bool())
+							}
+							// The fake accepts future commands, as a future upstream could. The relay
+							// must not discard or reserialize them merely because its schema is older.
+							// 中文：模拟未来命令与事件，验证上下游原始 JSON 均不被旧版结构体过滤。
+							const command = `{ "type":"session.future.command", "event_id":"future_client", "extra":{"data":[true,7]} }`
+							c.Send(command)
+							assert.Equal(t, command, s.WaitInbound(t, "session.future.command", 1).Raw)
+							const event = `{ "type":"session.future.event", "event_id":"future_server", "extra":[{"unknown":42}] }`
+							s.Emit(event)
+							assert.Equal(t, event, c.WaitFor("session.future.event").Raw)
+							c.CloseSession()
+						})
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestAdmission_LiveWebSocketHandshakeError covers the actual gateway after the downstream
+// upgrade. 中文：上游握手 429 仍保留 HTTP 状态及错误正文，不变成 502。
+func TestAdmission_LiveWebSocketHandshakeError(t *testing.T) {
+	requireFake(t)
+	for _, path := range []string{"/v1/live/sessions", "/openai/v1/live/sessions"} {
+		t.Run(path, func(t *testing.T) {
+			vk := createVirtualKey(t, virtualKeySpec{})
+			fake.SetRefuse(http.StatusTooManyRequests)
+			defer fake.SetRefuse(0)
+			refusal := openRefused(t, wsTransport, clientOptions{path: path, headers: vkHeaders(vk), session: sessionFor(t, voiceModel, backendModel, nil)})
+			assert.Equal(t, int64(429), refusal.Get("http_status").Int())
+			assert.Equal(t, "the provider refused the session", refusal.Get("error.message").Str)
+		})
+	}
+}
+
+// TestAdmission_LiveWebRTCVideoVersionGuard rejects known audio-only model IDs without
+// creating a provider session. 中文：旧模型带视频请求时应明确拒绝，不能静默降级或创建收费会话。
+func TestAdmission_LiveWebRTCVideoVersionGuard(t *testing.T) {
+	requireFake(t)
+	for _, model := range []string{"gpt-live-1", "gpt-live-1.1"} {
+		for _, path := range []string{"/v1/live/sessions", "/openai/v1/live/sessions"} {
+			t.Run(model+path, func(t *testing.T) {
+				vk := createVirtualKey(t, virtualKeySpec{})
+				camera, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{
+					MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
+					SDPFmtpLine: "packetization-mode=1;profile-level-id=42e01f",
+				}, "camera", "live-version-guard")
+				require.NoError(t, err)
+				session := sessionFor(t, "openai/"+model, backendModel, nil)
+				client, status, body := offerWebRTCSession(t, clientOptions{path: path, headers: vkHeaders(vk), session: session, camera: camera})
+				require.Nil(t, client)
+				assert.Equal(t, http.StatusBadRequest, status)
+				assert.Contains(t, string(body), "does not support video input")
+				assert.Zero(t, fake.SessionCount(session["instructions"].(string)))
+			})
+		}
+	}
+}
+
+// Use the complete official startup message format, including a developer/user/assistant
+// history, and verify the provider receives each message unchanged on both transports.
+// 中文：使用官方完整消息格式，验证网关不重建或丢弃任何启动历史字段。
+const liveHistoryInput = `[{"type":"message","role":"developer","content":[{"type":"input_text","text":"Keep replies brief."}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"我叫小明 🐱"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好，小明。"}]}]`
+
+func TestAdmission_LiveHistoryInput(t *testing.T) {
+	requireFake(t)
+	forEachTransport(t, func(t *testing.T, tr transport) {
+		vk := createVirtualKey(t, virtualKeySpec{})
+		c, upstream := openFakeSession(t, tr, vk, "openai/"+backendModel, map[string]any{
+			"model": "openai/" + voiceModel,
+			"input": json.RawMessage(liveHistoryInput),
+		})
+		assert.JSONEq(t, liveHistoryInput, string(upstream.startInput))
+		c.CloseSession()
+	})
+}
+
+func TestAdmission_LiveWebRTCInstantConnect(t *testing.T) {
+	requireFake(t)
+	vk := createVirtualKey(t, virtualKeySpec{})
+	session := sessionFor(t, "openai/"+voiceModel, backendModel, map[string]any{"input": json.RawMessage(liveHistoryInput)})
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	client := &liveClient{pc: pc, t: t}
+	t.Cleanup(client.Close)
+	_, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+	dc, err := pc.CreateDataChannel("oai-events", nil)
+	require.NoError(t, err)
+	opened := client.bindWebRTCChannel(dc)
+	offer, err := pc.CreateOffer(nil)
+	require.NoError(t, err)
+	gathered := webrtc.GatheringCompletePromise(pc)
+	require.NoError(t, pc.SetLocalDescription(offer))
+	<-gathered
+	body := map[string]any{"session": session, "transport": map[string]any{"type": "webrtc", "sdp": pc.LocalDescription().SDP}}
+	status, raw, err := apiCall(http.MethodPost, "/v1/live/connections", body, vkHeaders(vk))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusCreated, status, "%s", raw)
+	id := gjson.GetBytes(raw, "id").Str
+	require.NotEmpty(t, id)
+	answer := gjson.GetBytes(raw, "transport.sdp").Str
+	require.NotEmpty(t, answer)
+	require.False(t, gjson.GetBytes(raw, "session.id").Exists())
+	upstream := fake.WaitSession(t, session["instructions"].(string))
+	assert.JSONEq(t, liveHistoryInput, string(upstream.startInput))
+	assert.Zero(t, upstream.Connections())
+	other := createVirtualKey(t, virtualKeySpec{})
+	status, _, err = apiCall(http.MethodPost, "/v1/live/connections/"+id, body, vkHeaders(other))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNotFound, status)
+	status, raw, err = apiCall(http.MethodPost, "/v1/live/connections/"+id, body, vkHeaders(vk))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status, "%s", raw)
+	assert.Equal(t, id, gjson.GetBytes(raw, "id").Str)
+	assert.Equal(t, answer, gjson.GetBytes(raw, "transport.sdp").Str)
+	assert.Zero(t, upstream.Connections(), "neither create nor refresh activates OpenAI")
+	require.NoError(t, pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}))
+	await(t, opened, "downstream ticket data channel")
+	started := client.WaitFor("session.started")
+	assert.Equal(t, upstream.ID(), started.Get("session.id").Str)
+	client.CloseSession()
+
+	// The provider now returns 201 for the used ticket. A new browser peer must receive a
+	// new answer, and the first primary's credentials remain bound to the refresh.
+	replacement, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	next := &liveClient{pc: replacement, t: t}
+	t.Cleanup(next.Close)
+	_, err = replacement.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+	nextDC, err := replacement.CreateDataChannel("oai-events", nil)
+	require.NoError(t, err)
+	nextOpened := next.bindWebRTCChannel(nextDC)
+	offer, err = replacement.CreateOffer(nil)
+	require.NoError(t, err)
+	gathered = webrtc.GatheringCompletePromise(replacement)
+	require.NoError(t, replacement.SetLocalDescription(offer))
+	<-gathered
+	body["transport"] = map[string]any{"type": "webrtc", "sdp": replacement.LocalDescription().SDP}
+	status, raw, err = apiCall(http.MethodPost, "/v1/live/connections/"+id, body, vkHeaders(vk))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusCreated, status, "%s", raw)
+	assert.NotEqual(t, id, gjson.GetBytes(raw, "id").Str)
+	newAnswer := gjson.GetBytes(raw, "transport.sdp").Str
+	assert.NotEqual(t, answer, newAnswer)
+	require.NoError(t, replacement.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: newAnswer}))
+	await(t, nextOpened, "replacement ticket data channel")
+	replacementStarted := next.WaitFor("session.started")
+	assert.NotEqual(t, upstream.ID(), replacementStarted.Get("session.id").Str)
+	assert.JSONEq(t, liveHistoryInput, replacementStarted.Get("session.input").Raw)
+	next.CloseSession()
+}
+
+// TestAdmission_LiveTicketRevocationDuringPreparation holds the provider response
+// while the caller is removed, covering both a new ticket and a 201 replacement.
+// 中文：在上游返回 SDP 之前撤销调用方，覆盖新建票据和 201 替换票据两条路径。
+func TestAdmission_LiveTicketRevocationDuringPreparation(t *testing.T) {
+	requireFake(t)
+	for _, mode := range []string{"create", "replacement"} {
+		t.Run(mode, func(t *testing.T) {
+			vk := createVirtualKey(t, virtualKeySpec{})
+			session := sessionFor(t, "openai/"+voiceModel, "", nil)
+			originalSession := sessionFor(t, "openai/"+voiceModel, "", map[string]any{"instructions": session["instructions"].(string) + "-original"})
+			offerBody := func(session map[string]any) map[string]any {
+				pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = pc.Close() })
+				_, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+				require.NoError(t, err)
+				_, err = pc.CreateDataChannel("oai-events", nil)
+				require.NoError(t, err)
+				offer, err := pc.CreateOffer(nil)
+				require.NoError(t, err)
+				gathered := webrtc.GatheringCompletePromise(pc)
+				require.NoError(t, pc.SetLocalDescription(offer))
+				<-gathered
+				return map[string]any{"session": session, "transport": map[string]any{"type": "webrtc", "sdp": pc.LocalDescription().SDP}}
+			}
+			prepared := make(chan *fakeSession, 1)
+			release := make(chan struct{})
+			fake.mu.Lock()
+			fake.beforeTicketAnswer = func(s *fakeSession, pc *webrtc.PeerConnection) {
+				if s.marker == originalSession["instructions"].(string) || s.marker == session["instructions"].(string) {
+					// The provider's waiting peer never opens a data channel, so the test owns its cleanup.
+					// 中文：测试中上游等待连接没有打开数据通道，由测试释放其资源。
+					t.Cleanup(func() { _ = pc.Close() })
+				}
+				if s.marker == session["instructions"].(string) {
+					prepared <- s
+					<-release
+				}
+			}
+			fake.mu.Unlock()
+			defer func() {
+				close(release)
+				fake.mu.Lock()
+				fake.beforeTicketAnswer = nil
+				fake.mu.Unlock()
+			}()
+			path := "/v1/live/connections"
+			var original *fakeSession
+			if mode == "replacement" {
+				status, raw, err := apiCall(http.MethodPost, path, offerBody(originalSession), vkHeaders(vk))
+				require.NoError(t, err)
+				require.Equal(t, http.StatusCreated, status, "%s", raw)
+				id := gjson.GetBytes(raw, "id").Str
+				require.NotEmpty(t, id)
+				path += "/" + id
+				original = fake.WaitSession(t, originalSession["instructions"].(string))
+				// Only the provider expires the ticket, so the refresh returns 201 rather than 200.
+				// 中文：仅让模拟上游的票据失效，网关仍持有原等待连接，刷新时返回 201。
+				original.Drop()
+			}
+			body := offerBody(session)
+			type response struct {
+				status int
+				raw    []byte
+				err    error
+			}
+			result := make(chan response, 1)
+			go func() {
+				status, raw, err := apiCall(http.MethodPost, path, body, vkHeaders(vk))
+				result <- response{status, raw, err}
+			}()
+			var upstream *fakeSession
+			select {
+			case upstream = <-prepared:
+			case <-time.After(frameTimeout):
+				t.Fatal("provider did not prepare the ticket")
+			}
+			require.Zero(t, upstream.Connections())
+			mustAPI(t, http.MethodDelete, "/api/governance/virtual-keys/"+vk.ID, nil)
+			// Let the pending SDP response complete only after the key removal has returned.
+			// 中文：确认密钥撤销完成后，才允许上游返回 SDP。
+			release <- struct{}{}
+			select {
+			case res := <-result:
+				require.NoError(t, res.err)
+				require.Equal(t, http.StatusForbidden, res.status, "%s", res.raw)
+				require.Contains(t, string(res.raw), "authorization was revoked")
+			case <-time.After(frameTimeout):
+				t.Fatal("gateway did not respond to the revoked caller")
+			}
+			require.Zero(t, upstream.Connections(), "the revoked caller never activates upstream")
+			if original != nil {
+				require.Zero(t, original.Connections(), "the replaced ticket must not activate")
+			}
+		})
+	}
 }

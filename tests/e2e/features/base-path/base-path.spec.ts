@@ -331,3 +331,14 @@ test.describe('Base path: self URLs', () => {
     }
   })
 })
+
+test('Live document has media permissions only under the configured base path', async ({ page }, testInfo) => {
+  const basePath = basePathOf(testInfo)
+  await page.goto(`${basePath}/workspace/dashboard`)
+  const document = page.waitForResponse(response => response.request().isNavigationRequest() && new URL(response.url()).pathname === `${basePath}/workspace/live`)
+  await page.getByRole('link', { name: 'GPT-Live Playground' }).click()
+  const response = await document
+  expect(response.headers()['permissions-policy']).toContain('microphone=(self)')
+  expect(response.headers()['permissions-policy']).toContain('camera=(self)')
+  await expect(page.getByRole('heading', { name: 'GPT-Live Playground' })).toBeVisible()
+})

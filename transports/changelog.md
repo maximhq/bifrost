@@ -26,6 +26,8 @@
 
 ## ✨ Features
 
+- **GPT Live** - Relay H.264 video without transcoding, support a configurable shared UDP listener and advertised ICE endpoint (including DNS refresh and Docker bridge mapping), and add the Live playground, automatic-start Instant Connect and stored session forks. [@ethanalexanderxv](https://github.com/ethanalexanderxv)
+
 - **CoreWeave Forge provider** - Added `coreweave_forge` provider config, key schema (`coreweave_forge_key_config.project`), and per-key API/config.json persistence
 - **Alchemy Provider** - New `alchemy` provider for chat, Responses, text completions, audio transcriptions, Decisions and list models
 

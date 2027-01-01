@@ -714,3 +714,24 @@ func BenchmarkLiveMeterSessionRotationAndClose(b *testing.B) {
 		meter.finish(165)
 	}
 }
+
+// TestLiveMeterUsageBreakdown tracks per-mode cumulative counters across windows.
+// 中文：验证累计快照、重复/过期事件及最终关闭，用量不会重复计算。
+func TestLiveMeterUsageBreakdown(t *testing.T) {
+	runner := &fakeLiveRunner{}
+	meter := newTestLiveMeter(runner)
+	require.Nil(t, meter.admit("gpt-live-1.2", ""))
+	snapshot := func(total, active, paused, video float64) schemas.LiveSessionUsage {
+		return schemas.LiveSessionUsage{Seconds: total, ActiveSeconds: &active, PausedSeconds: &paused, VideoSeconds: &video}
+	}
+	require.Nil(t, meter.onUsageSnapshot(snapshot(17, 12, 5, 3)))
+	require.Nil(t, meter.onUsageSnapshot(snapshot(35, 25, 10, 12)))
+	require.Nil(t, meter.onUsageSnapshot(snapshot(35, 25, 10, 12)))
+	require.Nil(t, meter.onUsageSnapshot(snapshot(20, 10, 10, 5)))
+	meter.finishUsage(snapshot(50, 30, 20, 15))
+	_, posts, _ := runner.snapshot()
+	require.Len(t, posts, 2)
+	assert.Equal(t, snapshot(35, 25, 10, 12), *posts[0].resp.Usage.LiveUsage)
+	assert.Equal(t, snapshot(15, 5, 10, 3), *posts[1].resp.Usage.LiveUsage)
+	assert.Equal(t, 50.0, postSeconds(t, posts[0])+postSeconds(t, posts[1]))
+}
