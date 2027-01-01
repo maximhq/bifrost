@@ -15,6 +15,11 @@ const defaultVaultPrefix = "bifrost"
 // It is nil in OSS deployments; GetValue() is a no-op when nil.
 var VaultResolveHook func(ctx context.Context, value *string) error
 
+// VaultRefreshHook fetches the secrets behind the given "vault.<path>" references from the
+// backend again, bypassing any cache, so the next VaultResolveHook call returns their latest
+// values. Callers use it when a resolved credential was refused. It is nil in OSS deployments.
+var VaultRefreshHook func(ctx context.Context, refs ...string) error
+
 // VaultRemoveHook deletes the secret at path (best-effort; errors are ignored by callers).
 // It is nil in OSS deployments.
 var VaultRemoveHook func(ctx context.Context, path string) error
