@@ -1912,17 +1912,39 @@ func headerCredentialStatus(c *configstoreTables.TableMCPPerUserHeaderCredential
 	return c.Status
 }
 
+// attachMCPPageCatalogs copies the tools, resources, resource templates and
+// prompts of catalogs onto the matching clients in states. State, LastFailure
+// and membership stay those of states: a catalog whose client is not already
+// in states is ignored, so a client added between the state snapshot and the
+// catalog read cannot appear as connected, and a client that dropped out of
+// the catalog read keeps the snapshot's state with an empty catalog.
+func attachMCPPageCatalogs(states map[string]schemas.MCPClient, catalogs []schemas.MCPClient) {
+	for _, catalog := range catalogs {
+		if catalog.Config == nil {
+			continue
+		}
+		existing, ok := states[catalog.Config.ID]
+		if !ok {
+			continue
+		}
+		existing.Tools = catalog.Tools
+		existing.Resources = catalog.Resources
+		existing.ResourceTemplates = catalog.ResourceTemplates
+		existing.Prompts = catalog.Prompts
+		states[catalog.Config.ID] = existing
+	}
+}
+
 func (h *MCPHandler) getMCPClientsPaginated(ctx *fasthttp.RequestCtx, params configstore.MCPClientsQueryParams, states []string) {
-	// Get connected clients from Bifrost engine — used both to resolve the
-	// runtime state filter and to merge live state/tools onto each row below.
-	clientsInBifrost, err := h.client.GetMCPClients()
+	// Get the runtime state of the connected clients from the Bifrost engine —
+	// only state is needed to resolve the state filter below. A client's tools
+	// are read later, for the rows this page returns alone: reading them for
+	// every connected client here deep-copied the whole tool catalog on each
+	// request, once per "all tools" server the dashboard lists in parallel.
+	clientsInBifrost, err := h.client.GetMCPClientStates()
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get MCP clients from Bifrost: %v", err))
 		return
-	}
-	connectedClientsMap := make(map[string]schemas.MCPClient)
-	for _, client := range clientsInBifrost {
-		connectedClientsMap[client.Config.ID] = client
 	}
 
 	// Resolve the runtime state filter into a connected-id allow/block list the
@@ -1951,6 +1973,37 @@ func (h *MCPHandler) getMCPClientsPaginated(ctx *fasthttp.RequestCtx, params con
 		logger.Error("failed to retrieve MCP clients: %v", err)
 		SendError(ctx, 500, "Failed to retrieve MCP clients")
 		return
+	}
+
+	// Merge live state, tools, resources and prompts onto the rows this page
+	// returns. The filter above used clientsInBifrost, so the response keeps
+	// that snapshot's State, LastFailure and membership: a second read can
+	// otherwise mark a client unstable after state=healthy selected it, or
+	// drop one that left the engine during the store query. Catalogs are
+	// copied only for clients that snapshot already held; a page that is
+	// empty, or whose rows are not in the engine, reads none.
+	connectedClientsMap := make(map[string]schemas.MCPClient, len(clientsInBifrost))
+	for _, client := range clientsInBifrost {
+		if client.Config == nil {
+			continue
+		}
+		connectedClientsMap[client.Config.ID] = client
+	}
+	if len(dbClients) > 0 {
+		pageClientIDs := make([]string, 0, len(dbClients))
+		for _, c := range dbClients {
+			if _, ok := connectedClientsMap[c.ClientID]; ok {
+				pageClientIDs = append(pageClientIDs, c.ClientID)
+			}
+		}
+		if len(pageClientIDs) > 0 {
+			pageClients, err := h.client.GetMCPClientsByIDs(pageClientIDs)
+			if err != nil {
+				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get MCP clients from Bifrost: %v", err))
+				return
+			}
+			attachMCPPageCatalogs(connectedClientsMap, pageClients)
+		}
 	}
 
 	// Batch-fetch all VK assignments for this page in a single query, then group by client ID.

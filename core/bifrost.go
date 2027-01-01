@@ -4895,10 +4895,78 @@ func (bifrost *Bifrost) GetMCPClients() ([]schemas.MCPClient, error) {
 		return nil, fmt.Errorf("mcp is not configured in this bifrost instance")
 	}
 
+	return bifrost.mcpClientsWithTools(nil), nil
+}
+
+// GetMCPClientStates returns every MCP client managed by the Bifrost instance
+// without its tool catalog: configuration, connection state and last failure
+// only. Tools, resources and prompts are left nil.
+//
+// Listing endpoints that only need each client's runtime state — to resolve a
+// healthy/unstable filter, say — should read this instead of GetMCPClients,
+// which deep-copies every tool of every connected client. A caller that also
+// needs the catalog of some clients reads it for those clients alone with
+// GetMCPClientsByIDs.
+//
+// Returns:
+//   - []schemas.MCPClient: One entry per managed client; Tools, Resources, ResourceTemplates and Prompts are nil
+//   - error: Any retrieval error
+func (bifrost *Bifrost) GetMCPClientStates() ([]schemas.MCPClient, error) {
+	if bifrost.mcpManager == nil {
+		return nil, fmt.Errorf("mcp is not configured in this bifrost instance")
+	}
+
+	clients := bifrost.mcpManager.GetClients()
+	states := make([]schemas.MCPClient, 0, len(clients))
+	for _, client := range clients {
+		states = append(states, schemas.MCPClient{
+			Config:      client.ExecutionConfig,
+			State:       client.State,
+			LastFailure: client.LastFailure,
+		})
+	}
+	return states, nil
+}
+
+// GetMCPClientsByIDs returns the managed MCP clients whose IDs appear in ids,
+// carrying the same tools, resources and prompts GetMCPClients returns for
+// them. Only the named clients have their discovery read and their tools
+// deep-copied, so a paginated caller pays for the page it shows rather than for
+// every connected client's catalog. IDs that do not name a managed client are
+// skipped; an empty ids returns an empty list.
+//
+// Returns:
+//   - []schemas.MCPClient: The matching clients, owned by the caller
+//   - error: Any retrieval error
+func (bifrost *Bifrost) GetMCPClientsByIDs(ids []string) ([]schemas.MCPClient, error) {
+	if bifrost.mcpManager == nil {
+		return nil, fmt.Errorf("mcp is not configured in this bifrost instance")
+	}
+	if len(ids) == 0 {
+		return []schemas.MCPClient{}, nil
+	}
+
+	wanted := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		wanted[id] = struct{}{}
+	}
+	return bifrost.mcpClientsWithTools(wanted), nil
+}
+
+// mcpClientsWithTools builds the admin-facing client list from the manager's
+// snapshots and discovery store, deep-copying the tools of every client it
+// keeps. When only is non-nil, clients whose ID is not in it are skipped before
+// their discovery is read, so their tools are never copied or sorted.
+func (bifrost *Bifrost) mcpClientsWithTools(only map[string]struct{}) []schemas.MCPClient {
 	clients := bifrost.mcpManager.GetClients()
 	clientsInConfig := make([]schemas.MCPClient, 0, len(clients))
 
 	for _, client := range clients {
+		if only != nil {
+			if _, ok := only[client.ExecutionConfig.ID]; !ok {
+				continue
+			}
+		}
 		// Client snapshots carry connection state only; the discovery comes from
 		// the manager's discovery store. Read with the manager's own context: this
 		// is the admin surface, which always shows the client-wide baseline.
@@ -4938,7 +5006,7 @@ func (bifrost *Bifrost) GetMCPClients() ([]schemas.MCPClient, error) {
 		})
 	}
 
-	return clientsInConfig, nil
+	return clientsInConfig
 }
 
 // GetAvailableTools returns the available tools for the given context.
