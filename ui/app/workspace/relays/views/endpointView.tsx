@@ -33,7 +33,14 @@ export function EndpointView({ endpoint, onRequestDelete }: { endpoint: Relay; o
 	const { copy, copied } = useCopyToClipboard();
 	const gatewayPath = relayGatewayPath(endpoint);
 	const auth = endpoint.auth;
-	const authTarget = auth.type === "header" ? auth.header_name : auth.type === "query" ? auth.query_param : undefined;
+	const authTarget =
+		auth.type === "header"
+			? auth.header_name
+			: auth.type === "query"
+				? auth.query_param
+				: auth.type === "per_user_headers"
+					? auth.per_user_header_keys?.join(", ")
+					: undefined;
 
 	return (
 		<div className="flex w-full flex-col gap-6 pb-6 md:min-h-0 md:flex-1 md:pb-0" data-testid="relay-view">

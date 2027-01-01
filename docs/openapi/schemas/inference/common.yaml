@@ -256,6 +256,33 @@ BifrostErrorExtraFields:
         exchange_error:
           type: string
           description: token_exchange only. The identity provider's error code and description when it refused the exchange
+    relay_auth_required:
+      type: object
+      description: >
+        Set on a 401 from a per-user relay when the user or virtual key making the call has no usable
+        credential for it yet. The error type is `relay_auth_required`, and the message carries the URL too.
+      properties:
+        kind:
+          type: string
+          enum: [oauth, headers]
+        relay_name:
+          type: string
+        message:
+          type: string
+        authorize_url:
+          type: string
+          description: "`oauth` only: the page to sign in on"
+        session_id:
+          type: string
+          description: The pending flow
+        submit_url:
+          type: string
+          description: "`headers` only: the page to submit header values on"
+        required_header_keys:
+          type: array
+          items:
+            type: string
+          description: "`headers` only: the header names to submit"
     billed_usage:
       $ref: './usage.yaml#/BifrostLLMUsage'
       description: Usage the provider reported and billed even though the request failed

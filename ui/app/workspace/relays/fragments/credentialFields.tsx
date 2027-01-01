@@ -1,21 +1,37 @@
+import { OAuthAdvancedFields } from "@/app/workspace/mcp-registry/views/oauthAdvancedFields";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { SecretVarInput } from "@/components/ui/secretVarInput";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { RelayAuthTypes, relayAuthTypeLabel } from "@/lib/types/relays";
+import { Textarea } from "@/components/ui/textarea";
+import { isPerUserRelayAuth, RelayAuthTypes, relayAuthTypeLabel } from "@/lib/types/relays";
 import type { RelayFormValues } from "@/lib/types/schemas";
+import { relayOAuthClientEdited } from "@/lib/utils/relayForm";
+import { AlertTriangle } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { UseFormReturn } from "react-hook-form";
 import { InfoLabel } from "../fragments/infoLabel";
 import { useTranslation } from "react-i18next";
 
 /**
- * How the endpoint signs in to the upstream: the auth type and its one credential. Laid out like the
- * provider key form; the AWS fields follow the Bedrock key's authentication tabs.
+ * How the endpoint signs in to the upstream: the auth type and its one credential, or for a per-user type
+ * the OAuth client or header names each user or virtual key connects with. Laid out like the provider key
+ * form; the AWS fields follow the Bedrock key's authentication tabs and the OAuth fields are the MCP
+ * client form's.
  */
-export function CredentialFields({ form, disabled }: { form: UseFormReturn<RelayFormValues>; disabled?: boolean }) {
+export function CredentialFields({
+	form,
+	disabled,
+	editing,
+}: {
+	form: UseFormReturn<RelayFormValues>;
+	disabled?: boolean;
+	editing?: boolean;
+}) {
 	const { t } = useTranslation("config");
+	const { t: tMcp } = useTranslation("mcp");
 
 	const authType = form.watch("auth.type");
 	const hasExplicitAWS = !!(form.getValues("aws.access_key")?.value || form.getValues("aws.access_key")?.ref);
@@ -98,7 +114,40 @@ export function CredentialFields({ form, disabled }: { form: UseFormReturn<Relay
 				/>
 			)}
 
-			{authType !== "none" && authType !== "aws_sigv4" && (
+			{authType === "per_user_oauth" && <PerUserOAuthFields form={form} disabled={disabled} />}
+			{authType === "per_user_headers" && (
+				<>
+					<p className="text-muted-foreground text-sm">{t("relays.credentials.perUserHeadersInfo")}</p>
+					<FormField
+						control={form.control}
+						name="auth.per_user_header_keys"
+						render={({ field }) => (
+							<FormItem>
+								<InfoLabel label={t("relays.credentials.perUserHeaderKeysLabel")} info={t("relays.credentials.perUserHeaderKeysInfo")} />
+								<FormControl>
+									<Textarea
+										className="h-20"
+										placeholder={tMcp("registry.form.headerKeysPlaceholder")}
+										data-testid="relay-per-user-header-keys"
+										disabled={disabled}
+										{...field}
+										value={field.value ?? ""}
+									/>
+								</FormControl>
+								<FormMessage />
+							</FormItem>
+						)}
+					/>
+					{editing && (
+						<Alert variant="warning" data-testid="relay-per-user-header-keys-warning">
+							<AlertTriangle className="h-4 w-4" />
+							<AlertDescription>{t("relays.credentials.perUserHeaderKeysChangeWarning")}</AlertDescription>
+						</Alert>
+					)}
+				</>
+			)}
+
+			{authType !== "none" && authType !== "aws_sigv4" && !isPerUserRelayAuth(authType) && (
 				<FormField
 					control={form.control}
 					name="credential_value"
@@ -248,6 +297,65 @@ export function CredentialFields({ form, disabled }: { form: UseFormReturn<Relay
 					/>
 				</>
 			)}
+		</div>
+	);
+}
+
+/**
+ * The OAuth client a per_user_oauth relay registers on save, with the MCP client form's fields. The block
+ * is write-only: a relay that holds a client keeps it while every field stays empty.
+ */
+function PerUserOAuthFields({ form, disabled }: { form: UseFormReturn<RelayFormValues>; disabled?: boolean }) {
+	const { t } = useTranslation("config");
+	const { t: tMcp } = useTranslation("mcp");
+	const registered = !!form.watch("auth.oauth_config_id");
+	const edited = relayOAuthClientEdited(form.watch("oauth_config"));
+	return (
+		<div className="space-y-4" data-testid="relay-per-user-oauth-fields">
+			<p className="text-muted-foreground text-sm">{t("relays.credentials.perUserOauthInfo")}</p>
+			<div className="space-y-1">
+				<div className="text-sm font-medium">{t("relays.credentials.oauthClientTitle")}</div>
+				<p className="text-muted-foreground text-sm">
+					{registered ? t("relays.credentials.oauthClientRegistered") : t("relays.credentials.oauthClientNew")}
+				</p>
+			</div>
+			<div className="space-y-4 rounded-md border p-4">
+				<OAuthAdvancedFields
+					control={form.control}
+					disabled={disabled}
+					beforeFields={
+						registered && edited ? (
+							<Alert variant="warning" data-testid="relay-oauth-client-replace-warning">
+								<AlertTriangle className="h-4 w-4" />
+								<AlertDescription>{t("relays.credentials.oauthClientReplaceWarning")}</AlertDescription>
+							</Alert>
+						) : null
+					}
+					scopesRaw={form.watch("oauth_config.scopes_text") ?? ""}
+					onScopesRawChange={(value) => form.setValue("oauth_config.scopes_text", value, { shouldDirty: true })}
+					scopesLabel={tMcp("registry.form.scopesOptionalComma")}
+					scopesTestId="relay-oauth-scopes"
+					resource={{ mode: "field" }}
+					resourceLabel={tMcp("registry.form.resource")}
+					resourceTestId="relay-oauth-resource"
+					clientIdLabel={tMcp("registry.form.oauthClientIdOptional")}
+					clientIdPlaceholder={tMcp("registry.form.oauthClientIdPlaceholder")}
+					clientIdHelperText={tMcp("registry.form.oauthClientIdHelper")}
+					clientIdTooltip={tMcp("registry.form.oauthClientIdTooltip")}
+					clientIdTestId="relay-oauth-client-id"
+					clientMetadataDocumentTestId="relay-oauth-use-client-metadata-document"
+					clientSecretLabel={tMcp("registry.form.oauthClientSecretPkce")}
+					clientSecretPlaceholder={tMcp("registry.form.oauthClientSecretPlaceholder")}
+					clientSecretHelperText={tMcp("registry.form.oauthClientSecretHelper")}
+					clientSecretTestId="relay-oauth-client-secret"
+					authorizeUrlLabel={tMcp("registry.form.authorizeUrlOptional")}
+					authorizeUrlTestId="relay-oauth-authorize-url"
+					tokenUrlLabel={tMcp("registry.form.tokenUrlOptional")}
+					tokenUrlTestId="relay-oauth-token-url"
+					registrationUrlLabel={tMcp("registry.form.registrationUrlOptional")}
+					registrationUrlTestId="relay-oauth-registration-url"
+				/>
+			</div>
 		</div>
 	);
 }

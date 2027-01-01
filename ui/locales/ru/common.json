@@ -627,7 +627,9 @@
 			"credentialRequired": "Для этого типа аутентификации требуются учётные данные",
 			"proxyUrlRequired": "URL прокси обязателен",
 			"rootedPathSearch": "Введите путь от корня, например /v1/search",
-			"statusRange": "Статус должен быть от 100 до 599"
+			"statusRange": "Статус должен быть от 100 до 599",
+			"perUserHeaderInvalid": "{{name}} — недопустимое имя заголовка",
+			"perUserHeaderExtraHeader": "{{name}} также входит в дополнительные заголовки релея"
 		},
 		"proxyUrlIsRequiredForHttpSocks5": "Для http/socks5 необходимо указать URL прокси",
 		"usernameAndPasswordMustBothBeProvided": "Укажите и имя пользователя, и пароль",

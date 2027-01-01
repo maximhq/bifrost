@@ -1,5 +1,6 @@
 import i18n from "@/lib/i18n";
 import { withBasePath } from "@/lib/utils/basePath";
+import { buildOAuthConfigPayload } from "@/lib/utils/oauthConfigPayload";
 import type { Relay, RelayJobConfig, RelayRouteConfig, RelaySecret, RelayUsageConfig } from "@/lib/types/relays";
 import {
 	exactJSONNumbers,
@@ -9,6 +10,8 @@ import {
 	type RelayUsageForm,
 	relayAuthSchema,
 	relayNetworkFormSchema,
+	relayOAuthFormSchema,
+	relayPerUserHeaderKeys,
 	relayUsageBaseSchema,
 	routeBillableByDefault,
 } from "@/lib/types/schemas";
@@ -29,6 +32,8 @@ function allKeysUnset<T extends object>(shape: object): T {
 }
 export const emptyUsageForm = (): FormUsage => allKeysUnset<FormUsage>(relayUsageBaseSchema.shape);
 export const emptyNetworkForm = (): RelayFormValues["network"] => allKeysUnset<RelayFormValues["network"]>(relayNetworkFormSchema.shape);
+export const emptyRelayOAuthForm = (): RelayFormValues["oauth_config"] =>
+	allKeysUnset<RelayFormValues["oauth_config"]>(relayOAuthFormSchema.shape);
 const emptyAuthForm = (): Omit<RelayFormValues["auth"], "type"> =>
 	allKeysUnset<Omit<RelayFormValues["auth"], "type">>(relayAuthSchema.shape);
 
@@ -74,6 +79,7 @@ export function emptyRelayForm(): RelayFormValues {
 		base_url: "",
 		auth: { ...emptyAuthForm(), type: "bearer" },
 		credential_value: { value: "" },
+		oauth_config: emptyRelayOAuthForm(),
 		aws: {},
 		extra_headers: [],
 		network: emptyNetworkForm(),
@@ -128,8 +134,15 @@ export function toRelayForm(e: Relay): RelayFormValues {
 		name: e.name,
 		description: e.description ?? "",
 		base_url: e.base_url,
-		auth: { ...emptyAuthForm(), ...e.auth, type: e.auth?.type || "bearer" }, // an omitted type is stored as "" and means bearer
+		auth: {
+			...emptyAuthForm(),
+			...e.auth,
+			type: e.auth?.type || "bearer", // an omitted type is stored as "" and means bearer
+			per_user_header_keys: e.auth?.per_user_header_keys?.length ? e.auth.per_user_header_keys.join(", ") : undefined,
+		},
 		credential_value: toFormSecret(e.credential?.value) ?? { value: "" },
+		// The OAuth client is write-only; the form starts with none, which keeps the registered one.
+		oauth_config: emptyRelayOAuthForm(),
 		aws: {
 			access_key: toFormSecret(e.credential?.aws?.access_key),
 			secret_key: toFormSecret(e.credential?.aws?.secret_key),
@@ -226,6 +239,8 @@ export function toRelayConfig(v: RelayFormValues): Relay {
 			: {}),
 		...(authType === "query" ? { query_param: v.auth.query_param } : {}),
 		...(authType === "aws_sigv4" ? { aws: { service: v.auth.aws?.service ?? "" } } : {}),
+		...(authType === "per_user_oauth" ? relayOAuthClient(v.auth.oauth_config_id, v.oauth_config) : {}),
+		...(authType === "per_user_headers" ? { per_user_header_keys: relayPerUserHeaderKeys(v.auth.per_user_header_keys) } : {}),
 	};
 	let credential: Relay["credential"];
 	if (authType === "aws_sigv4") {
@@ -240,7 +255,7 @@ export function toRelayConfig(v: RelayFormValues): Relay {
 				session_name: toApiSecret(v.aws?.session_name),
 			},
 		};
-	} else if (authType !== "none") {
+	} else if (authType !== "none" && authType !== "per_user_oauth" && authType !== "per_user_headers") {
 		credential = { value: toApiSecret(v.credential_value) };
 	}
 	const extraHeaders: Record<string, RelaySecret> = {};
@@ -302,6 +317,48 @@ export function toRelayConfig(v: RelayFormValues): Relay {
 		skip_route_check: v.skip_route_check || undefined,
 		ignore_upstream_cost: v.ignore_upstream_cost || undefined,
 		body_overrides: toBodyOverrides(v.body_overrides),
+	};
+}
+
+/** Whether the admin filled in any field of the OAuth client block. */
+export function relayOAuthClientEdited(oauth: RelayFormValues["oauth_config"] | undefined): boolean {
+	if (!oauth) return false;
+	const secretSet = (s?: FormSecret) => !!s?.value?.trim() || !!s?.ref?.trim();
+	return (
+		secretSet(oauth.client_id) ||
+		secretSet(oauth.client_secret) ||
+		!!oauth.authorize_url?.trim() ||
+		!!oauth.token_url?.trim() ||
+		!!oauth.registration_url?.trim() ||
+		!!oauth.resource?.trim() ||
+		!!oauth.scopes_text?.trim() ||
+		oauth.use_client_metadata_document === true
+	);
+}
+
+/**
+ * The OAuth client a per_user_oauth relay save sends. A relay that holds no client yet always registers
+ * one, discovered from its base URL when every field is empty; one that holds a client sends a block only
+ * when the admin filled one in, which registers a new client and sends every user and virtual key to
+ * sign in again. The registered client's id is the server's and is never sent.
+ */
+function relayOAuthClient(
+	registeredID: string | undefined,
+	oauth: RelayFormValues["oauth_config"] | undefined,
+): Pick<Relay["auth"], "oauth_config"> {
+	if (registeredID && !relayOAuthClientEdited(oauth)) return {};
+	return {
+		oauth_config: buildOAuthConfigPayload(
+			{
+				client_id: oauth?.client_id,
+				client_secret: oauth?.client_secret,
+				authorize_url: oauth?.authorize_url?.trim(),
+				token_url: oauth?.token_url?.trim(),
+				registration_url: oauth?.registration_url?.trim(),
+				use_client_metadata_document: oauth?.use_client_metadata_document,
+			},
+			{ scopesText: oauth?.scopes_text ?? "", resourceText: oauth?.resource ?? "" },
+		),
 	};
 }
 

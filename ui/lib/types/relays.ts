@@ -1,5 +1,6 @@
 import i18n from "@/lib/i18n";
 import type { BifrostError, OverheadBucket } from "@/lib/types/logs";
+import type { OAuthConfig } from "@/lib/types/mcp";
 
 const T = { ns: "config" } as const;
 
@@ -10,13 +11,27 @@ const T = { ns: "config" } as const;
 /** Where a poll request puts the job id (schemas.JobIDPlaceholder in Go). */
 export const JOB_ID_PLACEHOLDER = "{{job.id}}";
 
-export type RelayAuthType = "bearer" | "header" | "query" | "basic" | "aws_sigv4" | "none";
+export type RelayAuthType = "bearer" | "header" | "query" | "basic" | "aws_sigv4" | "none" | "per_user_oauth" | "per_user_headers";
 export type RelayModelSource = "body" | "query";
 export type RelayUnitsSource = "response" | "request";
 export type RelayUnitsMeasure = "value" | "chars" | "body_bytes" | "body_chars";
 export type RelayRouteMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD";
 
-export const RelayAuthTypes: RelayAuthType[] = ["bearer", "header", "query", "basic", "aws_sigv4", "none"];
+export const RelayAuthTypes: RelayAuthType[] = [
+	"bearer",
+	"header",
+	"query",
+	"basic",
+	"aws_sigv4",
+	"none",
+	"per_user_oauth",
+	"per_user_headers",
+];
+
+/** Whether the relay sends each user's or virtual key's own credential instead of one it holds. */
+export function isPerUserRelayAuth(type: RelayAuthType | undefined): type is "per_user_oauth" | "per_user_headers" {
+	return type === "per_user_oauth" || type === "per_user_headers";
+}
 export const RelayRouteMethods: RelayRouteMethod[] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
 
 export const RelayUnitsSources: RelayUnitsSource[] = ["response", "request"];
@@ -36,6 +51,10 @@ export function relayAuthTypeLabel(type: RelayAuthType): string {
 			return "AWS SigV4";
 		case "none":
 			return i18n.t("relays.credentials.authTypes.none", T);
+		case "per_user_oauth":
+			return i18n.t("relays.credentials.authTypes.perUserOauth", T);
+		case "per_user_headers":
+			return i18n.t("relays.credentials.authTypes.perUserHeaders", T);
 	}
 }
 
@@ -69,6 +88,12 @@ export interface RelayAuthConfig {
 	query_param?: string;
 	value_prefix?: string;
 	aws?: { service: string };
+	/** per_user_oauth: the OAuth client to register on save. Write-only: never returned. */
+	oauth_config?: OAuthConfig;
+	/** per_user_oauth: the registered OAuth client users and virtual keys sign in with. Read-only. */
+	oauth_config_id?: string;
+	/** per_user_headers: the header names each user or virtual key submits values for. */
+	per_user_header_keys?: string[];
 }
 
 export interface RelayAWSCredential {
