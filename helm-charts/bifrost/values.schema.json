@@ -2672,11 +2672,146 @@
         "governance": {
           "type": "object",
           "properties": {
+            "customers": {
+              "type": "array",
+              "deprecated": true,
+              "description": "Deprecated: use entities.customer.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "budget_id": {
+                    "type": "string"
+                  },
+                  "rate_limit_id": {
+                    "type": "string"
+                  },
+                  "access_profile": {
+                    "type": "string",
+                    "description": "Enterprise: name of the access profile (declared under accessProfiles) this customer holds, in place of budgets and a rate limit of its own. Under source_of_truth split it applies when new or changed and dashboard changes are kept otherwise; under config.json it is enforced on every startup and an entry without it has its profile removed."
+                  }
+                },
+                "required": [
+                  "id",
+                  "name"
+                ]
+              }
+            },
+            "teams": {
+              "type": "array",
+              "deprecated": true,
+              "description": "Deprecated: use entities.team.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "customer_id": {
+                    "type": "string"
+                  },
+                  "budget_id": {
+                    "type": "string"
+                  },
+                  "rate_limit_id": {
+                    "type": "string"
+                  },
+                  "business_unit_id": {
+                    "type": "string"
+                  },
+                  "access_profile": {
+                    "type": "string",
+                    "description": "Enterprise: name of the access profile (declared under accessProfiles) this team holds, in place of budgets and a rate limit of its own. Under source_of_truth split it applies when new or changed and dashboard changes are kept otherwise; under config.json it is enforced on every startup and an entry without it has its profile removed."
+                  },
+                  "profile": {
+                    "type": "object"
+                  },
+                  "config": {
+                    "type": "object"
+                  },
+                  "claims": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "id",
+                  "name"
+                ]
+              }
+            },
+            "businessUnits": {
+              "type": "array",
+              "deprecated": true,
+              "description": "Deprecated: use entities.business_unit.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "budget_id": {
+                    "type": "string"
+                  },
+                  "rate_limit_id": {
+                    "type": "string"
+                  },
+                  "profile": {
+                    "type": "object"
+                  },
+                  "config": {
+                    "type": "object"
+                  },
+                  "claims": {
+                    "type": "object"
+                  },
+                  "access_profile": {
+                    "type": "string",
+                    "description": "Enterprise: name of the access profile (declared under accessProfiles) this business unit holds, in place of budgets and a rate limit of its own. Under source_of_truth split it applies when new or changed and dashboard changes are kept otherwise; under config.json it is enforced on every startup and an entry without it has its profile removed."
+                  },
+                  "teamIds": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "id",
+                  "name"
+                ]
+              }
+            },
             "budgets": {
               "type": "array",
               "items": {
                 "type": "object",
                 "properties": {
+                  "team_id": {
+                    "type": "string",
+                    "deprecated": true,
+                    "description": "Deprecated: use owner_type and owner_id. Associate this budget to a team (mutually exclusive with virtual_key_id and provider_config_id)"
+                  },
+                  "customer_id": {
+                    "type": "string",
+                    "deprecated": true,
+                    "description": "Deprecated: use owner_type and owner_id. Associate this budget to a customer (mutually exclusive with the other owner IDs)"
+                  },
+                  "business_unit_id": {
+                    "type": "string",
+                    "deprecated": true,
+                    "description": "Deprecated: use owner_type and owner_id. Associate this budget to a business unit."
+                  },
                   "id": {
                     "type": "string"
                   },
@@ -2997,8 +3132,106 @@
             "virtualKeys": {
               "type": "array",
               "items": {
+                "allOf": [
+                  {
+                    "$comment": "A virtual key belongs to at most one owner: team_id and customer_id cannot both name one.",
+                    "not": {
+                      "allOf": [
+                        {
+                          "required": [
+                            "team_id"
+                          ],
+                          "properties": {
+                            "team_id": {
+                              "pattern": "\\S"
+                            }
+                          }
+                        },
+                        {
+                          "required": [
+                            "customer_id"
+                          ],
+                          "properties": {
+                            "customer_id": {
+                              "pattern": "\\S"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "$comment": "A virtual key belongs to at most one owner: team_id and business_unit_id cannot both name one.",
+                    "not": {
+                      "allOf": [
+                        {
+                          "required": [
+                            "team_id"
+                          ],
+                          "properties": {
+                            "team_id": {
+                              "pattern": "\\S"
+                            }
+                          }
+                        },
+                        {
+                          "required": [
+                            "business_unit_id"
+                          ],
+                          "properties": {
+                            "business_unit_id": {
+                              "pattern": "\\S"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "$comment": "A virtual key belongs to at most one owner: customer_id and business_unit_id cannot both name one.",
+                    "not": {
+                      "allOf": [
+                        {
+                          "required": [
+                            "customer_id"
+                          ],
+                          "properties": {
+                            "customer_id": {
+                              "pattern": "\\S"
+                            }
+                          }
+                        },
+                        {
+                          "required": [
+                            "business_unit_id"
+                          ],
+                          "properties": {
+                            "business_unit_id": {
+                              "pattern": "\\S"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ],
                 "type": "object",
                 "properties": {
+                  "team_id": {
+                    "type": "string",
+                    "deprecated": true,
+                    "description": "Deprecated: use owner."
+                  },
+                  "customer_id": {
+                    "type": "string",
+                    "deprecated": true,
+                    "description": "Deprecated: use owner."
+                  },
+                  "business_unit_id": {
+                    "type": "string",
+                    "deprecated": true,
+                    "description": "Deprecated: use owner. Associated business unit ID (mutually exclusive with team_id and customer_id)"
+                  },
                   "id": {
                     "type": "string"
                   },

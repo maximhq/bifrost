@@ -1377,6 +1377,8 @@ bifrost:
       #     access_profile: "bu-profile"  # Enterprise: profile the record holds, instead of its own budgets / rate limit
       #     # source_of_truth "split": access_profile applies when new or changed, dashboard changes kept otherwise.
       #     # source_of_truth "config.json": enforced every startup; an entry without it has its profile removed.
+    # Deprecated: customers, teams and businessUnits, and team_id, customer_id and business_unit_id on
+    # budgets and virtualKeys, still render; the gateway loads them as entities. Use entities and owner.
     roles: []
       # - name: "dataAnalyst"
       #   description: "Read-only access for data analysts"
