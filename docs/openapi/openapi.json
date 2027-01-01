@@ -166346,6 +166346,14 @@
               ]
             }
           },
+          "own_budgets": {
+            "type": "array",
+            "readOnly": true,
+            "description": "The part of budgets set on the key itself, when an access profile governs the key and budgets lists the profile's too. Omitted when the key has no budget of its own.",
+            "items": {
+              "$ref": "#/components/schemas/Budget"
+            }
+          },
           "rate_limit_id": {
             "type": "string"
           },

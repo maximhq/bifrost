@@ -1377,7 +1377,9 @@
 			"removeAria": "Rimuovi chiave virtuale"
 		},
 		"assignedUserEmail": "Email dell'utente assegnato",
-		"leavesGoverningOwner": "I provider, i budget e il limite di frequenza di questa chiave provengono dal profilo di accesso del proprietario; la chiave non ne ha di propri.",
+		"leavesGoverningOwner": "I provider e il limite di frequenza di questa chiave provengono dal profilo di accesso del proprietario; la chiave non ne ha di propri.",
+		"ownBudgetHelp": "Facoltativo. Le richieste vengono conteggiate in questo budget e in quelli del profilo di accesso e si fermano quando uno dei due si esaurisce.",
+		"setOnThisKey": "Impostato su questa chiave",
 		"leavesGoverningOwnerUser": "Se l'utente a cui la assegni ha un profilo di accesso, quel profilo prende in carico la chiave e questa continua a funzionare; altrimenti configurala qui sotto, o rifiuterà le richieste.",
 		"leavesGoverningOwnerUnassigned": "Configurala qui sotto, altrimenti rifiuterà le richieste una volta riassegnata.",
 		"ownerProfileNoticeUnnamed": "Governata dal profilo di accesso di questo {{owner}}. I relativi budget, limiti di frequenza e provider si applicano a questa chiave.",

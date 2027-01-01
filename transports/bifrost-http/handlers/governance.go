@@ -291,7 +291,8 @@ type SourcedRateLimit struct {
 // authoritative usage lives outside its own budget rows.
 type ExternalQuotaBudgetResult struct {
 	// Budgets replaces the VK's own budget rows in the quota response, each tagged
-	// with what governs it.
+	// with what governs it. Rows tagged with the virtual key itself are budgets of its
+	// own charged next to the others.
 	Budgets []SourcedBudget
 	// RateLimit, when non-nil, replaces the VK's own rate-limit row (enterprise: the
 	// single effective, tightest-per-dimension rate limit that carries the real
@@ -1694,14 +1695,20 @@ func applyExternalQuotaBudgets(ctx context.Context, resolver ExternalQuotaBudget
 	// none — we must NOT fall back to the misleading VK rows. This mirrors the UI's
 	// managing-profile branch and getVirtualKeyQuota, so all read paths agree.
 	vk.IsAccessProfileManaged = ext.Managed
-	// The key's own flag described its own rows, which are no longer the ones shown.
-	vk.CalendarAligned = ext.CalendarAligned
 	budgets := make([]configstoreTables.TableBudget, len(ext.Budgets))
+	vk.OwnBudgets = nil
 	for i := range ext.Budgets {
 		budgets[i] = ext.Budgets[i].TableBudget
+		if ext.Budgets[i].SourceType == configstoreTables.ModelConfigScopeVirtualKey {
+			vk.OwnBudgets = append(vk.OwnBudgets, budgets[i])
+		}
 	}
 	vk.Budgets = budgets
 	vk.RateLimit = ext.RateLimit
+	// The key's own flag describes its own budgets; with none shown, the flag follows the rest.
+	if len(vk.OwnBudgets) == 0 {
+		vk.CalendarAligned = ext.CalendarAligned
+	}
 	return ext, nil
 }
 

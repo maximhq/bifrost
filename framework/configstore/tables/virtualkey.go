@@ -301,6 +301,11 @@ type TableVirtualKey struct {
 	// Populated on the governance read paths from the external resolver; false in OSS.
 	IsAccessProfileManaged bool `gorm:"-" json:"is_access_profile_managed,omitempty"`
 
+	// OwnBudgets is the part of Budgets set on the key itself when an access profile governs it:
+	// Budgets then lists the profile's too. Read-only, filled on the governance read paths; empty
+	// for a key nothing else governs, whose Budgets are all its own.
+	OwnBudgets []TableBudget `gorm:"-" json:"own_budgets,omitempty"`
+
 	// AssignedUser is the user this key is assigned to, when any. Like
 	// IsAccessProfileManaged it is read-only and never persisted: the VK-user link
 	// lives in an enterprise table, so it is filled in on the governance read paths
