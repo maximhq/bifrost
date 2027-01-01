@@ -11,7 +11,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
-PIN="-march=x86-64 -mtune=generic -mno-sse3 -mno-ssse3 -mno-sse4.1 -mno-sse4.2 -mno-popcnt -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 -mno-fma -mno-f16c -mno-lzcnt -mno-movbe"
+PIN="-march=x86-64 -mtune=generic -mno-sse3 -mno-ssse3 -mno-sse4.1 -mno-sse4.2 -mno-popcnt -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 -mno-fma -mno-f16c -mno-lzcnt -mno-movbe -mno-sha -mno-gfni -mno-aes -mno-pclmul -mno-adx -mno-rdrnd"
 
 fail=0
 check_pin() {
@@ -33,16 +33,16 @@ check_pin "${REPO_ROOT}/transports/Dockerfile" 2
 check_pin "${REPO_ROOT}/transports/Dockerfile.local" 2
 check_pin "${REPO_ROOT}/transports/Dockerfile.redhat" 2
 
-# Probe: with inherited -mbmi2 -mavx2, the pin must clear the ISA macros a
+# Probe: with inherited post-v1 flags, the pin must clear the ISA macros a
 # post-v1 CPU would otherwise get code for. Skipped when no C compiler.
 CC_BIN="${CC:-cc}"
 if command -v "$CC_BIN" >/dev/null 2>&1; then
   probe_err="$(mktemp)"
   # shellcheck disable=SC2086
-  if macros="$("$CC_BIN" -mbmi2 -mavx2 $PIN -dM -E - </dev/null 2>"$probe_err")"; then
-    for macro in __BMI2__ __AVX2__ __AVX__ __SSE3__ __SSSE3__ __SSE4_1__ __SSE4_2__ __POPCNT__ __BMI__ __FMA__ __F16C__ __LZCNT__ __MOVBE__; do
+  if macros="$("$CC_BIN" -mbmi2 -mavx2 -msha -mgfni -maes -mpclmul -madx -mrdrnd $PIN -dM -E - </dev/null 2>"$probe_err")"; then
+    for macro in __BMI2__ __AVX2__ __AVX__ __SSE3__ __SSSE3__ __SSE4_1__ __SSE4_2__ __POPCNT__ __BMI__ __FMA__ __F16C__ __LZCNT__ __MOVBE__ __SHA__ __GFNI__ __AES__ __PCLMUL__ __ADX__ __RDRND__; do
       if printf '%s\n' "$macros" | grep -q "^#define ${macro} "; then
-        echo "FAIL: pin leaves ${macro} defined under inherited -mbmi2 -mavx2" >&2
+        echo "FAIL: pin leaves ${macro} defined under inherited post-v1 flags" >&2
         fail=1
       fi
     done
