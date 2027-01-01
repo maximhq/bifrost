@@ -176,7 +176,7 @@ Customers, teams, and business units are records in `governance.entities`, in on
 - `parents` links a record into the records it sits in; a team or business unit can sit in several customers, one of them primary.
 - Memberships are not declared in `config.json`. They come from the dashboard, the API, or your identity provider.
 - Virtual keys name their owner with `"owner": {"type": "team", "id": "team-platform"}`.
-- The older `governance.teams`, `governance.customers` and `governance.business_units` blocks are no longer read; convert an older file with `bifrost-http -convert-config` (see [Migrating to entity types](/migration-guides/entity-types#before-you-upgrade-convert-config-json)).
+- The older `governance.teams`, `governance.customers` and `governance.business_units` blocks are deprecated and still load; convert an older file with `bifrost-http -convert-config` (see [Migrating to entity types](/migration-guides/entity-types#convert-config-json)).
 
 See [config.json governance](/deployment-guides/config-json/governance) and [Helm governance](/deployment-guides/helm/governance) for the full field list.
 

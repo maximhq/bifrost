@@ -1,13 +1,13 @@
 ---
 title: "Migrating to entity types"
-description: "What changed when teams, customers and business units became entity types: old routes and their replacements, the virtual key owner field, the new config.json shape and its converter, and what happens to existing data."
+description: "What changed when teams, customers and business units became entity types: deprecated routes and their replacements, the virtual key owner field, the new config.json shape and its converter, and what happens to existing data."
 ---
 
 Teams, customers and business units are now records of [entity types](/features/governance/entity-types), managed through one generic API. This page lists what changed and what you need to update.
 
-<Warning>
-  The per-kind `/api/governance/teams*`, `/customers*` and `/business-units*` routes, and the legacy `/api/teams*` aliases, have been removed and answer 404. Update API clients, scripts and Terraform before upgrading.
-</Warning>
+<Note>
+  The team, customer and business unit routes, the `team_id`, `customer_id` and `business_unit_id` fields, and the old config.json and Helm sections still work. They are deprecated: use the entity routes, `owner` and `governance.entities` in anything new. Team routes only reach teams, customer routes only customers, and business unit routes only business units.
+</Note>
 
 ## Upgrade steps
 
@@ -15,7 +15,7 @@ Teams, customers and business units are now records of [entity types](/features/
   Mixed versions and downgrades are not supported. Stop every v2 server before the first v3 server starts, and never start v2 on an upgraded database.
 </Warning>
 
-1. **Convert config.json** as described [below](#before-you-upgrade-convert-config-json).
+1. **Convert config.json** when you can, as described [below](#convert-config-json). An old file still loads, with a warning.
 2. **Check what the upgrade opens up** (Enterprise): [tools on keys](#mcp-tools), [business unit keys](#virtual-key-owner) and [data access](#data-access).
 3. **Stop every server.** On Kubernetes, scale to zero first, because a normal rollout runs both versions side by side (use `statefulset/` if your release has one):
 
@@ -24,15 +24,13 @@ Teams, customers and business units are now records of [entity types](/features/
    ```
 
 4. **Back up the database**, the log store included if it is separate.
-5. **Start v3** with the converted config.json. The data upgrade runs once, on one server at a time, before config.json is applied. Other servers wait for it.
+5. **Start v3**. The data upgrade runs once, on one server at a time, before config.json is applied. Other servers wait for it.
 
 To go back to v2, stop every v3 server and restore the backup together with your old config.json. Changes made after the backup are lost.
 
-## Before you upgrade: convert config.json
+## Convert config.json
 
-<Warning>
-  Bifrost refuses to start with a config.json that still uses the old organization fields. If yours declares teams, customers, business units, or a team, customer or business unit on a virtual key or budget, convert it with the new version's binary or image **before** you upgrade the running gateway.
-</Warning>
+A config.json that declares teams, customers, business units, or a team, customer or business unit on a virtual key or budget is converted in memory at every start, and one warning lists the deprecated fields it found. The file itself is not changed. Convert it once to use the new shape and stop the warning.
 
 The new version ships a converter as a flag on the gateway binary. It rewrites the file and exits without starting the server; it needs no license, database or network:
 
@@ -48,18 +46,20 @@ docker run --rm -v "$PWD:/data" --entrypoint /app/main maximhq/bifrost \
   -convert-config /data/config.json -out /data/config.new.json
 ```
 
-Review the converted file, then deploy it together with the new version. A file with none of the old fields needs no change.
+Review the converted file, then deploy it with the new version; an older version cannot read it. A file with none of the old fields needs no change.
 
 - Enterprise deployments run the converter from the Enterprise image or binary. The OSS one does not convert `business_units`.
 - Without `-out` the converted file goes to stdout. With `-out` pointing at the input file, the original is kept as `<file>.bak`.
 - `teams`, `customers` and `business_units` become the `team`, `customer` and `business_unit` sections of `governance.entities`. An empty list stays an empty section, so it still says that the type has no records.
-- Records keep their IDs, names, budgets (with their IDs), rate limit, `calendar_aligned`, `disable_content_logging`, `access_profile`, `profile`, `config` and `claims`, so the first start after the upgrade matches the stored records. Each one is rewritten once, since its stored hash changes with the new shape.
+- Records keep their IDs, names, budgets (with their IDs), rate limit, `calendar_aligned`, `disable_content_logging`, `access_profile`, `profile`, `config` and `claims`, so the first start after the upgrade matches the stored records. In `split` mode, a record the file has not changed keeps the edits made in the dashboard.
 - Fields that were never applied, or that records do not have, are dropped with a note on stderr: a team's `budget_id` and a listed budget's `business_unit_id` (both ignored before), and a team's `business_unit_id` and a business unit's `team_ids` (business units take people, not teams).
 - Keys are written in alphabetical order. Comments are not supported in config.json, so none are lost.
 
 ## Routes
 
-| Old route | New route |
+The old routes are deprecated and keep their paths, messages and response shapes.
+
+| Deprecated route | New route |
 | --- | --- |
 | `GET/POST /api/governance/teams` | `GET/POST /api/governance/entities/team` |
 | `GET/PUT/DELETE /api/governance/teams/{team_id}` | `GET/PUT/DELETE /api/governance/entities/team/{team_id}` |
@@ -81,18 +81,18 @@ Review the converted file, then deploy it together with the new version. A file 
 | `GET/PUT /api/governance/users/{id}/teams`, `GET /api/governance/users/{id}/business-units` | `GET/PUT /api/governance/users/{id}/entities` |
 | `/api/governance/{teams,customers,business-units}/{id}/access-profile[/...]` | `/api/governance/entities/{entity_type}/{id}/access-profile[/...]` |
 | `GET /api/governance/{teams,customers,business-units}/access-profiles` | `GET /api/governance/entity-access-profiles/{entity_type}` |
-| `/api/teams*`, `/api/users/{id}/teams` (deprecated aliases) | Removed; use the routes above |
+| `/api/teams*`, `/api/customers/{id}/teams`, `/api/users/{id}/teams` (older aliases) | The routes above |
 
 If you tried a preview of the entity API: `GET /api/governance/entities/{type}/{id}/why/{user_id}` and the CLI's `why` command are gone. `GET /api/governance/users/{id}/entities` lists every record a user belongs to and how.
 
-Response shapes change with the routes: a record is `{entity_type, id, name, budgets, rate_limit, parents, virtual_key_count, ...}`, lists return `{entities, total_count, limit, offset}`, and the users list returns `entities: [{entity_type, id, name}]` instead of `teams` and `business_units`.
+The new routes have their own response shapes: a record is `{entity_type, id, name, budgets, rate_limit, parents, virtual_key_count, ...}`, lists return `{entities, total_count, limit, offset}`, and the users list returns `entities: [{entity_type, id, name}]` beside the deprecated `teams` and `business_units`.
 
 - Add `from_memory=true` to a record list or a single record read to see what the server holds in memory instead of the database.
 - `dry_run` on structure and attachment changes accepts only `true` or `false`; anything else answers 400. Without it the change is only previewed.
 
 ## Virtual key owner
 
-Virtual key create and update take one `owner` object instead of `team_id`, `customer_id` and `business_unit_id`:
+Virtual key create and update take one `owner` object, which replaces the deprecated `team_id`, `customer_id` and `business_unit_id`:
 
 ```json
 // Before
@@ -103,11 +103,11 @@ Virtual key create and update take one `owner` object instead of `team_id`, `cus
 ```
 
 - On update, send `"owner": null` to remove the owner.
-- The old request fields are no longer read: a client that still sends them creates a key **without an owner**.
-- Responses carry `owner: {type, id, name}`, `owner_type` and `owner_id` instead of `team_id`, `customer_id`, `business_unit_id`, `team` and `customer`.
+- The deprecated fields work as before: send one of them, and on update send `null` to remove an owner of that kind. Two of them, or one that disagrees with `owner`, answer 400.
+- Responses carry `owner: {type, id, name}`, `owner_type` and `owner_id`, beside the deprecated `team_id`, `customer_id`, `business_unit_id`, `team`, `customer` and `business_unit`.
 - List filters: `?owner_type=team&owner_id=team-eng`. `team_id`, `customer_id` and `business_unit_id` still work as shorthands.
 
-Budgets and rate limits returned by the API name their owner the same way, with `owner_type` and `owner_id`.
+Budgets and rate limits returned by the API name their owner the same way, with `owner_type` and `owner_id`; budgets keep the deprecated `team_id`, `customer_id` and `business_unit_id` too.
 
 In Enterprise:
 
@@ -139,9 +139,9 @@ Some keys can therefore gain tools. Review your Virtual MCP attachments before y
 
 ## Identity providers (Enterprise)
 
-`attributeTeamMappings` and `attributeBusinessUnitMappings` are still accepted and converted to `attributeEntityMappings` rules with `entityType` `team` or `business_unit`. New rules should use `attributeEntityMappings`. Mapping collision and reconcile preview payloads name the entity type (`entity_type`, and `entities: {<entity_type>: {...}}`) instead of team- and business-unit-specific fields.
+`attributeTeamMappings` and `attributeBusinessUnitMappings` are still accepted and converted to `attributeEntityMappings` rules with `entityType` `team` or `business_unit`. New rules should use `attributeEntityMappings`. Mapping collision and reconcile preview payloads name the entity type (`entity_type`, and `entities: {<entity_type>: {...}}`), beside the deprecated team and business unit fields.
 
-- A mapping rule for a type that does not exist is refused. Turn on business units in the Structure tab before you add rules for them.
+- A mapping rule for a type that does not exist is refused. Saving a rule for business units turns business units on.
 - A business unit membership with no recorded source counts as coming from the identity provider after the upgrade, so the user's next sign-in can remove it. Add it again by hand to keep it.
 
 ## Permissions (Enterprise)
@@ -149,7 +149,7 @@ Some keys can therefore gain tools. Review your Virtual MCP attachments before y
 Records answer to a resource per type, `Entities:<entity_type>`. Roles that granted `Teams`, `Customers` or `BusinessUnits` are translated to `Entities:team`, `Entities:customer` and `Entities:business_unit`. Defining types requires `EntityTypes`, and the org chart `OrgUnits`.
 
 - Roles that could view teams, customers or business units can now open the org chart. They still see only the records they may see.
-- `Users:Update` alone no longer changes memberships. Adding a user to a record also needs `Entities:<type>:Create`, and removing one needs `Entities:<type>:Delete`. For example, moving someone between teams needs `Users:Update`, `Entities:team:Create` and `Entities:team:Delete`.
+- On the entity routes, `Users:Update` alone does not change memberships; the deprecated `PUT /api/governance/users/{id}/teams` still needs only that. Adding a user to a record also needs `Entities:<type>:Create`, and removing one needs `Entities:<type>:Delete`. For example, moving someone between teams needs `Users:Update`, `Entities:team:Create` and `Entities:team:Delete`.
 - A structure change that creates links also needs `Update` on the child type, such as `Entities:team:Update` to place teams under a new type.
 - The rankings tabs need `EntityTypes:View`.
 - Users no longer see the names, or the access profiles inherited from, records whose type their role cannot view.
@@ -165,17 +165,17 @@ Records without a parent and users in no record appear in **Unassigned** groups.
 
 ### Audit events
 
-Membership and placement events have new names, the same for every type: `business_unit.user_added` is now `entity.member_added`, for example. Update SIEM rules and saved searches from the [full table of old and new names](/enterprise/audit-logs#organization-records-and-projects). Events recorded before the upgrade keep their old names.
+Teams, customers and business units keep their event names, such as `business_unit.user_added` and `team.customer_attached`, whichever route makes the change. Custom types record `entity.member_added`, `<type>.linked` and similar. See [organization records and projects](/enterprise/audit-logs#organization-records-and-projects).
 
 ## config.json and Helm
 
-<Warning>
-  This is a breaking change. Bifrost refuses to start with a config.json that still uses the old organization fields, and the error names the fields it found and the command that converts the file. See [Before you upgrade](#before-you-upgrade-convert-config-json).
-</Warning>
+<Note>
+  The old organization fields are deprecated. Bifrost still loads them, and a warning at start names the fields it found and the command that [converts the file](#convert-config-json).
+</Note>
 
-config.json declares the organization in `governance.entity_types` and `governance.entities`, and a virtual key names its owner with `owner`. `governance.entities` is an object with one section per entity type, keyed by the type's slug. These are no longer read:
+config.json declares the organization in `governance.entity_types` and `governance.entities`, and a virtual key names its owner with `owner`. `governance.entities` is an object with one section per entity type, keyed by the type's slug. These are deprecated:
 
-| Old | New |
+| Deprecated | New |
 | --- | --- |
 | `governance.teams[]` | `governance.entities.team[]` |
 | `governance.customers[]` | `governance.entities.customer[]` |
@@ -245,7 +245,7 @@ A record does not take a budget or rate limit that belongs to something the file
 
 ### Helm
 
-From chart 2.2.0, the chart's `bifrost.governance.teams`, `customers` and `businessUnits` values, and `team_id`, `customer_id` and `business_unit_id` on virtual keys and budgets, are replaced by `bifrost.governance.entities`, `bifrost.governance.entityTypes`, a key's `owner` and a budget's `owner_type` / `owner_id`, in the same shapes as config.json. The chart fails to render values that still use the old keys. See [Helm governance](/deployment-guides/helm/governance#entity-types-and-records).
+From chart 2.2.0, the chart's `bifrost.governance.teams`, `customers` and `businessUnits` values, and `team_id`, `customer_id` and `business_unit_id` on virtual keys and budgets, are deprecated in favour of `bifrost.governance.entities`, `bifrost.governance.entityTypes`, a key's `owner` and a budget's `owner_type` / `owner_id`, in the same shapes as config.json. Values that still use the old keys render as before, and the gateway converts them when it starts. See [Helm governance](/deployment-guides/helm/governance#entity-types-and-records).
 
 ## What happens to existing data
 

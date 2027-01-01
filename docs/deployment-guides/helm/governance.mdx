@@ -174,7 +174,7 @@ bifrost:
 ```
 
 <Warning>
-Chart 2.2.0 removed `bifrost.governance.teams`, `customers` and `businessUnits`, and `team_id`, `customer_id` and `business_unit_id` on virtual keys and budgets. The chart fails to render values that still use them. See [Migrating to entity types](/migration-guides/entity-types#helm).
+Chart 2.2.0 deprecates `bifrost.governance.teams`, `customers` and `businessUnits`, and `team_id`, `customer_id` and `business_unit_id` on virtual keys and budgets. Values that still use them render, and the gateway loads them as records with a warning. See [Migrating to entity types](/migration-guides/entity-types#helm).
 </Warning>
 
 ---

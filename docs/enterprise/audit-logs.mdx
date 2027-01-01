@@ -244,11 +244,19 @@ Teams, customers, business units and custom entity types record the same events,
 | `<type>.created`                   | A record of the type is created.                                                  |
 | `<type>.updated`                   | A record's name, settings, budgets or rate limits change.                         |
 | `<type>.deleted`                   | A record of the type is deleted.                                                  |
-| `<type>.linked`                    | A record is placed under a parent record, such as a team under a customer.        |
-| `<type>.unlinked`                  | A record is removed from a parent record.                                         |
-| `entity.member_added`              | A user is added to a record of any type. The target is `<type>:<record id>`.      |
-| `entity.member_removed`            | A user is removed from a record of any type.                                      |
-| `entity.memberships_replaced`      | A user's memberships are replaced in one request. The target is the user.         |
+| `team.updated`                     | Also recorded when a user is added to or removed from a team.                     |
+| `team.customer_attached`           | A team is placed under a customer.                                                |
+| `team.customer_detached`           | A team is removed from a customer.                                                |
+| `business_unit.governance_updated` | A business unit's budgets or rate limit change through its `/governance` routes.  |
+| `business_unit.user_added`         | A user is added to a business unit.                                               |
+| `business_unit.user_removed`       | A user is removed from a business unit.                                           |
+| `business_unit.customer_attached`  | A business unit is placed under a customer.                                       |
+| `business_unit.customer_detached`  | A business unit is removed from a customer.                                       |
+| `<type>.linked`                    | A record is placed under any other parent, such as a team under a custom type.    |
+| `<type>.unlinked`                  | A record is removed from any other parent.                                        |
+| `entity.member_added`              | A user is added to a record of a custom type. The target is `<type>:<record id>`. |
+| `entity.member_removed`            | A user is removed from a record of a custom type.                                 |
+| `entity.memberships_replaced`      | A user's memberships of custom types are replaced. The target is the user.        |
 | `entity_type.created`              | An entity type is created, or business units are turned on.                       |
 | `entity_type.updated`              | An entity type's name, icon or order changes.                                     |
 | `entity_type.deleted`              | An entity type is deleted with its records.                                       |
@@ -262,17 +270,6 @@ Teams, customers, business units and custom entity types record the same events,
 | `budget_request.denied`            | An admin denies a budget request.                                                 |
 | `budget_request.cancelled`         | The requester withdraws a pending budget request.                                 |
 
-v3.0.0 replaced the per-kind membership and placement events. Update saved searches and SIEM rules that use the old names; rows recorded before the upgrade keep them.
-
-| Before v3.0.0                                                         | v3.0.0                                           |
-| --------------------------------------------------------------------- | ------------------------------------------------ |
-| `business_unit.user_added`, and `team.updated` for an added member    | `entity.member_added`                            |
-| `business_unit.user_removed`, and `team.updated` for a removed member | `entity.member_removed`                          |
-| `user.teams_updated`                                                  | `entity.memberships_replaced`                    |
-| `team.customer_attached`, `team.customer_detached`                    | `team.linked`, `team.unlinked`                   |
-| `business_unit.customer_attached`, `business_unit.customer_detached`  | `business_unit.linked`, `business_unit.unlinked` |
-| `business_unit.governance_updated`                                    | `business_unit.updated`                          |
-
 ### Users, roles and access profiles
 
 | Event                                | What it means and when it occurs                                                                  |
@@ -280,6 +277,7 @@ v3.0.0 replaced the per-kind membership and placement events. Update saved searc
 | `user.created`                       | A user is created by an admin, or provisioned on their first sign-in.                             |
 | `user.deleted`                       | A user is deleted by an admin. Also a high-severity system event, with initiator `system:identity_deprovision`, when Bifrost removes a user your identity provider removed or deactivated: found by directory sync, background sync or a failed session refresh. The message says which. |
 | `user.role_assigned`                 | A user is given a different role. Severity `high`.                                                |
+| `user.teams_updated`                 | The set of teams a user belongs to is replaced in one request.                                    |
 | `user.access_profile_detached`       | An access profile is detached from a user.                                                        |
 | `user.budget_override_updated`       | A budget override is set on a user's copy of an access profile.                                   |
 | `user.budget_override_removed`       | A user's budget override is cleared.                                                              |

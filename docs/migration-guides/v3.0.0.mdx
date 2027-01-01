@@ -13,9 +13,9 @@ v3.0.0 replaces routing rules and the Complexity Router with [routers](/features
 v3.0.0 does not support rolling upgrades or mixed versions. Stop every v2 server and back up the database before the first v3.0.0 server starts. Once upgraded, a database cannot be used by v2 again: to go back, [restore the backup](#rolling-back-to-v29x).
 </Warning>
 
-## Before You Upgrade: Convert config.json
+## Convert config.json
 
-v3.0.0 also makes teams, customers and business units records of [entity types](/migration-guides/entity-types), declared in `governance.entities` with one section per type. It refuses to start with a `config.json` that still declares `teams`, `customers` or `business_units`, or names a virtual key's or budget's owner with `team_id`, `customer_id` or `business_unit_id`. Convert the file first, with the v3.0.0 image or binary:
+v3.0.0 also makes teams, customers and business units records of [entity types](/migration-guides/entity-types), declared in `governance.entities` with one section per type. A `config.json` that still declares `teams`, `customers` or `business_units`, or names a virtual key's or budget's owner with `team_id`, `customer_id` or `business_unit_id`, still loads with a deprecation warning. Convert the file to the new shape with the v3.0.0 image or binary:
 
 ```bash
 # Image
@@ -159,7 +159,7 @@ Incidents last updated more than 90 days ago are not copied. Nothing is deleted 
 
 <Steps>
 <Step title="Convert config.json">
-Run [`-convert-config`](#before-you-upgrade-convert-config-json) on a file that declares teams, customers or business units, before you upgrade.
+Run [`-convert-config`](#convert-config-json) on a file that declares teams, customers or business units. An old file still loads, with a warning.
 </Step>
 
 <Step title="Stop every server and back up the database">
@@ -175,11 +175,11 @@ Replace the removed endpoints using the [endpoint table](#update-api-clients), a
 </Step>
 
 <Step title="Move API clients to the entity routes">
-Replace the team, customer and business unit routes, and the owner fields on virtual keys, using the [route table](/migration-guides/entity-types#routes).
+The team, customer and business unit routes, and their owner fields on virtual keys, still work but are deprecated. Replace them when you can, using the [route table](/migration-guides/entity-types#routes).
 </Step>
 
 <Step title="Review access (Enterprise)">
-Check [tools on virtual keys](/migration-guides/entity-types#mcp-tools), [business unit keys](/migration-guides/entity-types#virtual-key-owner) and [custom roles](/migration-guides/entity-types#permissions-enterprise), and update SIEM rules to the [new audit event names](/enterprise/audit-logs#organization-records-and-projects).
+Check [tools on virtual keys](/migration-guides/entity-types#mcp-tools), [business unit keys](/migration-guides/entity-types#virtual-key-owner) and [custom roles](/migration-guides/entity-types#permissions-enterprise). Audit events of teams, customers and business units [keep their names](/enterprise/audit-logs#organization-records-and-projects).
 </Step>
 
 <Step title="Update dashboards and alerts">

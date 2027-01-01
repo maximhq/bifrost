@@ -455,7 +455,7 @@ OSS builds read the `team` and `customer` sections. Any other type is skipped wi
 A record does not take a budget or rate limit that belongs to something the file does not declare, such as a virtual key made in the dashboard. The current owner keeps it and startup logs a warning naming both.
 
 <Warning>
-`governance.teams`, `governance.customers`, `governance.business_units`, `team_id`, `customer_id` and `business_unit_id` on virtual keys and budgets, and `owner_type` / `owner_id` on virtual keys are no longer read. Bifrost refuses to start with a config.json that still has them, and names the converter in the error. See [Converting an older config.json](/migration-guides/entity-types#before-you-upgrade-convert-config-json).
+`governance.teams`, `governance.customers`, `governance.business_units`, and `team_id`, `customer_id` and `business_unit_id` on virtual keys and budgets are deprecated. Bifrost still loads them as records and owners, and a warning at start names them and the converter. See [Converting an older config.json](/migration-guides/entity-types#convert-config-json).
 </Warning>
 
 ### Access profiles on records

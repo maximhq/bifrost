@@ -83,15 +83,14 @@
 
 - **Entity Types** - Teams and customers are now records of entity types, managed through one API at `/api/governance/entities/{type}`. A virtual key, budget or rate limit names one owner of any type. [Docs](https://docs.getbifrost.ai/features/governance/entity-types)
   <Warning>
-  Breaking. Before upgrading:
+  Before upgrading:
 
-  1. Convert config.json with the new version: `bifrost-http -convert-config ./config.json -out ./config.new.json`. The gateway refuses to start on the old fields.
-  2. Stop every server on the old version. Rolling upgrades and mixed versions are not supported.
-  3. Back up the database. To go back to v2, restore that backup; v2 cannot run on the upgraded database.
+  1. Stop every server on the old version. Rolling upgrades and mixed versions are not supported.
+  2. Back up the database. To go back to v2, restore that backup; v2 cannot run on the upgraded database.
 
-  The team and customer routes answer 404, and `team_id` and `customer_id` in virtual key requests are ignored: send `"owner": {"type": "team", "id": "..."}`. See the [migration guide](https://docs.getbifrost.ai/migration-guides/entity-types).
+  The team and customer routes, `team_id` and `customer_id` on virtual keys, and `teams` and `customers` in config.json still work and are deprecated. To move config.json to the new shape, run `bifrost-http -convert-config ./config.json -out ./config.new.json`. See the [migration guide](https://docs.getbifrost.ai/migration-guides/entity-types).
   </Warning>
-- **Entity Types in config.json** - `governance.entities` has one section per type, such as `"team": [...]`. With `source_of_truth: "config.json"`, a section deletes the stored records it does not declare, and a missing section leaves that type alone. A customer's `budget_id` is gone: set `owner_type` and `owner_id` on the budget
+- **Entity Types in config.json** - `governance.entities` has one section per type, such as `"team": [...]`. With `source_of_truth: "config.json"`, a section deletes the stored records it does not declare, and a missing section leaves that type alone. A customer's `budget_id` is deprecated: set `owner_type` and `owner_id` on the budget
   <Warning>
   A model config or provider can no longer link a budget or rate limit that any record owns; before, only team-owned ones were refused. A record does not take a limit owned by something outside the file: a warning names the owner, and it is retried at each start. A budget listed on a record without an `id` is skipped with a warning. See [who holds a budget or rate limit](https://docs.getbifrost.ai/migration-guides/entity-types#who-holds-a-budget-or-rate-limit).
   </Warning>
