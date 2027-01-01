@@ -365,7 +365,7 @@ Set `retention_days` to automatically purge old log entries. `0` disables retent
 
 #### Disk space on SQLite
 
-After each retention pass, Bifrost gives the pages of the deleted rows back to the filesystem. Thus `logs.db` shrinks and does not stay at its largest size. This needs SQLite's incremental auto-vacuum mode. Bifrost sets this mode when it creates a new `logs.db`. At startup, it converts an existing `logs.db` that is still in the default mode with a one-off `VACUUM`. The `VACUUM` rewrites the whole file. On a large database it can take a while, and it needs free disk space about the size of the database. If it fails, the file keeps its mode, Bifrost logs a warning, and it tries again at the next start. After a completed checkpoint, the next write cuts `logs.db-wal` back to 64 MB.
+After each retention pass, Bifrost gives the pages of the deleted rows back to the filesystem. Thus `logs.db` shrinks and does not stay at its largest size. This needs SQLite's incremental auto-vacuum mode. Bifrost sets this mode when it creates a new `logs.db`. At startup, it converts an existing `logs.db` that is still in the default mode with a one-off `VACUUM`. The `VACUUM` rewrites the whole file. On a large database it can take a while. In WAL mode it can need free disk space up to twice the size of `logs.db`. SQLite can write the temporary copy to its temporary directory, which can be on another filesystem. If it fails, the file keeps its mode, Bifrost logs a warning, and it tries again at the next start. After a completed checkpoint, the next write cuts `logs.db-wal` back to 64 MB.
 
 #### Disk space on PostgreSQL
 
