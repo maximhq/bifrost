@@ -12,6 +12,24 @@ type visibilityContextKey string
 // contexts. Writers and background jobs must not set this key.
 const HiddenRequestTypesContextKey visibilityContextKey = "logstore-hidden-request-types"
 
+// rawLogReadsContextKey marks a context whose log reads must not use materialized views.
+const rawLogReadsContextKey visibilityContextKey = "logstore-raw-log-reads"
+
+// WithRawLogReads returns a context whose log reads skip the materialized views, for scopes on columns the
+// views do not have, such as entity_ids.
+func WithRawLogReads(ctx context.Context) context.Context {
+	return context.WithValue(ctx, rawLogReadsContextKey, true)
+}
+
+// rawLogReads reports whether ctx was made by WithRawLogReads.
+func rawLogReads(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	raw, _ := ctx.Value(rawLogReadsContextKey).(bool)
+	return raw
+}
+
 // HiddenRequestTypesFromContext returns the request types excluded from a read.
 func HiddenRequestTypesFromContext(ctx context.Context) []string {
 	if ctx == nil {
@@ -34,5 +52,5 @@ func (s *RDBLogStore) scopedLogsDB(ctx context.Context) *gorm.DB {
 
 func (s *RDBLogStore) canUseFilterMatView(ctx context.Context) bool {
 	// Filter-only materialized views omit object_type, unlike mv_logs_hourly.
-	return s.db.Dialector.Name() == "postgres" && s.matViewsReady.Load() && len(HiddenRequestTypesFromContext(ctx)) == 0
+	return s.db.Dialector.Name() == "postgres" && s.matViewsReady.Load() && len(HiddenRequestTypesFromContext(ctx)) == 0 && !rawLogReads(ctx)
 }

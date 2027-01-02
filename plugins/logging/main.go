@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -879,6 +880,10 @@ func (p *LoggerPlugin) emitSettlementSpan(ctx context.Context, entry *logstore.L
 	setStrPtr(schemas.AttrBifrostUserID, entry.UserID)
 	setStrPtr(schemas.AttrBifrostUserName, entry.UserName)
 	setStrPtr(schemas.AttrBifrostAlias, entry.Alias)
+	// Every record of any type the row is attributed to, like live LLM spans carry.
+	if len(entry.EntityIDsParsed) > 0 {
+		tracer.SetAttribute(handle, schemas.AttrBifrostEntityIDs, slices.Clone(entry.EntityIDsParsed))
+	}
 
 	tracer.EndSpan(handle, schemas.SpanStatusOk, "")
 	tracer.CompleteAndFlushTrace(traceID)
@@ -988,6 +993,7 @@ func (p *LoggerPlugin) recordVideoJobLifecycle(entry *logstore.Log, result *sche
 		UserID:           entry.UserID,
 		TeamID:           entry.TeamID,
 		CustomerID:       entry.CustomerID,
+		EntityIDs:        stringSlicePtr(entry.EntityIDsParsed),
 		BudgetIDs:        stringSlicePtr(entry.BudgetIDsParsed),
 		RateLimitIDs:     stringSlicePtr(entry.RateLimitIDsParsed),
 	}
@@ -1134,6 +1140,7 @@ func batchJobFromEntry(entry *logstore.Log, batchID string, endpoint string, sta
 		UserID:           entry.UserID,
 		TeamID:           entry.TeamID,
 		CustomerID:       entry.CustomerID,
+		EntityIDs:        stringSlicePtr(entry.EntityIDsParsed),
 		BudgetIDs:        stringSlicePtr(entry.BudgetIDsParsed),
 		RateLimitIDs:     stringSlicePtr(entry.RateLimitIDsParsed),
 	}
@@ -2688,6 +2695,8 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		entry.CustomerNamesParsed = customerNames
 	}
 	applyGrantAttribution(ctx, entry)
+	// After the per-type fields, so the grant's teams and customers are folded in too.
+	entry.ApplyEntityContext(ctx)
 	entry.MetadataParsed = pending.InitialData.Metadata
 	if pending.InitialData.Safeguards != nil {
 		safeguards := *pending.InitialData.Safeguards

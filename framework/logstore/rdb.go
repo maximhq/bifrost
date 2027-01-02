@@ -240,6 +240,72 @@ func scalarDimensionFilterSQL(col string, ids []string) (string, []interface{}) 
 	return fmt.Sprintf("(%s IN ? OR %s)", col, emptyColumnSQL(col)), []interface{}{rest}
 }
 
+// sqliteEntityIDsArrayExpr reads entity_ids as a JSON array, [] when it holds none. The guard picks
+// what json_each reads, as in dimensionMembershipFilterSQL.
+const sqliteEntityIDsArrayExpr = "CASE WHEN entity_ids IS NOT NULL AND json_valid(entity_ids) AND json_type(entity_ids) = 'array' THEN entity_ids ELSE '[]' END"
+
+// entityIDsFilterSQL matches rows attributed to every one of keys. Built-in types use their own columns,
+// which older rows have too.
+func entityIDsFilterSQL(dialect string, keys []string) (string, []interface{}) {
+	var conds []string
+	var args []interface{}
+	var rest []string
+	for _, key := range keys {
+		entityType, id, _ := strings.Cut(key, ":")
+		columns, ok := builtinEntityColumns[entityType]
+		if !ok || id == "" {
+			rest = append(rest, key)
+			continue
+		}
+		sql, sqlArgs := dimensionMembershipFilterSQL(dialect, columns.scalar, columns.array, []string{id})
+		conds = append(conds, sql)
+		args = append(args, sqlArgs...)
+	}
+	if len(rest) > 0 {
+		sql, sqlArgs := entityIDsColumnFilterSQL(dialect, rest)
+		conds = append(conds, sql)
+		args = append(args, sqlArgs...)
+	}
+	if len(conds) == 1 {
+		return conds[0], args
+	}
+	return "(" + strings.Join(conds, " AND ") + ")", args
+}
+
+// entityIDsColumnFilterSQL matches rows whose entity_ids holds every one of keys: through the GIN index on
+// Postgres, and the JSON text elsewhere.
+func entityIDsColumnFilterSQL(dialect string, keys []string) (string, []interface{}) {
+	switch dialect {
+	case "postgres":
+		frag, _ := sonic.Marshal(keys)
+		return "(entity_ids IS NOT NULL AND entity_ids IS JSON ARRAY AND entity_ids::jsonb @> ?::jsonb)", []interface{}{string(frag)}
+	case "clickhouse":
+		// One placeholder per key: GORM wraps a bound slice after "[" in parentheses.
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")
+		args := make([]interface{}, len(keys))
+		for i, key := range keys {
+			args[i] = key
+		}
+		return fmt.Sprintf("hasAll(%s, [%s])", chEntityIDsArrayExpr, placeholders), args
+	case "sqlite":
+		conds := make([]string, len(keys))
+		args := make([]interface{}, len(keys))
+		for i, key := range keys {
+			conds[i] = "EXISTS (SELECT 1 FROM json_each(" + sqliteEntityIDsArrayExpr + ") WHERE value = ?)"
+			args[i] = key
+		}
+		return "(" + strings.Join(conds, " AND ") + ")", args
+	}
+	conds := make([]string, len(keys))
+	args := make([]interface{}, len(keys))
+	for i, key := range keys {
+		frag, _ := sonic.Marshal(key)
+		conds[i] = "entity_ids LIKE ?"
+		args[i] = "%" + string(frag) + "%"
+	}
+	return "(" + strings.Join(conds, " AND ") + ")", args
+}
+
 // dimensionMembershipFilterSQL matches logs whose team, customer or business
 // unit is one of ids, on the scalar column or in the JSON-array column, in the
 // dialect's own terms. It mirrors dimensionFanoutFrom: every backend whose
@@ -703,6 +769,10 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 	}
 	if len(filters.BusinessUnitIDs) > 0 {
 		sql, args := dimensionMembershipFilterSQL(s.db.Dialector.Name(), "business_unit_id", "business_unit_ids", filters.BusinessUnitIDs)
+		baseQuery = baseQuery.Where(sql, args...)
+	}
+	if len(filters.EntityIDs) > 0 {
+		sql, args := entityIDsFilterSQL(s.db.Dialector.Name(), filters.EntityIDs)
 		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.UserAgents) > 0 {
@@ -1698,7 +1768,7 @@ func (s *RDBLogStore) searchLogs(ctx context.Context, filters SearchFilters, pag
 			// with the (always-raw) row list rendered alongside it. Long windows
 			// keep the matview win because raw COUNT over multi-day ranges is the
 			// expensive path.
-			if s.db.Dialector.Name() == "postgres" && s.canUseMatViewForFreshAggregate(filters) {
+			if s.db.Dialector.Name() == "postgres" && s.canServeFreshAggregate(ctx, filters) {
 				c, err := s.getCountFromMatView(gCtx, filters)
 				if !s.fallBackToRaw(err) {
 					totalCount = c
@@ -2145,6 +2215,7 @@ func (s *RDBLogStore) listSelectColumns() string {
 		"user_id", "user_name", "user_email", "team_id", "team_name", "customer_id", "customer_name",
 		"business_unit_id", "business_unit_name",
 		"team_ids", "team_names", "customer_ids", "customer_names", "business_unit_ids", "business_unit_names",
+		"entity_ids",
 		"project_id", "project_name",
 		"user_agent", "app", "client_ip",
 		"speech_input", "transcription_input", "image_generation_input",
@@ -2385,7 +2456,7 @@ func (s *RDBLogStore) GetStats(ctx context.Context, filters SearchFilters) (*Sea
 	// the raw table even if matview-eligible, so /api/logs/stats stays
 	// consistent with the real-time /api/logs row list. See
 	// canUseMatViewForFreshAggregate.
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewForFreshAggregate(filters) {
+	if s.db.Dialector.Name() == "postgres" && s.canServeFreshAggregate(ctx, filters) {
 		if stats, err := s.getStatsFromMatView(ctx, filters); !s.fallBackToRaw(err) {
 			return stats, err
 		}
@@ -3576,7 +3647,7 @@ func (s *RDBLogStore) buildLatencyHistogramResult(ctx context.Context, computedB
 // buckets, which visibly inflates rankings against the raw-path stats and
 // cost-histogram totals shown on the same dashboard.
 func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilters) (*ModelRankingResult, error) {
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewForFreshAggregate(filters) {
+	if s.db.Dialector.Name() == "postgres" && s.canServeFreshAggregate(ctx, filters) {
 		if res, err := s.getModelRankingsFromMatView(ctx, filters); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -3777,7 +3848,7 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 // buckets, which visibly inflates rankings against the raw-path stats and
 // cost-histogram totals shown on the same dashboard.
 func (s *RDBLogStore) GetUserRankings(ctx context.Context, filters SearchFilters) (*UserRankingResult, error) {
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewForFreshAggregate(filters) {
+	if s.db.Dialector.Name() == "postgres" && s.canServeFreshAggregate(ctx, filters) {
 		if res, err := s.getUserRankingsFromMatView(ctx, filters); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -3899,7 +3970,7 @@ func (s *RDBLogStore) GetUserRankings(ctx context.Context, filters SearchFilters
 // from the raw table, so the totals stay exactly inside the window; everything else
 // reads the raw logs table with the same status and user filters as GetUserRankings.
 func (s *RDBLogStore) GetUserSpend(ctx context.Context, filters SearchFilters) ([]UserSpendEntry, error) {
-	if s.db.Dialector.Name() == "postgres" && s.canUseMatViewForFreshAggregate(filters) &&
+	if s.db.Dialector.Name() == "postgres" && s.canServeFreshAggregate(ctx, filters) &&
 		!isDegenerateHybridWindow(filters.StartTime, filters.EndTime) {
 		entries, err := s.getUserSpendHybrid(ctx, filters)
 		if !s.fallBackToRaw(err) {
@@ -3979,6 +4050,13 @@ func userSpendEntries(totals map[string]float64) []UserSpendEntry {
 
 // GetDimensionRankings returns entities ranked by usage with trend comparison, grouped by the given dimension.
 func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFilters, dimension RankingDimension) (*DimensionRankingResult, error) {
+	// "entity:<type>" ranks one entity type's records; the built-in types keep their column path.
+	if entityType, ok := EntityTypeOfRankingDimension(dimension); ok {
+		if builtin, isBuiltin := builtinEntityRankingDimensions[entityType]; isBuiltin {
+			return s.GetDimensionRankings(ctx, filters, builtin)
+		}
+		return s.getEntityRankings(ctx, filters, dimension, entityType)
+	}
 	// error_type / error_code / fail_reason / guardrail_rule / guardrail_action
 	// have no real column behind them (see jsonfielddimensions.go) and diverge
 	// enough from the rollup dimensions below - no matview path, no Unassigned
@@ -4009,7 +4087,7 @@ func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFi
 	// cost-histogram totals shown on the same dashboard. Bucketed dimensions
 	// always use the raw path — the matview reader has neither an Unassigned
 	// bucket nor the array columns the fan-out needs.
-	if !src.Bucketed && !dimensionColumns[dimension].RawOnly && s.db.Dialector.Name() == "postgres" && s.canUseMatViewForFreshAggregate(filters) {
+	if !src.Bucketed && !dimensionColumns[dimension].RawOnly && s.db.Dialector.Name() == "postgres" && s.canServeFreshAggregate(ctx, filters) {
 		if res, err := s.getDimensionRankingsFromMatView(ctx, filters, dimension); !s.fallBackToRaw(err) {
 			return res, err
 		}
@@ -4052,9 +4130,13 @@ func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFi
 		return nil, fmt.Errorf("failed to get dimension rankings for %s: %w", dimension, err)
 	}
 
-	hidden, hasHidden, err := s.hiddenDimensionTotals(ctx, src, idCol, filters)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get hidden dimension totals for %s: %w", dimension, err)
+	var hidden dimensionTotals
+	var hasHidden bool
+	if src.Bucketed {
+		var err error
+		if hidden, hasHidden, err = s.hiddenDimensionTotals(ctx, src, idCol, filters); err != nil {
+			return nil, fmt.Errorf("failed to get hidden dimension totals for %s: %w", dimension, err)
+		}
 	}
 
 	if len(currentResults) == 0 && !hasHidden {
@@ -6094,6 +6176,10 @@ func (s *RDBLogStore) applyMCPFilters(baseQuery *gorm.DB, filters MCPToolLogSear
 		sql, args := dimensionMembershipFilterSQL(s.db.Dialector.Name(), "business_unit_id", "business_unit_ids", filters.BusinessUnitIDs)
 		baseQuery = baseQuery.Where(sql, args...)
 	}
+	if len(filters.EntityIDs) > 0 {
+		sql, args := entityIDsFilterSQL(s.db.Dialector.Name(), filters.EntityIDs)
+		baseQuery = baseQuery.Where(sql, args...)
+	}
 	if len(filters.ProjectIDs) > 0 {
 		sql, args := scalarDimensionFilterSQL("project_id", filters.ProjectIDs)
 		baseQuery = baseQuery.Where(sql, args...)
@@ -6319,7 +6405,7 @@ func (s *RDBLogStore) ListAgentLogHistory(ctx context.Context, filter AgentLogHi
 		orderClause = "latency " + direction + " NULLS LAST, id " + direction
 	}
 	inputPreview := fmt.Sprintf("substr(request_body, 1, %d) AS input", maxA2APayloadPreviewRunes)
-	if err := query.Select("id", "timestamp", "record_kind", "operation", "status", "agent_name", "user_id", "user_name", "virtual_key_id", "virtual_key_name", "team_id", "team_name", "team_ids", "team_names", "customer_id", "customer_name", "customer_ids", "customer_names", "business_unit_id", "business_unit_name", "business_unit_ids", "business_unit_names", "project_id", "project_name", "budget_ids", "rate_limit_ids", "request_id", "trace_id", "task_id", "context_id", "message_id", "request_message_id", "response_message_id", "artifact_id", "push_config_id", "caller_correlation_id", "delivery_id", "attempt_id", "event_sequence", "event_type", "task_state", "downstream_transport", "upstream_transport", "latency", "upstream_latency", "overhead_latency", "overhead_breakdown", "content_type", inputPreview).Order(orderClause).Offset(pagination.Offset).Limit(pagination.Limit).Scan(&rows).Error; err != nil {
+	if err := query.Select("id", "timestamp", "record_kind", "operation", "status", "agent_name", "user_id", "user_name", "virtual_key_id", "virtual_key_name", "team_id", "team_name", "team_ids", "team_names", "customer_id", "customer_name", "customer_ids", "customer_names", "business_unit_id", "business_unit_name", "business_unit_ids", "business_unit_names", "entity_ids", "project_id", "project_name", "budget_ids", "rate_limit_ids", "request_id", "trace_id", "task_id", "context_id", "message_id", "request_message_id", "response_message_id", "artifact_id", "push_config_id", "caller_correlation_id", "delivery_id", "attempt_id", "event_sequence", "event_type", "task_state", "downstream_transport", "upstream_transport", "latency", "upstream_latency", "overhead_latency", "overhead_breakdown", "content_type", inputPreview).Order(orderClause).Offset(pagination.Offset).Limit(pagination.Limit).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	for i := range rows {
@@ -6468,6 +6554,7 @@ func deserializeAgentSummaryGovernance(row *AgentLogSummary) {
 		TeamIDs: row.TeamIDsStored, TeamNames: row.TeamNamesStored,
 		CustomerIDs: row.CustomerIDsStored, CustomerNames: row.CustomerNamesStored,
 		BusinessUnitIDs: row.BusinessUnitIDsStored, BusinessUnitNames: row.BusinessUnitNamesStored,
+		EntityIDs: row.EntityIDsStored,
 		BudgetIDs: row.BudgetIDsStored, RateLimitIDs: row.RateLimitIDsStored,
 	}
 	if row.OverheadBreakdownStored != nil {
@@ -6477,6 +6564,7 @@ func deserializeAgentSummaryGovernance(row *AgentLogSummary) {
 	row.TeamIDs, row.TeamNames = entry.TeamIDsParsed, entry.TeamNamesParsed
 	row.CustomerIDs, row.CustomerNames = entry.CustomerIDsParsed, entry.CustomerNamesParsed
 	row.BusinessUnitIDs, row.BusinessUnitNames = entry.BusinessUnitIDsParsed, entry.BusinessUnitNamesParsed
+	row.EntityIDs = entry.EntityIDsParsed
 	row.BudgetIDs, row.RateLimitIDs = entry.BudgetIDsParsed, entry.RateLimitIDsParsed
 	row.OverheadBreakdown = entry.OverheadBreakdownParsed
 }
@@ -6593,6 +6681,10 @@ func (s *RDBLogStore) applyAgentHistoryFilters(query *gorm.DB, filter AgentLogHi
 			continue
 		}
 		sql, args := dimensionMembershipFilterSQL(s.db.Dialector.Name(), dimension.scalar, dimension.array, dimension.values)
+		query = query.Where(sql, args...)
+	}
+	if len(filter.EntityIDs) > 0 {
+		sql, args := entityIDsFilterSQL(s.db.Dialector.Name(), filter.EntityIDs)
 		query = query.Where(sql, args...)
 	}
 	if filter.StartTime != nil {
@@ -7762,13 +7854,10 @@ type dimensionTotals struct {
 }
 
 // hiddenDimensionTotals sums the caller's rows in the window whose id on this
-// dimension it may not be shown, which become the Other ranking row. ok is
-// false when nothing is hidden.
+// dimension it may not be shown, which become the Other ranking row. idCol is
+// the dimension the ceiling is looked up by. ok is false when nothing is hidden.
 func (s *RDBLogStore) hiddenDimensionTotals(ctx context.Context, src dimensionReadSource, idCol string, filters SearchFilters) (dimensionTotals, bool, error) {
 	var totals dimensionTotals
-	if !src.Bucketed {
-		return totals, false, nil
-	}
 	q := src.base(s.scopedLogsDB(ctx))
 	q = s.applyFilters(q, filters)
 	q = q.Where("status IN ?", terminalLogStatuses)
