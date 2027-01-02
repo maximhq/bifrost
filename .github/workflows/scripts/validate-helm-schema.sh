@@ -82,30 +82,17 @@ else
   echo "✅ Rate limits required fields match: [$CONFIG_RATELIMIT_REQUIRED]"
 fi
 
-# Check governance.customers required fields
-CONFIG_CUSTOMER_REQUIRED=$(jq -r '.properties.governance.properties.customers.items.required // [] | sort | join(",")' "$CONFIG_SCHEMA" 2>/dev/null || echo "")
-HELM_CUSTOMER_REQUIRED=$(jq -r '.properties.bifrost.properties.governance.properties.customers.items.required // [] | sort | join(",")' "$HELM_SCHEMA" 2>/dev/null || echo "")
+# Check governance.entities required fields (one section per entity type)
+CONFIG_ENTITY_REQUIRED=$(jq -r '.properties.governance.properties.entities.additionalProperties.items.required // [] | sort | join(",")' "$CONFIG_SCHEMA" 2>/dev/null || echo "")
+HELM_ENTITY_REQUIRED=$(jq -r '.properties.bifrost.properties.governance.properties.entities.additionalProperties.items.required // [] | sort | join(",")' "$HELM_SCHEMA" 2>/dev/null || echo "")
 
-if [ "$CONFIG_CUSTOMER_REQUIRED" != "$HELM_CUSTOMER_REQUIRED" ]; then
-  echo "❌ Customer required fields mismatch:"
-  echo "   Config: [$CONFIG_CUSTOMER_REQUIRED]"
-  echo "   Helm:   [$HELM_CUSTOMER_REQUIRED]"
+if [ -z "$CONFIG_ENTITY_REQUIRED" ] || [ "$CONFIG_ENTITY_REQUIRED" != "$HELM_ENTITY_REQUIRED" ]; then
+  echo "❌ Entity required fields mismatch:"
+  echo "   Config: [$CONFIG_ENTITY_REQUIRED]"
+  echo "   Helm:   [$HELM_ENTITY_REQUIRED]"
   ERRORS=$((ERRORS + 1))
 else
-  echo "✅ Customer required fields match: [$CONFIG_CUSTOMER_REQUIRED]"
-fi
-
-# Check governance.teams required fields
-CONFIG_TEAM_REQUIRED=$(jq -r '.properties.governance.properties.teams.items.required // [] | sort | join(",")' "$CONFIG_SCHEMA" 2>/dev/null || echo "")
-HELM_TEAM_REQUIRED=$(jq -r '.properties.bifrost.properties.governance.properties.teams.items.required // [] | sort | join(",")' "$HELM_SCHEMA" 2>/dev/null || echo "")
-
-if [ "$CONFIG_TEAM_REQUIRED" != "$HELM_TEAM_REQUIRED" ]; then
-  echo "❌ Team required fields mismatch:"
-  echo "   Config: [$CONFIG_TEAM_REQUIRED]"
-  echo "   Helm:   [$HELM_TEAM_REQUIRED]"
-  ERRORS=$((ERRORS + 1))
-else
-  echo "✅ Team required fields match: [$CONFIG_TEAM_REQUIRED]"
+  echo "✅ Entity required fields match: [$CONFIG_ENTITY_REQUIRED]"
 fi
 
 # Check governance.virtual_keys required fields
