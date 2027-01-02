@@ -8,6 +8,7 @@ import { UserAccessProfile } from "@enterprise/lib/types/accessProfile";
 import { User } from "@enterprise/lib/types/user";
 import {
 	allProfilesSpent,
+	hasEntityOwner,
 	hasProfileRateLimit,
 	payingProfiles,
 	profileBudgetLines,
@@ -38,7 +39,7 @@ export type VirtualKeyAssignee = Pick<User, "id" | "name" | "email">;
  * resolve for a whole page at a time. The per-VK /users request is only a fallback for rows
  * that came from a path which does not populate that field, so the common case costs no extra
  * request per row. Either source yields at most one user: the enterprise schema enforces a
- * uniqueIndex on TableVirtualKeyUser.virtual_key_id.
+ * key's single owner.
  */
 export function useVirtualKeyUsage(vk: VirtualKey | null | undefined): {
 	assignedUsers: VirtualKeyAssignee[];
@@ -100,7 +101,7 @@ export function useVirtualKeyUsage(vk: VirtualKey | null | undefined): {
 	// managingProfile, for the same reason isManagedByProfile is: see resolveDisplayRateLimit.
 	const displayRateLimit: RateLimit | undefined = resolveDisplayRateLimit({
 		isManagedByProfile,
-		isEntityGoverned: assignedUsers.length === 0 && !!(vk?.team_id || vk?.customer_id || vk?.business_unit_id),
+		isEntityGoverned: assignedUsers.length === 0 && hasEntityOwner(vk),
 		profileRateLimit: apRL,
 		vkRateLimit: vk?.rate_limit,
 	});

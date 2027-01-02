@@ -12,21 +12,15 @@ import {
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { VirtualKeyListItem } from "@/components/virtualKeyListItem";
+import { useEntityTypes } from "@/hooks/useEntityTypes";
 import { useGetVirtualKeyQuery, useLazyGetVirtualKeyQuery } from "@/lib/store";
+import { OWNER_TYPE_USER } from "@/lib/types/entities";
 import VirtualMcpAccessProfiles from "@enterprise/components/virtual-mcps/virtualMcpAccessProfiles";
 import { Plus } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import type { ParseKeys } from "i18next";
 import { toast } from "sonner";
 import { type PickedVirtualKey, type VirtualKeyOwner, resolvePickedVirtualKey } from "./virtualMcpAccessTab.utils";
-
-const OWNER_KIND_KEYS: Record<VirtualKeyOwner["kind"], ParseKeys<"mcp">> = {
-	team: "virtualMcps.access.ownerKind.team",
-	"business unit": "virtualMcps.access.ownerKind.businessUnit",
-	customer: "virtualMcps.access.ownerKind.customer",
-	user: "virtualMcps.access.ownerKind.user",
-};
 
 interface VirtualMCPAccessTabProps {
 	vmcpId: number;
@@ -43,6 +37,7 @@ interface VirtualMCPAccessTabProps {
 export default function VirtualMCPAccessTab({ vmcpId, value, onChange, isCreate, active, stagedCreate = false }: VirtualMCPAccessTabProps) {
 	const { t } = useTranslation("mcp");
 	const { t: tCommon } = useTranslation("common");
+	const { typeOf } = useEntityTypes();
 	// A user's access-profile managed key derives its MCP access from that profile, so it cannot be
 	// assigned directly here (the picker excludes it and the API rejects it too). A key a team, business
 	// unit or customer owns can be, and so can one assigned to a user, after a confirmation that names
@@ -160,7 +155,10 @@ export default function VirtualMCPAccessTab({ vmcpId, value, onChange, isCreate,
 									ns="mcp"
 									values={{
 										name: pendingOwnedVk.name,
-										kind: t(OWNER_KIND_KEYS[pendingOwnedVk.owner.kind]),
+										kind:
+											pendingOwnedVk.owner.type === OWNER_TYPE_USER
+												? t("virtualMcps.access.ownerKind.user")
+												: (typeOf(pendingOwnedVk.owner.type)?.name ?? pendingOwnedVk.owner.type).toLowerCase(),
 										owner: pendingOwnedVk.owner.name,
 									}}
 									components={{ strong: <strong /> }}
