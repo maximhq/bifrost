@@ -62,6 +62,11 @@ describe("scopeNoun", () => {
 		expect(scopeNoun("virtual_key", t)).toBe("routing.scopeVirtualKey");
 	});
 
+	test("names an entity type scope by its type, falling back to the slug", () => {
+		expect(scopeNoun("region", t, "Region")).toBe("Region");
+		expect(scopeNoun("region", t)).toBe("region");
+	});
+
 	test("gives each scope its own name, so a missing-entity error says which one", () => {
 		const nouns = ["team", "customer", "user", "virtual_key"].map((scope) => scopeNoun(scope, t));
 		expect(new Set(nouns).size).toBe(4);
