@@ -850,7 +850,11 @@ func stripClientRawFields(ctx *schemas.BifrostContext, resp *schemas.BifrostResp
 func (bifrost *Bifrost) listLastKnownModels(ctx *schemas.BifrostContext, pollRequestID string, req *schemas.BifrostListModelsRequest, pollErr *schemas.BifrostError) *schemas.BifrostListModelsResponse {
 	// A poll that ended with the caller's own context keeps its error. The deadline is compared
 	// too: the poll's context shares it, and its timer can fire before ctx records its own end.
-	if deadline, ok := ctx.Deadline(); ctx.Err() != nil || ok && !time.Now().Before(deadline) {
+	callerEnded := func() bool {
+		deadline, ok := ctx.Deadline()
+		return ctx.Err() != nil || ok && !time.Now().Before(deadline)
+	}
+	if callerEnded() {
 		return nil
 	}
 	// The abandoned poll's worker may still read req, and the pass's pre-hooks may write the
@@ -882,7 +886,8 @@ func (bifrost *Bifrost) listLastKnownModels(ctx *schemas.BifrostContext, pollReq
 		bifrost.logger.Warn("last-known pass %s for provider %s (poll %s) failed: %s", passRequestID, req.Provider, pollRequestID, err.GetErrorString())
 		return nil
 	}
-	if resp == nil {
+	// The caller's context can also end while the pass's hooks run.
+	if resp == nil || callerEnded() {
 		return nil
 	}
 	bifrost.logger.Warn("last-known pass %s serving %d catalog models for provider %s after its live poll %s failed: %s", passRequestID, len(resp.Data), req.Provider, pollRequestID, pollErr.GetErrorString())

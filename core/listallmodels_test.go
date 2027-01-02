@@ -1760,6 +1760,11 @@ func TestListAllModelsLastKnownPassRunsOnlyWhenTheWorkerDidNotTryTheCatalog(t *t
 					t.Fatalf("last-known model groq/%s missing from aggregate; got %v", name, modelIDs(resp))
 				}
 			}
+			if !slices.ContainsFunc(resp.KeyStatuses, func(ks schemas.KeyStatus) bool {
+				return ks.Provider == schemas.Groq && ks.Status == schemas.KeyStatusListModelsFailed && ks.Error != nil
+			}) {
+				t.Fatalf("want groq's list_models_failed status with the poll's error; got %+v", resp.KeyStatuses)
+			}
 			recorder.mu.Lock()
 			rows := len(recorder.ids[schemas.Groq])
 			recorder.mu.Unlock()
@@ -1844,6 +1849,20 @@ func TestListAllModelsRunsNoLastKnownPassAfterTheCallersContextEnds(t *testing.T
 	}
 }
 
+// A caller that cancels while the last-known pass runs gets the poll's error, not catalog models.
+func TestListAllModelsDropsTheLastKnownPassWhenTheCallerCancelsDuringIt(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	client, _ := hangingListModelsClient(t, &passAnswerPlugin{listModelsErrorPoll: listModelsErrorPoll{provider: schemas.Groq}, onPass: ctx.Cancel})
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	if bfErr == nil {
+		t.Fatalf("want the poll's error; got models %v", modelIDs(resp))
+	}
+	if got := bfErr.GetErrorString(); got != "poll refused by plugin" {
+		t.Fatalf("error = %q, want the poll's", got)
+	}
+}
+
 // lookupSignalCatalog records that groq's listing was read.
 type lookupSignalCatalog struct {
 	staticListerCatalog
@@ -1925,11 +1944,15 @@ func TestListAllModelsRunsTheLastKnownPassWhenTheWorkersCatalogMissWasNotDeliver
 type passAnswerPlugin struct {
 	listModelsErrorPoll
 	statuses []schemas.KeyStatus
+	onPass   func() // runs before the answer, when set
 }
 
 func (p *passAnswerPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
 	if parent, _ := ctx.Value(schemas.BifrostContextKeyParentRequestID).(string); parent == "" {
 		return p.listModelsErrorPoll.PreLLMHook(ctx, req)
+	}
+	if p.onPass != nil {
+		p.onPass()
 	}
 	return req, &schemas.LLMPluginShortCircuit{Response: &schemas.BifrostResponse{ListModelsResponse: &schemas.BifrostListModelsResponse{
 		Data:        []schemas.Model{{ID: "groq/plugin-model"}},
