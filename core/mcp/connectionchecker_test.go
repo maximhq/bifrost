@@ -67,6 +67,7 @@ func storedTools(manager *MCPManager, clientID string) map[string]schemas.ChatTo
 func TestPerformCheck_NilConn_PerUserOAuth_AttemptsAdminDiscovery(t *testing.T) {
 	cred := &fakeAdminCredStore{err: errors.New("admin credential unavailable")}
 	manager := &MCPManager{
+		ctx:            context.Background(),
 		discoveryStore: NewDiscoveryStore(nil, nil),
 		credStore:      cred,
 		logger:         &MockLogger{},
@@ -97,6 +98,7 @@ func TestPerformCheck_NilConn_PerUserOAuth_AttemptsAdminDiscovery(t *testing.T) 
 func TestPerformCheck_NilConn_PerUserHeaders_AttemptsAdminDiscovery(t *testing.T) {
 	cred := &fakeAdminCredStore{err: errors.New("admin credential unavailable")}
 	manager := &MCPManager{
+		ctx:            context.Background(),
 		discoveryStore: NewDiscoveryStore(nil, nil),
 		credStore:      cred,
 		logger:         &MockLogger{},
@@ -168,6 +170,7 @@ func TestPerformCheck_NilConn_SharedAuthType_PerCall_SuccessUpdatesToolMap(t *te
 
 			cred := &fakeAdminCredStore{headers: http.Header{"Authorization": []string{"Bearer shared-token"}}}
 			manager := &MCPManager{
+				ctx:            context.Background(),
 				discoveryStore: NewDiscoveryStore(nil, nil),
 				credStore:      cred,
 				logger:         &MockLogger{},
@@ -240,6 +243,7 @@ func TestPerformCheck_NilConn_PerUserOAuth_SuccessUpdatesToolMap(t *testing.T) {
 
 	cred := &fakeAdminCredStore{headers: http.Header{"Authorization": []string{"Bearer admin-token"}}}
 	manager := &MCPManager{
+		ctx:            context.Background(),
 		discoveryStore: NewDiscoveryStore(nil, nil),
 		credStore:      cred,
 		logger:         &MockLogger{},
@@ -273,6 +277,7 @@ func TestPerformCheck_NilConn_PerUserOAuth_SuccessUpdatesToolMap(t *testing.T) {
 // client's current one, mirroring writeBackTools' own guard exactly.
 func TestSetState_StaleGeneration_DoesNotOverwriteState(t *testing.T) {
 	manager := &MCPManager{
+		ctx:            context.Background(),
 		discoveryStore: NewDiscoveryStore(nil, nil),
 		logger:         &MockLogger{},
 		account:        newTestAccount(),
@@ -689,5 +694,54 @@ func TestPerformCheck_PerCall_CredentialChangeDuringCheck_DropsTheOldResult(t *t
 				assert.Contains(t, storedTools(manager, config.ID), "stale-newer_tool", "a check from the current record installs its result")
 			})
 		}
+	}
+}
+
+// TestConnectConfiguredClientsAfterCleanupDoesNotRecover covers late boot dials:
+// a canceled manager must not turn AddClient's error into a new client and checker.
+func TestConnectConfiguredClientsAfterCleanupDoesNotRecover(t *testing.T) {
+	config := &schemas.MCPClientConfig{
+		ID: "cleaned-up-boot", Name: "matrix", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:1"), NeedsSessionStickiness: schemas.Ptr(true),
+	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	require.NoError(t, m.Cleanup())
+
+	m.ConnectConfiguredClients(context.Background(), nil)
+
+	_, exists := snapshotClientState(m, config.ID)
+	assert.False(t, exists, "boot recovery must not restore a client after cleanup")
+	assert.Nil(t, registeredChecker(m, config.ID), "boot recovery must not restart a checker after cleanup")
+}
+
+// TestClientConnectionCheckerDoesNotStartAfterCleanup covers both sides of the
+// registration/start split, including Start delayed past StopAll.
+func TestClientConnectionCheckerDoesNotStartAfterCleanup(t *testing.T) {
+	for _, mode := range []string{"registration", "start after StopAll"} {
+		t.Run(mode, func(t *testing.T) {
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+			t.Cleanup(func() { _ = m.Cleanup() })
+			state, config := newSyncTestClientState("cleaned-up-checker", "matrix", schemas.MCPAuthTypeHeaders)
+			putClient(m, state)
+			checker := NewClientConnectionChecker(m, config.ID, time.Hour, false, &MockLogger{})
+			t.Cleanup(checker.Stop)
+			if mode == "start after StopAll" {
+				m.checkerManager.checkers[config.ID] = checker
+			}
+			// Model cleanup between canceling its contexts and clearing clientMap,
+			// including a registered checker whose Start call was delayed until after StopAll.
+			m.cancel()
+			m.checkerManager.StopAll()
+
+			if mode == "registration" {
+				m.checkerManager.StartChecking(checker)
+			} else {
+				checker.Start()
+			}
+
+			assert.Nil(t, registeredChecker(m, config.ID), "cleanup must prevent late checker registration")
+			assert.False(t, checkerRunning(checker), "cleanup must prevent a delayed checker start")
+		})
 	}
 }

@@ -6,7 +6,8 @@ import (
 )
 
 // rejectAgentSecretReferencesIfAuthBypassed prevents unauthenticated callers
-// from directing gateway-owned env/vault credentials to a URL they control.
+// from directing gateway-owned env/vault credentials, or requests signed with
+// Bifrost's own AWS identity, to a URL they control.
 // Literal credentials and operator-provisioned config.json remain supported.
 func rejectAgentSecretReferencesIfAuthBypassed(ctx *fasthttp.RequestCtx, auths ...*schemas.UpstreamAuth) bool {
 	if bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); !bypassed {
@@ -15,6 +16,10 @@ func rejectAgentSecretReferencesIfAuthBypassed(ctx *fasthttp.RequestCtx, auths .
 	for _, auth := range auths {
 		if auth == nil {
 			continue
+		}
+		if auth.UsesAWSSigV4() || auth.AWSSigV4 != nil {
+			sendAgentGatewayError(ctx, fasthttp.StatusForbidden, "Using aws_sigv4 authentication requires dashboard authentication, because it signs requests with Bifrost's own AWS identity; provision agents through config.json when dashboard authentication is disabled")
+			return true
 		}
 		var values []*schemas.SecretVar
 		for _, value := range auth.Headers {

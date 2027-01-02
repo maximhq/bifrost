@@ -391,7 +391,7 @@ func TestCacheHitLabelsFollowEachProfile(t *testing.T) {
 // BenchmarkPerKeyFootprint measures what one more virtual key costs one profile's metrics exporter:
 // heap retained by its series, the data points and bytes it adds to an export, and the memory and
 // time one export needs. Run it with -benchtime=1x; ns/op is not reported because one iteration is
-// the whole population. OTEL_GO_X_CARDINALITY_LIMIT changes the SDK's limit on series per metric.
+// the whole population. The SDK keeps 2000 series per metric by default.
 func BenchmarkPerKeyFootprint(b *testing.B) {
 	keys := footprintKeyCount(b)
 	p := &OtelPlugin{}
@@ -499,12 +499,13 @@ func (l *warnRecorder) Warn(msg string, args ...any) {
 // An export that carries the SDK's overflow series is reported once, naming the metrics, and an
 // export under the limit is not reported at all.
 func TestExportWarnsWhenLabelSetsOverflow(t *testing.T) {
-	t.Setenv("OTEL_GO_X_CARDINALITY_LIMIT", "3")
+	// The SDK keeps 2000 series per metric by default and folds the rest into its overflow series.
+	const sdkCardinalityLimit = 2000
 	for _, tc := range []struct {
 		name string
 		keys int
 		want bool
-	}{{"under the limit", 2, false}, {"over the limit", 5, true}} {
+	}{{"under the limit", 2, false}, {"over the limit", sdkCardinalityLimit + 5, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newFootprintCollector()
 			defer c.Close()

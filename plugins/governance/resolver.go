@@ -175,8 +175,8 @@ func (r *BudgetResolver) evaluateAccess(ctx *schemas.BifrostContext, evaluationR
 		// key, or a bearer that is the credential itself), reaches the provider as written: no key
 		// alias is resolved for it, so it is held to its literal name.
 		modelAccess := access
-		if evaluationRequest.LiteralModel || hasDirectKeyAuth(ctx) || bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipKeySelection) {
-			modelAccess = r.literalAccess(access)
+		if evaluationRequest.LiteralModel || runsAsWritten(ctx) {
+			modelAccess = literalAccessFor(access, r.modelCatalog, r.live, isCallerCredentialUsed(ctx, r.live, provider, requestType))
 		}
 		if !modelAccess.IsModelAllowed(string(provider), model) {
 			return &EvaluationResult{
@@ -324,25 +324,25 @@ func reasonFromErr(err error, decision Decision) string {
 	return fmt.Sprintf("policy violation (%s)", decision)
 }
 
-// literalAccess is access matched without key aliases, for a model that reaches the provider as
-// written. See literalAccessFor.
-func (r *BudgetResolver) literalAccess(access schemas.Access) schemas.Access {
-	return literalAccessFor(access, r.modelCatalog, r.live)
-}
-
 // literalAccessFor rebuilds access without the alias-target source, so a blacklist on a model the name
 // would become through a key alias does not refuse a name that is never resolved. The matcher resolves
 // the provider's configuration as GovernancePlugin.modelMatcher does, so the custom-provider exemption
 // still applies, but passes no keys: key aliases are the only thing IsModelAllowedForProvider reads
-// them for. Without a catalog names match as written. Admission and limit settlement both use it, so
-// a literal request answers to the permits that admitted it.
-func literalAccessFor(access schemas.Access, catalog *modelcatalog.ModelCatalog, live *livestore.Store) schemas.Access {
+// them for. Without a catalog names match as written.
+//
+// callerCredential says the caller's own credential serves the request (see isCallerCredentialUsed).
+// An unrestricted allowlist then allows every model: the catalog answers one with what the configured
+// keys can serve, and none of them is used. Explicit lists and blacklists are matched as always.
+func literalAccessFor(access schemas.Access, catalog *modelcatalog.ModelCatalog, live *livestore.Store, callerCredential bool) schemas.Access {
 	if access == nil {
 		return nil
 	}
 	var matcher grant.ModelMatcher
 	if catalog != nil {
 		matcher = func(provider, model string, allowed []string) bool {
+			if callerCredential && schemas.WhiteList(allowed).IsUnrestricted() {
+				return true
+			}
 			var providerConfig *configstore.ProviderConfig
 			if stored, ok := live.Collections.Providers.Get(provider); ok {
 				config := stored.Config

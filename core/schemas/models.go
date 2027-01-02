@@ -240,6 +240,7 @@ type ModelReasoning struct {
 	DefaultEnabled   *bool    `json:"default_enabled,omitempty"`
 	SupportedEfforts []string `json:"supported_efforts,omitempty"`
 	DefaultEffort    *string  `json:"default_effort,omitempty"`
+	Supported        *bool    `json:"supported,omitempty"` // provider-reported reasoning support (Gemini "thinking")
 }
 
 // paginationCursor represents the internal cursor structure for pagination.

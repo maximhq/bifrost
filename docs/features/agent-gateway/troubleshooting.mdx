@@ -88,6 +88,13 @@ Use **Configure manually** under request authentication. Supply the credential y
 
 If forwarding and runtime authentication use the same header, choose which value should win. See [header collisions](./authentication#if-both-use-the-same-header).
 
+## An agent on AWS refuses signed requests
+
+- **"Bifrost could not get AWS credentials for this agent"**: callers see only this message. The reason AWS gave is in the Bifrost server log. For the card credentials, **Fetch** in the agent's form shows it too. Without a role, check the Pod Identity association, IRSA annotation, instance profile or environment variables. With a role, check that its trust policy allows Bifrost's identity, that the external ID matches, and that any `env.` or `vault.` reference still resolves: Bifrost does not sign without a role you configured.
+- **AWS answers 403**: check that the region matches the runtime, that the ARN in the card URL is percent-encoded, and that the identity has `bedrock-agentcore:GetAgentCard` and `bedrock-agentcore:InvokeAgentRuntime` on both the runtime and its endpoints. The server log has the reason AWS gave for agents that use `HTTP+JSON`. A clock more than five minutes off also invalidates signatures.
+- **"A2A version '0.3' is not supported"**: the runtime does not pass `A2A-Version` to your agent. Add it to the runtime's request header allowlist.
+- **The agent forgets earlier messages**: requests are reaching different runtime sessions. See [keep a conversation together](./authentication#keep-a-conversation-together).
+
 ## The task failed but the request succeeded
 
 An A2A task's state and a gateway operation's status describe different outcomes. Open the conversation, read the failed or rejected task's status message, then inspect its correlated LLM and MCP logs. Task-state filters apply where the row records a state; a SendMessage operation can expose the state only in its returned task payload.

@@ -199,6 +199,8 @@ func TestTypesafeSystemOneMultipartParserRejections(t *testing.T) {
 		ctx, native := systemOneMultipart(t, parts...)
 		if err := parseTypesafeSystemOneRequest(ctx, native); err == nil {
 			t.Errorf("%s: expected an error", name)
+		} else if name == "missing part" && err.Error() != `asset "r-a" names part "gone", which the request does not carry` {
+			t.Errorf("%s: unexpected parser error: %v", name, err)
 		}
 	}
 }

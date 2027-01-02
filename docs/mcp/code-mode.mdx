@@ -443,25 +443,42 @@ at most 200 characters, and is sent to the model on every request that reaches t
 ### 1. listToolFiles
 
 Lists all available virtual `.pyi` stub files for connected code mode servers. Its description
-carries the catalogue above.
+carries the catalogue above. The reply, and the `readToolFile` and `getToolDocs` replies below, come
+back wrapped in a Markdown code fence (on `/v1/mcp/tool/execute` too), so their `#` comment lines are
+not rendered as headings. The fence is longer than any backtick run in the content.
 
 **Example output (Server-level binding):**
-```
+````text
+```text
+# Workflow: listToolFiles -> readToolFile -> (optional) getToolDocs -> executeToolCode
+# Read the server .pyi file before executeToolCode to confirm exact tool names and parameters.
+# Servers with their own usage instructions: youtube. Read their .pyi before calling their tools.
+
 servers/
-  youtube.pyi
   filesystem.pyi
+  youtube.pyi
 ```
+````
 
 **Example output (Tool-level binding):**
-```
+````text
+```text
+# Workflow: listToolFiles -> readToolFile -> (optional) getToolDocs -> executeToolCode
+# Filenames below use the exact canonical tool identifiers available in executeToolCode.
+# Still call readToolFile before executeToolCode to confirm parameters and return shape.
+# Servers with their own usage instructions: youtube. Read their .pyi before calling their tools.
+
 servers/
-  youtube/
-    search.pyi
-    get_video.pyi
   filesystem/
     read_file.pyi
     write_file.pyi
+  youtube/
+    get_video.pyi
+    search.pyi
 ```
+````
+
+A file name is the tool's callable name in `executeToolCode`. When two tool names on one server normalize to the same identifier (`get-user` and `get_user` both become `get_user`), the tool whose name already is that identifier keeps it and the other gets the smallest free `_2`, `_3`, ... suffix (`get_user_2`). Its file, its `def` name and its `getToolDocs` name all use that callable name.
 
 ### 2. readToolFile
 
@@ -473,13 +490,18 @@ Reads a virtual `.pyi` file to get compact Python function signatures for tools.
 - `endLine` (optional): 1-based ending line for partial reads
 
 **Example output:**
+````text
 ```python
+# Total lines: 17 (complete)
 # youtube server tools
 # Usage: youtube.tool_name(param=value)
+# The def names below are the exact callable names to use in executeToolCode.
+# Read this file before executeToolCode to confirm parameters and return shape.
 # Results: the decoded JSON when the server sends JSON (a dict or list, or a number, bool or None), otherwise a str.
 # json.decode(s) parses a str that holds JSON; plain text raises.
 # A call that fails returns an error value: check hasattr(r, "error"); r.error holds the message, and fail(r.error) stops the run.
 # For detailed docs: use getToolDocs(server="youtube", tool="tool_name")
+# Note: Descriptions may be truncated. Use getToolDocs for full details.
 #
 # ---- server instructions (from the upstream handshake) ----
 # Prefer search for discovery; call get_video only with an id search returned.
@@ -488,6 +510,12 @@ Reads a virtual `.pyi` file to get compact Python function signatures for tools.
 def search(query: str, maxResults: int = None) -> dict:  # Search for videos
 def get_video(id: str) -> dict:  # Get video details
 ```
+````
+
+The first line counts the lines of the file, itself included. `(complete)` means the reply holds
+the whole file, so there is nothing left to page through. A read with `startLine`/`endLine`
+returns only the requested lines; when the range includes line 1, that line names the range
+instead, for example `# Lines 1-3 of 17`.
 
 If the server described how its tools should be used when it connected, that guidance appears
 above the signatures, so the model reads it right before writing the call. Servers that said
@@ -511,6 +539,7 @@ Get detailed documentation for a specific tool when the compact signature from `
 - `tool` (required): The tool name (e.g., `"search"`)
 
 **Example output:**
+````text
 ```python
 # ============================================================================
 # Documentation for youtube.search tool
@@ -556,6 +585,7 @@ def search(query: str, maxResults: int = None) -> dict:
     """
     ...
 ```
+````
 
 ### 4. executeToolCode
 
@@ -570,7 +600,7 @@ Executes Python code in a sandboxed Starlark interpreter with access to all code
 - Tool calls are **synchronous** - no async/await needed
 - Use `print()` for logging (output captured in logs)
 - Assign to `result` variable to return a value
-- The model receives only what the script prints and the `result` value, never the raw tool responses (a nested call that failed is noted in one line)
+- The model receives only what the script prints and the `result` value, never the raw tool responses (a nested call that failed is noted in one line). Exception: for MCP gateway callers, a successful run also attaches the image/audio blocks of every successful nested call, whether or not the script uses that result (see [Tool Results Inside a Script](#tool-results-inside-a-script))
 - Tool execution timeout applies (default 30s)
 
 **Syntax notes:**
@@ -756,15 +786,24 @@ A nested tool call hands the script a value, not text:
 
 | The server returns | The script receives |
 |--------------------|---------------------|
-| `structuredContent` | That object, as a dict. The text blocks beside it are ignored |
+| `structuredContent` | The decoded structured value: an object becomes a dict, and an array or scalar becomes a list or scalar. The text blocks beside it are ignored. Image/audio blocks are named by placeholders under `_media` only when the value is an object that does not already use that key; otherwise they are withheld (see below) |
 | One text block holding JSON | The decoded dict, list or scalar |
 | Several text blocks, each holding JSON | A list with one element per block |
 | JSON wrapped in a JSON string (`"{\"a\": 1}"`) | The decoded object or array. A wrapped scalar such as `"123"` stays a str |
 | Any other text | A str, as sent. `json.decode` parses a str that holds JSON and raises on plain text |
+| Image or audio blocks | Compact placeholders, never the base64 payload |
 | `isError: true` | An error value: `hasattr(r, "error")` is True and `r.error` holds the message, without a leading `Error: `. Returned as-is it becomes `{"error": "<message>"}`. The script keeps running and decides what the failure means |
 | Text starting with `Error: `, without `isError` | Nothing: the call raises, the script stops, and the error message is returned to the model |
 
-Responses stay inside the sandbox: the model sees only the script's print output and its `result`. A nested call that answered with `isError` is the exception: the reply notes it as `[TOOL] server.tool returned an error: <message>`, and a run that finishes ends with `Execution completed, but N nested tool calls failed.` rather than claiming a clean run.
+Responses stay inside the sandbox: the model sees only the script's print output and its `result`, with two exceptions. A nested call that answered with `isError` is noted in the reply as `[TOOL] server.tool returned an error: <message>`, and a run that finishes ends with `Execution completed, but N nested tool calls failed.` rather than claiming a clean run. For MCP gateway callers, image/audio blocks from successful nested calls are attached to a successful reply, as described below.
+
+Attached media follows the reply text of a successful `executeToolCode` reply. Every successful nested call's image/audio blocks are attached, including calls whose result the script discards: the script chooses the text the model reads, not which media is forwarded. Forwarding is limited to 20 blocks and 20 MiB of base64 payload per run; the reply reports blocks omitted by these limits. Collected media counts as output, so a script that only calls a capture tool (`shots.capture()`) succeeds with its media attached instead of failing with "produced no data". A failed run forwards no media. Post-hooks see each block's placeholder, and rewriting a nested result or the final reply withholds its media so redaction cannot be bypassed. Media beside `structuredContent` that is not a JSON object, or an object that already uses `_media`, is withheld because its projection cannot name those blocks; the reply notes how many blocks were withheld this way.
+
+Outside the MCP gateway (agent mode over `/v1/chat/completions`, `/v1/responses` and `/anthropic/v1/messages`, and direct `/v1/mcp/tool/execute` calls) no media is attached, but a structured object result still names its media under `_media`, so the script, and any `Return value` the model reads, shows that the call returned an image or audio.
+
+<Note>
+The message text that the nested call's post-hook and the `executeToolCode` post-hook receive holds only placeholders, never media bytes. This is not an access boundary: a hook that reads the native result through `ChatMessage.MCPResult(ChatMessage.Content)` gets the encoded image and audio blocks. A guardrail that scans only message text does not cover code mode media. To block it, rewrite or drop the placeholder text. Bifrost forwards only the media the placeholders named, so a post-hook that adds, replaces or removes native media blocks without changing the text withholds that call's media instead.
+</Note>
 
 ### Handling Failed Calls
 
@@ -818,7 +857,7 @@ Every execution gets its own budget. The limits below are the defaults; each one
 | Size budget for each tool payload and converted result. Tool result strings count at their raw size; values leaving the interpreter (the `result` and tool arguments) count conservatively for JSON escaping, containers, and indentation | `max_value_bytes` | 1 MiB (1048576) |
 | Nesting depth of values crossing the tool boundary | `max_nesting_depth` | 64 |
 
-- Default timeout: 30 seconds per tool execution (`tool_execution_timeout`)
+- Default timeout: 180 seconds (`tool_execution_timeout`). The global value bounds the whole script; each tool call inside it is bounded by its server's own `tool_execution_timeout`, else the global one, and never outlasts the script
 - Arguments and results must be JSON-compatible values (tuples are converted to arrays) with scalar dictionary keys. Cycles and integers exceeding 4096 bits are always rejected
 - Starlark has no direct file system or network APIs. Nested tools run in the gateway with the original request's authorization and tool filters
 
@@ -907,7 +946,8 @@ err := client.UpdateCodeModeLimits(&schemas.MCPCodeModeLimits{MaxToolCalls: 500}
 
 ### Error Handling
 
-Bifrost provides detailed error messages with hints:
+Bifrost provides detailed error messages with hints. A failed run ends with one line naming the
+servers the code can call:
 
 ```
 Execution runtime error:
@@ -917,8 +957,9 @@ code.star:1:10: undefined: youtube
 Hints:
 Variable 'youtube' is not defined.
 Note: Each executeToolCode call runs in a fresh scope — no variables persist between calls.
-Available server keys: filesystem, youtubeAPI
 Access tools using: server_name.tool_name(param="value")
+
+Available servers: filesystem, youtubeAPI
 ```
 
 A runtime error also names the script lines that led to it, in the Python traceback layout, one frame per line. Deep recursion keeps only the outermost frame and the innermost five frames, and a `... N more frames ...` line stands in for the N frames left out between them:

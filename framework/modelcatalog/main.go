@@ -45,7 +45,7 @@ type ModelCatalog struct {
 
 	// capabilities caches datasheet capability records by (provider, model).
 	// Flushed whenever a sync applies a new sheet.
-	capabilities *livestore.Cache[capabilityMemo]
+	capabilities *livestore.Cache[capabilityRequest, capabilityMemo]
 	// loadCapabilities fills a capability cache miss.
 	loadCapabilities func(schemas.ModelProvider, string) (*schemas.ModelCapabilities, error)
 
@@ -187,7 +187,7 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 	// new sheet drops the cache, so records never outlive their source by more
 	// than one sync.
 	mc.loadCapabilities = mc.datasheetCapabilityLoader
-	providerUtils.SetCapabilityResolver(mc.GetModelCapabilities)
+	mc.installCapabilityResolver()
 	mc.datasheet.SetOnModelParametersApplied(mc.capabilities.Flush)
 
 	// If Init returns an error the caller never owns mc and will never call

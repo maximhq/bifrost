@@ -2,6 +2,7 @@ package bedrockmantle_test
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -565,4 +566,128 @@ func TestBedrockMantleResponsesKeepsExplicitEmptyRequired(t *testing.T) {
 	required, ok := body.Tools[0].Parameters["required"]
 	require.True(t, ok, "required: [] was dropped before Mantle: %s", captured)
 	require.Equal(t, []any{}, required)
+}
+
+// TestBedrockMantleDisableStoreForcesStoreFalse verifies openai_config.disable_store forces store=false
+// on the OpenAI-compatible Responses surface, unary and streaming, and never leaks store=true on chat.
+func TestBedrockMantleDisableStoreForcesStoreFalse(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		last []byte
+	)
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		last = body
+		mu.Unlock()
+		stream := strings.Contains(string(body), `"stream":true`)
+		responses := strings.HasSuffix(r.URL.Path, "/responses")
+		switch {
+		case responses && stream:
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"sequence_number\":0,\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1,\"status\":\"completed\",\"model\":\"m\",\"output\":[]}}\n\n")
+		case responses:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"m","output":[]}`)
+		case stream:
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`)
+		}
+	}))
+	defer ts.Close()
+	lastBody := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return string(last)
+	}
+
+	passthrough := func(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return resp, err
+	}
+	drain := func(stream chan *schemas.BifrostStreamChunk, err *schemas.BifrostError) *schemas.BifrostError {
+		if err != nil {
+			return err
+		}
+		for range stream {
+		}
+		return nil
+	}
+	chatReq := func() *schemas.BifrostChatRequest {
+		return &schemas.BifrostChatRequest{
+			Provider: schemas.BedrockMantle,
+			Model:    "openai.gpt-5.5",
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+			Params:   &schemas.ChatParameters{Store: schemas.Ptr(true)},
+		}
+	}
+	responsesReq := func() *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{
+			Provider: schemas.BedrockMantle,
+			Model:    "openai.gpt-5.5",
+			Input:    []schemas.ResponsesMessage{llmtests.CreateBasicResponsesMessage("hi")},
+			Params:   &schemas.ResponsesParameters{Store: schemas.Ptr(true)},
+		}
+	}
+
+	type call func(p *bedrockmantle.BedrockMantleProvider, ctx *schemas.BifrostContext, key schemas.Key) *schemas.BifrostError
+	surfaces := map[string]call{
+		"chat": func(p *bedrockmantle.BedrockMantleProvider, ctx *schemas.BifrostContext, key schemas.Key) *schemas.BifrostError {
+			_, err := p.ChatCompletion(ctx, key, chatReq())
+			return err
+		},
+		"chat_stream": func(p *bedrockmantle.BedrockMantleProvider, ctx *schemas.BifrostContext, key schemas.Key) *schemas.BifrostError {
+			return drain(p.ChatCompletionStream(ctx, passthrough, nil, key, chatReq()))
+		},
+		"responses": func(p *bedrockmantle.BedrockMantleProvider, ctx *schemas.BifrostContext, key schemas.Key) *schemas.BifrostError {
+			_, err := p.Responses(ctx, key, responsesReq())
+			return err
+		},
+		"responses_stream": func(p *bedrockmantle.BedrockMantleProvider, ctx *schemas.BifrostContext, key schemas.Key) *schemas.BifrostError {
+			return drain(p.ResponsesStream(ctx, passthrough, nil, key, responsesReq()))
+		},
+	}
+
+	for _, disableStore := range []bool{true, false} {
+		config := &schemas.ProviderConfig{
+			NetworkConfig: schemas.NetworkConfig{
+				DefaultRequestTimeoutInSeconds: 5,
+				StreamIdleTimeoutInSeconds:     2,
+				InsecureSkipVerify:             true,
+				AllowPrivateNetwork:            true,
+			},
+			OpenAIConfig: &schemas.OpenAIConfig{DisableStore: disableStore},
+		}
+		config.CheckAndSetDefaults()
+		provider, err := bedrockmantle.NewBedrockMantleProvider(config, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		require.NoError(t, err)
+		key := schemas.Key{
+			Value: *schemas.NewSecretVar("test-bearer"),
+			BedrockMantleKeyConfig: &schemas.BedrockMantleKeyConfig{
+				Region:    schemas.NewSecretVar("us-east-1"),
+				Endpoints: &schemas.BedrockEndpoints{Mantle: schemas.NewSecretVar(strings.TrimPrefix(ts.URL, "https://"))},
+			},
+		}
+		want := `"store":true`
+		if disableStore {
+			want = `"store":false`
+		}
+		for name, run := range surfaces {
+			t.Run(fmt.Sprintf("disable_store=%v/%s", disableStore, name), func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				defer ctx.Cancel()
+				require.Nil(t, run(provider, ctx, key))
+				body := lastBody()
+				if strings.HasPrefix(name, "chat") {
+					// Chat strips store for Bedrock Mantle unless the datasheet row opts in, so it can never leak true.
+					require.NotContains(t, body, `"store":true`)
+					return
+				}
+				require.Contains(t, body, want)
+				require.Equal(t, 1, strings.Count(body, `"store":`), body)
+			})
+		}
+	}
 }
