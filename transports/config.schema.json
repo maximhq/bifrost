@@ -1170,13 +1170,13 @@
                 "type": "string",
                 "description": "ID of the model config this budget belongs to (mutually exclusive with the other owner IDs)"
               },
-              "customer_id": {
+              "owner_type": {
                 "type": "string",
-                "description": "ID of the customer this budget belongs to (mutually exclusive with the other owner IDs)"
+                "description": "Entity type slug of the organization record that owns this budget (e.g. 'team', 'customer', 'business_unit' or a custom type). Set together with owner_id; mutually exclusive with the other owner IDs."
               },
-              "team_id": {
+              "owner_id": {
                 "type": "string",
-                "description": "ID of the team this budget belongs to (mutually exclusive with virtual_key_id and provider_config_id)"
+                "description": "ID of the organization record that owns this budget, set together with owner_type."
               },
               "calendar_aligned": {
                 "type": "boolean",
@@ -1395,6 +1395,14 @@
                 "type": "boolean",
                 "description": "Deprecated: set calendar_aligned on the owner (team / virtual key / access profile) instead. Kept for backward compatibility with older config.json files; ignored unless a reconciler promotes it to its owner.",
                 "default": false
+              },
+              "owner_type": {
+                "type": "string",
+                "description": "Entity type slug of the organization record that holds this rate limit, set together with owner_id. Usually left out: a record in governance.entities that names this rate limit through rate_limit_id becomes its owner."
+              },
+              "owner_id": {
+                "type": "string",
+                "description": "ID of the organization record that holds this rate limit, set together with owner_type."
               }
             },
             "required": [
@@ -1403,200 +1411,157 @@
             "additionalProperties": false
           }
         },
-        "customers": {
+        "entity_types": {
           "type": "array",
-          "description": "Customer configurations",
+          "description": "Entity types: the kinds of group in the organization. Team and customer are built in (business_unit too in enterprise builds); declare a type here to create it, or to change a built-in type's name, icon, position or member types. A type that attaches to users takes people directly; one that attaches to entities contains records of its member_types. Types are created and updated from the file. In enterprise builds, under source_of_truth config.json, a custom type missing from a present entity_types section is deleted in the background with its records; built-in types and a type another declared type still holds are kept. A declaration that changes a stored type's attachment or drops a member type its links still use is skipped with an error.",
           "items": {
             "type": "object",
             "properties": {
-              "id": {
+              "slug": {
                 "type": "string",
-                "description": "Customer ID"
+                "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                "description": "Type identifier, used in records, owner refs and permissions"
               },
               "name": {
                 "type": "string",
-                "description": "Customer name"
+                "description": "Display name"
               },
-              "budgets": {
+              "icon": {
+                "type": "string",
+                "description": "Icon name shown in the dashboard"
+              },
+              "attachment": {
+                "type": "string",
+                "enum": [
+                  "users",
+                  "entities"
+                ],
+                "description": "What the type's records hold: people (users) or records of its member types (entities)"
+              },
+              "member_types": {
                 "type": "array",
-                "description": "Inline budget configurations for this customer. Each entry must have a unique reset_duration. Mutually exclusive with budget_id.",
-                "items": {
-                  "$ref": "#/$defs/budget_line"
-                }
-              },
-              "budget_id": {
-                "type": "string",
-                "description": "Single budget reference (pre-declared in governance.budgets). Deprecated in favour of inline budgets."
-              },
-              "rate_limit_id": {
-                "type": "string",
-                "description": "Associated rate limit ID"
-              },
-              "access_profile": {
-                "type": "string",
-                "description": "Name of the access profile (defined in access_profiles) this customer holds. The profile governs everything under the customer and replaces its own budgets and rate limit, so it cannot be combined with them. Under source_of_truth \"split\" the declaration is applied when it is new or changed and dashboard changes are kept otherwise; under \"config.json\" it is enforced on every startup and an entry without access_profile has its profile removed."
-              },
-              "calendar_aligned": {
-                "type": "boolean",
-                "description": "Snap the customer's budget and rate-limit reset windows to clean calendar boundaries (day, week, month, year)",
-                "default": false
-              },
-              "virtual_key_count": {
-                "type": "integer",
-                "description": "Computed count of virtual keys associated with this customer",
-                "minimum": 0,
-                "readOnly": true
-              }
-            },
-            "required": [
-              "id",
-              "name"
-            ],
-            "not": {
-              "required": [
-                "budgets",
-                "budget_id"
-              ]
-            },
-            "additionalProperties": false
-          }
-        },
-        "teams": {
-          "type": "array",
-          "description": "Team configurations",
-          "items": {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string",
-                "description": "Team ID"
-              },
-              "name": {
-                "type": "string",
-                "description": "Team name"
-              },
-              "source_id": {
-                "type": "string",
-                "description": "Optional external source identifier (e.g. SCIM group ID) used to map this team to an upstream system. Unique when set."
-              },
-              "customer_id": {
-                "type": "string",
-                "description": "Associated customer ID"
-              },
-              "budget_id": {
-                "type": "string",
-                "description": "Associated budget ID"
-              },
-              "rate_limit_id": {
-                "type": "string",
-                "description": "Associated rate limit ID"
-              },
-              "business_unit_id": {
-                "type": "string",
-                "description": "Associated business unit ID"
-              },
-              "profile": {
-                "type": "object",
-                "description": "Team profile data"
-              },
-              "config": {
-                "type": "object",
-                "description": "Team configuration data"
-              },
-              "claims": {
-                "type": "object",
-                "description": "Team claims data"
-              },
-              "access_profile": {
-                "type": "string",
-                "description": "Name of the access profile (defined in access_profiles) this team holds. The profile governs everything under the team and replaces its own budgets and rate limit, so it cannot be combined with them. Under source_of_truth \"split\" the declaration is applied when it is new or changed and dashboard changes are kept otherwise; under \"config.json\" it is enforced on every startup and an entry without access_profile has its profile removed."
-              },
-              "calendar_aligned": {
-                "type": "boolean",
-                "description": "Snap the team's budget and rate-limit reset windows to clean calendar boundaries (day, week, month, year)",
-                "default": false
-              },
-              "disable_content_logging": {
-                "type": ["boolean", "null"],
-                "description": "Team-level override of content logging for requests made by or through this team. Omit to inherit. Precedence, highest first: business unit, team, user, then the credential (virtual key, provider key and access profile, where any that says true wins), then client.disable_content_logging. So a team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. The x-bf-disable-content-logging request header, when client.allow_per_request_content_storage_override is on, still takes precedence for the log store."
-              },
-              "virtual_key_count": {
-                "type": "integer",
-                "description": "Computed count of virtual keys associated with this team",
-                "minimum": 0,
-                "readOnly": true
-              }
-            },
-            "required": [
-              "id",
-              "name"
-            ],
-            "additionalProperties": false
-          }
-        },
-        "business_units": {
-          "type": "array",
-          "description": "Business unit configurations with optional team assignments",
-          "items": {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string",
-                "description": "Business unit ID"
-              },
-              "name": {
-                "type": "string",
-                "description": "Business unit name"
-              },
-              "budgets": {
-                "type": "array",
-                "description": "Inline budget configurations for this business unit, matched by id. One budget per reset_duration is recommended. Only the business unit's own calendar_aligned is read; calendar_aligned on an entry is ignored.",
-                "items": {
-                  "$ref": "#/$defs/budget_line"
-                }
-              },
-              "budget_id": {
-                "type": "string",
-                "description": "Deprecated: use budgets. ID of a budget declared in governance.budgets that this business unit holds, alongside any inline budgets."
-              },
-              "calendar_aligned": {
-                "type": "boolean",
-                "description": "When true, the business unit's budgets and rate limit reset at calendar boundaries (start of hour, day, week, month, quarter or year) instead of rolling windows.",
-                "default": false
-              },
-              "rate_limit_id": {
-                "type": "string",
-                "description": "Associated rate limit ID"
-              },
-              "profile": {
-                "type": "object",
-                "description": "Business unit profile data"
-              },
-              "config": {
-                "type": "object",
-                "description": "Business unit configuration data"
-              },
-              "claims": {
-                "type": "object",
-                "description": "Business unit claims data"
-              },
-              "access_profile": {
-                "type": "string",
-                "description": "Name of the access profile (defined in access_profiles) this business unit holds. The profile governs everything under the business unit and replaces its own budgets and rate limit, so it cannot be combined with them. Under source_of_truth \"split\" the declaration is applied when it is new or changed and dashboard changes are kept otherwise; under \"config.json\" it is enforced on every startup and an entry without access_profile has its profile removed."
-              },
-              "team_ids": {
-                "type": "array",
-                "description": "Team IDs to assign to this business unit",
                 "items": {
                   "type": "string"
-                }
+                },
+                "description": "Types whose records this type's records contain. Only for attachment entities."
+              },
+              "display_order": {
+                "type": "integer",
+                "description": "Position among the types; omit to keep the stored position or to put a new type last"
               }
             },
             "required": [
-              "id",
-              "name"
+              "slug",
+              "name",
+              "attachment"
             ],
             "additionalProperties": false
+          }
+        },
+        "entities": {
+          "type": "object",
+          "description": "Organization records, in one section per entity type keyed by the type's slug, such as {\"team\": [...], \"customer\": [...], \"business_unit\": []}. OSS builds read the team and customer sections and skip the others with a warning; enterprise builds read every type. Each record is matched by its section's type and its id (or name when the id is omitted). Under source_of_truth \"config.json\" a section that is present, empty included, manages its type: stored records it does not declare are deleted. A type without a section is left alone. Under \"split\" records are never deleted.",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,31}$"
+          },
+          "additionalProperties": {
+            "type": "array",
+            "description": "The records of one entity type. An empty list declares that the type has no records.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "description": "Optional: the slug of the section the record is in. A record that names another type is refused at startup."
+                },
+                "id": {
+                  "type": "string",
+                  "description": "Record ID"
+                },
+                "name": {
+                  "type": "string",
+                  "description": "Record name, unique within its type"
+                },
+                "source_id": {
+                  "type": "string",
+                  "description": "Optional external source identifier (e.g. an identity provider group ID). Unique within the type when set."
+                },
+                "parents": {
+                  "type": "array",
+                  "description": "Records this record sits in. The parent's type must contain this record's type. With source_of_truth config.json, parents the file declared before and no longer names are removed; parents attached in the dashboard or by API stay, except a primary one. One parent per type can be primary.",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "type": "string",
+                        "description": "Parent's entity type slug"
+                      },
+                      "id": {
+                        "type": "string",
+                        "description": "Parent record ID"
+                      },
+                      "primary": {
+                        "type": "boolean",
+                        "description": "Marks the record's primary parent of that type",
+                        "default": false
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "id"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "budgets": {
+                  "type": "array",
+                  "description": "Budgets the record holds, matched to stored budgets by id. A budget has one owner: an id declared on two records stays with the first.",
+                  "items": {
+                    "$ref": "#/$defs/budget_line"
+                  }
+                },
+                "rate_limit_id": {
+                  "type": "string",
+                  "description": "ID of a rate limit declared in governance.rate_limits that the record holds"
+                },
+                "rate_limit": {
+                  "$ref": "#/$defs/rate_limit_line",
+                  "description": "Rate limit the record holds, declared inline"
+                },
+                "calendar_aligned": {
+                  "type": "boolean",
+                  "description": "Snap the record's budget and rate-limit reset windows to clean calendar boundaries (day, week, month, quarter, year)",
+                  "default": false
+                },
+                "disable_content_logging": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ],
+                  "description": "The record's own say on content logging for requests made by or through it. Omit to inherit. Precedence, highest first: business unit, team, user, then the credential (virtual key, provider key and access profile, where any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging."
+                },
+                "profile": {
+                  "type": "object",
+                  "description": "Record profile data"
+                },
+                "config": {
+                  "type": "object",
+                  "description": "Record configuration data"
+                },
+                "claims": {
+                  "type": "object",
+                  "description": "Record claims data"
+                },
+                "access_profile": {
+                  "type": "string",
+                  "description": "Name of the access profile (defined in access_profiles) this record holds (enterprise builds). The profile governs everything under the record and replaces its own budgets and rate limit, so it cannot be combined with them. Under source_of_truth \"split\" the declaration is applied when it is new or changed and dashboard changes are kept otherwise; under \"config.json\" it is enforced on every startup and an entry without access_profile has its profile removed."
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "additionalProperties": false
+            }
           }
         },
         "roles": {
@@ -1758,17 +1723,24 @@
                   "maxLength": 512
                 }
               },
-              "team_id": {
-                "type": "string",
-                "description": "Associated team ID (mutually exclusive with customer_id and business_unit_id)"
-              },
-              "customer_id": {
-                "type": "string",
-                "description": "Associated customer ID (mutually exclusive with team_id and business_unit_id)"
-              },
-              "business_unit_id": {
-                "type": "string",
-                "description": "Associated business unit ID (mutually exclusive with team_id and customer_id)"
+              "owner": {
+                "type": "object",
+                "description": "The record that owns this key: a team, customer, business unit (enterprise) or a record of a custom type. A key has one owner. Omit for a key with no owner.",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "description": "Entity type slug of the owning record"
+                  },
+                  "id": {
+                    "type": "string",
+                    "description": "ID of the owning record"
+                  }
+                },
+                "required": [
+                  "type",
+                  "id"
+                ],
+                "additionalProperties": false
               },
               "access_profile_id": {
                 "type": "integer",
@@ -1853,90 +1825,7 @@
                 "expires_at"
               ]
             },
-            "additionalProperties": false,
-            "allOf": [
-              {
-                "$comment": "A virtual key belongs to at most one owner: team_id and customer_id cannot both name one.",
-                "not": {
-                  "allOf": [
-                    {
-                      "required": [
-                        "team_id"
-                      ],
-                      "properties": {
-                        "team_id": {
-                          "pattern": "\\S"
-                        }
-                      }
-                    },
-                    {
-                      "required": [
-                        "customer_id"
-                      ],
-                      "properties": {
-                        "customer_id": {
-                          "pattern": "\\S"
-                        }
-                      }
-                    }
-                  ]
-                }
-              },
-              {
-                "$comment": "A virtual key belongs to at most one owner: team_id and business_unit_id cannot both name one.",
-                "not": {
-                  "allOf": [
-                    {
-                      "required": [
-                        "team_id"
-                      ],
-                      "properties": {
-                        "team_id": {
-                          "pattern": "\\S"
-                        }
-                      }
-                    },
-                    {
-                      "required": [
-                        "business_unit_id"
-                      ],
-                      "properties": {
-                        "business_unit_id": {
-                          "pattern": "\\S"
-                        }
-                      }
-                    }
-                  ]
-                }
-              },
-              {
-                "$comment": "A virtual key belongs to at most one owner: customer_id and business_unit_id cannot both name one.",
-                "not": {
-                  "allOf": [
-                    {
-                      "required": [
-                        "customer_id"
-                      ],
-                      "properties": {
-                        "customer_id": {
-                          "pattern": "\\S"
-                        }
-                      }
-                    },
-                    {
-                      "required": [
-                        "business_unit_id"
-                      ],
-                      "properties": {
-                        "business_unit_id": {
-                          "pattern": "\\S"
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
-            ]
+            "additionalProperties": false
           }
         },
         "pricing_overrides": {
@@ -4846,6 +4735,16 @@
                       "type": "boolean",
                       "description": "Add virtual_key_id and virtual_key_name labels to the bifrost_* metrics, including the MCP, A2A and relay metrics. Off by default: with them on, metric series, scrape size and memory grow with the number of virtual keys. With them off, metrics are still broken down by provider, model, team, customer, business unit and project. Changing this restarts the plugin's counters.",
                       "default": false
+                    },
+                    "entity_label_types": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                      },
+                      "uniqueItems": true,
+                      "description": "Entity type slugs (for example department or region) that each get an entity_<type> label on the bifrost_*, MCP, A2A and relay metrics, holding the names of the request's records of that type (comma-joined when there are several). Empty by default: every listed type multiplies series by its record count. Team, customer and business unit keep their own team_*, customer_* and business_unit_* labels.",
+                      "default": []
                     },
                     "push_gateway": {
                       "type": "object",
@@ -13346,6 +13245,9 @@
         "attributeBusinessUnitMappings": {
           "$ref": "#/$defs/scim_attribute_business_unit_mappings"
         },
+        "attributeEntityMappings": {
+          "$ref": "#/$defs/scim_attribute_entity_mappings"
+        },
         "attributeAccessProfileMappings": {
           "$ref": "#/$defs/scim_attribute_access_profile_mappings"
         },
@@ -13463,6 +13365,9 @@
         "attributeBusinessUnitMappings": {
           "$ref": "#/$defs/scim_attribute_business_unit_mappings"
         },
+        "attributeEntityMappings": {
+          "$ref": "#/$defs/scim_attribute_entity_mappings"
+        },
         "attributeAccessProfileMappings": {
           "$ref": "#/$defs/scim_attribute_access_profile_mappings"
         },
@@ -13563,6 +13468,9 @@
         },
         "attributeBusinessUnitMappings": {
           "$ref": "#/$defs/scim_attribute_business_unit_mappings"
+        },
+        "attributeEntityMappings": {
+          "$ref": "#/$defs/scim_attribute_entity_mappings"
         },
         "attributeAccessProfileMappings": {
           "$ref": "#/$defs/scim_attribute_access_profile_mappings"
@@ -13677,6 +13585,9 @@
         "attributeBusinessUnitMappings": {
           "$ref": "#/$defs/scim_attribute_business_unit_mappings"
         },
+        "attributeEntityMappings": {
+          "$ref": "#/$defs/scim_attribute_entity_mappings"
+        },
         "attributeAccessProfileMappings": {
           "$ref": "#/$defs/scim_attribute_access_profile_mappings"
         },
@@ -13776,6 +13687,9 @@
         },
         "attributeBusinessUnitMappings": {
           "$ref": "#/$defs/scim_attribute_business_unit_mappings"
+        },
+        "attributeEntityMappings": {
+          "$ref": "#/$defs/scim_attribute_entity_mappings"
         },
         "attributeAccessProfileMappings": {
           "$ref": "#/$defs/scim_attribute_access_profile_mappings"
@@ -13893,6 +13807,9 @@
         },
         "attributeBusinessUnitMappings": {
           "$ref": "#/$defs/scim_attribute_business_unit_mappings"
+        },
+        "attributeEntityMappings": {
+          "$ref": "#/$defs/scim_attribute_entity_mappings"
         },
         "attributeAccessProfileMappings": {
           "$ref": "#/$defs/scim_attribute_access_profile_mappings"
@@ -14049,6 +13966,9 @@
         },
         "attributeBusinessUnitMappings": {
           "$ref": "#/$defs/scim_attribute_business_unit_mappings"
+        },
+        "attributeEntityMappings": {
+          "$ref": "#/$defs/scim_attribute_entity_mappings"
         },
         "attributeAccessProfileMappings": {
           "$ref": "#/$defs/scim_attribute_access_profile_mappings"
@@ -17726,9 +17646,40 @@
       "default": "both",
       "description": "When SCIM is enabled, selects whether IdP login/refresh claims still drive role/team/business-unit/profile sync and JIT user creation: 'both' (default) keeps syncing from both claims and SCIM; 'scim' makes SCIM the sole source of truth \u2014 claims are ignored for provisioning and new users must be pushed by SCIM. Inert when SCIM is disabled (claims always sync then)."
     },
+    "scim_attribute_entity_mappings": {
+      "type": "array",
+      "description": "Attribute -> record mappings for any entity type that takes users (team, business_unit or a custom type). All matching rules apply. Supersedes attributeTeamMappings and attributeBusinessUnitMappings, which are still read and converted to entity rules.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "entityType": {
+            "type": "string",
+            "description": "Entity type slug of the record to assign, e.g. 'team', 'business_unit' or a custom type"
+          },
+          "attribute": {
+            "type": "string",
+            "description": "JWT claim or SCIM attribute name (e.g. 'groups', 'department')"
+          },
+          "value": {
+            "type": "string",
+            "description": "Value to match, or '*' for pass-through. A glob with ${*} captures text and the capture names the record."
+          },
+          "target": {
+            "type": "string",
+            "description": "Name of the record to assign on an exact match. Leave empty for '*' and glob values."
+          }
+        },
+        "required": [
+          "entityType",
+          "attribute",
+          "value"
+        ],
+        "additionalProperties": false
+      }
+    },
     "scim_attribute_team_mappings": {
       "type": "array",
-      "description": "Attribute -> team mappings (all matches apply). Use value '*' for pass-through.",
+      "description": "Deprecated: use attributeEntityMappings with entityType 'team'. Attribute -> team mappings (all matches apply). Use value '*' for pass-through. Still read and converted to entity rules.",
       "items": {
         "type": "object",
         "properties": {
@@ -17830,7 +17781,7 @@
     },
     "scim_attribute_business_unit_mappings": {
       "type": "array",
-      "description": "Attribute -> business-unit mappings (all matches apply).",
+      "description": "Deprecated: use attributeEntityMappings with entityType 'business_unit'. Attribute -> business-unit mappings (all matches apply). Still read and converted to entity rules.",
       "items": {
         "type": "object",
         "properties": {
