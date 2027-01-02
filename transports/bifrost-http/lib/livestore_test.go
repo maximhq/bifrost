@@ -21,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/entitygraph"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
@@ -703,10 +704,10 @@ func TestLoadConfigLoadsGovernanceInBothModes(t *testing.T) {
 		{"id": "k1", "name": "first", "value": "sk-1", "models": ["*"], "weight": 1}
 	]}},
 	"governance": {
-		"budgets": [{"id": "budget-team", "max_limit": 50, "reset_duration": "1d", "team_id": "team-1"}],
+		"budgets": [{"id": "budget-team", "max_limit": 50, "reset_duration": "1d", "owner_type": "team", "owner_id": "team-1"}],
 		"rate_limits": [{"id": "rl-mc", "request_max_limit": 10, "request_reset_duration": "1m"}],
-		"teams": [{"id": "team-1", "name": "platform"}],
-		"virtual_keys": [{"id": "vk-1", "name": "app", "value": "sk-bf-app", "is_active": true, "team_id": "team-1",
+		"entities": {"team": [{"id": "team-1", "name": "platform"}]},
+		"virtual_keys": [{"id": "vk-1", "name": "app", "value": "sk-bf-app", "is_active": true, "owner": {"type": "team", "id": "team-1"},
 			"provider_configs": [{"provider": "openai", "weight": 1, "allowed_models": ["*"]}]}],
 		"model_configs": [{"id": "mc-1", "model_name": "gpt-4o", "provider": "openai", "rate_limit_id": "rl-mc"}]
 	}`)
@@ -720,10 +721,11 @@ func TestLoadConfigLoadsGovernanceInBothModes(t *testing.T) {
 		require.True(t, ok, "%s: the key is served by its value", name)
 		require.Equal(t, "vk-1", vk.ID, name)
 		require.True(t, vk.Active, name)
-		require.Equal(t, "team-1", vk.TeamID, name)
+		require.Equal(t, schemas.EntityTypeTeam, vk.OwnerType, name)
+		require.Equal(t, "team-1", vk.OwnerID, name)
 		require.Equal(t, "platform", gs.GetTeamName(ctx, "team-1"), name)
 
-		budgets := gs.CollectTeamBudgets(ctx, "team-1")
+		budgets := gs.CollectEntityBudgets(ctx, entitygraph.Ref{Type: schemas.EntityTypeTeam, ID: "team-1"})
 		require.Len(t, budgets, 1, "%s: the team holds its budget", name)
 		require.Equal(t, "budget-team", budgets[0].ID, name)
 		require.Equal(t, 50.0, budgets[0].MaxLimit, name)
