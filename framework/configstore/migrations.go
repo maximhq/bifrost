@@ -124,6 +124,17 @@ func (l *migrationLock) release(ctx context.Context) {
 	l.conn.Close()
 }
 
+// WithMigrationLock runs fn while holding the migration lock on Postgres. fn must check its work is still
+// pending, and must not take the lock itself.
+func WithMigrationLock(ctx context.Context, db *gorm.DB, logger schemas.Logger, fn func() error) error {
+	lock, err := acquireMigrationLock(ctx, db, logger)
+	if err != nil {
+		return err
+	}
+	defer lock.release(context.WithoutCancel(ctx))
+	return fn()
+}
+
 // RunSingleMigration applies a single gormigrate migration on the given
 // *gorm.DB. Mirrors (*RDBConfigStore).RunMigration but takes the *gorm.DB
 // directly, so downstream consumers (bifrost-enterprise, plugins) can run
@@ -166,7 +177,7 @@ func (legacyBudgetVirtualKeyProviderConfig) TableName() string {
 
 // legacyBudgetTeam holds the legacy budget team model.
 type legacyBudgetTeam struct {
-	tables.TableTeam
+	tables.LegacyTeam
 	BudgetID *string `gorm:"column:budget_id;type:varchar(255);index"`
 }
 
@@ -200,7 +211,7 @@ func currentBudgetOwnerModel(tableName string) (any, error) {
 	case "governance_virtual_key_provider_configs":
 		return &tables.TableVirtualKeyProviderConfig{}, nil
 	case "governance_teams":
-		return &tables.TableTeam{}, nil
+		return &tables.LegacyTeam{}, nil
 	default:
 		return nil, fmt.Errorf("unsupported legacy budget column drop table: %s", tableName)
 	}
@@ -651,6 +662,10 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_batch_jobs_target_model_column"}, run: migrationAddBatchJobsTargetModelColumn},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 	{IDs: []string{safeguardThresholdsMigrationID}, run: migrateSafeguardThresholdColumns},
+	{IDs: []string{"add_entity_tables"}, run: migrationAddEntityTables},
+	{IDs: []string{"add_owner_columns"}, run: migrationAddOwnerColumns},
+	{IDs: []string{"drop_entity_type_plural_name"}, run: migrationDropEntityTypePluralName},
+	{IDs: []string{"add_batch_jobs_entity_ids_column"}, run: migrationAddBatchJobsEntityIDsColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -1071,6 +1086,41 @@ func migrationAddBatchJobsAttributionColumns(ctx context.Context, db *gorm.DB, l
 				if err := mig.DropColumn(&tables.TableProviderJob{}, column); err != nil {
 					return fmt.Errorf("failed to drop %s column from batch_jobs: %w", column, err)
 				}
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %s", migrationName, err.Error())
+	}
+	return nil
+}
+
+// migrationAddBatchJobsEntityIDsColumn adds entity_ids to batch_jobs, so a job's settled cost reaches
+// every record it was created for.
+func migrationAddBatchJobsEntityIDsColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_batch_jobs_entity_ids_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			mig := tx.WithContext(ctx).Migrator()
+			if mig.HasColumn(&tables.TableProviderJob{}, "entity_ids") {
+				return nil
+			}
+			if err := mig.AddColumn(&tables.TableProviderJob{}, "entity_ids"); err != nil {
+				return fmt.Errorf("failed to add entity_ids column to batch_jobs: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			mig := tx.WithContext(ctx).Migrator()
+			if !mig.HasColumn(&tables.TableProviderJob{}, "entity_ids") {
+				return nil
+			}
+			if err := mig.DropColumn(&tables.TableProviderJob{}, "entity_ids"); err != nil {
+				return fmt.Errorf("failed to drop entity_ids column from batch_jobs: %w", err)
 			}
 			return nil
 		},
@@ -2089,15 +2139,15 @@ func migrationInit(ctx context.Context, db *gorm.DB, logger schemas.Logger) erro
 					return err
 				}
 			}
-			if !migrator.HasTable(&tables.TableCustomer{}) {
+			if !migrator.HasTable(&tables.LegacyCustomer{}) {
 				logger.Info("[configstore] %s: creating table TableCustomer", migrationName)
-				if err := migrator.CreateTable(&tables.TableCustomer{}); err != nil {
+				if err := migrator.CreateTable(&tables.LegacyCustomer{}); err != nil {
 					return err
 				}
 			}
-			if !migrator.HasTable(&tables.TableTeam{}) {
+			if !migrator.HasTable(&tables.LegacyTeam{}) {
 				logger.Info("[configstore] %s: creating table TableTeam", migrationName)
-				if err := migrator.CreateTable(&tables.TableTeam{}); err != nil {
+				if err := migrator.CreateTable(&tables.LegacyTeam{}); err != nil {
 					return err
 				}
 			}
@@ -2105,6 +2155,13 @@ func migrationInit(ctx context.Context, db *gorm.DB, logger schemas.Logger) erro
 				logger.Info("[configstore] %s: creating table TableVirtualKey", migrationName)
 				if err := migrator.CreateTable(&tables.TableVirtualKey{}); err != nil {
 					return err
+				}
+				// Keys were first created with team and customer columns, which later migrations still
+				// read; the current model no longer declares them.
+				for _, column := range []string{"TeamID", "CustomerID"} {
+					if err := migrator.AddColumn(&tables.LegacyOwnedVirtualKey{}, column); err != nil {
+						return err
+					}
 				}
 			}
 			if !migrator.HasTable(&tables.TableGovernanceConfig{}) {
@@ -2147,7 +2204,7 @@ func migrationInit(ctx context.Context, db *gorm.DB, logger schemas.Logger) erro
 				return err
 			}
 			logger.Info("[configstore] %s: dropping table TableTeam", migrationName)
-			if err := migrator.DropTable(&tables.TableTeam{}); err != nil {
+			if err := migrator.DropTable(&tables.LegacyTeam{}); err != nil {
 				return err
 			}
 			logger.Info("[configstore] %s: dropping table TableProvider", migrationName)
@@ -2155,7 +2212,7 @@ func migrationInit(ctx context.Context, db *gorm.DB, logger schemas.Logger) erro
 				return err
 			}
 			logger.Info("[configstore] %s: dropping table TableCustomer", migrationName)
-			if err := migrator.DropTable(&tables.TableCustomer{}); err != nil {
+			if err := migrator.DropTable(&tables.LegacyCustomer{}); err != nil {
 				return err
 			}
 			logger.Info("[configstore] %s: dropping table TableBudget", migrationName)
@@ -2612,13 +2669,13 @@ func migrationTeamsTableUpdates(ctx context.Context, db *gorm.DB, logger schemas
 		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
-			if err := addColumnIfNotExists(tx, logger, &tables.TableTeam{}, "profile"); err != nil {
+			if err := addColumnIfNotExists(tx, logger, &tables.LegacyTeam{}, "profile"); err != nil {
 				return err
 			}
-			if err := addColumnIfNotExists(tx, logger, &tables.TableTeam{}, "config"); err != nil {
+			if err := addColumnIfNotExists(tx, logger, &tables.LegacyTeam{}, "config"); err != nil {
 				return err
 			}
-			if err := addColumnIfNotExists(tx, logger, &tables.TableTeam{}, "claims"); err != nil {
+			if err := addColumnIfNotExists(tx, logger, &tables.LegacyTeam{}, "claims"); err != nil {
 				return err
 			}
 			return nil
@@ -2668,12 +2725,12 @@ func migrationAddTeamSourceIDColumn(ctx context.Context, db *gorm.DB, logger sch
 		Migrate: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
 			mg := tx.Migrator()
-			if err := addColumnIfNotExists(tx, logger, &tables.TableTeam{}, "source_id"); err != nil {
+			if err := addColumnIfNotExists(tx, logger, &tables.LegacyTeam{}, "source_id"); err != nil {
 				return fmt.Errorf("add source_id column to governance_teams: %w", err)
 			}
-			if !mg.HasIndex(&tables.TableTeam{}, idxName) {
+			if !mg.HasIndex(&tables.LegacyTeam{}, idxName) {
 				logger.Info("[configstore] %s: creating index SourceID on TableTeam", migrationName)
-				if err := mg.CreateIndex(&tables.TableTeam{}, "SourceID"); err != nil {
+				if err := mg.CreateIndex(&tables.LegacyTeam{}, "SourceID"); err != nil {
 					return fmt.Errorf("create unique index on governance_teams.source_id: %w", err)
 				}
 			}
@@ -2682,13 +2739,13 @@ func migrationAddTeamSourceIDColumn(ctx context.Context, db *gorm.DB, logger sch
 		Rollback: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
 			mg := tx.Migrator()
-			if mg.HasIndex(&tables.TableTeam{}, idxName) {
+			if mg.HasIndex(&tables.LegacyTeam{}, idxName) {
 				logger.Info("[configstore] %s: dropping index %s on TableTeam", migrationName, idxName)
-				if err := mg.DropIndex(&tables.TableTeam{}, idxName); err != nil {
+				if err := mg.DropIndex(&tables.LegacyTeam{}, idxName); err != nil {
 					return fmt.Errorf("drop unique index on governance_teams.source_id: %w", err)
 				}
 			}
-			if err := dropColumnIfExists(tx, logger, &tables.TableTeam{}, "source_id"); err != nil {
+			if err := dropColumnIfExists(tx, logger, &tables.LegacyTeam{}, "source_id"); err != nil {
 				return fmt.Errorf("drop source_id column from governance_teams: %w", err)
 			}
 			return nil
@@ -4287,19 +4344,19 @@ func migrationAddAdditionalConfigHashColumns(ctx context.Context, db *gorm.DB, l
 			}
 
 			// Add config_hash to customers table
-			if !migrator.HasColumn(&tables.TableCustomer{}, "config_hash") {
-				if err := addColumnIfNotExists(tx, logger, &tables.TableCustomer{}, "config_hash"); err != nil {
+			if !migrator.HasColumn(&tables.LegacyCustomer{}, "config_hash") {
+				if err := addColumnIfNotExists(tx, logger, &tables.LegacyCustomer{}, "config_hash"); err != nil {
 					return err
 				}
 				// Pre-populate hashes for existing customers
-				var customers []tables.TableCustomer
+				var customers []tables.LegacyCustomer
 				if err := tx.Find(&customers).Error; err != nil {
 					return fmt.Errorf("failed to fetch customers for hash migration: %w", err)
 				}
 				logger.Info("[configstore] %s: processing %d customers", migrationName, len(customers))
 				for _, customer := range customers {
 					if customer.ConfigHash == "" {
-						hash, err := GenerateCustomerHash(customer)
+						hash, err := generateRetiredCustomerHash(legacyCustomerConfig(customer))
 						if err != nil {
 							return fmt.Errorf("failed to generate hash for customer %s: %w", customer.ID, err)
 						}
@@ -4311,19 +4368,19 @@ func migrationAddAdditionalConfigHashColumns(ctx context.Context, db *gorm.DB, l
 			}
 
 			// Add config_hash to teams table
-			if !migrator.HasColumn(&tables.TableTeam{}, "config_hash") {
-				if err := addColumnIfNotExists(tx, logger, &tables.TableTeam{}, "config_hash"); err != nil {
+			if !migrator.HasColumn(&tables.LegacyTeam{}, "config_hash") {
+				if err := addColumnIfNotExists(tx, logger, &tables.LegacyTeam{}, "config_hash"); err != nil {
 					return err
 				}
 				// Pre-populate hashes for existing teams
-				var teams []tables.TableTeam
+				var teams []tables.LegacyTeam
 				if err := tx.Find(&teams).Error; err != nil {
 					return fmt.Errorf("failed to fetch teams for hash migration: %w", err)
 				}
 				logger.Info("[configstore] %s: processing %d teams", migrationName, len(teams))
 				for _, team := range teams {
 					if team.ConfigHash == "" {
-						hash, err := GenerateTeamHash(team)
+						hash, err := generateRetiredTeamHash(legacyTeamConfig(team))
 						if err != nil {
 							return fmt.Errorf("failed to generate hash for team %s: %w", team.ID, err)
 						}
@@ -4395,10 +4452,10 @@ func migrationAddAdditionalConfigHashColumns(ctx context.Context, db *gorm.DB, l
 			if err := dropColumnIfExists(tx, logger, &tables.TableRateLimit{}, "config_hash"); err != nil {
 				return err
 			}
-			if err := dropColumnIfExists(tx, logger, &tables.TableCustomer{}, "config_hash"); err != nil {
+			if err := dropColumnIfExists(tx, logger, &tables.LegacyCustomer{}, "config_hash"); err != nil {
 				return err
 			}
-			if err := dropColumnIfExists(tx, logger, &tables.TableTeam{}, "config_hash"); err != nil {
+			if err := dropColumnIfExists(tx, logger, &tables.LegacyTeam{}, "config_hash"); err != nil {
 				return err
 			}
 			if err := dropColumnIfExists(tx, logger, &tables.TableMCPClient{}, "config_hash"); err != nil {
@@ -6636,12 +6693,12 @@ func migrationAddRateLimitToTeamsAndCustomers(ctx context.Context, db *gorm.DB, 
 			tx = tx.WithContext(ctx)
 
 			// Add rate_limit_id to governance_teams table
-			if err := addColumnIfNotExists(tx, logger, &tables.TableTeam{}, "rate_limit_id"); err != nil {
+			if err := addColumnIfNotExists(tx, logger, &tables.LegacyTeam{}, "rate_limit_id"); err != nil {
 				return fmt.Errorf("failed to add rate_limit_id column to teams: %w", err)
 			}
 
 			// Add rate_limit_id to governance_customers table
-			if err := addColumnIfNotExists(tx, logger, &tables.TableCustomer{}, "rate_limit_id"); err != nil {
+			if err := addColumnIfNotExists(tx, logger, &tables.LegacyCustomer{}, "rate_limit_id"); err != nil {
 				return fmt.Errorf("failed to add rate_limit_id column to customers: %w", err)
 			}
 
@@ -6650,11 +6707,11 @@ func migrationAddRateLimitToTeamsAndCustomers(ctx context.Context, db *gorm.DB, 
 		Rollback: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
 
-			if err := dropColumnIfExists(tx, logger, &tables.TableTeam{}, "rate_limit_id"); err != nil {
+			if err := dropColumnIfExists(tx, logger, &tables.LegacyTeam{}, "rate_limit_id"); err != nil {
 				return fmt.Errorf("failed to drop rate_limit_id column from teams: %w", err)
 			}
 
-			if err := dropColumnIfExists(tx, logger, &tables.TableCustomer{}, "rate_limit_id"); err != nil {
+			if err := dropColumnIfExists(tx, logger, &tables.LegacyCustomer{}, "rate_limit_id"); err != nil {
 				return fmt.Errorf("failed to drop rate_limit_id column from customers: %w", err)
 			}
 
@@ -9048,20 +9105,20 @@ func migrationAddTeamBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB, log
 			mg := tx.Migrator()
 
 			// Add team_id FK column on governance_budgets
-			if err := addColumnIfNotExists(tx, logger, &tables.TableBudget{}, "TeamID"); err != nil {
+			if err := addColumnIfNotExists(tx, logger, &tables.LegacyOwnedBudget{}, "TeamID"); err != nil {
 				return fmt.Errorf("failed to add team_id column to governance_budgets: %w", err)
 			}
 
 			// Create index on the new FK column (AddColumn doesn't create indexes from struct tags)
-			if !mg.HasIndex(&tables.TableBudget{}, "idx_governance_budgets_team_id") {
+			if !mg.HasIndex(&tables.LegacyOwnedBudget{}, "idx_governance_budgets_team_id") {
 				logger.Info("[configstore] %s: creating index TeamID on TableBudget", migrationName)
-				if err := mg.CreateIndex(&tables.TableBudget{}, "TeamID"); err != nil {
+				if err := mg.CreateIndex(&tables.LegacyOwnedBudget{}, "TeamID"); err != nil {
 					return fmt.Errorf("failed to create index on governance_budgets.team_id: %w", err)
 				}
 			}
 
 			// Backfill: set team_id from legacy governance_teams.budget_id (if column still exists)
-			if mg.HasColumn(&tables.TableTeam{}, "budget_id") {
+			if mg.HasColumn(&tables.LegacyTeam{}, "budget_id") {
 				// Preflight: raw SQL below bypasses TableBudget.BeforeSave (which now
 				// enforces exactly-one-of {TeamID, VirtualKeyID, ProviderConfigID}).
 				// Fail fast if any team-referenced budget is already owned by a VK or
@@ -9106,17 +9163,17 @@ func migrationAddTeamBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB, log
 			// Create FK constraint with CASCADE delete (defined on TableTeam.Budgets).
 			// Must happen after legacy column drop so SQLite rename propagation
 			// cannot corrupt this FK reference.
-			if !mg.HasConstraint(&tables.TableTeam{}, "Budgets") {
-				if err := mg.CreateConstraint(&tables.TableTeam{}, "Budgets"); err != nil {
+			if !mg.HasConstraint(&tables.LegacyTeam{}, "Budgets") {
+				if err := mg.CreateConstraint(&tables.LegacyTeam{}, "Budgets"); err != nil {
 					return fmt.Errorf("failed to create FK constraint for Team -> Budgets: %w", err)
 				}
 			}
 
-			// Refresh config_hash for teams whose budgets just got linked. GenerateTeamHash
+			// Refresh config_hash for teams whose budgets just got linked. generateRetiredTeamHash
 			// now includes sorted budget IDs, so hashes written by the earlier
 			// migrationAddConfigHashColumn (which ran before budgets were associated)
 			// are stale and would cause phantom drift on the next config.json sync.
-			var teamsToRehash []tables.TableTeam
+			var teamsToRehash []tables.LegacyTeam
 			if err := tx.Preload("Budgets").Find(&teamsToRehash).Error; err != nil {
 				return fmt.Errorf("failed to fetch teams for hash refresh: %w", err)
 			}
@@ -9125,11 +9182,11 @@ func migrationAddTeamBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB, log
 				if len(team.Budgets) == 0 {
 					continue // hash did not change; skip
 				}
-				hash, err := GenerateTeamHash(team)
+				hash, err := generateRetiredTeamHash(legacyTeamConfig(team))
 				if err != nil {
 					return fmt.Errorf("failed to generate hash for team %s: %w", team.ID, err)
 				}
-				if err := tx.Model(&tables.TableTeam{}).Where("id = ?", team.ID).Update("config_hash", hash).Error; err != nil {
+				if err := tx.Model(&tables.LegacyTeam{}).Where("id = ?", team.ID).Update("config_hash", hash).Error; err != nil {
 					return fmt.Errorf("failed to update hash for team %s: %w", team.ID, err)
 				}
 			}
@@ -9138,7 +9195,7 @@ func migrationAddTeamBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB, log
 		},
 		Rollback: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
-			if err := dropColumnIfExists(tx, logger, &tables.TableBudget{}, "TeamID"); err != nil {
+			if err := dropColumnIfExists(tx, logger, &tables.LegacyOwnedBudget{}, "TeamID"); err != nil {
 				return fmt.Errorf("failed to drop team_id column from governance_budgets: %w", err)
 			}
 			return nil
@@ -10323,9 +10380,9 @@ func migrationUniqueTeamNames(ctx context.Context, db *gorm.DB, logger schemas.L
 			}
 
 			// Add the unique index. Skip if it already exists.
-			if !tx.Migrator().HasIndex(&tables.TableTeam{}, "idx_governance_teams_name") {
+			if !tx.Migrator().HasIndex(&tables.LegacyTeam{}, "idx_governance_teams_name") {
 				logger.Info("[configstore] %s: creating index Name on TableTeam", migrationName)
-				if err := tx.Migrator().CreateIndex(&tables.TableTeam{}, "Name"); err != nil {
+				if err := tx.Migrator().CreateIndex(&tables.LegacyTeam{}, "Name"); err != nil {
 					return fmt.Errorf("create unique index on governance_teams.name: %w", err)
 				}
 			}
@@ -10333,7 +10390,7 @@ func migrationUniqueTeamNames(ctx context.Context, db *gorm.DB, logger schemas.L
 		},
 		Rollback: func(tx *gorm.DB) error {
 			logger.Info("[configstore] %s: dropping index idx_governance_teams_name on TableTeam", migrationName)
-			_ = tx.Migrator().DropIndex(&tables.TableTeam{}, "idx_governance_teams_name")
+			_ = tx.Migrator().DropIndex(&tables.LegacyTeam{}, "idx_governance_teams_name")
 			return nil
 		},
 	})
@@ -11104,7 +11161,7 @@ func migrationAddTeamCalendarAlignedColumn(ctx context.Context, db *gorm.DB, log
 		Migrate: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
 			mig := tx.Migrator()
-			if err := addColumnIfNotExists(tx, logger, &tables.TableTeam{}, "CalendarAligned"); err != nil {
+			if err := addColumnIfNotExists(tx, logger, &tables.LegacyTeam{}, "CalendarAligned"); err != nil {
 				return fmt.Errorf("failed to add calendar_aligned column to governance_teams: %w", err)
 			}
 			// Backfill from legacy per-budget / per-rate-limit flags before the
@@ -11138,7 +11195,7 @@ func migrationAddTeamCalendarAlignedColumn(ctx context.Context, db *gorm.DB, log
 		},
 		Rollback: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
-			return dropColumnIfExists(tx, logger, &tables.TableTeam{}, "calendar_aligned")
+			return dropColumnIfExists(tx, logger, &tables.LegacyTeam{}, "calendar_aligned")
 		},
 	}})
 	if err := m.Migrate(); err != nil {
@@ -11801,14 +11858,14 @@ func migrationAddCustomerCalendarAlignedColumn(ctx context.Context, db *gorm.DB,
 		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
-			if err := addColumnIfNotExists(tx, logger, &tables.TableCustomer{}, "CalendarAligned"); err != nil {
+			if err := addColumnIfNotExists(tx, logger, &tables.LegacyCustomer{}, "CalendarAligned"); err != nil {
 				return fmt.Errorf("failed to add calendar_aligned column to governance_customers: %w", err)
 			}
 			return nil
 		},
 		Rollback: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
-			return dropColumnIfExists(tx, logger, &tables.TableCustomer{}, "calendar_aligned")
+			return dropColumnIfExists(tx, logger, &tables.LegacyCustomer{}, "calendar_aligned")
 		},
 	}})
 	if err := m.Migrate(); err != nil {
@@ -11831,14 +11888,14 @@ func migrationAddCustomerBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB,
 			mg := tx.Migrator()
 
 			// Add customer_id FK column on governance_budgets.
-			if err := addColumnIfNotExists(tx, logger, &tables.TableBudget{}, "CustomerID"); err != nil {
+			if err := addColumnIfNotExists(tx, logger, &tables.LegacyOwnedBudget{}, "CustomerID"); err != nil {
 				return fmt.Errorf("failed to add customer_id column to governance_budgets: %w", err)
 			}
 
 			// Create index on the new FK column (AddColumn doesn't create indexes from struct tags).
-			if !mg.HasIndex(&tables.TableBudget{}, "idx_governance_budgets_customer_id") {
+			if !mg.HasIndex(&tables.LegacyOwnedBudget{}, "idx_governance_budgets_customer_id") {
 				logger.Info("[configstore] %s: creating index CustomerID on TableBudget", migrationName)
-				if err := mg.CreateIndex(&tables.TableBudget{}, "CustomerID"); err != nil {
+				if err := mg.CreateIndex(&tables.LegacyOwnedBudget{}, "CustomerID"); err != nil {
 					return fmt.Errorf("failed to create index on governance_budgets.customer_id: %w", err)
 				}
 			}
@@ -11881,15 +11938,15 @@ func migrationAddCustomerBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB,
 			}
 
 			// Create FK constraint with CASCADE delete (defined on TableCustomer.Budgets).
-			if !mg.HasConstraint(&tables.TableCustomer{}, "Budgets") {
-				if err := mg.CreateConstraint(&tables.TableCustomer{}, "Budgets"); err != nil {
+			if !mg.HasConstraint(&tables.LegacyCustomer{}, "Budgets") {
+				if err := mg.CreateConstraint(&tables.LegacyCustomer{}, "Budgets"); err != nil {
 					return fmt.Errorf("failed to create FK constraint for Customer -> Budgets: %w", err)
 				}
 			}
 
-			// Refresh config_hash for customers whose budgets just got linked. GenerateCustomerHash
+			// Refresh config_hash for customers whose budgets just got linked. generateRetiredCustomerHash
 			// now includes sorted budget IDs, so hashes written before multi-budget support are stale.
-			var customersToRehash []tables.TableCustomer
+			var customersToRehash []tables.LegacyCustomer
 			if err := tx.Preload("Budgets").Find(&customersToRehash).Error; err != nil {
 				return fmt.Errorf("failed to fetch customers for hash refresh: %w", err)
 			}
@@ -11898,11 +11955,11 @@ func migrationAddCustomerBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB,
 				if len(c.Budgets) == 0 {
 					continue
 				}
-				hash, err := GenerateCustomerHash(c)
+				hash, err := generateRetiredCustomerHash(legacyCustomerConfig(c))
 				if err != nil {
 					return fmt.Errorf("failed to generate hash for customer %s: %w", c.ID, err)
 				}
-				if err := tx.Model(&tables.TableCustomer{}).Where("id = ?", c.ID).Update("config_hash", hash).Error; err != nil {
+				if err := tx.Model(&tables.LegacyCustomer{}).Where("id = ?", c.ID).Update("config_hash", hash).Error; err != nil {
 					return fmt.Errorf("failed to update hash for customer %s: %w", c.ID, err)
 				}
 			}
@@ -11911,7 +11968,7 @@ func migrationAddCustomerBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB,
 		},
 		Rollback: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
-			if err := dropColumnIfExists(tx, logger, &tables.TableBudget{}, "CustomerID"); err != nil {
+			if err := dropColumnIfExists(tx, logger, &tables.LegacyOwnedBudget{}, "CustomerID"); err != nil {
 				return fmt.Errorf("failed to drop customer_id column from governance_budgets: %w", err)
 			}
 			return nil
@@ -11969,7 +12026,7 @@ func migrationNullLegacyCustomerBudgetID(ctx context.Context, db *gorm.DB, logge
 				return nil
 			}
 			// Customers the defensive backfill below will attach a budget to.
-			// GenerateCustomerHash includes sorted budget IDs, so their stored
+			// generateRetiredCustomerHash includes sorted budget IDs, so their stored
 			// config_hash goes stale once the budget is linked and must be refreshed.
 			var affectedCustomerIDs []string
 			if err := tx.Raw(`
@@ -12004,15 +12061,15 @@ func migrationNullLegacyCustomerBudgetID(ctx context.Context, db *gorm.DB, logge
 			// migrationAddCustomerBudgetsToBudgetsTable).
 			logger.Info("[configstore] %s: processing %d affectedCustomerIDs", migrationName, len(affectedCustomerIDs))
 			for _, customerID := range affectedCustomerIDs {
-				var customer tables.TableCustomer
+				var customer tables.LegacyCustomer
 				if err := tx.Preload("Budgets").First(&customer, "id = ?", customerID).Error; err != nil {
 					return fmt.Errorf("failed to reload customer %s for hash refresh: %w", customerID, err)
 				}
-				hash, err := GenerateCustomerHash(customer)
+				hash, err := generateRetiredCustomerHash(legacyCustomerConfig(customer))
 				if err != nil {
 					return fmt.Errorf("failed to generate hash for customer %s: %w", customerID, err)
 				}
-				if err := tx.Model(&tables.TableCustomer{}).Where("id = ?", customerID).Update("config_hash", hash).Error; err != nil {
+				if err := tx.Model(&tables.LegacyCustomer{}).Where("id = ?", customerID).Update("config_hash", hash).Error; err != nil {
 					return fmt.Errorf("failed to update hash for customer %s: %w", customerID, err)
 				}
 			}
@@ -12233,7 +12290,7 @@ func migrationAddCustomerNameUniqueConstraint(ctx context.Context, db *gorm.DB, 
 
 			// Fetch all customers in a stable order so the earliest-created row
 			// always keeps the original name and later duplicates receive suffixes.
-			var customers []tables.TableCustomer
+			var customers []tables.LegacyCustomer
 			if err := tx.Order("created_at ASC, id ASC").Find(&customers).Error; err != nil {
 				return fmt.Errorf("failed to fetch customers: %w", err)
 			}
@@ -12260,7 +12317,7 @@ func migrationAddCustomerNameUniqueConstraint(ctx context.Context, db *gorm.DB, 
 					candidate = fmt.Sprintf("%s-%d", c.Name, suffix)
 				}
 				taken[candidate] = true
-				if err := tx.Model(&tables.TableCustomer{}).Where("id = ?", c.ID).Update("name", candidate).Error; err != nil {
+				if err := tx.Model(&tables.LegacyCustomer{}).Where("id = ?", c.ID).Update("name", candidate).Error; err != nil {
 					return fmt.Errorf("failed to rename customer %s to %q: %w", c.ID, candidate, err)
 				}
 			}
@@ -15643,13 +15700,13 @@ func migrationAddVirtualKeyBusinessUnitColumn(ctx context.Context, db *gorm.DB, 
 		Migrate: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
 			mg := tx.Migrator()
-			if err := addColumnIfNotExists(tx, logger, &tables.TableVirtualKey{}, "business_unit_id"); err != nil {
+			if err := addColumnIfNotExists(tx, logger, &tables.LegacyOwnedVirtualKey{}, "business_unit_id"); err != nil {
 				return fmt.Errorf("failed to add business_unit_id column: %w", err)
 			}
 			// Every request made with a key owned by a business unit walks this column, and AddColumn
 			// does not create indexes from struct tags.
-			if !mg.HasIndex(&tables.TableVirtualKey{}, "idx_governance_virtual_keys_business_unit_id") {
-				if err := mg.CreateIndex(&tables.TableVirtualKey{}, "BusinessUnitID"); err != nil {
+			if !mg.HasIndex(&tables.LegacyOwnedVirtualKey{}, "idx_governance_virtual_keys_business_unit_id") {
+				if err := mg.CreateIndex(&tables.LegacyOwnedVirtualKey{}, "BusinessUnitID"); err != nil {
 					return fmt.Errorf("failed to create index on governance_virtual_keys.business_unit_id: %w", err)
 				}
 			}
@@ -15658,7 +15715,7 @@ func migrationAddVirtualKeyBusinessUnitColumn(ctx context.Context, db *gorm.DB, 
 		Rollback: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
 			// The index belongs to the column and goes with it.
-			return dropColumnIfExists(tx, logger, &tables.TableVirtualKey{}, "business_unit_id")
+			return dropColumnIfExists(tx, logger, &tables.LegacyOwnedVirtualKey{}, "business_unit_id")
 		},
 	}})
 	if err := m.Migrate(); err != nil {
@@ -15698,7 +15755,7 @@ func migrationAddVirtualKeyDisableContentLoggingColumn(ctx context.Context, db *
 // column: each is one layer of the content-logging decision.
 var disableContentLoggingTables = []any{
 	&tables.TableVirtualKey{},
-	&tables.TableTeam{},
+	&tables.LegacyTeam{},
 }
 
 // migrationAddDisableContentLoggingColumns adds disable_content_logging to every table that carries
@@ -18149,14 +18206,14 @@ func migrationAddBudgetBusinessUnitIDColumn(ctx context.Context, db *gorm.DB, lo
 			if err := setMigrationLockTimeout(tx); err != nil {
 				return err
 			}
-			if err := addColumnIfNotExists(tx, logger, &tables.TableBudget{}, "BusinessUnitID"); err != nil {
+			if err := addColumnIfNotExists(tx, logger, &tables.LegacyOwnedBudget{}, "BusinessUnitID"); err != nil {
 				return fmt.Errorf("add business_unit_id column to governance_budgets: %w", err)
 			}
 			return nil
 		},
 		Rollback: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
-			if err := dropColumnIfExists(tx, logger, &tables.TableBudget{}, "BusinessUnitID"); err != nil {
+			if err := dropColumnIfExists(tx, logger, &tables.LegacyOwnedBudget{}, "BusinessUnitID"); err != nil {
 				return fmt.Errorf("drop business_unit_id column from governance_budgets: %w", err)
 			}
 			return nil
@@ -19664,4 +19721,105 @@ func safeguardThresholdColumnsMigration(logger schemas.Logger) *migrator.Migrati
 			return dropColumnIfExists(tx, logger, &tables.TableClientConfig{}, "safeguards_classifier_threshold")
 		},
 	}
+}
+
+// migrationAddEntityTables creates the entity tables and seeds the built-in types. The entity cutover
+// copies the records in.
+func migrationAddEntityTables(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_entity_tables"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			mg := tx.Migrator()
+			for _, model := range []any{&tables.TableEntityType{}, &tables.TableEntity{}, &tables.TableEntityLink{}} {
+				if !mg.HasTable(model) {
+					if err := mg.CreateTable(model); err != nil {
+						return fmt.Errorf("create %T: %w", model, err)
+					}
+				}
+			}
+			// One primary parent of each type per record. A partial index, which Postgres and SQLite both support.
+			if err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_entity_link_primary ON governance_entity_links (child_type, child_id, parent_type) WHERE is_primary`).Error; err != nil {
+				return fmt.Errorf("create primary link index: %w", err)
+			}
+			return tables.EnsureBuiltInEntityTypes(tx, tables.EntityTypeTeam, tables.EntityTypeCustomer)
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			mg := tx.Migrator()
+			for _, model := range []any{&tables.TableEntityLink{}, &tables.TableEntity{}, &tables.TableEntityType{}} {
+				if mg.HasTable(model) {
+					if err := mg.DropTable(model); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		},
+	})
+}
+
+// migrationAddOwnerColumns adds the owner pair to virtual keys, budgets and rate limits. The cutover
+// fills it; until then the existing owner columns stay authoritative.
+func migrationAddOwnerColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_owner_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	models := []struct {
+		model any
+		index string
+	}{
+		{&tables.TableVirtualKey{}, "idx_virtual_keys_owner"},
+		{&tables.TableBudget{}, "idx_budgets_owner"},
+		{&tables.TableRateLimit{}, "idx_rate_limits_owner"},
+	}
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			mg := tx.Migrator()
+			for _, m := range models {
+				for _, column := range []string{"owner_type", "owner_id"} {
+					if err := addColumnIfNotExists(tx, logger, m.model, column); err != nil {
+						return fmt.Errorf("add %s to %T: %w", column, m.model, err)
+					}
+				}
+				if !mg.HasIndex(m.model, m.index) {
+					if err := mg.CreateIndex(m.model, m.index); err != nil {
+						return fmt.Errorf("create %s: %w", m.index, err)
+					}
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			for _, m := range models {
+				for _, column := range []string{"owner_id", "owner_type"} {
+					if err := dropColumnIfExists(tx, logger, m.model, column); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		},
+	})
+}
+
+// migrationDropEntityTypePluralName drops the entity type plural name: labels are pluralized when shown.
+// The column was NOT NULL with no default, so leaving it would refuse every new type.
+func migrationDropEntityTypePluralName(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "drop_entity_type_plural_name"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableEntityType{}, "plural_name")
+		},
+		Rollback: func(tx *gorm.DB) error { return nil },
+	})
 }

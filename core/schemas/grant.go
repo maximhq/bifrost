@@ -365,9 +365,19 @@ type Credential struct {
 // EntityRef names something in the organization by identifier and display name. The identifier is
 // the identity; the name is for logs and refusals, and renaming the entity changes only that.
 type EntityRef struct {
+	// Type is the record's entity type, since ids are only unique within one. It may be empty where the
+	// field holding the ref already says it.
+	Type string
 	ID   string
 	Name string
 }
+
+// The entity types every build names. A deployment may define others; their slugs are opaque here.
+const (
+	EntityTypeTeam         = "team"
+	EntityTypeCustomer     = "customer"
+	EntityTypeBusinessUnit = "business_unit"
+)
 
 // UserRef is the person a request is attributed to.
 type UserRef struct {
