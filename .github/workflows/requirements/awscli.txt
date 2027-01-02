@@ -6,9 +6,15 @@
 #
 # Regenerate with:
 #   echo 'awscli' > /tmp/awscli.in
-#   uv pip compile /tmp/awscli.in --generate-hashes --universal --no-header \
+#   echo 'docutils==0.23.1' > /tmp/awscli-overrides.in
+#   uv pip compile /tmp/awscli.in --override /tmp/awscli-overrides.in \
+#     --generate-hashes --universal --no-header \
 #     --python-version 3.10 -o .github/workflows/requirements/awscli.txt
 # then restore this header.
+#
+# awscli declares docutils<=0.19 and uses it only to render `aws help`. The
+# override moves it past that cap, so the file is installed with --no-deps: it
+# already lists every package, and pip would refuse the declared range.
 awscli==1.46.3 \
     --hash=sha256:94c561c1b1b2cf0978ec8d87d956c26c807555438593eec29ea90602b9518cfb \
     --hash=sha256:9b1146f4159bdf98688d900e2ffd0ac05c18f7fb28641c6b0817e64574e3ce1f
@@ -17,10 +23,12 @@ colorama==0.4.6 \
     --hash=sha256:08695f5cb7ed6e0531a20572697297273c47b8cae5a63ffc6d6ed5c201be6e44 \
     --hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6
     # via awscli
-docutils==0.19 \
-    --hash=sha256:33995a6753c30b7f577febfc2c50411fec6aac7f7ffeb7c4cfe5991072dcf9e6 \
-    --hash=sha256:5e1de4d849fee02c63b040a4a3fd567f4ab104defd8a5511fbbc24a8a017efbc
-    # via awscli
+docutils==0.23.1 \
+    --hash=sha256:08633ce67a7bf227823a363043f0b0e7b6d731e473276349f3a44f5cba39b0e4 \
+    --hash=sha256:8a83ac8810e41228b6f20e96a183abd2460a1757f78e2603e3d4b31fe7d29622
+    # via
+    #   --override /tmp/awscli-overrides.in
+    #   awscli
 jmespath==1.1.0 \
     --hash=sha256:472c87d80f36026ae83c6ddd0f1d05d4e510134ed462851fd5f754c8c3cbb88d \
     --hash=sha256:a5663118de4908c91729bea0acadca56526eb2698e83de10cd116ae0f4e97c64
