@@ -1463,7 +1463,7 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 		if err := json.Unmarshal(data, &rawConfig); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal schema: %w", err)
 		}
-		if err := checkRetiredConfigFields(rawConfig, absConfigFilePath); err != nil {
+		if data, rawConfig, err = loadRetiredConfig(data, rawConfig, absConfigFilePath); err != nil {
 			return nil, err
 		}
 		if schemaURL, ok := rawConfig["$schema"].(string); !ok || strings.TrimSpace(schemaURL) == "" {
@@ -5036,6 +5036,8 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 	// before keeps each changed owner's stored row, taken before the diff overwrites its snapshot entry:
 	// the limits it held are among those the sync may relink or delete.
 	before := &configstore.GovernanceConfig{}
+	// Rows the file has not changed since they were stored under an earlier form of their hash.
+	var stamps []configHashStamp
 	// Merge Budgets by ID with hash comparison
 	budgetsToAdd := make([]configstoreTables.TableBudget, 0)
 	budgetsToUpdate := make([]configstoreTables.TableBudget, 0)
@@ -5051,7 +5053,10 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 		for j, existingBudget := range governanceConfig.Budgets {
 			if existingBudget.ID == newBudget.ID {
 				found = true
-				if forceFileSync || existingBudget.ConfigHash != fileBudgetHash {
+				if !forceFileSync && existingBudget.ConfigHash != fileBudgetHash && budgetStoredBeforeOwners(existingBudget, newBudget) {
+					stamps = append(stamps, configHashStamp{&configstoreTables.TableBudget{ID: existingBudget.ID}, fileBudgetHash})
+					governanceConfig.Budgets[j].ConfigHash = fileBudgetHash
+				} else if forceFileSync || existingBudget.ConfigHash != fileBudgetHash {
 					logger.Debug("config hash mismatch for budget %s, syncing from config file", newBudget.ID)
 					configData.Governance.Budgets[i].ConfigHash = fileBudgetHash
 					// config.json is authoritative for configuration, never for
@@ -5153,7 +5158,10 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 					configData.Governance.Entities[i].ID = existingRecord.ID
 				}
 				found = true
-				if forceFileSync || existingRecord.ConfigHash != fileRecordHash {
+				if !forceFileSync && existingRecord.ConfigHash != fileRecordHash && storedUnderRetiredHash(existingRecord.ConfigHash, newRecord, configData.Governance.Budgets) {
+					stamps = append(stamps, configHashStamp{&configstoreTables.TableEntity{EntityType: existingRecord.Type, ID: existingRecord.ID}, fileRecordHash})
+					governanceConfig.Entities[j].ConfigHash = fileRecordHash
+				} else if forceFileSync || existingRecord.ConfigHash != fileRecordHash {
 					logger.Debug("config hash mismatch for %s record %s, syncing from config file", newRecord.Type, configData.Governance.Entities[i].ID)
 					entitiesToUpdate = append(entitiesToUpdate, configData.Governance.Entities[i])
 					before.Entities = append(before.Entities, existingRecord)
@@ -5495,6 +5503,11 @@ func syncGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			return nil, err
 		}
 		if err := dropRecordsOfMissingTypes(tx, &fileSync); err != nil {
+			return nil, err
+		}
+	}
+	if tx != nil {
+		if err := stampConfigHashes(tx, stamps); err != nil {
 			return nil, err
 		}
 	}
@@ -9191,11 +9204,18 @@ func declaredBudgetIDs(budgets []configstoreTables.TableBudget) map[string]bool 
 	return ids
 }
 
-// GetRawConfigString returns the raw configuration string.
+// GetRawConfigString returns config.json as LoadConfig read it: deprecated fields converted, without
+// repeating the warning about them.
 func (c *Config) GetRawConfigString() string {
 	data, err := os.ReadFile(c.configPath)
 	if err != nil {
 		return "{}"
+	}
+	var doc map[string]any
+	if json.Unmarshal(data, &doc) == nil && len(RetiredConfigFields(doc)) > 0 {
+		if converted, _, err := ConvertConfig(data); err == nil {
+			return string(converted)
+		}
 	}
 	return string(data)
 }

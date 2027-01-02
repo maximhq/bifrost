@@ -21410,6 +21410,10 @@ var excludedSchemaFields = map[string]map[string]bool{
 	"governance": {
 		"roles":    true, // Enterprise RBAC role bootstrap; not in OSS GovernanceConfig
 		"projects": true, // Enterprise feature; not in OSS GovernanceConfig
+		// Deprecated sections, converted to entities when the file loads.
+		"teams":          true,
+		"customers":      true,
+		"business_units": true,
 	},
 	"auth_config": {
 		"disable_auth_on_inference": true, // Deprecated and ignored; kept in schema for backward-compatible config.json validation. Use enforce_auth_on_inference.
@@ -21419,6 +21423,16 @@ var excludedSchemaFields = map[string]map[string]bool{
 	},
 	"governance.virtual_keys": {
 		"access_profile_id": true, // Enterprise access-profile assignment; not on OSS TableVirtualKey
+		// Deprecated owner fields, converted to owner when the file loads.
+		"team_id":          true,
+		"customer_id":      true,
+		"business_unit_id": true,
+	},
+	"governance.budgets": {
+		// Deprecated owner fields, converted to an owner when the file loads.
+		"team_id":          true,
+		"customer_id":      true,
+		"business_unit_id": true,
 	},
 	"governance.virtual_keys.provider_configs": {
 		"keys":    true, // Complex nested type, validated separately

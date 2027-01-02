@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -121,8 +124,8 @@ func TestConvertConfigKeepsAnEmptySectionEmpty(t *testing.T) {
 	assert.False(t, data.entitySectionPresent(schemas.EntityTypeCustomer))
 }
 
-// TestRetiredConfigFieldsNameEveryRetiredField checks that the boot check names each retired section
-// and owner field a file still uses, and the converter command.
+// TestRetiredConfigFieldsNameEveryRetiredField checks that every retired section and owner field a
+// file still uses is found.
 func TestRetiredConfigFieldsNameEveryRetiredField(t *testing.T) {
 	var doc map[string]any
 	require.NoError(t, json.Unmarshal([]byte(`{"governance": `+retiredOrganizationJSON+`}`), &doc))
@@ -133,16 +136,10 @@ func TestRetiredConfigFieldsNameEveryRetiredField(t *testing.T) {
 		"governance.budgets[1].team_id", "governance.budgets[3].business_unit_id",
 	}, RetiredConfigFields(doc))
 
-	err := checkRetiredConfigFields(doc, "/app/config.json")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "/app/config.json")
-	assert.Contains(t, err.Error(), "governance.teams")
-	assert.Contains(t, err.Error(), ConvertConfigCommand)
-
 	var current map[string]any
 	require.NoError(t, json.Unmarshal([]byte(`{"governance": {"entities": {"team": [{"id": "t", "name": "T"}]},
 		"virtual_keys": [{"id": "k", "name": "k", "owner": {"type": "team", "id": "t"}}]}}`), &current))
-	assert.NoError(t, checkRetiredConfigFields(current, "config.json"), "a file in the current shape boots")
+	assert.Empty(t, RetiredConfigFields(current), "a file in the current shape uses nothing retired")
 }
 
 // TestConvertConfigRunsRegisteredSectionConverters checks that a converter a build registers runs after
@@ -252,18 +249,162 @@ func writeGovernanceConfig(t *testing.T, dir, governance string) {
 	require.NoError(t, os.WriteFile(path, data, 0o600))
 }
 
-// TestLoadConfigRefusesTheRetiredOrganization checks that boot fails on a file in the retired shape,
-// naming the fields and the converter, before anything is written.
-func TestLoadConfigRefusesTheRetiredOrganization(t *testing.T) {
+// warningLogger keeps what was logged at Warn.
+type warningLogger struct {
+	schemas.Logger
+	warnings []string
+}
+
+// Warn keeps the message.
+func (l *warningLogger) Warn(format string, args ...any) {
+	l.warnings = append(l.warnings, fmt.Sprintf(format, args...))
+}
+
+// captureWarnings routes the package's warnings to the returned logger for the test.
+func captureWarnings(t *testing.T) *warningLogger {
+	t.Helper()
 	initTestLogger()
-	dir := t.TempDir()
-	writeGovernanceConfig(t, dir, retiredOrganizationJSON)
-	_, err := LoadConfig(context.Background(), dir)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "governance.teams")
-	assert.Contains(t, err.Error(), "-convert-config")
-	_, statErr := os.Stat(filepath.Join(dir, "config.db"))
-	assert.True(t, os.IsNotExist(statErr), "no config store is created for a file that cannot boot")
+	saved := logger
+	l := &warningLogger{Logger: saved}
+	SetLogger(l)
+	t.Cleanup(func() { SetLogger(saved) })
+	return l
+}
+
+// TestLoadConfigLoadsTheRetiredOrganization checks that a retired file boots to the same records as its
+// converted form, stays as it is, and warns once.
+func TestLoadConfigLoadsTheRetiredOrganization(t *testing.T) {
+	warnings := captureWarnings(t)
+	ctx := context.Background()
+	load := func(convert bool) (*Config, string) {
+		dir := createTempDir(t)
+		writeGovernanceConfig(t, dir, retiredOrganizationJSON)
+		path := filepath.Join(dir, "config.json")
+		if convert {
+			var stdout, stderr bytes.Buffer
+			require.NoError(t, RunConvertConfig(path, path, &stdout, &stderr))
+		}
+		config, err := LoadConfig(ctx, dir)
+		require.NoError(t, err)
+		t.Cleanup(func() { config.Close(ctx) })
+		return config, path
+	}
+	converted, _ := load(true)
+	warnings.warnings = nil
+	retired, path := load(false)
+	assert.Equal(t, storedOrganization(t, converted.ConfigStore), storedOrganization(t, retired.ConfigStore))
+
+	var deprecations []string
+	for _, w := range warnings.warnings {
+		if strings.Contains(w, "deprecated fields") {
+			deprecations = append(deprecations, w)
+		}
+	}
+	require.Len(t, deprecations, 1)
+	for _, want := range []string{"governance.teams", "governance.customers", "governance.virtual_keys[0].team_id", "ignored-budget", ConvertConfigCommand} {
+		assert.Contains(t, deprecations[0], want)
+	}
+
+	onDisk, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Contains(t, string(onDisk), `"teams"`, "the file is not rewritten")
+	var reread map[string]any
+	require.NoError(t, json.Unmarshal([]byte(retired.GetRawConfigString()), &reread))
+	assert.Empty(t, RetiredConfigFields(reread))
+}
+
+// TestRetiredConfigKeepsDashboardEdits checks that a row stored under a retired hash keeps its dashboard
+// edits until the file really changes, or is the source of truth.
+func TestRetiredConfigKeepsDashboardEdits(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	const file = `{
+		"customers": [{"id": "acme", "name": "Acme", "budget_id": "acme-monthly"}],
+		"teams": [{"id": "platform", "name": "Platform", "customer_id": "acme", "budgets": [{"id": "pb", "max_limit": 12, "reset_duration": "1M"}]}],
+		"budgets": [{"id": "acme-monthly", "max_limit": 1000, "reset_duration": "1M"}, {"id": "daily", "max_limit": 5, "reset_duration": "1d", "team_id": "platform"}]
+	}`
+	boot := func(dir, governance string, top map[string]any) {
+		writeGovernanceConfig(t, dir, governance)
+		path := filepath.Join(dir, "config.json")
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal(data, &doc))
+		for k, v := range top {
+			doc[k] = v
+		}
+		data, err = json.Marshal(doc)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, data, 0o600))
+		config, err := LoadConfig(ctx, dir)
+		require.NoError(t, err)
+		config.Close(ctx)
+	}
+	// edited boots the file, then leaves the rows as a dashboard edit made before the upgrade does.
+	edited := func() string {
+		dir := createTempDir(t)
+		boot(dir, file, nil)
+		withStore(t, dir, func(store configstore.ConfigStore) {
+			for id, e := range map[string]configstore.EntityConfig{
+				"acme": {Type: "customer", ID: "acme", Name: "Acme"},
+				"platform": {Type: "team", ID: "platform", Name: "Platform", Parents: []configstore.EntityParentConfig{{Type: "customer", ID: "acme", Primary: true}},
+					Budgets: []tables.TableBudget{{ID: "pb"}}},
+			} {
+				listed := map[string][]string{"acme": {"acme-monthly"}}[id]
+				hashes, err := configstore.RetiredEntityHashes(e, listed)
+				require.NoError(t, err)
+				require.NoError(t, store.DB().Model(&tables.TableEntity{EntityType: e.Type, ID: id}).
+					UpdateColumns(map[string]any{"name": e.Name + " (edited)", "config_hash": hashes[1]}).Error)
+			}
+			hash, err := configstore.GenerateBudgetHash(tables.TableBudget{ID: "daily", MaxLimit: 5, ResetDuration: "1d"})
+			require.NoError(t, err)
+			require.NoError(t, store.DB().Model(&tables.TableBudget{ID: "daily"}).UpdateColumns(map[string]any{"max_limit": 77, "config_hash": hash}).Error)
+		})
+		return dir
+	}
+	state := func(dir string) []string {
+		var out []string
+		withStore(t, dir, func(store configstore.ConfigStore) {
+			for _, r := range [][2]string{{"customer", "acme"}, {"team", "platform"}} {
+				e, err := store.GetEntity(ctx, r[0], r[1])
+				require.NoError(t, err)
+				out = append(out, e.Name)
+			}
+			var b tables.TableBudget
+			require.NoError(t, store.DB().First(&b, "id = ?", "daily").Error)
+			out = append(out, strconv.FormatFloat(b.MaxLimit, 'f', -1, 64))
+		})
+		return out
+	}
+	kept := []string{"Acme (edited)", "Platform (edited)", "77"}
+
+	dir := edited()
+	boot(dir, file, nil)
+	assert.Equal(t, kept, state(dir), "an unchanged file keeps the edits")
+	boot(dir, file, nil)
+	assert.Equal(t, kept, state(dir), "and keeps them on the boots after")
+	converted, _, err := ConvertConfig([]byte(`{"governance": ` + file + `}`))
+	require.NoError(t, err)
+	var doc struct{ Governance json.RawMessage }
+	require.NoError(t, json.Unmarshal(converted, &doc))
+	boot(dir, string(doc.Governance), nil)
+	assert.Equal(t, kept, state(dir), "converting the file is not a change")
+	boot(dir, strings.Replace(strings.Replace(file, `"Platform"`, `"Platform 2"`, 1), `"max_limit": 5`, `"max_limit": 6`, 1), nil)
+	assert.Equal(t, []string{"Acme (edited)", "Platform 2", "6"}, state(dir), "a changed entry applies, and only it")
+
+	dir = edited()
+	boot(dir, file, map[string]any{"source_of_truth": "config.json"})
+	assert.Equal(t, []string{"Acme", "Platform", "5"}, state(dir))
+}
+
+// withStore opens the SQLite config store a boot left in dir.
+func withStore(t *testing.T, dir string, use func(configstore.ConfigStore)) {
+	t.Helper()
+	store, err := configstore.NewConfigStore(context.Background(), &configstore.Config{Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
+		Config: &configstore.SQLiteConfig{Path: filepath.Join(dir, "config.db")}}, logger)
+	require.NoError(t, err)
+	defer store.Close(context.Background())
+	use(store)
 }
 
 // storedOrganization reads what a boot wrote: every record with its parents, budget owners and key
@@ -360,4 +501,91 @@ func TestConvertedConfigLoadsTheSameRecords(t *testing.T) {
 	assert.Equal(t, want, storedOrganization(t, converted.ConfigStore))
 	_, declared := converted.LiveStore.Collections.Entities.Get(registry.EntityKey(schemas.EntityTypeTeam, "platform"))
 	assert.True(t, declared, "the converted records reach the live store")
+}
+
+// TestConfigSchemaAcceptsTheRetiredOrganization checks that config.schema.json accepts a file in the
+// retired shape, marks each retired field deprecated and still refuses a key with two owners.
+func TestConfigSchemaAcceptsTheRetiredOrganization(t *testing.T) {
+	schema := loadLocalSchema(t)
+	validate := func(key string) error {
+		return ValidateConfigSchema([]byte(`{"governance": {
+			"customers": [{"id": "acme", "name": "Acme", "budget_id": "b1", "rate_limit_id": "r1"}],
+			"teams": [{"id": "platform", "name": "Platform", "customer_id": "acme", "source_id": "grp", "disable_content_logging": true}],
+			"business_units": [{"id": "emea", "name": "EMEA", "budgets": [{"id": "b4", "max_limit": 1, "reset_duration": "1M"}], "team_ids": ["platform"]}],
+			"budgets": [
+				{"id": "b1", "max_limit": 1, "reset_duration": "1M"},
+				{"id": "b2", "max_limit": 1, "reset_duration": "1M", "team_id": "platform"},
+				{"id": "b3", "max_limit": 1, "reset_duration": "1M", "customer_id": "acme"}
+			],
+			"rate_limits": [{"id": "r1", "request_max_limit": 1, "request_reset_duration": "1h"}],
+			"virtual_keys": [`+key+`]
+		}}`), schema)
+	}
+	for _, owner := range []string{`"team_id": "platform"`, `"customer_id": "acme"`, `"business_unit_id": "emea"`, `"team_id": "platform", "customer_id": ""`} {
+		require.NoError(t, validate(`{"id": "k", "name": "k", "value": "sk-bf-k", `+owner+`}`), owner)
+	}
+	require.Error(t, validate(`{"id": "k", "name": "k", "value": "sk-bf-k", "team_id": "platform", "customer_id": "acme"}`))
+
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(schema, &doc))
+	governance := doc["properties"].(map[string]any)["governance"].(map[string]any)["properties"].(map[string]any)
+	for _, section := range []string{"teams", "customers", "business_units"} {
+		assert.Equal(t, true, governance[section].(map[string]any)["deprecated"], section)
+	}
+	for section, fields := range map[string][]string{
+		"virtual_keys": {"team_id", "customer_id", "business_unit_id"},
+		"budgets":      {"team_id", "customer_id", "business_unit_id"},
+	} {
+		properties := governance[section].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
+		for _, field := range fields {
+			assert.Equal(t, true, properties[field].(map[string]any)["deprecated"], "%s.%s", section, field)
+		}
+	}
+}
+
+// TestHelmRendersTheRetiredOrganization renders the chart with values in the retired shape and checks
+// that they reach config.json under the names the gateway converts.
+func TestHelmRendersTheRetiredOrganization(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm is not installed")
+	}
+	render := func(key string) ([]byte, error) {
+		values := filepath.Join(t.TempDir(), "values.yaml")
+		require.NoError(t, os.WriteFile(values, []byte(`
+image: {tag: v1}
+bifrost:
+  encryptionKey: test-encryption-key
+  governance:
+    budgets:
+      - {id: b1, max_limit: 10, reset_duration: 1M, team_id: platform}
+      - {id: b2, max_limit: 10, reset_duration: 1M, customer_id: acme}
+      - {id: b3, max_limit: 10, reset_duration: 1M, business_unit_id: emea}
+    customers: [{id: acme, name: Acme}]
+    teams: [{id: platform, name: Platform, customer_id: acme}]
+    businessUnits: [{id: emea, name: EMEA, teamIds: [platform]}]
+    virtualKeys:
+      - `+key+`
+`), 0o600))
+		return exec.Command(helm, "template", "x", filepath.Join(repoRoot(t), "helm-charts", "bifrost"), "-f", values).CombinedOutput()
+	}
+	for _, owner := range []string{"team_id: platform", "customer_id: acme", "business_unit_id: emea"} {
+		out, err := render("{id: k, name: k, value: sk-bf-k, " + owner + "}")
+		require.NoError(t, err, "%s", out)
+		start := bytes.Index(out, []byte(`"governance":`))
+		require.Positive(t, start)
+		var governance map[string]any
+		require.NoError(t, json.NewDecoder(bytes.NewReader(out[start+len(`"governance":`):])).Decode(&governance))
+
+		field, id, _ := strings.Cut(owner, ": ")
+		key := governance["virtual_keys"].([]any)[0].(map[string]any)
+		assert.Equal(t, id, key[field])
+		assert.Equal(t, "acme", governance["teams"].([]any)[0].(map[string]any)["customer_id"])
+		assert.Len(t, governance["customers"], 1)
+		assert.Equal(t, []any{"platform"}, governance["business_units"].([]any)[0].(map[string]any)["team_ids"])
+		assert.Equal(t, "platform", governance["budgets"].([]any)[0].(map[string]any)["team_id"])
+		assert.NotEmpty(t, RetiredConfigFields(map[string]any{"governance": governance}), "the gateway converts these")
+	}
+	_, err = render("{id: k, name: k, value: sk-bf-k, team_id: platform, customer_id: acme}")
+	require.Error(t, err, "a key has one owner")
 }
