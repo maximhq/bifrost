@@ -166,6 +166,51 @@ func TestRSSItemsMergesEnabledFeedsAndReportsFailures(t *testing.T) {
 	require.Equal(t, rssFeedUnavailableMessage, response.Errors[0].Message, "upstream detail must not leak")
 }
 
+// TestRSSItemsReturnsEachItemsOwnFields pins that media:, itunes: and atom:
+// elements inside a feed item do not replace its own title, link or summary in
+// the GET /api/rss/items response.
+func TestRSSItemsReturnsEachItemsOwnFields(t *testing.T) {
+	const namespaces = `xmlns:media="http://search.yahoo.com/mrss/" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:atom="http://www.w3.org/2005/Atom"`
+	for name, feed := range map[string]string{
+		"rss": `<rss version="2.0" ` + namespaces + `><channel><item>
+			<title>Own title</title><link>https://example.com/own</link><description>Own summary</description>
+			<itunes:title>Short title</itunes:title><atom:link href="https://example.com/own.json" rel="alternate"/>
+			<media:title>photo.jpg</media:title><media:description>A photo</media:description>
+		</item></channel></rss>`,
+		"atom": `<feed xmlns="http://www.w3.org/2005/Atom" ` + namespaces + `><entry>
+			<media:link href="https://example.com/photo"/><link href="https://example.com/own"/>
+			<title>Own title</title><content>Own summary</content>
+			<media:title>photo.jpg</media:title><media:content url="https://example.com/photo.jpg"/>
+		</entry></feed>`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(feed)) }))
+			t.Cleanup(srv.Close)
+			h, _ := newTestRSSFeedsHandler(t, srv,
+				tables.TableRSSFeed{ID: 1, Slug: name, Name: name, URL: srv.URL, Source: tables.RSSFeedSourceCustom, Enabled: true},
+			)
+			r := router.New()
+			h.RegisterRoutes(r)
+
+			ctx := rssRequest("", 0)
+			ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+			ctx.Request.SetRequestURI("/api/rss/items")
+			r.Handler(ctx)
+			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+
+			var response rssItemsResponse
+			require.NoError(t, sonic.Unmarshal(ctx.Response.Body(), &response))
+			require.Empty(t, response.Errors)
+			require.Len(t, response.Items, 1)
+			item := response.Items[0]
+			require.Equal(t,
+				[]string{"Own title", "https://example.com/own", "Own summary"},
+				[]string{item.Title, item.Link, item.Summary},
+			)
+		})
+	}
+}
+
 // TestRSSItemsBoundsConcurrentFetches pins that a gateway with many enabled
 // feeds fetches at most rssItemsMaxConcurrentFetches of them at once, while
 // still returning every feed's items.
