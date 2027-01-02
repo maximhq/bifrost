@@ -3938,8 +3938,9 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 					// The conversion leaves tls_config out, and UpdateMCPClientConfig writes the column, so a CA set
 					// through the UI or API would be cleared by an edit of any other field.
 					if newClientConfig.TLSConfig == nil {
-						newClientConfig.TLSConfig = existingClientConfig.TLSConfig
-						fileClientRow.TLSConfig = existingClientConfig.TLSConfig
+						kept := mcpTLSConfigKeptOnFileUpdate(newClientConfig.Name, existingClientConfig.TLSConfig)
+						newClientConfig.TLSConfig = kept
+						fileClientRow.TLSConfig = kept
 					}
 					fileClientRow.ClientID = existingClientConfig.ID
 					if incompleteRotation {
@@ -4001,6 +4002,23 @@ func upgradeMCPClientConfigHashes(ctx context.Context, store configstore.ConfigS
 			logger.Warn("failed to upgrade config hash of MCP client %s: %v", id, err)
 		}
 	}
+}
+
+// mcpTLSConfigKeptOnFileUpdate returns the part of a stored tls_config that survives a config.json update
+// of a client whose entry has no tls_config: the CA it trusts. insecure_skip_verify is never carried over,
+// so an update cannot leave certificate checks off for a file that no longer asks for it; that is also what
+// an update did before the CA was kept, when the whole block was cleared.
+func mcpTLSConfigKeptOnFileUpdate(clientName string, stored *schemas.MCPTLSConfig) *schemas.MCPTLSConfig {
+	if stored == nil {
+		return nil
+	}
+	if stored.InsecureSkipVerify {
+		logger.Warn("MCP client %q: config.json has no tls_config, so the stored insecure_skip_verify is turned off and certificates are verified again", clientName)
+	}
+	if stored.CACertPEM == nil {
+		return nil
+	}
+	return &schemas.MCPTLSConfig{CACertPEM: stored.CACertPEM}
 }
 
 // mcpClientRowWithFilePrices returns the row to write when filePrices prices a tool stored does not: stored's

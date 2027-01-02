@@ -32861,3 +32861,49 @@ func TestMergeMCPConfig_SQLite_ExplicitTruePingResetsStoredFalse(t *testing.T) {
 	require.NotNil(t, row.IsPingAvailable)
 	require.True(t, *row.IsPingAvailable)
 }
+
+func TestMergeMCPConfig_NewFieldEditDropsStoredInsecureSkipVerify(t *testing.T) {
+	initTestLogger()
+	for _, tc := range []struct {
+		name   string
+		stored *schemas.MCPTLSConfig
+		want   *schemas.MCPTLSConfig
+	}{
+		{"insecure only", &schemas.MCPTLSConfig{InsecureSkipVerify: true}, nil},
+		{"insecure with a CA", &schemas.MCPTLSConfig{InsecureSkipVerify: true, CACertPEM: schemas.NewSecretVar("-----BEGIN CERTIFICATE-----private-ca")}, &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar("-----BEGIN CERTIFICATE-----private-ca")}},
+		{"a CA only", &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar("-----BEGIN CERTIFICATE-----private-ca")}, &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar("-----BEGIN CERTIFICATE-----private-ca")}},
+		{"empty block", &schemas.MCPTLSConfig{}, nil},
+		{"no block", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := hashFieldClient()
+			stored.ID = "mcp-existing"
+			stored.ConfigHash = mcpFileHash(t, stored)
+			stored.TLSConfig = tc.stored
+
+			file := hashFieldClient()
+			file.AllowByDefault = true
+			store, _ := mergeOne(t, stored, file)
+
+			require.Len(t, store.mcpClientConfigUpdates, 1)
+			require.Equal(t, tc.want, store.mcpClientConfigUpdates[0].Config.TLSConfig)
+		})
+	}
+}
+
+func TestMergeMCPConfig_SQLite_RemovedTLSBlockTurnsInsecureSkipVerifyOff(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	mergeMCPConfigIntoStore(t, store, hashFieldClient())
+	setStoredTLSConfig(t, store, "echo_http", &schemas.MCPTLSConfig{InsecureSkipVerify: true})
+
+	file := hashFieldClient()
+	file.AllowByDefault = true
+	mergeMCPConfigIntoStore(t, store, file)
+
+	row, err := store.GetMCPClientByName(ctx, "echo_http")
+	require.NoError(t, err)
+	require.True(t, row.AllowByDefault)
+	require.Nil(t, row.TLSConfig)
+}
