@@ -142,7 +142,8 @@ func (c *Config) AttachLiveStore(live *livestore.Store) error {
 	}
 	// The key never changes once created, so a load that started before a caller's miss returns the
 	// same key: callers arriving during the first load share it rather than load again after it.
-	signingKey, err := live.NewCache[*configstoreTables.OAuth2SigningKey](context.Background(), oauth2SigningKeyCache,
+	signingKey, err := live.NewCache[string, *configstoreTables.OAuth2SigningKey](context.Background(), oauth2SigningKeyCache,
+		func(key string) string { return key }, c.loadOAuth2SigningKey,
 		livestore.WithSharedFills[*configstoreTables.OAuth2SigningKey]())
 	if err != nil {
 		return err
@@ -229,8 +230,8 @@ type bootConfig struct {
 	// datasheetOverrides is config.json's datasheet overrides, set by
 	// loadDatasheetOverridesFromFile; the model catalog applies them in both modes.
 	datasheetOverrides []DatasheetOverrideFileConfig
-	// featureFlags is config.json's feature flag overrides, set by initFeatureFlags; the flag store
-	// applies them in both modes.
+	// featureFlags is config.json's feature flag values, set by initFeatureFlags; the flag store
+	// pins them in both modes.
 	featureFlags *FeatureFlagsFileConfig
 	// plugins is loadPlugins' merged plugin set: the stored plugins with config.json's merged in, or
 	// config.json's alone when it is the source of truth. Loaded without a config store.

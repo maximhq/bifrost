@@ -658,6 +658,25 @@ func TestReservedKey_SkipProviderCheckIsProtected(t *testing.T) {
 	}
 }
 
+// TestReservedKey_UsageNotChargedIsProtected pins BifrostContextKeyUsageNotCharged as reserved.
+// A request carrying it is charged to no budget or rate limit, so a restricted (plugin) write
+// must not be able to set it.
+func TestReservedKey_UsageNotChargedIsProtected(t *testing.T) {
+	if !isReservedKey(BifrostContextKeyUsageNotCharged) {
+		t.Fatal("BifrostContextKeyUsageNotCharged must be a reserved key")
+	}
+
+	ctx := NewBifrostContext(context.Background(), NoDeadline)
+	defer ctx.Cancel()
+	ctx.BlockRestrictedWrites()
+
+	// A restricted write must be silently dropped, leaving the request charged.
+	ctx.SetValue(BifrostContextKeyUsageNotCharged, true)
+	if v := ctx.Value(BifrostContextKeyUsageNotCharged); v != nil {
+		t.Fatalf("reserved key set under BlockRestrictedWrites: got %v, want nil", v)
+	}
+}
+
 // TestReservedKey_AuthCredentialIsProtected pins BifrostContextKeyAuthCredential as reserved.
 // Delegated token exchange trusts it to say which credential authenticated the request, so a
 // restricted (plugin) write must not be able to replace it.
@@ -990,4 +1009,27 @@ func TestGetOrStoreOpencodeSession(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestPreRequestHooksDoneIsConsumedOnceAndNotInherited(t *testing.T) {
+	root := NewBifrostContext(context.Background(), NoDeadline)
+	if root.TakePreRequestHooksDone() {
+		t.Fatal("a new context must not carry the mark")
+	}
+
+	name := "plugin"
+	scoped := root.WithPluginScope(&name)
+	scoped.MarkPreRequestHooksDone()
+	scoped.ReleasePluginScope()
+
+	derived := NewBifrostContext(root, NoDeadline)
+	if derived.TakePreRequestHooksDone() {
+		t.Fatal("a derived context carries its own request and must not inherit the mark")
+	}
+	if !root.TakePreRequestHooksDone() {
+		t.Fatal("a mark set through a scoped context belongs to its root")
+	}
+	if root.TakePreRequestHooksDone() {
+		t.Fatal("the mark is consumed by the first take")
+	}
 }

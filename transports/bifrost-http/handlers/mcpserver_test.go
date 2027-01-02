@@ -151,6 +151,8 @@ func callToolResult(t *testing.T, tm MCPToolExecutor) map[string]any {
 	h := &MCPServerHandler{
 		toolExecutor: tm,
 		config:       libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}),
+		// buildServer installs the hooks that record sessions here.
+		callerSessions: newTestCallerSessions(t),
 	}
 	h.mcpServer = h.buildServer()
 	tools, _ := h.serverTools([]schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "alpha-echo"}}})
@@ -234,6 +236,8 @@ func TestSyncMCPServer_ReadsToolsWithoutTheTriggersIdentity(t *testing.T) {
 		toolExecutor: tm,
 		served:       served,
 		config:       libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}),
+		// buildServer installs the hooks that record sessions here.
+		callerSessions: newTestCallerSessions(t),
 	}
 	h.mcpServer = h.buildServer()
 	admin := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -256,6 +260,8 @@ func initializeResult(t *testing.T, tm MCPToolExecutor, ctx context.Context) map
 	h := &MCPServerHandler{
 		toolExecutor: tm,
 		config:       libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}),
+		// buildServer installs the hooks that record sessions here.
+		callerSessions: newTestCallerSessions(t),
 	}
 	h.mcpServer = h.buildServer()
 
@@ -416,7 +422,13 @@ func startGateway(t testing.TB, h *MCPServerHandler) string {
 	h.RegisterRoutes(r)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	srv := &fasthttp.Server{Handler: r.Handler}
+	// x-test-user stands in for an upstream auth layer that already named the user.
+	srv := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		if user := ctx.Request.Header.Peek("x-test-user"); len(user) > 0 {
+			ctx.SetUserValue(schemas.BifrostContextKeyUserID, string(user))
+		}
+		r.Handler(ctx)
+	}}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Shutdown() })
 	return "http://" + ln.Addr().String()
@@ -495,6 +507,14 @@ func TestMCPGateway_TransportRules(t *testing.T) {
 			wantInBody: "-32020",
 		},
 		{
+			name:       "modern request that names its version only in the body is served",
+			method:     http.MethodPost,
+			headers:    map[string]string{"Content-Type": "application/json", "Mcp-Method": "tools/list"},
+			body:       modernList,
+			wantStatus: http.StatusOK,
+			wantInBody: "gw-echo",
+		},
+		{
 			name:       "unsupported protocol version",
 			method:     http.MethodPost,
 			headers:    map[string]string{"Content-Type": "application/json", "MCP-Protocol-Version": "2099-01-01", "Mcp-Method": "tools/list"},
@@ -570,6 +590,10 @@ func TestMCPGateway_ServerMaxProtocolVersion(t *testing.T) {
 	assert.Equal(t, int64(-32022), gjson.Get(body, "error.code").Int(), body)
 	assert.Equal(t, int64(1), gjson.Get(body, "id").Int(), "the refusal answers the request's id: %s", body)
 	assert.Equal(t, `["2025-06-18","2025-03-26","2024-11-05"]`, gjson.Get(body, "error.data.supported").Raw, "the client falls back from this list: %s", body)
+	// The cap also holds when the version is named only in the body.
+	status, body = post(t, modernList, map[string]string{"Mcp-Method": "tools/list"})
+	assert.Equal(t, http.StatusBadRequest, status, body)
+	assert.Equal(t, int64(-32022), gjson.Get(body, "error.code").Int(), body)
 	assert.Equal(t, mcp.ProtocolVersion20250618, negotiated(t, mcp.ProtocolVersion20251125))
 	assert.Equal(t, mcp.ProtocolVersion20250326, negotiated(t, mcp.ProtocolVersion20250326))
 
@@ -1489,6 +1513,8 @@ func BenchmarkMCPGateway(b *testing.B) {
 		{"discover/2026-07-28", modern("server/discover", ""), `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{` + modernMeta + `}}`},
 		{"tools-list/2026-07-28", modern("tools/list", ""), `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{` + modernMeta + `}}`},
 		{"tools-call/2026-07-28", modern("tools/call", "gw-echo"), `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gw-echo","arguments":{"text":"hi"},` + modernMeta + `}}`},
+		{"tools-list-no-version-header/2025-11-25", map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`},
+		{"tools-list-body-version/2026-07-28", map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Mcp-Method": "tools/list"}, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{` + modernMeta + `}}`},
 		{"prompts-get/2025-11-25", legacy, `{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"gw-review","arguments":{"diff":"+1"}}}`},
 		{"resources-read/2025-11-25", legacy, `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"gw://notes/7"}}`},
 	}
@@ -1534,9 +1560,14 @@ func benchmarkGatewayRequest(b *testing.B, h *MCPServerHandler, name, slug strin
 			ctx.Request.Header.Set(k, v)
 		}
 		ctx.Request.SetBodyString(body)
+		// The handler fills a missing version header in; drop it so every iteration starts without one.
+		_, sendsVersion := headers["MCP-Protocol-Version"]
 		b.ReportAllocs()
 		for b.Loop() {
 			ctx.Response.Reset()
+			if !sendsVersion {
+				ctx.Request.Header.Del(mcp.HeaderProtocolVersion)
+			}
 			h.handleMCPServer(&ctx)
 			if ctx.Response.StatusCode() != fasthttp.StatusOK {
 				b.Fatalf("status %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
@@ -1969,7 +2000,7 @@ func TestMCPGateway_ACallerWhoHasConnectedCanStillCallConnect(t *testing.T) {
 	assert.Equal(t, []string{"notes-connect as alice"}, tm.reachedBifrost())
 
 	store.setTools("notes-id", "export", "search", "sync-connect")
-	require.NoError(t, h.ResyncPerCallerEntries(context.Background()))
+	require.NoError(t, h.ResyncPerCallerEntries(context.Background(), "", ""))
 	_, held := gatewayRequest(t, h, callerContext("alice"), "tools/call", map[string]any{"name": "notes-sync-connect", "arguments": map[string]any{}})
 	_, unknown := gatewayRequest(t, h, callerContext("alice"), "tools/call", map[string]any{"name": "notes-nothing", "arguments": map[string]any{}})
 	require.NotNil(t, held)
@@ -2027,7 +2058,7 @@ func TestMCPGateway_ServesPerCallerPromptsAndResourcesToTheirOwnCallers(t *testi
 func TestMCPGateway_ACallerReadsThroughTheirOwnTemplateWhicheverPlaceholderTheReadLandsOn(t *testing.T) {
 	h, _, store := newPerCallerGatewayHandler(t)
 	store.setTemplates("notes-id", "file:///{name}.md", "file:///{+path}")
-	require.NoError(t, h.ResyncPerCallerEntries(context.Background()))
+	require.NoError(t, h.ResyncPerCallerEntries(context.Background(), "", ""))
 
 	raw, rpcErr := gatewayRequest(t, h, callerContext("erin"), "resources/read", map[string]any{"uri": "file:///bob.md"})
 	assert.Nil(t, rpcErr, "bob holds file:///bob.md exactly; erin reads it through her own template")
@@ -2051,14 +2082,14 @@ func TestMCPGateway_ACallerReadsThroughTheirOwnTemplateWhicheverPlaceholderTheRe
 func TestMCPGateway_ResyncRegistersPerCallerNamesWrittenSinceTheLastSync(t *testing.T) {
 	h, tm, store := newPerCallerGatewayHandler(t)
 	installed := h.perCaller.Load()
-	require.NoError(t, h.ResyncPerCallerEntries(context.Background()))
+	require.NoError(t, h.ResyncPerCallerEntries(context.Background(), "", ""))
 	assert.Same(t, installed, h.perCaller.Load(), "nothing changed, so nothing is replaced")
 
 	tm.bobArchives.Store(true)
 	store.setTools("notes-id", "archive", "export", "search")
 	assert.NotContains(t, toolNamesOf(listedTools(t, h, callerContext("bob"))), "notes-archive", "not registered before the resync")
 
-	require.NoError(t, h.ResyncPerCallerEntries(context.Background()))
+	require.NoError(t, h.ResyncPerCallerEntries(context.Background(), "", ""))
 	assert.Contains(t, toolNamesOf(listedTools(t, h, callerContext("bob"))), "notes-archive")
 	_, rpcErr := gatewayRequest(t, h, callerContext("bob"), "tools/call", map[string]any{"name": "notes-archive", "arguments": map[string]any{}})
 	require.Nil(t, rpcErr)
@@ -2107,12 +2138,202 @@ func TestMCPGateway_AResyncTellsListenersEvenWhenNoPlaceholderChanged(t *testing
 
 			// The stream opens asynchronously, so keep resyncing until the notifications land.
 			assert.Eventually(t, func() bool {
-				return assert.NoError(t, h.ResyncPerCallerEntries(ctx)) &&
+				return assert.NoError(t, h.ResyncPerCallerEntries(ctx, "", "")) &&
 					tools.Load() && prompts.Load() && resources.Load()
 			}, 5*time.Second, 50*time.Millisecond, "tools, prompts and resources list_changed")
 			assert.Same(t, installed, h.perCaller.Load(), "no placeholder changed, so none is replaced")
 		})
 	}
+}
+
+// A discovery written for one caller, with no placeholder added or dropped, changes that caller's
+// lists alone, so only that caller's listening clients are told.
+func TestMCPGateway_AResyncForOneCallerTellsOnlyThatCallersListeners(t *testing.T) {
+	h, _, _ := newPerCallerGatewayHandler(t)
+	baseURL := startGateway(t, h)
+	ctx := context.Background()
+	const ready, marker = "notifications/test/ready", "notifications/test/marker"
+	type heard struct {
+		tools, ready, marker atomic.Int32
+		sessionID            string
+	}
+	var clients []*client.Client
+	listen := func(user string) *heard {
+		tr, err := transport.NewStreamableHTTP(baseURL+"/mcp", transport.WithContinuousListening(),
+			transport.WithHTTPHeaders(map[string]string{"x-test-user": user}))
+		require.NoError(t, err)
+		c := client.NewClient(tr, client.WithProtocolVersion(mcp.ProtocolVersion20251125))
+		var got heard
+		c.OnNotification(func(n mcp.JSONRPCNotification) {
+			switch n.Method {
+			case mcp.MethodNotificationToolsListChanged:
+				got.tools.Add(1)
+			case ready:
+				got.ready.Add(1)
+			case marker:
+				got.marker.Add(1)
+			}
+		})
+		require.NoError(t, c.Start(ctx))
+		t.Cleanup(func() { _ = c.Close() })
+		clients = append(clients, c)
+		init := mcp.InitializeRequest{}
+		init.Params.ProtocolVersion = mcp.ProtocolVersion20251125
+		_, err = c.Initialize(ctx, init)
+		require.NoError(t, err)
+		got.sessionID = tr.GetSessionId()
+		return &got
+	}
+	alice, bob := listen("alice"), listen("bob")
+
+	// A stream opens after its session initializes, and misses what is sent before then, so wait
+	// until both have delivered something.
+	require.Eventually(t, func() bool {
+		h.mcpServer.SendNotificationToAllClients(ready, nil)
+		return alice.ready.Load() > 0 && bob.ready.Load() > 0
+	}, 5*time.Second, 50*time.Millisecond, "both streams are open")
+
+	require.NoError(t, h.ResyncPerCallerEntries(ctx, schemas.MCPAuthModeUser, "alice"))
+	require.Eventually(t, func() bool { return alice.tools.Load() > 0 }, 5*time.Second, 20*time.Millisecond, "alice is told her tools changed")
+
+	// A session's notifications arrive in order, so once one hears the marker it has heard all before it.
+	h.mcpServer.SendNotificationToAllClients(marker, nil)
+	require.Eventually(t, func() bool { return alice.marker.Load() > 0 && bob.marker.Load() > 0 }, 5*time.Second, 20*time.Millisecond)
+	assert.Zero(t, bob.tools.Load(), "bob is not told about alice's discovery")
+	assert.EqualValues(t, 1, alice.tools.Load(), "alice is told once")
+
+	// A session on 2025-11-25 that asks for subscriptions/listen is refused, and is still told.
+	told := alice.tools.Load()
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"subscriptions/listen","params":{}}`))
+	require.NoError(t, err)
+	for k, v := range map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Mcp-Session-Id": alice.sessionID, "x-test-user": "alice"} {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	refusal, err := io.ReadAll(resp.Body)
+	require.NoError(t, resp.Body.Close())
+	require.NoError(t, err)
+	require.Contains(t, string(refusal), `"error"`)
+	require.NoError(t, h.ResyncPerCallerEntries(ctx, schemas.MCPAuthModeUser, "alice"))
+	assert.Eventually(t, func() bool { return alice.tools.Load() > told }, 5*time.Second, 20*time.Millisecond, "alice is still told after the refused listen")
+
+	ids, _ := h.callerSessions.of(perCallerKey{mode: schemas.MCPAuthModeUser, identity: "alice"})
+	assert.Len(t, ids, 1)
+	for _, c := range clients {
+		require.NoError(t, c.Close())
+	}
+	assert.Eventually(t, func() bool {
+		return h.callerSessions.owners.Len() == 0 && h.callerSessions.callers.Len() == 0
+	}, 5*time.Second, 20*time.Millisecond, "a closed session leaves no entry")
+}
+
+// newTestCallerSessions is a caller-session registry on a live store of its own.
+func newTestCallerSessions(t testing.TB) *perCallerSessions {
+	t.Helper()
+	sessions, err := newPerCallerSessions(context.Background(), livestoretest.New(t))
+	require.NoError(t, err)
+	return sessions
+}
+
+// fakeClientSession is a session that only has an ID.
+type fakeClientSession struct{ id string }
+
+func (*fakeClientSession) Initialize()                                         {}
+func (*fakeClientSession) Initialized() bool                                   { return true }
+func (*fakeClientSession) NotificationChannel() chan<- mcp.JSONRPCNotification { return nil }
+func (s *fakeClientSession) SessionID() string                                 { return s.id }
+
+func TestPerCallerSessions(t *testing.T) {
+	sessions := newTestCallerSessions(t)
+	alice := perCallerKey{mode: schemas.MCPAuthModeUser, identity: "alice"}
+	first, second, listen := &fakeClientSession{id: "s1"}, &fakeClientSession{id: "s2"}, &fakeClientSession{}
+
+	sessions.add(callerContext(""), &fakeClientSession{id: "anonymous"}, false)
+	assert.Zero(t, sessions.owners.Len(), "a caller that keeps no discovery is not tracked")
+
+	sessions.add(callerContext("alice"), first, false)
+	sessions.add(callerContext("alice"), first, false)
+	sessions.add(callerContext("alice"), second, false)
+	sessions.add(callerContext("alice"), listen, true)
+	vk := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	vk.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "alice")
+	sessions.add(vk, &fakeClientSession{id: "vk"}, false)
+
+	ids, listens := sessions.of(alice)
+	assert.Equal(t, []string{"s1", "s2"}, ids, "a session is held once, and a virtual key of the same ID is another caller")
+	assert.Equal(t, 1, listens)
+
+	sessions.endListen(second)
+	ids, _ = sessions.of(alice)
+	assert.Equal(t, []string{"s1", "s2"}, ids, "a listen ending does not drop a session that is not a listen stream")
+
+	sessions.remove(first)
+	sessions.remove(first)
+	sessions.endListen(listen)
+	ids, listens = sessions.of(alice)
+	assert.Equal(t, []string{"s2"}, ids)
+	assert.Zero(t, listens)
+
+	sessions.remove(second)
+	_, held := sessions.callers.Get(alice)
+	assert.False(t, held, "a caller with no session left is dropped")
+	assert.Equal(t, 1, sessions.owners.Len())
+}
+
+// Retained memory and per-operation cost of the caller-session registry, at one and three sessions
+// per caller. B/session is heap growth over the sessions held, session objects excluded.
+func BenchmarkPerCallerSessions(b *testing.B) {
+	build := func(n, perCaller int) (*perCallerSessions, []*fakeClientSession, []*schemas.BifrostContext) {
+		sessions := make([]*fakeClientSession, n)
+		ctxs := make([]*schemas.BifrostContext, n)
+		for i := range sessions {
+			sessions[i] = &fakeClientSession{id: fmt.Sprintf("mcp-session-%08d-0000-4000-8000-000000000000", i)}
+			ctxs[i] = callerContext(fmt.Sprintf("%08d-0000-4000-8000-000000000000", i/perCaller))
+		}
+		return newTestCallerSessions(b), sessions, ctxs
+	}
+	for _, perCaller := range []int{1, 3} {
+		for _, n := range []int{1_000, 100_000, 1_000_000} {
+			b.Run(fmt.Sprintf("retained/sessions=%d/per-caller=%d", n, perCaller), func(b *testing.B) {
+				var perSession float64
+				for b.Loop() {
+					registry, sessions, ctxs := build(n, perCaller)
+					var before, after runtime.MemStats
+					runtime.GC()
+					runtime.ReadMemStats(&before)
+					for i, session := range sessions {
+						registry.add(ctxs[i], session, false)
+					}
+					runtime.GC()
+					runtime.ReadMemStats(&after)
+					perSession = float64(after.HeapAlloc-before.HeapAlloc) / float64(n)
+					runtime.KeepAlive(registry)
+					runtime.KeepAlive(sessions)
+					runtime.KeepAlive(ctxs)
+				}
+				b.ReportMetric(perSession, "B/session")
+			})
+		}
+	}
+	registry, sessions, ctxs := build(100_000, 3)
+	for i, session := range sessions {
+		registry.add(ctxs[i], session, false)
+	}
+	caller, _ := perCallerKeyOf(ctxs[0])
+	b.Run("add-remove", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			registry.remove(sessions[0])
+			registry.add(ctxs[0], sessions[0], false)
+		}
+	})
+	b.Run("of", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			registry.of(caller)
+		}
+	})
 }
 
 // A failed read of the discovery names keeps the placeholders already installed: a resync reports
@@ -2123,7 +2344,7 @@ func TestMCPGateway_AFailedNamesReadKeepsTheInstalledPlaceholders(t *testing.T) 
 	installed := h.perCaller.Load()
 	store.setErr(errors.New("database is locked"))
 
-	require.Error(t, h.ResyncPerCallerEntries(context.Background()))
+	require.Error(t, h.ResyncPerCallerEntries(context.Background(), "", ""))
 	assert.Same(t, installed, h.perCaller.Load(), "a failed read replaces nothing")
 	assert.Contains(t, toolNamesOf(listedTools(t, h, callerContext("bob"))), "notes-export")
 
@@ -2600,7 +2821,7 @@ func TestMCPGateway_MCPAppsForPerCallerClients(t *testing.T) {
 	names.Resources = append(names.Resources, "ui://notes/board")
 	store.names["notes-id"] = names
 	store.mu.Unlock()
-	require.NoError(t, h.ResyncPerCallerEntries(context.Background()))
+	require.NoError(t, h.ResyncPerCallerEntries(context.Background(), "", ""))
 
 	hostsApps := &mcp.ClientCapabilities{Extensions: map[string]any{schemas.MCPAppsExtension: map[string]any{}}}
 	// gateway is gina's request on /mcp/<slug>, or on /mcp when slug is "".
@@ -2856,7 +3077,7 @@ func TestMCPGateway_ServerGivenNamesForPerCallerClients(t *testing.T) {
 	names.Tools = append(names.Tools, "board", "refresh")
 	store.names["notes-id"] = names
 	store.mu.Unlock()
-	require.NoError(t, h.ResyncPerCallerEntries(context.Background()))
+	require.NoError(t, h.ResyncPerCallerEntries(context.Background(), "", ""))
 
 	hostsApps := &mcp.ClientCapabilities{Extensions: map[string]any{schemas.MCPAppsExtension: map[string]any{}}}
 	as := func(caller, slug string) *schemas.BifrostContext {
@@ -2897,6 +3118,42 @@ func TestMCPGateway_ServerGivenNamesForPerCallerClients(t *testing.T) {
 	for name := range listedTools(t, h, as("alice", "")) {
 		assert.NotEqual(t, "", coremcp.ToolClientName(name), "tools/list carries no server-given name: %q", name)
 	}
+}
+
+// A server tool whose draft-07 schema keeps its types under "definitions" is listed on /mcp with them
+// under $defs and every $ref pointing there.
+func TestMCPGateway_ListsALegacyDefinitionsSchemaWithResolvableRefs(t *testing.T) {
+	ctx := context.Background()
+	upstream := server.NewMCPServer("calendar", "1.0.0", server.WithToolCapabilities(false))
+	upstream.AddTool(mcp.NewToolWithRawSchema("suggest_time", "Suggests a time", json.RawMessage(`{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"type": "object",
+		"definitions": {"Window": {"type": "object", "properties": {"startHour": {"type": "string"}, "next": {"$ref": "#/definitions/Window"}}}},
+		"properties": {"when": {"$ref": "#/definitions/Window"}}
+	}`)), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	calendar := &schemas.MCPClientConfig{
+		ID: "calendar", Name: "calendar", EndpointSlug: "calendar", ConnectionType: schemas.MCPConnectionTypeInProcess,
+		InProcessServer: upstream, ToolsToExecute: []string{"*"},
+	}
+	cfg := libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t), MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
+	libtest.MCPClients(t, cfg, calendar)
+	m := coremcp.NewMCPManager(ctx, schemas.MCPConfig{}, lib.NewBaseAccount(cfg), nil, logger, starlark.NewStarlarkCodeMode(nil, logger))
+	t.Cleanup(func() { _ = m.Cleanup() })
+	require.NoError(t, m.AddClient(ctx, calendar.ID))
+	h, err := NewMCPServerHandler(ctx, cfg, coreGatewayManager{m}, slugAdmitter{clients: map[string][]string{"calendar": {"calendar-*"}}}, nil)
+	require.NoError(t, err)
+
+	raw, rpcErr := gatewayRequest(t, h, callerContext(""), "tools/list", map[string]any{})
+	require.Nil(t, rpcErr)
+	schema := gjson.GetBytes(raw, `tools.#(name=="calendar-suggest_time").inputSchema`)
+	require.True(t, schema.Exists(), "the tool is listed: %s", raw)
+	assert.Equal(t, "#/$defs/Window", schema.Get("properties.when.$ref").String(), schema.Raw)
+	assert.Equal(t, "#/$defs/Window", schema.Get("$defs.Window.properties.next.$ref").String(), schema.Raw)
+	assert.False(t, schema.Get("definitions").Exists(), schema.Raw)
 }
 
 // A tool of an OpenAPI-generated server is called through /mcp, under its prefixed name or from an

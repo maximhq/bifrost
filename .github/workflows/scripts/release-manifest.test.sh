@@ -399,7 +399,7 @@ set -e
 set +e
 env -u R2_ACCESS_KEY_ID -u R2_SECRET_ACCESS_KEY -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY PATH="$WORK/pip:$PATH" bash "$SCRIPT_DIR/install-awscli.sh" > "$WORK/rm16b.log" 2>&1; RC=$?
 set -e
-[[ "$RC" -eq 0 ]] && grep -q -- '--require-hashes.*requirements/awscli.txt' "$WORK/pip/calls" 2>/dev/null || fail "RM-16 the install does not use --require-hashes with requirements/awscli.txt (exit $RC)"
+[[ "$RC" -eq 0 ]] && grep -q -- '--no-deps --require-hashes.*requirements/awscli.txt' "$WORK/pip/calls" 2>/dev/null || fail "RM-16 the install does not use --no-deps --require-hashes with requirements/awscli.txt (exit $RC)"
 python3 - "$REPO_ROOT/.github/workflows/requirements/awscli.txt" > "$WORK/rm16c.log" 2>&1 <<'PY' || fail "RM-16 $(cat "$WORK/rm16c.log")"
 import re, sys
 text = re.sub(r"\\\n", " ", open(sys.argv[1]).read())

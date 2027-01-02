@@ -2,7 +2,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { ResponsesMessage } from "@/lib/types/logs";
 import { cn } from "@/lib/utils";
 import { applyRedactionMapping, applyRedactionMappingToValue } from "@/lib/utils/redaction";
-import { extractResponsesItemPayload, summarizeResponsesToolCall } from "@/lib/utils/responsesItems";
+import { extractResponsesItemPayload, responsesAudioSrc, summarizeResponsesToolCall } from "@/lib/utils/responsesItems";
 import type { ParseKeys } from "i18next";
 import { ChevronDown } from "lucide-react";
 import { useState, type ReactNode } from "react";
@@ -99,6 +99,10 @@ export const collectReasoningFromBlocks = (blocks: any[]): { text: string; signa
 	return { text: texts.join("\n"), signatures };
 };
 
+// Bifrost labels a reasoning signature it carries in encrypted_content
+// (bifrost:rt1:signature:<format>:<id>:<signature>); the signature is the part after the last colon.
+const REASONING_SIGNATURE_LABEL_PREFIX = "bifrost:rt1:signature:";
+
 export const extractReasoningParts = (msg: ResponsesMessage, mapping?: Record<string, string>): ReasoningParts => {
 	let summaries = (msg.summary ?? []).map((s) => (s?.text ?? "").trim()).filter(Boolean);
 	const encryptedRaw = (msg as any).encrypted_content?.trim?.();
@@ -122,6 +126,14 @@ export const extractReasoningParts = (msg: ResponsesMessage, mapping?: Record<st
 			if (!contentText && fromOutput.text) contentText = fromOutput.text;
 			signatures.push(...fromOutput.signatures);
 		}
+	}
+	// A labelled signature is shown with the other signatures, once, not as encrypted content.
+	if (encrypted?.startsWith(REASONING_SIGNATURE_LABEL_PREFIX)) {
+		const signature = encrypted.slice(encrypted.lastIndexOf(":") + 1);
+		if (signature && !signatures.includes(signature)) {
+			signatures.push(signature);
+		}
+		encrypted = undefined;
 	}
 	// Defensive: top-level text-bearing fields some variants use
 	if (!contentText) {
@@ -457,6 +469,20 @@ export function ResponsesItemRow({
 							className="mt-2 max-w-full rounded border"
 						/>
 					))}
+			{Array.isArray(msg.content) &&
+				msg.content.map((b, i) => {
+					const src = b ? responsesAudioSrc(b) : undefined;
+					return src ? (
+						<audio
+							key={`audio-${i}`}
+							controls
+							src={src}
+							aria-label={t("logs.detail.attachment")}
+							className="mt-2 w-full"
+							data-testid="responses-item-audio-player"
+						/>
+					) : null;
+				})}
 			{children}
 		</MessageRow>
 	);

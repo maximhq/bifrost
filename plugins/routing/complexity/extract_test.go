@@ -240,6 +240,36 @@ func TestBuildComplexityInput_SupportsStreamingRequestTypes(t *testing.T) {
 	}
 }
 
+// Every Responses request type, including WebSocket turns, classifies on its user text.
+func TestBuildComplexityInput_EveryResponsesRequestType(t *testing.T) {
+	userRole := schemas.ResponsesInputMessageRoleUser
+	for _, requestType := range []schemas.RequestType{
+		schemas.ResponsesRequest,
+		schemas.ResponsesStreamRequest,
+		schemas.WebSocketResponsesRequest,
+	} {
+		t.Run(string(requestType), func(t *testing.T) {
+			req := &schemas.BifrostRequest{
+				RequestType: requestType,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Input: []schemas.ResponsesMessage{
+						{
+							Role: &userRole,
+							Content: complexityResponsesBlocks(
+								complexityResponsesTextBlock("Design a sharded rate limiter"),
+							),
+						},
+					},
+				},
+			}
+
+			input, disposition := BuildInputWithDisposition(nil, req)
+			require.Equal(t, InputClassifiable, disposition)
+			assert.Equal(t, "Design a sharded rate limiter", input.LastUserText)
+		})
+	}
+}
+
 // The Anthropic→Responses conversion tags user text blocks as output_text for
 // bedrock/-prefixed models (keepToolsGrouped path), emitting one message per
 // text block. Complexity extraction must still treat these as text, otherwise

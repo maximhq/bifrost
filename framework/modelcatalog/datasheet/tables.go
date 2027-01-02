@@ -31,7 +31,8 @@ const (
 	tableParams             = "model_catalog_datasheet_params"
 	tableProviderModels     = "model_catalog_datasheet_provider_models"
 	tableDeprecatedModels   = "model_catalog_datasheet_deprecated_models"
-	tableParameterKeys      = "model_catalog_datasheet_parameter_keys"
+	tableParameterRows      = "model_catalog_datasheet_parameter_rows"
+	tableQualifiedKeys      = "model_catalog_datasheet_qualified_parameter_keys"
 	tableOverrides          = "model_catalog_datasheet_overrides"
 	tableOverrideIndex      = "model_catalog_datasheet_override_index"
 	tableEntryOverrides     = "model_catalog_datasheet_entry_overrides"
@@ -102,7 +103,10 @@ func (s *Store) createTables(live *livestore.Store) error {
 	if s.supportedParams, err = live.NewTable[string, []string](context.Background(), tableParams); err != nil {
 		return err
 	}
-	if s.modelParameterKeys, err = newSlot[[]string](live, tableParameterKeys); err != nil {
+	if s.parameterRows, err = newSlot[map[string]parameterRow](live, tableParameterRows); err != nil {
+		return err
+	}
+	if s.qualifiedParameterKeys, err = newSlot[map[string][]string](live, tableQualifiedKeys); err != nil {
 		return err
 	}
 	if s.datasheetByProvider, err = live.NewTable[schemas.ModelProvider, []string](context.Background(), tableProviderModels); err != nil {

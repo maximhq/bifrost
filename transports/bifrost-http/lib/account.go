@@ -188,7 +188,10 @@ func (baseAccount *BaseAccount) GetConfigForProvider(providerKey schemas.ModelPr
 	providerConfig.IgnoreProviderCost = config.IgnoreProviderCost
 	providerConfig.RawRequestResponseMode = config.RawRequestResponseMode
 	if config.CustomProviderConfig != nil {
-		providerConfig.CustomProviderConfig = config.CustomProviderConfig
+		// A copy: the provider built from it writes its own name into it, and a record is never
+		// changed in place.
+		custom := *config.CustomProviderConfig
+		providerConfig.CustomProviderConfig = &custom
 	}
 	if config.OpenAIConfig != nil {
 		providerConfig.OpenAIConfig = config.OpenAIConfig
@@ -201,6 +204,9 @@ func (baseAccount *BaseAccount) GetConfigForProvider(providerKey schemas.ModelPr
 	}
 	if config.Passthrough != nil {
 		providerConfig.Passthrough = config.Passthrough
+	}
+	if config.OnClientDisconnect != nil {
+		providerConfig.OnClientDisconnect = config.OnClientDisconnect
 	}
 	return providerConfig, nil
 }

@@ -14,6 +14,8 @@ permissions:
 
 jobs:
   dependency-review:
+    # Fork pull requests are skipped: these checks run for branches of this repository only.
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
     # Pull requests from outside contributors (forks, or authors who are not members
     # or owners of maximhq) cannot get a runner until @maximhq/bifrost-admin approves
     # the run through Review deployments. Everyone else lands on ci-trusted-branch,

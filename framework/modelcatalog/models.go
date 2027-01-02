@@ -23,12 +23,14 @@ import (
 // authoritative superset, so live must be unioned with the full allowed
 // datasheet set rather than only the deprecated backfill. Databricks lists only
 // the key's configured models and aliases, so the datasheet carries the rest.
+// Typesafe lists only its Jev aliases, so new versions come from the datasheet.
 var providersWithPartialListModels = map[schemas.ModelProvider]bool{
 	schemas.Perplexity: true,
 	schemas.Vertex:     true,
 	schemas.Runware:    true,
 	schemas.Databricks: true,
 	schemas.Elevenlabs: true, // Include catalog-known STT models absent from live discovery.
+	schemas.Typesafe:   true,
 }
 
 // providersWithListModelsOnly enumerates providers whose unfiltered model list
@@ -286,8 +288,9 @@ func (mc *ModelCatalog) catalogGeneration() uint64 {
 func (mc *ModelCatalog) initCaches(live *livestore.Store) error {
 	ctx := context.Background()
 	var err error
-	// Concurrent lookups of one model share one load, as the cache this replaced did.
-	if mc.capabilities, err = live.NewCache[capabilityMemo](ctx, "model_catalog_capabilities",
+	// Concurrent lookups of one model share one load.
+	if mc.capabilities, err = live.NewCache[capabilityRequest, capabilityMemo](ctx, "model_catalog_capabilities",
+		capabilityRequest.key, mc.loadCapabilityMemo,
 		livestore.WithCacheTTL(capabilityMemo.ttl),
 		livestore.WithSharedFills[capabilityMemo]()); err != nil {
 		return err
