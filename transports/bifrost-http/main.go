@@ -79,6 +79,10 @@ var Version string
 var logger = bifrost.NewDefaultLogger(schemas.LogLevelInfo)
 var server *bifrostServer.BifrostHTTPServer
 
+// convertConfigIn and convertConfigOut hold -convert-config and -out: convert a config.json written
+// for the retired organization fields and exit without starting the server.
+var convertConfigIn, convertConfigOut string
+
 // init initializes command line flags (but does not parse them).
 // Flag parsing is deferred to main() to avoid conflicts with test flags.
 // It sets up the following flags:
@@ -88,6 +92,7 @@ var server *bifrostServer.BifrostHTTPServer
 //   - base-path: URL path prefix behind a reverse proxy, e.g. /bifrost (default: none, can be overridden with BIFROST_BASE_PATH env var; "/" forces the domain root over server.base_path)
 //   - log-level: Logger level (debug, info, warn, error). Default is info.
 //   - log-style: Logger output type (json or pretty). Default is JSON.
+//   - convert-config, out: convert an old config.json to the current shape and exit.
 
 func init() {
 	if Version == "" {
@@ -111,12 +116,21 @@ func init() {
 	flag.StringVar(&server.BasePath, "base-path", os.Getenv("BIFROST_BASE_PATH"), "URL path prefix to serve under behind a reverse proxy, e.g. /bifrost (default: none, override with BIFROST_BASE_PATH env var or server.base_path in config.json; \"/\" forces the domain root over config.json)")
 	flag.StringVar(&server.LogLevel, "log-level", defaultLogLevel, "Logger level (debug, info, warn, error). Default is info.")
 	flag.StringVar(&server.LogOutputStyle, "log-style", bifrostServer.DefaultLogOutputStyle, "Logger output type (json or pretty). Default is JSON.")
+	flag.StringVar(&convertConfigIn, "convert-config", "", "Convert this config.json from the retired teams/customers fields to governance.entities and exit, without starting the server")
+	flag.StringVar(&convertConfigOut, "out", "", "With -convert-config: file to write the converted config to (default: stdout)")
 }
 
 // main is the entry point of the application.
 func main() {
 	// Parse command line flags
 	flag.Parse()
+	if convertConfigIn != "" {
+		if err := lib.RunConvertConfig(convertConfigIn, convertConfigOut, os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, "convert-config: "+err.Error())
+			os.Exit(1)
+		}
+		return
+	}
 
 	// Printing version
 	versionLine := fmt.Sprintf("║%s%s%s║", strings.Repeat(" ", (61-2-len(Version))/2), Version, strings.Repeat(" ", (61-2-len(Version)+1)/2))

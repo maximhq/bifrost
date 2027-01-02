@@ -330,8 +330,9 @@ func rotateWithAFailedReload(t *testing.T, failReadBacks, wantReads int) {
 
 func TestRotatedKeyWithRelationsKeepsOnlyMatchingOwners(t *testing.T) {
 	read := &configstoreTables.TableVirtualKey{
-		Team:         &configstoreTables.TableTeam{ID: "old"},
-		Customer:     &configstoreTables.TableCustomer{ID: "old"},
+		OwnerType:    schemas.Ptr("team"),
+		OwnerID:      schemas.Ptr("old"),
+		Owner:        &configstoreTables.VirtualKeyOwner{Type: "team", ID: "old", Name: "Old"},
 		BusinessUnit: &configstoreTables.VirtualKeyBusinessUnit{ID: "old"},
 		RateLimit:    &configstoreTables.TableRateLimit{ID: "old"},
 	}
@@ -347,26 +348,25 @@ func TestRotatedKeyWithRelationsKeepsOnlyMatchingOwners(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rotated := &configstoreTables.TableVirtualKey{
 				ID: "vk-rotated", Value: *schemas.NewSecretVar("sk-bf-new"),
-				TeamID: tc.id, CustomerID: tc.id, BusinessUnitID: tc.id, RateLimitID: tc.id,
+				OwnerID: tc.id, RateLimitID: tc.id,
+			}
+			if tc.id != nil {
+				rotated.OwnerType = schemas.Ptr("team")
 			}
 			got := rotatedKeyWithRelations(rotated, read)
 			assert.Equal(t, "sk-bf-new", got.Value.GetValue())
-			assert.Equal(t, tc.id, got.TeamID)
-			assert.Equal(t, tc.id, got.CustomerID)
-			assert.Equal(t, tc.id, got.BusinessUnitID)
+			assert.Equal(t, tc.id, got.OwnerID)
 			assert.Equal(t, tc.id, got.RateLimitID)
 			if tc.keep {
-				assert.Same(t, read.Team, got.Team)
-				assert.Same(t, read.Customer, got.Customer)
+				assert.Same(t, read.Owner, got.Owner)
 				assert.Same(t, read.BusinessUnit, got.BusinessUnit)
 				assert.Same(t, read.RateLimit, got.RateLimit)
 			} else {
-				assert.Nil(t, got.Team)
-				assert.Nil(t, got.Customer)
+				assert.Nil(t, got.Owner)
 				assert.Nil(t, got.BusinessUnit)
 				assert.Nil(t, got.RateLimit)
 			}
-			assert.Nil(t, rotated.Team, "the stored row is not mutated")
+			assert.Nil(t, rotated.Owner, "the stored row is not mutated")
 		})
 	}
 }

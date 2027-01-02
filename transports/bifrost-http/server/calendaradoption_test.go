@@ -17,10 +17,40 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// calendarOwner is one kind of limit owner the calendar adoption test writes and reloads.
+type calendarOwner struct {
+	table  any
+	create func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error
+	reload func(ctx context.Context, server *BifrostHTTPServer, id string) error
+	holds  func(budget *configstoreTables.TableBudget, id string)
+}
+
+// entityOwner is a calendarOwner for records of one entity type, whose limits name it by owner pair.
+func entityOwner(entityType string) calendarOwner {
+	return calendarOwner{
+		table: &configstoreTables.TableEntity{},
+		create: func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error {
+			if err := store.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: entityType, ID: id, Name: id}); err != nil {
+				return err
+			}
+			// The rate limit row exists already; the record claims it through the owner pair.
+			return store.DB().Model(&configstoreTables.TableRateLimit{}).Where("id = ?", *rateLimitID).
+				UpdateColumns(map[string]any{"owner_type": entityType, "owner_id": id}).Error
+		},
+		reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
+			err := server.ReloadEntity(ctx, entityType, id)
+			return err
+		},
+		holds: func(budget *configstoreTables.TableBudget, id string) {
+			budget.OwnerType, budget.OwnerID = &entityType, &id
+		},
+	}
+}
+
 // TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive checks that a write switching an owner's
 // calendar alignment on, a virtual key's tier included, has its limits' open windows moved before
 // the refresh brings the limits in aligned: a subscriber that sees the aligned budget and rate limit
-// ahead of governance already finds their windows on this month's boundary, so no sweep or charge
+// ahead of governance already finds their windows on this week's boundary, so no sweep or charge
 // in between reads them as overdue, and the usage is kept.
 func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 	handlers.SetLogger(noopTestLogger{})
@@ -28,39 +58,14 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 	logger = noopTestLogger{}
 	t.Cleanup(func() { logger = previousLogger })
 	now := time.Now().UTC()
-	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-	opened := monthStart.Add(-10 * 24 * time.Hour)
-	month, limit := "1M", int64(100)
+	// Weekly and just before Monday, so the window is still inside its rolling week on any day.
+	weekStart := configstoreTables.GetCalendarPeriodStart("1w", now, configstoreTables.QuarterStartNotApplicable)
+	opened := weekStart.Add(-min(time.Minute, weekStart.Add(7*24*time.Hour).Sub(now)/2)).Truncate(time.Second)
+	week, limit := "1w", int64(100)
 
-	type owner struct {
-		table  any
-		create func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error
-		reload func(ctx context.Context, server *BifrostHTTPServer, id string) error
-		holds  func(budget *configstoreTables.TableBudget, id string)
-	}
-	owners := map[string]owner{
-		"team": {
-			table: &configstoreTables.TableTeam{},
-			create: func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error {
-				return store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: id, Name: id, RateLimitID: rateLimitID})
-			},
-			reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
-				err := server.ReloadTeam(ctx, id)
-				return err
-			},
-			holds: func(budget *configstoreTables.TableBudget, id string) { budget.TeamID = &id },
-		},
-		"customer": {
-			table: &configstoreTables.TableCustomer{},
-			create: func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error {
-				return store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: id, Name: id, RateLimitID: rateLimitID})
-			},
-			reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
-				err := server.ReloadCustomer(ctx, id)
-				return err
-			},
-			holds: func(budget *configstoreTables.TableBudget, id string) { budget.CustomerID = &id },
-		},
+	owners := map[string]calendarOwner{
+		"team":     entityOwner(configstoreTables.EntityTypeTeam),
+		"customer": entityOwner(configstoreTables.EntityTypeCustomer),
 		"virtual key": {
 			table: &configstoreTables.TableVirtualKey{},
 			create: func(ctx context.Context, store configstore.ConfigStore, id string, rateLimitID *string) error {
@@ -137,11 +142,11 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 			store := config.ConfigStore
 			rateLimitID := "rate"
 			require.NoError(t, store.CreateRateLimit(ctx, &configstoreTables.TableRateLimit{
-				ID: rateLimitID, TokenMaxLimit: &limit, TokenResetDuration: &month, TokenCurrentUsage: 17, TokenLastReset: opened,
-				RequestMaxLimit: &limit, RequestResetDuration: &month, RequestCurrentUsage: 19, RequestLastReset: opened, CreatedAt: opened,
+				ID: rateLimitID, TokenMaxLimit: &limit, TokenResetDuration: &week, TokenCurrentUsage: 17, TokenLastReset: opened,
+				RequestMaxLimit: &limit, RequestResetDuration: &week, RequestCurrentUsage: 19, RequestLastReset: opened, CreatedAt: opened,
 			}))
 			require.NoError(t, o.create(ctx, store, "owner", &rateLimitID))
-			budget := &configstoreTables.TableBudget{ID: "budget", MaxLimit: 100, CurrentUsage: 7, ResetDuration: month, CreatedAt: opened, LastReset: opened}
+			budget := &configstoreTables.TableBudget{ID: "budget", MaxLimit: 100, CurrentUsage: 7, ResetDuration: week, CreatedAt: opened, LastReset: opened}
 			o.holds(budget, "owner")
 			require.NoError(t, store.CreateBudget(ctx, budget))
 			require.NoError(t, o.reload(ctx, server, "owner"))
@@ -151,9 +156,9 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 			require.NoError(t, o.reload(ctx, server, "owner"))
 
 			require.NotNil(t, budgetSeen.Load(), "the reload brought the budget in aligned")
-			require.True(t, budgetSeen.Load().Equal(monthStart), "the budget's window was moved before it arrived aligned, not %s", budgetSeen.Load())
+			require.True(t, budgetSeen.Load().Equal(weekStart), "the budget's window was moved before it arrived aligned, not %s", budgetSeen.Load())
 			require.NotNil(t, rateLimitSeen.Load(), "the reload brought the rate limit in aligned")
-			require.True(t, rateLimitSeen.Load().Equal(monthStart), "the rate limit's window was moved before it arrived aligned, not %s", rateLimitSeen.Load())
+			require.True(t, rateLimitSeen.Load().Equal(weekStart), "the rate limit's window was moved before it arrived aligned, not %s", rateLimitSeen.Load())
 			require.Empty(t, gs.ResetExpiredBudgetsInMemory(ctx, false, "budget"))
 			require.Equal(t, 7.0, gs.LoadBudget(ctx, "budget").CurrentUsage)
 			require.Equal(t, int64(17), gs.LoadRateLimit(ctx, rateLimitID).TokenCurrentUsage)

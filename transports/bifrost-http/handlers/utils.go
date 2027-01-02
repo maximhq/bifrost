@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -477,6 +478,13 @@ func ParseModel(model string) (string, string, error) {
 		return "", "", fmt.Errorf("model must be in the format 'provider/model' with non-empty provider and model")
 	}
 	return provider, name, nil
+}
+
+// pageArgs reads the limit and offset query parameters, zero for one that is missing or not a number.
+func pageArgs(ctx *fasthttp.RequestCtx) (limit, offset int) {
+	limit, _ = strconv.Atoi(string(ctx.QueryArgs().Peek("limit")))
+	offset, _ = strconv.Atoi(string(ctx.QueryArgs().Peek("offset")))
+	return limit, offset
 }
 
 // ClampPaginationParams applies default/max bounds to limit and offset so that

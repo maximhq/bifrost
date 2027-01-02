@@ -89,8 +89,8 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 		{"config", "store.LiveStore", constructorErr(NewConfigHandler(configManager, config))},
 		{"feature flags", "manager", constructorErr(NewFeatureFlagsHandler(nil, nil, nil))},
 		{"feature flags", "store", constructorErr(NewFeatureFlagsHandler(struct{ FeatureFlagManager }{}, nil, nil))},
-		{"governance", "manager", constructorErr(NewGovernanceHandler(nil, nil, nil, nil, nil, nil, nil))},
-		{"governance", "live", constructorErr(NewGovernanceHandler(governanceManager, nil, nil, nil, nil, nil, nil))},
+		{"governance", "manager", constructorErr(NewGovernanceHandler(nil, nil, nil, nil, nil, nil))},
+		{"governance", "live", constructorErr(NewGovernanceHandler(governanceManager, nil, nil, nil, nil, nil))},
 		{"health", "config", constructorErr(NewHealthHandler(nil))},
 		{"integration", "client", constructorErr(NewIntegrationHandler(nil, config, nil, nil, nil, nil, nil))},
 		{"integration", "handlerStore", constructorErr(NewIntegrationHandler(client, nil, nil, nil, nil, nil, nil))},
@@ -195,7 +195,7 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 func TestClientSettingsReadersRefuseAStoreWithoutThem(t *testing.T) {
 	live := livestoretest.New(t)
 	manager := struct{ GovernanceManager }{}
-	require.ErrorIs(t, constructorErr(NewGovernanceHandler(manager, nil, live, nil, nil, nil, nil)), livestore.ErrNoClientSettings)
+	require.ErrorIs(t, constructorErr(NewGovernanceHandler(manager, nil, live, nil, nil, nil)), livestore.ErrNoClientSettings)
 	require.ErrorIs(t, constructorErr(NewSessionHandler(nil, nil, live)), livestore.ErrNoClientSettings)
 	require.ErrorIs(t, constructorErr(NewVirtualKeyRotator(nil, manager, live)), livestore.ErrNoClientSettings)
 	require.ErrorIs(t, constructorErr(NewVirtualKeyRotator(nil, manager, nil)), livestore.ErrNoLiveStore)
