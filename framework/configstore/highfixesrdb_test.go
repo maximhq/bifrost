@@ -682,37 +682,38 @@ func TestHighFixGetRedactedVirtualKeysAppliesQueryScope(t *testing.T) {
 	}
 }
 
-// TestGetRedactedTeamsAndCustomers pins the batch name lookups rankings use to
-// show each team's and customer's current name: exactly the listed ids come
+// TestGetEntityNamesForTeamsAndCustomers pins the batch name lookups rankings use to
+// show each team's and customer's current name: exactly the listed ids of that type come
 // back with their names, an unknown id is simply absent, and an empty list
 // returns nothing rather than every row.
-func TestGetRedactedTeamsAndCustomers(t *testing.T) {
+func TestGetEntityNamesForTeamsAndCustomers(t *testing.T) {
 	for _, ns := range highFixStores(t) {
 		t.Run(ns.name, func(t *testing.T) {
 			ctx := context.Background()
 			db := ns.store.DB()
-			require.NoError(t, db.Create(&tables.TableCustomer{ID: "cust-1", Name: "Acme"}).Error)
-			require.NoError(t, db.Create(&tables.TableCustomer{ID: "cust-2", Name: "Globex"}).Error)
-			require.NoError(t, db.Create(&tables.TableTeam{ID: "team-1", Name: "Platform"}).Error)
-			require.NoError(t, db.Create(&tables.TableTeam{ID: "team-2", Name: "Search"}).Error)
+			for _, e := range []tables.TableEntity{
+				{EntityType: tables.EntityTypeCustomer, ID: "cust-1", Name: "Acme"},
+				{EntityType: tables.EntityTypeCustomer, ID: "cust-2", Name: "Globex"},
+				{EntityType: tables.EntityTypeTeam, ID: "team-1", Name: "Platform"},
+				{EntityType: tables.EntityTypeTeam, ID: "team-2", Name: "Search"},
+			} {
+				require.NoError(t, db.Create(&e).Error)
+			}
 
-			teams, err := ns.store.GetRedactedTeams(ctx, []string{"team-2", "team-missing"})
+			teams, err := ns.store.GetEntityNames(ctx, tables.EntityTypeTeam, []string{"team-2", "team-missing", "cust-1"})
 			require.NoError(t, err)
 			require.Len(t, teams, 1)
 			require.Equal(t, "team-2", teams[0].ID)
 			require.Equal(t, "Search", teams[0].Name)
 
-			customers, err := ns.store.GetRedactedCustomers(ctx, []string{"cust-1"})
+			customers, err := ns.store.GetEntityNames(ctx, tables.EntityTypeCustomer, []string{"cust-1"})
 			require.NoError(t, err)
 			require.Len(t, customers, 1)
 			require.Equal(t, "Acme", customers[0].Name)
 
-			none, err := ns.store.GetRedactedTeams(ctx, nil)
+			none, err := ns.store.GetEntityNames(ctx, tables.EntityTypeTeam, nil)
 			require.NoError(t, err)
 			require.Empty(t, none, "an empty id list must not return every team")
-			noCustomers, err := ns.store.GetRedactedCustomers(ctx, nil)
-			require.NoError(t, err)
-			require.Empty(t, noCustomers, "an empty id list must not return every customer")
 		})
 	}
 }
