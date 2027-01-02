@@ -25,6 +25,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/providers/typesafe"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -1001,6 +1002,12 @@ func (h *CompletionHandler) listModels(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "Failed to convert context")
 		return
 	}
+	// Refuse an anonymous listing once here: past this point governance refuses it again for every
+	// configured provider and core logs one warning per provider.
+	if refusal := governance.AnonymousListingRefusal(bifrostCtx, h.config.ClientSettings().EnforceAuthOnInference); refusal != nil {
+		SendBifrostError(ctx, refusal)
+		return
+	}
 	if provider == "" {
 		h.applyListModelsProviderFilter(bifrostCtx)
 	}
@@ -1181,6 +1188,21 @@ func (h *CompletionHandler) textCompletion(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, resp.WithPreservedUsage())
 }
 
+// sendChatPreparationError adds the error type only when a message is missing its role.
+func sendChatPreparationError(ctx *fasthttp.RequestCtx, err error) {
+	if !IsBadRequestError(err) {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	SendBifrostError(ctx, &schemas.BifrostError{
+		StatusCode: schemas.Ptr(fasthttp.StatusBadRequest),
+		Error: &schemas.ErrorField{
+			Type:    schemas.Ptr("invalid_request_error"),
+			Message: err.Error(),
+		},
+	})
+}
+
 // prepareChatCompletionRequest prepares a BifrostChatRequest from a ChatRequest
 func prepareChatCompletionRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (*ChatRequest, *schemas.BifrostChatRequest, error) {
 	req, base, err := prepareRequest[ChatRequest](ctx, config, chatParamsKnownFields)
@@ -1189,6 +1211,11 @@ func prepareChatCompletionRequest(ctx *fasthttp.RequestCtx, config *lib.Config) 
 	}
 	if len(req.Messages) == 0 {
 		return nil, nil, fmt.Errorf("messages is required for chat completion")
+	}
+	for i := range req.Messages {
+		if req.Messages[i].Role == "" {
+			return nil, nil, &badRequestError{err: fmt.Errorf("messages[%d].role is required", i)}
+		}
 	}
 	if req.ChatParameters == nil {
 		req.ChatParameters = &schemas.ChatParameters{}
@@ -1226,7 +1253,7 @@ func (h *CompletionHandler) chatCompletion(ctx *fasthttp.RequestCtx) {
 		pt.EndSpan(ph, schemas.SpanStatusOk, "")
 	}
 	if err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		sendChatPreparationError(ctx, err)
 		return
 	}
 
@@ -2475,7 +2502,7 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 		// write-failure detector too few chances to fire before the stream finished).
 		// A periodic no-op heartbeat forces an extra write attempt during otherwise-idle
 		// gaps, closing that window without touching fasthttp's connection internals.
-		heartbeatDone, heartbeatExited := lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, reader.SendHeartbeat, cancel)
+		heartbeatDone, heartbeatExited := lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, reader.SendHeartbeat, func() { lib.CancelOnClientDisconnect(bifrostCtx, cancel) })
 
 		defer func() {
 			// Must run before reader.Done(): closing eventCh while the heartbeat goroutine
@@ -2613,13 +2640,16 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 			sent := reader.SendEvent(eventType, chunkJSON)
 			streamClientWriteNs += time.Since(writeStart).Nanoseconds()
 			if !sent {
-				cancel() // Client disconnected, cancel upstream stream
+				// Client disconnected: cancel upstream, unless on_client_disconnect keeps it running.
+				lib.CancelOnClientDisconnect(bifrostCtx, cancel)
 				// Drain remaining chunks so the provider goroutine's defer
 				// (HandleStreamCancellation -> PostLLMHook -> storeOrEnqueueEntry) finishes
 				// before our own defer fires traceCompleter. Without this, Inject runs
 				// against an empty pendingLogsToInject and the cancellation log is orphaned.
+				// A call kept running drains to its natural end, so its real usage is logged.
 				for range stream {
 				}
+				cancel()
 				return
 			}
 		}

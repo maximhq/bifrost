@@ -58,6 +58,7 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 	pool := &bfws.Pool{}
 	ctx := context.Background()
 	var noContext context.Context
+	noAccess := func(*schemas.BifrostContext) (schemas.Access, error) { return nil, nil }
 	configManager := struct{ ConfigManager }{}
 	mcpManager := struct{ MCPManager }{}
 	providerManager := struct{ ProviderManager }{}
@@ -86,7 +87,8 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 		{"config", "manager", constructorErr(NewConfigHandler(nil, config))},
 		{"config", "store", constructorErr(NewConfigHandler(configManager, nil))},
 		{"config", "store.LiveStore", constructorErr(NewConfigHandler(configManager, config))},
-		{"feature flags", "store", constructorErr(NewFeatureFlagsHandler(nil, nil))},
+		{"feature flags", "manager", constructorErr(NewFeatureFlagsHandler(nil, nil, nil))},
+		{"feature flags", "store", constructorErr(NewFeatureFlagsHandler(struct{ FeatureFlagManager }{}, nil, nil))},
 		{"governance", "manager", constructorErr(NewGovernanceHandler(nil, nil, nil, nil, nil, nil, nil))},
 		{"governance", "live", constructorErr(NewGovernanceHandler(governanceManager, nil, nil, nil, nil, nil, nil))},
 		{"health", "config", constructorErr(NewHealthHandler(nil))},
@@ -174,11 +176,12 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 		{"ws live", "config", constructorErr(NewWSLiveHandler(client, nil, pool))},
 		{"ws live", "pool", constructorErr(NewWSLiveHandler(client, config, nil))},
 		{"ws live", "config.WebSocketConfig", constructorErr(NewWSLiveHandler(client, config, pool))},
-		{"ws responses", "client", constructorErr(NewWSResponsesHandler(nil, config, pool))},
-		{"ws responses", "config", constructorErr(NewWSResponsesHandler(client, nil, pool))},
-		{"ws responses", "pool", constructorErr(NewWSResponsesHandler(client, config, nil))},
-		{"ws responses", "config.WebSocketConfig", constructorErr(NewWSResponsesHandler(client, config, pool))},
-		{"ws responses", "config.LiveStore", constructorErr(NewWSResponsesHandler(client, &lib.Config{WebSocketConfig: &schemas.WebSocketConfig{}}, pool))},
+		{"ws responses", "client", constructorErr(NewWSResponsesHandler(nil, config, pool, noAccess))},
+		{"ws responses", "config", constructorErr(NewWSResponsesHandler(client, nil, pool, noAccess))},
+		{"ws responses", "pool", constructorErr(NewWSResponsesHandler(client, config, nil, noAccess))},
+		{"ws responses", "config.WebSocketConfig", constructorErr(NewWSResponsesHandler(client, config, pool, noAccess))},
+		{"ws responses", "config.LiveStore", constructorErr(NewWSResponsesHandler(client, &lib.Config{WebSocketConfig: &schemas.WebSocketConfig{}}, pool, noAccess))},
+		{"ws responses", "resolveAccess", constructorErr(NewWSResponsesHandler(client, &lib.Config{WebSocketConfig: &schemas.WebSocketConfig{}, LiveStore: &livestore.Store{}}, pool, nil))},
 	} {
 		t.Run(tc.handler+"/"+tc.param, func(t *testing.T) {
 			require.ErrorIs(t, tc.err, ErrMissingDependency)

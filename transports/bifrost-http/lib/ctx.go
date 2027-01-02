@@ -7,6 +7,7 @@
 package lib
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -84,7 +85,7 @@ func DirectKeyFromHeaders(store HandlerStore, directKey, authorization, xAPIKey,
 		ID:     "header-provided",
 		Name:   "header-provided",
 		Value:  schemas.SecretVar{Val: apiKey},
-		Models: []string{},
+		Models: schemas.WhiteList{"*"}, // the caller's key carries no model restriction; an empty list would list no models
 		Weight: 1.0,
 	}, true
 }
@@ -194,6 +195,43 @@ func ResolveSessionIDFromHeaders(headers map[string]string) string {
 	return ResolveHarnessSessionID(headers)
 }
 
+// ApplySessionTTLHeader applies an x-bf-session-ttl value to ctx: a Go
+// duration or a whole number of seconds. A value that is neither, is not
+// positive, or is more seconds than a duration holds is ignored so the default
+// session TTL applies. HTTP requests and WebSocket session setup both read the
+// header through this function.
+func ApplySessionTTLHeader(ctx *schemas.BifrostContext, value string) {
+	value = strings.TrimSpace(value)
+	ttl, err := time.ParseDuration(value)
+	if err != nil {
+		seconds, parseErr := strconv.ParseInt(value, 10, 64)
+		if parseErr != nil || seconds <= 0 || seconds > int64(math.MaxInt64/time.Second) {
+			return
+		}
+		ttl = time.Duration(seconds) * time.Second
+	}
+	if ttl > 0 {
+		ctx.SetValue(schemas.BifrostContextKeySessionTTL, ttl)
+	}
+}
+
+// ApplySessionAffinityHeader applies an x-bf-session-affinity value to ctx:
+// on/true/1 or off/false/0 in any case. Off keeps the session id for logs
+// without letting it pin the request; anything else is ignored. HTTP requests
+// and WebSocket session setup both read the header through this function.
+func ApplySessionAffinityHeader(ctx *schemas.BifrostContext, value string) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "on", "true", "1":
+		ctx.SetValue(schemas.BifrostContextKeySessionAffinity, true)
+	case "off", "false", "0":
+		ctx.SetValue(schemas.BifrostContextKeySessionAffinity, false)
+	default:
+		if logger != nil {
+			logger.Warn("x-bf-session-affinity is not on or off, ignoring")
+		}
+	}
+}
+
 // ResolveSessionIDFromRequest is ResolveSessionIDFromHeaders for callers that
 // hold a fasthttp header rather than the lowercased header map
 // ConvertToBifrostContext builds, notably the tracing middleware, which runs
@@ -284,7 +322,12 @@ func ExtraFieldsInHeaders(ctx *fasthttp.RequestCtx) bool {
 //   - x-bf-send-back-raw-response: include raw provider response in the BifrostResponse returned to the caller
 //   - x-bf-store-raw-request-response: capture raw request/response for logging only (stripped from client response)
 //
-// 10. Request Timeout Header:
+// 10. File Store Header:
+//   - x-bf-file-store: anthropic or openai, the file store a file operation addresses on a provider
+//     that keeps more than one. On Azure, anthropic picks Microsoft Foundry's Claude files; the
+//     default is the Azure OpenAI files. Any other value is ignored.
+//
+// 11. Request Timeout Header:
 //   - x-bf-request-timeout: total time the request may take, including every retry, the backoff
 //     between retries and every fallback (duration string e.g. "90s" or seconds integer). It is the
 //     deadline of the returned context; once it passes the request ends with a 504 timeout.
@@ -397,7 +440,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 			// cancel func already exists, means a watcher is already running.
 			bifrostCtx = schemas.NewBifrostContext(existing, requestDeadline(ctx))
 			cancel = bifrostCtx.Cancel
-			startClientDisconnectWatcher(ctx.Conn(), bifrostCtx, cancel)
+			startClientDisconnectWatcher(ctx.Conn(), bifrostCtx)
 			ctx.SetUserValue(FastHTTPUserValueBifrostContext, bifrostCtx)
 			ctx.SetUserValue(FastHTTPUserValueBifrostCancel, cancel)
 		}
@@ -418,7 +461,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		cancel = bifrostCtx.Cancel
 		// Cancel the request when the client closes its socket while the handler
 		// is still waiting on core; fasthttp offers no per-request Done (#7035).
-		startClientDisconnectWatcher(ctx.Conn(), bifrostCtx, cancel)
+		startClientDisconnectWatcher(ctx.Conn(), bifrostCtx)
 		ctx.SetUserValue(FastHTTPUserValueBifrostContext, bifrostCtx)
 		ctx.SetUserValue(FastHTTPUserValueBifrostCancel, cancel)
 	}
@@ -689,30 +732,26 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		}
 		// Session stickiness: per-request TTL override (duration string or seconds integer)
 		if keyStr == "x-bf-session-ttl" {
-			valueStr := strings.TrimSpace(string(value))
-			var ttlDuration time.Duration
-			var err error
-			if ttlDuration, err = time.ParseDuration(valueStr); err != nil {
-				if seconds, parseErr := strconv.Atoi(valueStr); parseErr == nil && seconds > 0 {
-					ttlDuration = time.Duration(seconds) * time.Second
-					err = nil
-				}
-			}
-			if err == nil && ttlDuration > 0 {
-				bifrostCtx.SetValue(schemas.BifrostContextKeySessionTTL, ttlDuration)
-			}
+			ApplySessionTTLHeader(bifrostCtx, string(value))
 			return true
 		}
 		// Session affinity: whether this request lets its session decide where it goes.
 		if keyStr == "x-bf-session-affinity" {
-			switch strings.ToLower(strings.TrimSpace(string(value))) {
-			case "on", "true", "1":
-				bifrostCtx.SetValue(schemas.BifrostContextKeySessionAffinity, true)
-			case "off", "false", "0":
-				bifrostCtx.SetValue(schemas.BifrostContextKeySessionAffinity, false)
+			ApplySessionAffinityHeader(bifrostCtx, string(value))
+			return true
+		}
+		// File store: which of a provider's file stores a file operation addresses. Azure keeps
+		// Claude files apart from Azure OpenAI files; any other value leaves the default store.
+		if keyStr == "x-bf-file-store" {
+			// Compared in place and stored as the constants, so the header adds no allocation.
+			switch store := bytes.TrimSpace(value); {
+			case bytes.EqualFold(store, []byte(schemas.FileStoreAnthropic)):
+				bifrostCtx.SetValue(schemas.BifrostContextKeyFileStore, schemas.FileStoreAnthropic)
+			case bytes.EqualFold(store, []byte(schemas.FileStoreOpenAI)):
+				bifrostCtx.SetValue(schemas.BifrostContextKeyFileStore, schemas.FileStoreOpenAI)
 			default:
 				if logger != nil {
-					logger.Warn("x-bf-session-affinity is not on or off, ignoring")
+					logger.Warn("x-bf-file-store is not anthropic or openai, ignoring")
 				}
 			}
 			return true

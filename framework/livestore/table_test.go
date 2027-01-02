@@ -888,11 +888,14 @@ func TestStoreDeleteByLabelReachesEveryLabeledTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessions, err := s.NewCache[string](ctx, "sessions", WithCacheLabels(labelsOfValue))
+	// Each session is held for the user its request names.
+	key := func(session [2]string) string { return session[0] }
+	user := func(_ context.Context, session [2]string) (string, string, error) { return session[1], "", nil }
+	sessions, err := s.NewCache[[2]string, string](ctx, "sessions", key, user, WithCacheLabels(labelsOfValue))
 	if err != nil {
 		t.Fatal(err)
 	}
-	memo, err := s.NewCache[string](ctx, "memo")
+	memo, err := s.NewCache[[2]string, string](ctx, "memo", key, user)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -900,7 +903,7 @@ func TestStoreDeleteByLabelReachesEveryLabeledTable(t *testing.T) {
 	grants.Put(7, grant{user: "alice"})
 	grants.Put(8, grant{user: "bob"})
 	plain.Put("alice", "alice")
-	if _, err := sessions.Fill(ctx, "sess-1", func() (string, string, error) { return "alice", "", nil }); err != nil {
+	if _, err := sessions.Get(ctx, [2]string{"sess-1", "alice"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -911,7 +914,7 @@ func TestStoreDeleteByLabelReachesEveryLabeledTable(t *testing.T) {
 	if memo.generation != memoGeneration {
 		t.Fatal("a cache without WithCacheLabels must keep its generation, so its running fills still install")
 	}
-	if _, ok := sessions.Get("sess-1"); ok {
+	if _, ok := sessions.Peek("sess-1"); ok {
 		t.Fatal("the cache entry filed under the label must go")
 	}
 	if _, ok := tokens.Get("tok-1"); ok {

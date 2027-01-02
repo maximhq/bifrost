@@ -111,6 +111,21 @@ func chartTool() mcp.Tool {
 	)
 }
 
+// suggestTimeTool keeps its types under draft-07 "definitions", as older schema generators do, so a
+// gateway's handling of legacy definitions and their refs can be checked end to end.
+func suggestTimeTool() mcp.Tool {
+	return mcp.NewToolWithRawSchema("suggest_time", "Suggest a time window", json.RawMessage(`{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"type": "object",
+		"definitions": {"Window": {"type": "object", "properties": {"startHour": {"type": "string"}, "next": {"$ref": "#/definitions/Window"}}}},
+		"properties": {"when": {"$ref": "#/definitions/Window"}}
+	}`))
+}
+
+func suggestTimeHandler(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return mcp.NewToolResultText("09:00"), nil
+}
+
 func chartHandler(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	result := mcp.NewToolResultStructured(map[string]any{"points": 3}, "3 points")
 	// A 1x1 transparent PNG.
@@ -155,6 +170,7 @@ func newMCPServer(instructions string) *server.MCPServer {
 	), reviewPromptHandler)
 
 	s.AddTool(chartTool(), chartHandler)
+	s.AddTool(suggestTimeTool(), suggestTimeHandler)
 	s.AddTool(mcp.NewTool("archive", mcp.WithDescription("Return a report, an archive, a text file and a diagram")), archiveHandler)
 
 	s.AddTool(mcp.NewTool(

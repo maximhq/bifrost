@@ -53,6 +53,11 @@ func (r *sharedOAuthResolver) AdminConnectionHeaders(ctx context.Context, config
 	return sharedAdminConnectionHeaders(ctx, config, schemas.MCPAuthTypeOauth, r.ConnectionHeaders)
 }
 
+// TryAdminConnectionHeaders: see tryAdminHeadersOnce.
+func (r *sharedOAuthResolver) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (rejected bool, err error)) error {
+	return tryAdminHeadersOnce(ctx, config, r.AdminConnectionHeaders, try)
+}
+
 // sharedAdminConnectionHeaders delegates to connectionHeaders for a client
 // currently running per-call (needs_session_stickiness nil/false) — there is
 // no separate "admin" credential distinct from the one used for real calls,

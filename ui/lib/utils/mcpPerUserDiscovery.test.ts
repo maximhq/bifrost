@@ -2,7 +2,15 @@ import { beforeAll, describe, expect, test } from "vitest";
 import i18n from "@/lib/i18n";
 import type { MCPClient } from "@/lib/types/mcp";
 import type { MCPSessionRow } from "@/lib/types/mcpSessions";
-import { perUserDiscoveryOn, sessionDiscoveryCell, supportsPerUserDiscovery, toolSubtitle } from "./mcpPerUserDiscovery";
+import {
+	lastUserCredentialOn,
+	lastUserCredentialUser,
+	perUserDiscoveryOn,
+	sessionDiscoveryCell,
+	supportsLastUserCredential,
+	supportsPerUserDiscovery,
+	toolSubtitle,
+} from "./mcpPerUserDiscovery";
 
 beforeAll(async () => {
 	await i18n.changeLanguage("en");
@@ -17,6 +25,38 @@ describe("mcpPerUserDiscovery", () => {
 		expect(supportsPerUserDiscovery("oauth", "http")).toBe(false);
 		expect(supportsPerUserDiscovery("headers", "http")).toBe(false);
 		expect(supportsPerUserDiscovery(undefined, "http")).toBe(false);
+	});
+
+	test("supportsLastUserCredential allows only per-user OAuth", () => {
+		expect(supportsLastUserCredential("per_user_oauth")).toBe(true);
+		expect(supportsLastUserCredential("oauth")).toBe(false);
+		expect(supportsLastUserCredential("per_user_headers")).toBe(false);
+		expect(supportsLastUserCredential("token_exchange")).toBe(false);
+		expect(supportsLastUserCredential("headers")).toBe(false);
+		expect(supportsLastUserCredential("none")).toBe(false);
+		expect(supportsLastUserCredential(undefined)).toBe(false);
+	});
+
+	test("lastUserCredentialOn follows the global setting only while the server inherits", () => {
+		expect(lastUserCredentialOn({ last_user_credential: "inherit" }, true)).toBe(true);
+		expect(lastUserCredentialOn({ last_user_credential: "inherit" }, false)).toBe(false);
+		// A missing value reads as inherit.
+		expect(lastUserCredentialOn({}, true)).toBe(true);
+		expect(lastUserCredentialOn(undefined, false)).toBe(false);
+		expect(lastUserCredentialOn({ last_user_credential: "enabled" }, false)).toBe(true);
+		expect(lastUserCredentialOn({ last_user_credential: "disabled" }, true)).toBe(false);
+	});
+
+	test("lastUserCredentialUser names the user, the virtual key, or a session sign-in", () => {
+		const usedAt = "2026-01-01T00:00:00Z";
+		expect(lastUserCredentialUser({ auth_mode: "user", user_id: "u1", user: { id: "u1", name: "Ada" }, used_at: usedAt })).toBe(
+			"Ada's sign-in",
+		);
+		expect(lastUserCredentialUser({ auth_mode: "user", user_id: "u1", user: { id: "u1" }, used_at: usedAt })).toBe("u1's sign-in");
+		expect(lastUserCredentialUser({ auth_mode: "vk", virtual_key: { id: "vk1", name: "ci-key" }, used_at: usedAt })).toBe(
+			"Sign-in of virtual key ci-key",
+		);
+		expect(lastUserCredentialUser({ auth_mode: "session", used_at: usedAt })).toBe("A session sign-in");
 	});
 
 	test("perUserDiscoveryOn reads only an explicit true", () => {

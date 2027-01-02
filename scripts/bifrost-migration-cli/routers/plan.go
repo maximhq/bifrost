@@ -66,11 +66,12 @@ type storedKey struct {
 
 // plan is what the migration does to a file.
 type plan struct {
-	roles          []roleEdit
-	routers        []configstore.ModelRouter // to add under the model routers, in order
-	moved          map[int]int               // index of a declared router -> the priority its routing moves to
-	tierBoundaries []int                     // indexes of the declared routers whose tier_boundaries is removed
-	lines          []string                  // the report
+	roles            []roleEdit
+	routers          []configstore.ModelRouter // to add under the model routers, in order
+	moved            map[int]int               // index of a declared router -> the priority its routing moves to
+	previousPriority map[int]int               // original file priority for a split-mode move
+	tierBoundaries   []int                     // indexes of the declared routers whose tier_boundaries is removed
+	lines            []string                  // the report
 }
 
 // removeTierBoundaries plans the removal of tier_boundaries from every declared router that sets
@@ -211,7 +212,7 @@ func resolveKeyNames(rule tables.TableRoutingRule, keys keyLookup) (resolved tab
 // file declares is found among the stored rules, by id or, for a rule declared without one, by its
 // scope and name, and the routers made from those stored rules are the ones written.
 func planFromStore(decl *declared, st *stored) (*plan, error) {
-	p := &plan{moved: map[int]int{}}
+	p := &plan{moved: map[int]int{}, previousPriority: map[int]int{}}
 	p.lines = append(p.lines, st.lines...)
 	if st.migrated {
 		p.add("NOTE the config store has been upgraded already: the routers below are the ones the upgrade made, as they are now")
@@ -338,6 +339,7 @@ func planFromStore(decl *declared, st *stored) (*plan, error) {
 		p.add("WARN router %q made from the rules cannot be saved, so the upgrade leaves it out, and so does this file: %v", left.ID, left.Err)
 	}
 
+	groupSplitChains(p.routers, st.routers)
 	planMoves(p, decl, st)
 
 	if unmatched := len(st.rules) - len(matched); unmatched > 0 {
@@ -416,6 +418,9 @@ func planMoves(p *plan, decl *declared, st *stored) {
 			continue
 		}
 		p.moved[i] = to
+		if !decl.sourceOfTruth {
+			p.previousPriority[i] = router.routing.Priority
+		}
 		p.add("MOVE router %q: priority %d -> %d, after the routers made from rules in its scope, as the upgrade moves it", router.id, router.routing.Priority, to)
 	}
 }
@@ -547,6 +552,7 @@ func planFromFile(decl *declared) (*plan, error) {
 		}
 		p.add("PLAN rule %s -> %s router %q", strings.Join(labels, " + "), tables.NormalizeModelRouterMode(router.Mode), router.ID)
 	}
+	groupSplitChains(p.routers, migration.Routers)
 	for _, note := range migration.Notes {
 		for _, adjusted := range note.Adjusted {
 			p.add("NOTE rule %q: %s", note.RuleName, adjusted)
@@ -589,6 +595,30 @@ func uniqueRuleID(rule tables.TableRoutingRule, taken map[string]bool) string {
 		candidate := fmt.Sprintf("%s-%d", scoped, n)
 		if !taken[candidate] {
 			return candidate
+		}
+	}
+}
+
+// groupSplitChains gives pieces of one chained rule a common key when the
+// file recreates them in an empty store. Use the first generated router ID,
+// which is unique even when the original rule ID was taken or too long.
+func groupSplitChains(output, routers []configstore.ModelRouter) {
+	first := map[string]string{}
+	group := map[string]string{}
+	for _, router := range routers {
+		if router.Routing == nil || !router.Routing.Chain || router.Meta == nil || len(router.Meta.RoutingRuleIDs) != 1 {
+			continue
+		}
+		rule := router.Meta.RoutingRuleIDs[0]
+		if id, ok := first[rule]; ok {
+			group[id], group[router.ID] = id, id
+		} else {
+			first[rule] = router.ID
+		}
+	}
+	for i := range output {
+		if id, ok := group[output[i].ID]; ok {
+			output[i].Migration = &configstore.ModelRouterFileMigration{ChainGroup: id}
 		}
 	}
 }

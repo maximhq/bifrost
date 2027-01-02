@@ -1,12 +1,15 @@
 package bedrock
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/require"
 )
 
 // encodeConverseStream runs each Bifrost stream event through the Converse stream
@@ -451,5 +454,191 @@ func TestConverseStreamMetadataCarriesMetrics(t *testing.T) {
 				t.Fatalf("metadata payload %s missing %s", metadata, tc.want)
 			}
 		})
+	}
+}
+
+// TestConverseStreamSignatureOnlyReasoningItemEmitsNoStop replays Gemini's stream: a text
+// message followed by a signature-only reasoning item that streams no text. No Converse
+// block is opened for that item, so it must not emit a second contentBlockStop for index 0.
+func TestConverseStreamSignatureOnlyReasoningItemEmitsNoStop(t *testing.T) {
+	messageType := schemas.ResponsesMessageTypeMessage
+	reasoningType := schemas.ResponsesMessageTypeReasoning
+	signature := "c2lnbmF0dXJl"
+	signatureOnly := func() *schemas.ResponsesMessage {
+		return &schemas.ResponsesMessage{
+			Type: &reasoningType,
+			ResponsesReasoning: &schemas.ResponsesReasoning{
+				Summary:          []schemas.ResponsesReasoningSummary{},
+				EncryptedContent: &signature,
+			},
+		}
+	}
+	chunks := []*schemas.BifrostResponsesStreamResponse{
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(0), Item: &schemas.ResponsesMessage{Type: &messageType}},
+		{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, OutputIndex: schemas.Ptr(0), ContentIndex: schemas.Ptr(0), Delta: schemas.Ptr("Mars")},
+		{Type: schemas.ResponsesStreamResponseTypeOutputTextDone, OutputIndex: schemas.Ptr(0), ContentIndex: schemas.Ptr(0)},
+		{Type: schemas.ResponsesStreamResponseTypeContentPartDone, OutputIndex: schemas.Ptr(0), ContentIndex: schemas.Ptr(0)},
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: schemas.Ptr(0), Item: &schemas.ResponsesMessage{Type: &messageType}},
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(1), Item: signatureOnly()},
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: schemas.Ptr(1), Item: signatureOnly()},
+		{Type: schemas.ResponsesStreamResponseTypeCompleted, Response: &schemas.BifrostResponsesResponse{
+			Usage: &schemas.ResponsesResponseUsage{InputTokens: 5, OutputTokens: 1, TotalTokens: 6},
+		}},
+	}
+
+	events := encodeConverseStream(t, chunks)
+
+	want := []string{"contentBlockDelta", "contentBlockStop", "messageStop", "metadata"}
+	if got := encodedEventTypes(events); !reflect.DeepEqual(got, want) {
+		t.Fatalf("event sequence mismatch:\n  want %v\n  got  %v", want, got)
+	}
+}
+
+// TestConverseStreamEmptySummarySignatureReasoningItemEmitsStop replays a Gemini Interactions
+// thought whose only summary part is empty but which streams a signature delta. The delta opens
+// a Converse block, so the item's done must still close it with a contentBlockStop.
+func TestConverseStreamEmptySummarySignatureReasoningItemEmitsStop(t *testing.T) {
+	reasoningType := schemas.ResponsesMessageTypeReasoning
+	signature := "c2lnbmF0dXJl"
+	item := func() *schemas.ResponsesMessage {
+		return &schemas.ResponsesMessage{
+			Type: &reasoningType,
+			ResponsesReasoning: &schemas.ResponsesReasoning{
+				Summary:          []schemas.ResponsesReasoningSummary{{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: ""}},
+				EncryptedContent: &signature,
+			},
+		}
+	}
+	chunks := []*schemas.BifrostResponsesStreamResponse{
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(0), Item: item()},
+		{Type: schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta, OutputIndex: schemas.Ptr(0), SummaryIndex: schemas.Ptr(0), Delta: schemas.Ptr("")},
+		{Type: schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta, OutputIndex: schemas.Ptr(0), SummaryIndex: schemas.Ptr(0), Signature: &signature},
+		{Type: schemas.ResponsesStreamResponseTypeReasoningSummaryTextDone, OutputIndex: schemas.Ptr(0), SummaryIndex: schemas.Ptr(0)},
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: schemas.Ptr(0), Item: item()},
+		{Type: schemas.ResponsesStreamResponseTypeCompleted, Response: &schemas.BifrostResponsesResponse{
+			Usage: &schemas.ResponsesResponseUsage{InputTokens: 5, OutputTokens: 1, TotalTokens: 6},
+		}},
+	}
+
+	events := encodeConverseStream(t, chunks)
+
+	want := []string{"contentBlockDelta", "contentBlockStop", "messageStop", "metadata"}
+	if got := encodedEventTypes(events); !reflect.DeepEqual(got, want) {
+		t.Fatalf("event sequence mismatch:\n  want %v\n  got  %v", want, got)
+	}
+}
+
+// The Converse chat stream passes the native stopReason through and puts the matched sequence
+// from messageStop's additionalModelResponseFields on the final chunk. Real ConverseStream omits
+// those fields even when asked, so that case must report the reason without a sequence.
+func TestConverseChatStreamCarriesStopSequence(t *testing.T) {
+	tests := []struct {
+		name        string
+		messageStop string
+		wantSeq     *string
+	}{
+		{"documented fields", `{"stopReason":"stop_sequence","additionalModelResponseFields":{"stop_sequence":"5"}}`, schemas.Ptr("5")},
+		{"fields omitted as AWS sends today", `{"stopReason":"stop_sequence"}`, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+				w.WriteHeader(http.StatusOK)
+				writeEventStreamEvent(t, w, "messageStart", []byte(`{"role":"assistant"}`))
+				writeEventStreamEvent(t, w, "contentBlockDelta", []byte(`{"delta":{"text":"1 2 3 4 "},"contentBlockIndex":0}`))
+				writeEventStreamEvent(t, w, "contentBlockStop", []byte(`{"contentBlockIndex":0}`))
+				writeEventStreamEvent(t, w, "messageStop", []byte(tt.messageStop))
+				writeEventStreamEvent(t, w, "metadata", []byte(`{"usage":{"inputTokens":5,"outputTokens":4,"totalTokens":9},"metrics":{"latencyMs":10}}`))
+			}))
+			defer ts.Close()
+
+			provider := newTestProviderWithServer(t, ts)
+			req := testChatRequest()
+			req.Model = testConverseStreamModel
+			stream, bifrostErr := provider.ChatCompletionStream(testBedrockCtx(), noopPostHookRunner, nil, testBedrockKey(), req)
+			require.Nil(t, bifrostErr)
+
+			var final *schemas.BifrostChatResponse
+			for chunk := range stream {
+				require.Nil(t, chunk.BifrostError)
+				if chunk.BifrostChatResponse != nil {
+					final = chunk.BifrostChatResponse
+				}
+			}
+			require.NotNil(t, final)
+			require.Len(t, final.Choices, 1)
+			require.NotNil(t, final.Choices[0].FinishReason)
+			require.Equal(t, "stop", *final.Choices[0].FinishReason)
+			require.Equal(t, tt.wantSeq, final.Choices[0].StopSequence)
+		})
+	}
+}
+
+// converseRedactedTurnEvents streams a Claude turn of redacted thinking, signed thinking,
+// redacted thinking and text through the Bedrock ingress, and returns every Bifrost event it
+// produced in order: what a Converse-stream or InvokeModel-stream client is rendered from.
+func converseRedactedTurnEvents(t testing.TB) []*schemas.BifrostResponsesStreamResponse {
+	t.Helper()
+	state := NewBedrockResponsesStreamState()
+	state.Model = new(claudeConverseModel)
+	var out []*schemas.BifrostResponsesStreamResponse
+	seq := 0
+	emit := func(chunk *BedrockStreamEvent) {
+		responses, bErr, _ := chunk.ToBifrostResponsesStream(seq, state)
+		require.Nil(t, bErr)
+		out = append(out, responses...)
+		seq += len(responses)
+	}
+	reasoning := func(index int, delta BedrockReasoningContentText) {
+		emit(&BedrockStreamEvent{ContentBlockIndex: new(index), Delta: &BedrockContentBlockDelta{ReasoningContent: &delta}})
+	}
+	emit(&BedrockStreamEvent{Role: new("assistant")})
+	reasoning(0, BedrockReasoningContentText{RedactedContent: new(claudeRedactedBlob1)})
+	emit(&BedrockStreamEvent{ContentBlockIndex: new(0), ContentBlockStop: true})
+	reasoning(1, BedrockReasoningContentText{Text: new("plan")})
+	reasoning(1, BedrockReasoningContentText{Signature: new(claudeThinkingSig)})
+	emit(&BedrockStreamEvent{ContentBlockIndex: new(1), ContentBlockStop: true})
+	reasoning(2, BedrockReasoningContentText{RedactedContent: new(claudeRedactedBlob2)})
+	emit(&BedrockStreamEvent{ContentBlockIndex: new(2), ContentBlockStop: true})
+	emit(&BedrockStreamEvent{ContentBlockIndex: new(3), Delta: &BedrockContentBlockDelta{Text: new("Hi")}})
+	emit(&BedrockStreamEvent{ContentBlockIndex: new(3), ContentBlockStop: true})
+	emit(&BedrockStreamEvent{StopReason: new("end_turn")})
+	return append(out, FinalizeBedrockStream(state, seq, &schemas.ResponsesResponseUsage{}, nil)...)
+}
+
+// A Converse-stream client closes each content block by its index. Bifrost opened every
+// reasoning block at its own index but closed them all at 0, so blocks 1 and 2 never closed.
+func TestConverseStreamReasoningBlocksCloseAtTheirOwnIndex(t *testing.T) {
+	events := encodeConverseStream(t, converseRedactedTurnEvents(t))
+	opened, stops := map[int]bool{}, map[int]int{}
+	for _, event := range events {
+		data, err := sonic.Marshal(event.Payload)
+		require.NoError(t, err)
+		var payload struct {
+			ContentBlockIndex *int `json:"contentBlockIndex"`
+		}
+		require.NoError(t, sonic.Unmarshal(data, &payload))
+		switch event.EventType {
+		case "contentBlockStart", "contentBlockDelta":
+			require.NotNil(t, payload.ContentBlockIndex, "%s", data)
+			require.Zero(t, stops[*payload.ContentBlockIndex], "block %d has events after its stop: %s", *payload.ContentBlockIndex, data)
+			opened[*payload.ContentBlockIndex] = true
+		case "contentBlockStop":
+			require.NotNil(t, payload.ContentBlockIndex, "%s", data)
+			require.True(t, opened[*payload.ContentBlockIndex], "stop for block %d, which never opened: %s", *payload.ContentBlockIndex, data)
+			stops[*payload.ContentBlockIndex]++
+		}
+	}
+	require.Equal(t, map[int]bool{0: true, 1: true, 2: true, 3: true}, opened)
+	require.Equal(t, map[int]int{0: 1, 1: 1, 2: 1, 3: 1}, stops, "each block closes once, at the index it opened at")
+}
+
+// BenchmarkConverseStreamRedactedTurn is the Converse stream ingress over a turn of redacted,
+// signed and redacted thinking plus text, through finalize.
+func BenchmarkConverseStreamRedactedTurn(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = converseRedactedTurnEvents(b)
 	}
 }
