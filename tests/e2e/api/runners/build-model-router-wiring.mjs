@@ -1917,6 +1917,7 @@ const SCENARIOS = [
       { type: "send", model: h.route("a", h.m("ok", "a")), text: "TIER=COMPLEX", expect: { provider: "fb", fallback: true, primaryProvider: "cx" }, label: "default tier target falls back on 400" },
       { type: "targets", ref: "r", targets: [h.tierTarget("COMPLEX", "cx", h.m("400-detail", "cx"), { skipFallbackOnCallerFault: true, fallbacks: [`fb/${h.m("ok", "fb")}`] })], label: "enable skip_fallback_on_caller_fault on the tier target" },
       { type: "send", model: h.route("a", h.m("ok", "a")), text: "TIER=COMPLEX", expect: { status: 400, errorProvider: "cx", errorSubstr: "exceeds context length", noFallbackAttempts: true }, label: "tier target 400 short-circuits without trying fallback" },
+      { type: "send", endpoint: "responses", model: h.route("a", h.m("ok", "a")), text: "TIER=COMPLEX", expect: { status: 400, errorProvider: "cx", errorSubstr: "exceeds context length", noFallbackAttempts: true }, label: "Responses: tier target 400 short-circuits without trying fallback" },
       { type: "targets", ref: "r", targets: [h.tierTarget("COMPLEX", "cx", h.m("503", "cx"), { skipFallbackOnCallerFault: true, fallbacks: [`fb/${h.m("ok", "fb")}`] })], label: "retryable 503 tier target with skip_fallback_on_caller_fault" },
       { type: "send", model: h.route("a", h.m("ok", "a")), text: "TIER=COMPLEX", expect: { provider: "fb", fallback: true, primaryProvider: "cx" }, label: "tier target 503 still falls back when skip_fallback_on_caller_fault is enabled" },
       { type: "cleanup" },
