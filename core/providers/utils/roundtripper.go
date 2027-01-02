@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
 )
 
@@ -112,6 +113,11 @@ var testHookBeforeConnRelease func()
 // on a socket dialed for this request is the upstream failing, so it is
 // reported without a fasthttp-level retry and counts against Bifrost's own
 // max_retries (maximhq/bifrost#7035). ErrBodyTooLarge never retries.
+//
+// A request whose context carries BifrostContextKeyDisableRetries (a route
+// probe) is never resent either: an upstream that read the POST and then closed
+// the pooled socket looks exactly like a stale one, so a resend could be a second
+// billed call. Such a request surfaces the connection failure instead.
 func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Request, resp *fasthttp.Response) (retry bool, err error) {
 	ctx := lookupRequestContext(req)
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -136,7 +142,11 @@ func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Requ
 	// pool, so a zero value means this socket was dialed for this request.
 	reused := !cc.LastUseTime().IsZero()
 	retryOn := func(err error) bool {
-		return reused && !errors.Is(err, fasthttp.ErrBodyTooLarge)
+		if !reused || errors.Is(err, fasthttp.ErrBodyTooLarge) {
+			return false
+		}
+		single, _ := ctx.Value(schemas.BifrostContextKeyDisableRetries).(bool)
+		return !single
 	}
 
 	watcher := startCancelWatcher(ctx, abort, conn)

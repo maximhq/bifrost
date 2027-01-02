@@ -763,6 +763,25 @@ Let clients ask for a stable name and resolve it to a real model, so you can cha
 
 See [Aliasing models](/providers/aliasing-models) for other ways to alias a model.
 
+### Use case 8: logical alias for decision models
+
+Give decision clients one stable name, such as `judge`, and choose the decision model and its fallbacks on the server. Clients send `"model": "judge"` to `/v1/decisions`; the router rewrites it to the target and installs the fallbacks in order:
+
+```json
+{
+  "id": "judge-alias",
+  "name": "Judge alias",
+  "mode": "conditional",
+  "targets": [{ "provider": "openai", "model": "gpt-6-luna", "weight": 1, "fallbacks": ["cloudflare/clef-flash", "azure/Microsoft-Decision-1"] }],
+  "routing": { "scope": "global", "cel_expression": "request_type == \"decisions\" && model == \"judge\"", "priority": 0 }
+}
+```
+
+- `request_type == "decisions"` keeps the alias to decision requests, so a chat request for `judge` is not rewritten.
+- To give one virtual key its own judge, create the same router with `"scope": "virtual_key"` and `"scope_id"` set to the virtual key's ID. Virtual key routers are evaluated before global ones, so that key gets its own target while every other caller keeps the global router.
+- Give every target and fallback as `provider/model`. A bare model ID that no router rewrites is resolved by the model catalog, which picks a provider that lists the model, not necessarily one that serves it on a decisions endpoint.
+- Check each target and fallback with [`POST /api/providers/{provider}/decisions/probe`](/quickstart/gateway/decisions#testing-a-route) before pointing clients at the alias.
+
 ---
 
 ## Classifier routers
