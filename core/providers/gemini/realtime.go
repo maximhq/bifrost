@@ -24,12 +24,12 @@ func (provider *GeminiProvider) SupportsRealtimeAPI() bool {
 
 // RealtimeWebSocketURL returns the Live API endpoint. The model is not part of the URL: Live learns it
 // from the setup frame.
-func (provider *GeminiProvider) RealtimeWebSocketURL(_ *schemas.BifrostContext, _ schemas.Key, _, intent string) (string, *schemas.BifrostError) {
+func (provider *GeminiProvider) RealtimeWebSocketURL(_ *schemas.BifrostContext, _ schemas.Key, model, intent string) (string, *schemas.BifrostError) {
 	if bifrostErr := providerUtils.CheckOperationAllowed(schemas.Gemini, provider.customProviderConfig, schemas.RealtimeRequest); bifrostErr != nil {
 		return "", bifrostErr
 	}
-	if intent == "transcription" {
-		return "", providerUtils.NewUnsupportedOperationError(schemas.RealtimeRequest, provider.GetProviderKey())
+	if bifrostErr := CheckLiveSessionIntent(model, intent); bifrostErr != nil {
+		return "", bifrostErr
 	}
 	endpoint, err := url.Parse(provider.networkConfig.BaseURL)
 	if err != nil {
@@ -70,10 +70,14 @@ func (provider *GeminiProvider) ExchangeRealtimeWebRTCSDP(_ *schemas.BifrostCont
 }
 
 // NewRealtimeTranslator returns the per-connection translator between the OpenAI Realtime protocol
-// the client speaks and Live's frames.
+// the client speaks and Live's frames: a transcription session's on a model that only transcribes, and
+// a conversation's on any other.
 func (provider *GeminiProvider) NewRealtimeTranslator(_ *schemas.BifrostContext, _ schemas.Key, model string) (schemas.RealtimeTranslator, *schemas.BifrostError) {
 	if strings.TrimSpace(model) == "" {
 		return nil, providerUtils.NewBifrostOperationError("model is required for a gemini live session", nil)
+	}
+	if isLiveTranscriptionModel(model) {
+		return newLiveTranscriptionTranslator(model, ""), nil
 	}
 	translator, err := newLiveTranslator(model)
 	if err != nil {
@@ -89,11 +93,41 @@ func NewLiveTranslatorForModelPath(model, modelPath string) (schemas.RealtimeTra
 	if strings.TrimSpace(model) == "" || strings.TrimSpace(modelPath) == "" {
 		return nil, errors.New("a live session needs a model and the path that names it")
 	}
+	if isLiveTranscriptionModel(model) {
+		return newLiveTranscriptionTranslator(model, modelPath), nil
+	}
 	translator, err := newLiveTranslatorWithModelPath(model, modelPath)
 	if err != nil {
 		return nil, err
 	}
 	return translator, nil
+}
+
+// isLiveTranscriptionModel reports whether a Live model only transcribes, such as gemini-transcribe-live-1 and
+// gemini-3.5-transcribe-live: it takes speech and answers with nothing but its transcript.
+func isLiveTranscriptionModel(model string) bool {
+	return strings.Contains(model, "transcribe-live")
+}
+
+// LiveSessionIntent returns the intent a Live session on model runs with: transcription on a model that only
+// transcribes, and none on a conversational model.
+func LiveSessionIntent(model string) string {
+	if isLiveTranscriptionModel(model) {
+		return "transcription"
+	}
+	return ""
+}
+
+// CheckLiveSessionIntent refuses a session whose intent its model cannot serve: a transcription session needs a
+// model that only transcribes, and such a model serves nothing else.
+func CheckLiveSessionIntent(model, intent string) *schemas.BifrostError {
+	switch {
+	case intent == "transcription" && !isLiveTranscriptionModel(model):
+		return providerUtils.NewBifrostBadRequestError(model + " does not transcribe a realtime session on its own; use a transcription model such as gemini-transcribe-live-1")
+	case intent != "transcription" && isLiveTranscriptionModel(model):
+		return providerUtils.NewBifrostBadRequestError(model + " is a transcription model; open the session with intent=transcription")
+	}
+	return nil
 }
 
 // The methods below serve a client that speaks Live itself, such as the Google GenAI SDK on /genai.
@@ -137,6 +171,11 @@ func (provider *GeminiProvider) NativeRealtimeSetup(_ *schemas.BifrostContext, _
 	return rewritten, nil
 }
 
+// NativeRealtimeIntent returns the intent a Live client's session on model runs with.
+func (provider *GeminiProvider) NativeRealtimeIntent(model string) string {
+	return LiveSessionIntent(model)
+}
+
 // ToBifrostRealtimeEvent classifies one Live frame, from the client or from Live, as the event the
 // turn pipeline understands. The frame stays the event's RawData, which is what gets relayed, so no
 // frame is ever rewritten and an unrecognised one is simply relayed.
@@ -153,12 +192,16 @@ func (provider *GeminiProvider) ToProviderRealtimeEvent(event *schemas.BifrostRe
 }
 
 // ShouldStartRealtimeTurn reports whether the event opens a turn: the client submitting input for the
-// model to answer, or the model starting to answer input it detected itself.
+// model to answer, or the model starting to answer input it detected itself. A model that only transcribes
+// answers nothing, so its transcript of an utterance opens the turn: the first interim one, or the final one
+// when no interim came. Only those models send interim transcripts, and usage with a final one.
 func (provider *GeminiProvider) ShouldStartRealtimeTurn(event *schemas.BifrostRealtimeEvent) bool {
 	switch event.Type {
 	case schemas.RTEventResponseCreate, schemas.RTEventResponseAudioDelta, schemas.RTEventResponseTextDelta,
-		schemas.RTEventResponseAudioTransDelta, schemas.RTEventResponseOutputItemDone:
+		schemas.RTEventResponseAudioTransDelta, schemas.RTEventResponseOutputItemDone, schemas.RTEventInputAudioTransDelta:
 		return true
+	case schemas.RTEventInputAudioTransCompleted:
+		return providerUtils.JSONFieldExists(event.RawData, "usageMetadata")
 	}
 	return false
 }
@@ -239,6 +282,8 @@ type liveFrame struct {
 	outputText   string // text parts, in a text-only session
 	outputSpeech string // the transcript of the audio the model speaks
 	inputSpeech  string // the transcript of the audio the user spoke
+	inputFinal   bool   // the frame carries the user's transcript, which may have no words
+	inputInterim bool   // the frame carries the user's transcript so far, which a later frame finalizes
 
 	audioIn     bool // from the client
 	audioEnd    bool
@@ -301,10 +346,13 @@ func liveFrameEvent(frame []byte) *schemas.BifrostRealtimeEvent {
 		event.Type = schemas.RTEventResponseAudioTransDelta
 	case f.audio:
 		event.Type = schemas.RTEventResponseAudioDelta
-	case f.inputSpeech != "":
+	case f.inputSpeech != "" || (f.inputFinal && f.usage != ""):
+		// A final transcript with usage is a transcription model's, and ends its utterance even when it has no words.
 		event.Type = schemas.RTEventInputAudioTransCompleted
 		transcript, _ := providerUtils.MarshalSorted(f.inputSpeech)
 		event.ExtraParams = map[string]json.RawMessage{"transcript": transcript}
+	case f.inputInterim:
+		event.Type = schemas.RTEventInputAudioTransDelta
 	case f.submitsTurn:
 		event.Type = schemas.RTEventResponseCreate
 		if f.inputText != "" {
@@ -341,6 +389,9 @@ func (f *liveFrame) readServerContent(content gjson.Result) {
 			f.outputSpeech = value.Get("text").String()
 		case "inputTranscription":
 			f.inputSpeech = value.Get("text").String()
+			f.inputFinal = true
+		case "interimInputTranscription":
+			f.inputInterim = true
 		case "modelTurn":
 			f.modelTurn = true
 		}

@@ -49,8 +49,8 @@ func vertexLiveLocation(ctx *schemas.BifrostContext, key schemas.Key) (project, 
 // "us" and "eu" use their rep.googleapis.com host, as the other Vertex endpoints do. The model is not part of
 // the URL, because Live learns it from the setup frame.
 func (provider *VertexProvider) RealtimeWebSocketURL(ctx *schemas.BifrostContext, key schemas.Key, model, intent string) (string, *schemas.BifrostError) {
-	if intent == "transcription" {
-		return "", providerUtils.NewUnsupportedOperationError(schemas.RealtimeRequest, provider.GetProviderKey())
+	if bifrostErr := gemini.CheckLiveSessionIntent(model, intent); bifrostErr != nil {
+		return "", bifrostErr
 	}
 	_, region, bifrostErr := vertexLiveLocation(ctx, key)
 	if bifrostErr != nil {
@@ -118,6 +118,11 @@ func (provider *VertexProvider) NativeRealtimeSetup(ctx *schemas.BifrostContext,
 		return nil, providerUtils.NewBifrostBadRequestError("invalid setup message: " + err.Error())
 	}
 	return rewritten, nil
+}
+
+// NativeRealtimeIntent returns the intent a Live client's session on model runs with, as it is on the Gemini API.
+func (provider *VertexProvider) NativeRealtimeIntent(model string) string {
+	return gemini.LiveSessionIntent(model)
 }
 
 func (provider *VertexProvider) ExtractRealtimeTurnUsage(terminalFrame []byte) *schemas.BifrostLLMUsage {

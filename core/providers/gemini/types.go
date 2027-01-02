@@ -3899,9 +3899,12 @@ type GeminiLiveActivityDetection struct {
 	SilenceDurationMs *int `json:"silenceDurationMs,omitempty"`
 }
 
-// GeminiLiveAudioTranscription turns on transcription of one audio direction. It has no options
-// here; its presence is the switch.
-type GeminiLiveAudioTranscription struct{}
+// GeminiLiveAudioTranscription turns on transcription of one audio direction; its presence is the switch.
+// LanguageCodes empty detects the language, and CustomVocabulary biases recognition toward its terms.
+type GeminiLiveAudioTranscription struct {
+	LanguageCodes    []string `json:"languageCodes,omitempty"`
+	CustomVocabulary []string `json:"customVocabulary,omitempty"`
+}
 
 // GeminiLiveClientContent adds turns to the conversation. TurnComplete asks the model to answer.
 type GeminiLiveClientContent struct {
@@ -3950,15 +3953,17 @@ type GeminiLiveSetupComplete struct{}
 
 // GeminiLiveServerContent carries the model's output and the turn boundaries around it.
 // InteractionStatus is IN_PROGRESS while an extended-thinking model still has an answer to give
-// after a TurnComplete, and IDLE once it is done.
+// after a TurnComplete, and IDLE once it is done. A model that only transcribes sends the transcript
+// of an utterance as it grows, in InterimInputTranscription, and then as a whole in InputTranscription.
 type GeminiLiveServerContent struct {
-	ModelTurn           *GeminiLiveModelTurn  `json:"modelTurn,omitempty"`
-	InputTranscription  *GeminiLiveTranscript `json:"inputTranscription,omitempty"`
-	OutputTranscription *GeminiLiveTranscript `json:"outputTranscription,omitempty"`
-	GenerationComplete  bool                  `json:"generationComplete,omitempty"`
-	TurnComplete        bool                  `json:"turnComplete,omitempty"`
-	Interrupted         bool                  `json:"interrupted,omitempty"`
-	InteractionStatus   string                `json:"interactionStatus,omitempty"`
+	ModelTurn                 *GeminiLiveModelTurn  `json:"modelTurn,omitempty"`
+	InputTranscription        *GeminiLiveTranscript `json:"inputTranscription,omitempty"`
+	InterimInputTranscription *GeminiLiveTranscript `json:"interimInputTranscription,omitempty"`
+	OutputTranscription       *GeminiLiveTranscript `json:"outputTranscription,omitempty"`
+	GenerationComplete        bool                  `json:"generationComplete,omitempty"`
+	TurnComplete              bool                  `json:"turnComplete,omitempty"`
+	Interrupted               bool                  `json:"interrupted,omitempty"`
+	InteractionStatus         string                `json:"interactionStatus,omitempty"`
 }
 
 // GeminiLiveModelTurn holds the model's output parts for one chunk of a turn.

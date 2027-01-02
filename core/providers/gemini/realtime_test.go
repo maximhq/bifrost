@@ -47,10 +47,7 @@ func TestGeminiRealtimeRefusals(t *testing.T) {
 	t.Parallel()
 	provider := newLiveTestProvider(schemas.ProviderConfig{})
 
-	_, bifrostErr := provider.RealtimeWebSocketURL(nil, schemas.Key{}, "gemini-3.8-live", "transcription")
-	require.NotNil(t, bifrostErr, "Live has no transcription-only session")
-
-	_, bifrostErr = provider.ExchangeRealtimeWebRTCSDP(nil, schemas.Key{}, "gemini-3.8-live", "sdp", nil)
+	_, bifrostErr := provider.ExchangeRealtimeWebRTCSDP(nil, schemas.Key{}, "gemini-3.8-live", "sdp", nil)
 	require.NotNil(t, bifrostErr)
 	require.False(t, provider.SupportsRealtimeWebRTC())
 
@@ -66,6 +63,33 @@ func TestGeminiRealtimeRefusals(t *testing.T) {
 	}})
 	_, bifrostErr = allowed.RealtimeWebSocketURL(nil, schemas.Key{}, "gemini-3.8-live", "")
 	require.Nil(t, bifrostErr)
+}
+
+// TestGeminiRealtimeIntentSuitsTheModel checks a session's intent against what its model does: a model that only
+// transcribes serves transcription sessions, and nothing else does.
+func TestGeminiRealtimeIntentSuitsTheModel(t *testing.T) {
+	t.Parallel()
+	provider := newLiveTestProvider(schemas.ProviderConfig{})
+
+	for name, tc := range map[string]struct {
+		model, intent string
+		refusal       string
+	}{
+		"a conversation":                            {"gemini-3.8-live", "", ""},
+		"a transcription":                           {"gemini-transcribe-live-1", "transcription", ""},
+		"a transcription on the previous model":     {"gemini-3.5-transcribe-live", "transcription", ""},
+		"a transcription on a conversational model": {"gemini-3.8-live", "transcription", "gemini-3.8-live does not transcribe a realtime session on its own; use a transcription model such as gemini-transcribe-live-1"},
+		"a conversation on a transcription model":   {"gemini-transcribe-live-1", "", "gemini-transcribe-live-1 is a transcription model; open the session with intent=transcription"},
+	} {
+		_, bifrostErr := provider.RealtimeWebSocketURL(nil, schemas.Key{}, tc.model, tc.intent)
+		if tc.refusal == "" {
+			require.Nil(t, bifrostErr, name)
+			continue
+		}
+		require.NotNil(t, bifrostErr, name)
+		require.Equal(t, 400, *bifrostErr.StatusCode, name)
+		require.Equal(t, tc.refusal, bifrostErr.Error.Message, name)
+	}
 }
 
 func TestGeminiRealtimeHeaders(t *testing.T) {
@@ -94,6 +118,21 @@ func TestGeminiNewRealtimeTranslator(t *testing.T) {
 
 	_, bifrostErr = provider.NewRealtimeTranslator(nil, schemas.Key{}, "  ")
 	require.NotNil(t, bifrostErr)
+
+	transcription, bifrostErr := provider.NewRealtimeTranslator(nil, schemas.Key{}, "gemini-transcribe-live-1")
+	require.Nil(t, bifrostErr)
+	require.IsType(t, &liveTranscriptionTranslator{}, transcription, "a model that only transcribes serves transcription sessions")
+	require.IsType(t, &liveTranslator{}, translator)
+}
+
+func TestGeminiNativeRealtimeIntent(t *testing.T) {
+	t.Parallel()
+	provider := newLiveTestProvider(schemas.ProviderConfig{})
+
+	require.Equal(t, "transcription", provider.NativeRealtimeIntent("gemini-transcribe-live-1"))
+	require.Equal(t, "transcription", provider.NativeRealtimeIntent("gemini-3.5-transcribe-live"))
+	require.Empty(t, provider.NativeRealtimeIntent("gemini-3.8-live"))
+	require.Empty(t, provider.NativeRealtimeIntent("gemini-4-live-translate"))
 }
 
 // liveSetupFor resolves a session.update body into the setup frame it produces.
@@ -155,6 +194,15 @@ func TestLiveConfigSettings(t *testing.T) {
 		require.Equal(t, "lookup", setup.Get("tools.0.functionDeclarations.0.name").String())
 		require.Equal(t, "nested", setup.Get("tools.0.functionDeclarations.1.name").String(), "the chat completions shape is accepted too")
 		require.False(t, liveSetupFor(t, `{"tool_choice":"none","tools":`+tools+`}`).Get("tools").Exists())
+	})
+	t.Run("the transcription's language and vocabulary reach Live", func(t *testing.T) {
+		ga := liveSetupFor(t, `{"audio":{"input":{"transcription":{"model":"whisper-1","language":"hi","prompt":"Names","language_codes":["en-IN"],"custom_vocabulary":["Bifrost"]}}}}`)
+		require.JSONEq(t, `{"languageCodes":["hi","en-IN"],"customVocabulary":["Bifrost"]}`, ga.Get("inputAudioTranscription").Raw)
+		beta := liveSetupFor(t, `{"input_audio_transcription":{"language":"hi"}}`)
+		require.JSONEq(t, `{"languageCodes":["hi"]}`, beta.Get("inputAudioTranscription").Raw)
+		require.JSONEq(t, `{}`, liveSetupFor(t, `{"input_audio_transcription":{"model":"whisper-1"}}`).Get("inputAudioTranscription").Raw, "Live detects the language when none is named")
+		require.False(t, liveSetupFor(t, `{"audio":{"input":{"transcription":null}},"input_audio_transcription":{}}`).Get("inputAudioTranscription").Exists(),
+			"the GA setting wins over the beta one, as it does for turn detection")
 	})
 	t.Run("a model with a resource prefix is not prefixed twice", func(t *testing.T) {
 		config, err := newLiveConfig("models/gemini-3.8-live", &liveSessionUpdate{})
@@ -221,6 +269,16 @@ func TestGeminiNativeFramesFromLive(t *testing.T) {
 		"an empty frame":            {`{}`, "", false},
 		"voice activity":            {`{"voiceActivity":{"voiceActivityType":"ACTIVITY_START"}}`, "", false},
 		"the user's transcript":     {`{"serverContent":{"inputTranscription":{"text":"What is the capital of France?"}}}`, schemas.RTEventInputAudioTransCompleted, false},
+
+		// A model that only transcribes sends no model output, so its transcripts open and end the turn of an utterance.
+		"speech starting":                      {liveSpeechStarted, "", false},
+		"an interim transcript":                {liveInterimHello, schemas.RTEventInputAudioTransDelta, true},
+		"a final transcript with its usage":    {liveFinalTranscript, schemas.RTEventInputAudioTransCompleted, true},
+		"a final transcript on Vertex AI":      {liveVertexFinalTranscript, schemas.RTEventInputAudioTransCompleted, true},
+		"a final transcript with no words":     {`{"serverContent":{"inputTranscription":{}},"usageMetadata":{"promptTokenCount":12}}`, schemas.RTEventInputAudioTransCompleted, true},
+		"an empty transcript without usage":    {`{"serverContent":{"inputTranscription":{}}}`, "", false},
+		"speech ending":                        {liveSpeechStopped, "", false},
+		"speech ending, as Vertex AI sends it": {liveVertexSpeechStopped, "", false},
 	} {
 		event := nativeEvent(t, tc.frame)
 		require.Equal(t, tc.eventType, event.Type, name)
@@ -231,6 +289,8 @@ func TestGeminiNativeFramesFromLive(t *testing.T) {
 	require.Equal(t, "Hello", nativeEvent(t, `{"serverContent":{"modelTurn":{"parts":[{"text":"Hel"},{"text":"lo"}]}}}`).Delta.Text)
 	require.Nil(t, nativeEvent(t, `{"serverContent":{"modelTurn":{"parts":[{"text":"thinking","thought":true}]}}}`).Delta, "the model's reasoning is not its answer")
 	require.JSONEq(t, `"What is the capital of France?"`, string(nativeEvent(t, `{"serverContent":{"inputTranscription":{"text":"What is the capital of France?"}}}`).ExtraParams["transcript"]))
+	require.JSONEq(t, `"Hello, this is a short test."`, string(nativeEvent(t, liveFinalTranscript).ExtraParams["transcript"]), "the final transcript is what the turn logs")
+	require.Empty(t, nativeEvent(t, liveInterimHello).ExtraParams, "an interim transcript is not logged, its final is")
 
 	done := nativeEvent(t, `{"serverContent":{"modelTurn":{"parts":[{"text":"4"}]},"turnComplete":true},"usageMetadata":{"promptTokenCount":3}}`)
 	require.Equal(t, schemas.RTEventResponseDone, done.Type, "a turn that ends in the same frame as its last words still ends")
@@ -355,6 +415,15 @@ func TestGeminiNativeUsage(t *testing.T) {
 
 	require.Nil(t, provider.ExtractRealtimeTurnUsage([]byte(liveAudioFrame)), "only the frame that ends a turn carries usage")
 	require.Nil(t, provider.ExtractRealtimeTurnOutput([]byte(liveTurnDoneUsage)))
+
+	// A transcription model's usage rides on its final transcript: the audio in, the transcript out.
+	for name, frame := range map[string]string{"Gemini API": liveFinalTranscript, "Vertex AI": liveVertexFinalTranscript} {
+		usage := provider.ExtractRealtimeTurnUsage([]byte(frame))
+		require.NotNil(t, usage, name)
+		require.Equal(t, usage.PromptTokens, usage.PromptTokensDetails.AudioTokens, name)
+		require.Equal(t, 21, usage.CompletionTokens, name)
+		require.Equal(t, 21, usage.CompletionTokensDetails.TextTokens, name)
+	}
 }
 
 func BenchmarkGeminiNativeAudioFrame(b *testing.B) {

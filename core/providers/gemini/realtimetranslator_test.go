@@ -35,7 +35,7 @@ func liveClientEvent(t *testing.T, raw string) *schemas.BifrostRealtimeEvent {
 }
 
 // liveSend runs a client event through the translator and fails the test if it is refused.
-func liveSend(t *testing.T, tr *liveTranslator, raw string) schemas.RealtimeTranslation {
+func liveSend(t *testing.T, tr schemas.RealtimeTranslator, raw string) schemas.RealtimeTranslation {
 	t.Helper()
 	out, err := tr.ToProvider(liveClientEvent(t, raw))
 	require.NoError(t, err)
@@ -43,7 +43,7 @@ func liveSend(t *testing.T, tr *liveTranslator, raw string) schemas.RealtimeTran
 }
 
 // liveReceive runs a Live frame through the translator.
-func liveReceive(t *testing.T, tr *liveTranslator, frame string) schemas.RealtimeTranslation {
+func liveReceive(t *testing.T, tr schemas.RealtimeTranslator, frame string) schemas.RealtimeTranslation {
 	t.Helper()
 	out, err := tr.ToClient(json.RawMessage(frame))
 	require.NoError(t, err)
@@ -51,7 +51,7 @@ func liveReceive(t *testing.T, tr *liveTranslator, frame string) schemas.Realtim
 }
 
 // liveReceiveAll runs frames in order and joins what they produce.
-func liveReceiveAll(t *testing.T, tr *liveTranslator, frames ...string) []json.RawMessage {
+func liveReceiveAll(t *testing.T, tr schemas.RealtimeTranslator, frames ...string) []json.RawMessage {
 	t.Helper()
 	var events []json.RawMessage
 	for _, frame := range frames {
@@ -1111,6 +1111,7 @@ func TestLiveTranslatorSessionConfigurationErrors(t *testing.T) {
 		"output rate":    `{"audio":{"output":{"format":{"type":"audio/pcm","rate":16000}}}}`,
 		"mcp tools":      `{"tools":[{"type":"mcp","server_label":"x"}]}`,
 		"nameless tools": `{"tools":[{"type":"function"}]}`,
+		"smart mode":     `{"audio":{"input":{"transcription":{"mode":"smart"}}}}`,
 	} {
 		_, err := tr.ToProvider(liveClientEvent(t, `{"type":"session.update","session":`+session+`}`))
 		require.Error(t, err, name)

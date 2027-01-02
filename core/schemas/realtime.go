@@ -348,9 +348,12 @@ type RealtimeLegacyWebRTCProvider interface {
 
 // RealtimeNativeProvider is an optional interface for a provider whose Live endpoint a client may speak to
 // directly, such as the Google GenAI SDK. The gateway relays the client's frames as they are and only
-// addresses the first one, the setup, to the model it resolved on the key it selected.
+// addresses the first one, the setup, to the model it resolved on the key it selected. NativeRealtimeIntent
+// names the intent a session on the model runs with: "transcription" for a model that only transcribes, whose
+// turns end at a transcript and are billed as transcriptions, and "" for any other.
 type RealtimeNativeProvider interface {
 	NativeRealtimeSetup(ctx *BifrostContext, key Key, setup []byte, model string) ([]byte, *BifrostError)
+	NativeRealtimeIntent(model string) string
 }
 
 // RealtimeUsageExtractor lets providers parse terminal-turn usage/output from

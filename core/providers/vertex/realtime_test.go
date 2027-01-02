@@ -96,10 +96,33 @@ func TestVertexLiveURLFollowsTheLocation(t *testing.T) {
 			assert.NotNil(t, bifrostErr, name)
 		}
 	})
-	t.Run("transcription is not served", func(t *testing.T) {
-		_, bifrostErr := provider.RealtimeWebSocketURL(nil, liveTestKey("p", "us"), liveModel, "transcription")
-		require.NotNil(t, bifrostErr)
+	t.Run("transcription is served by a model that only transcribes", func(t *testing.T) {
+		got, bifrostErr := provider.RealtimeWebSocketURL(nil, liveTestKey("p", "us"), "gemini-transcribe-live-1", "transcription")
+		require.Nil(t, bifrostErr)
+		assert.Equal(t, "wss://aiplatform.us.rep.googleapis.com"+liveUSPath, got)
+
+		_, bifrostErr = provider.RealtimeWebSocketURL(nil, liveTestKey("p", "us"), liveModel, "transcription")
+		require.NotNil(t, bifrostErr, "a conversational model does not transcribe on its own")
+		_, bifrostErr = provider.RealtimeWebSocketURL(nil, liveTestKey("p", "us"), "gemini-transcribe-live-1", "")
+		require.NotNil(t, bifrostErr, "and a transcription model serves nothing else")
+		assert.Equal(t, "transcription", provider.NativeRealtimeIntent("gemini-transcribe-live-1"))
+		assert.Empty(t, provider.NativeRealtimeIntent(liveModel))
 	})
+}
+
+// A transcription session gets the Gemini transcription translator, addressed to the model by its Vertex path.
+func TestVertexLiveTranscriptionSessionAddressesTheModelByItsPath(t *testing.T) {
+	translator, bifrostErr := (&VertexProvider{}).NewRealtimeTranslator(liveAliasContext(t, "", ""), liveTestKey("key-project", "us"), "gemini-transcribe-live-1")
+	require.Nil(t, bifrostErr)
+
+	assert.Equal(t, "transcription", gjson.GetBytes(translator.Open().Client[0], "session.type").String())
+	event, err := schemas.ParseRealtimeEvent([]byte(`{"type":"session.update","session":{"type":"transcription","audio":{"input":{"transcription":{"model":"gemini-transcribe-live-1"}}}}}`))
+	require.NoError(t, err)
+	out, err := translator.ToProvider(event)
+	require.NoError(t, err)
+	require.Len(t, out.Provider, 1)
+	assert.JSONEq(t, `{"setup":{"model":"projects/key-project/locations/us/publishers/google/models/gemini-transcribe-live-1","generationConfig":{"responseModalities":["TEXT"]},"inputAudioTranscription":{}}}`,
+		string(out.Provider[0]))
 }
 
 func TestVertexLiveHeadersCarryABearerToken(t *testing.T) {

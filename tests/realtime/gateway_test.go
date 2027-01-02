@@ -22,7 +22,7 @@ import (
 // keySpec is what a test needs of a virtual key of its own.
 type keySpec struct {
 	allowedModels []string // OpenAI models the key may use; every catalog model when empty
-	liveModels    []string // Gemini and Vertex Live models the key may use; both Live models when empty
+	liveModels    []string // Gemini and Vertex Live models the key may use; every Live model the suite uses when empty
 	elevenModels  []string // ElevenLabs models the key may use; the Scribe and speech models when empty
 	sonioxModels  []string // Soniox models the key may use; the realtime, async and speech models when empty
 	budgetUSD     float64  // no budget when zero
@@ -31,7 +31,7 @@ type keySpec struct {
 
 // liveModelNames are the Live models the suite uses on Gemini and Vertex. A virtual key names them: a
 // wildcard allows only the models the catalog lists, and a fake-mode gateway has no reason to list them.
-var liveModelNames = []string{"gemini-3.8-live", "gemini-3.1-flash-live-preview"}
+var liveModelNames = []string{"gemini-3.8-live", "gemini-3.1-flash-live-preview", liveTranscriptionModel}
 
 type virtualKey struct {
 	ID       string

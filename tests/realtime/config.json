@@ -116,7 +116,7 @@
             "auth_credentials": "env.VERTEX_CREDENTIALS"
           },
           "weight": 1,
-          "models": ["gemini-3.8-live"]
+          "models": ["gemini-3.8-live", "gemini-transcribe-live-1"]
         }
       ],
       "network_config": {

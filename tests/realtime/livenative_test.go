@@ -429,6 +429,69 @@ func TestLiveNative_SpokenQuestionGetsASpokenAnswer(t *testing.T) {
 	}
 }
 
+// transcriptionTargets are the endpoints that serve the model that only transcribes, Vertex's current one and Gemini's.
+var transcriptionTargets = []nativeTarget{
+	{"vertex v1beta1", vertexNativeV1beta1, liveTranscriptionModel, "vertex", ""},
+	{"gemini", geminiNative, liveTranscriptionModel, "gemini", "models/" + liveTranscriptionModel},
+}
+
+// openTranscription sends the setup of a model that only transcribes and waits for setupComplete. The marker rides
+// in the custom vocabulary, which reaches Live as the client wrote it.
+func (c *liveClient) openTranscription(model string) {
+	c.t.Helper()
+	c.sendLive(map[string]any{"setup": map[string]any{
+		"model":                   model,
+		"generationConfig":        map[string]any{"responseModalities": []string{"TEXT"}},
+		"inputAudioTranscription": map[string]any{"customVocabulary": []string{c.marker}},
+	}})
+	c.untilField("setupComplete")
+}
+
+// A model that only transcribes answers nothing, so each utterance is a turn of its own: logged with its final
+// transcript and billed as a transcription from the usage Live reports with it.
+func TestLiveNative_TranscriptionModelLogsEachUtterance(t *testing.T) {
+	eachNative(t, transcriptionTargets, func(t *testing.T, target nativeTarget) {
+		vk := createVirtualKey(t, keySpec{})
+		c := connectLive(t, nativeDial(target.route, "bearer", vk))
+		c.openTranscription(target.model)
+
+		c.streamAudio(speech16k(t), 2*time.Second)
+		frames := c.untilPredicate("the end of the speech", func(frame gjson.Result) bool { return frame.Get("voiceActivity.type").Str == "ACTIVITY_END" })
+
+		var interims int
+		var final gjson.Result
+		for _, frame := range frames {
+			if frame.Get("serverContent.interimInputTranscription").Exists() {
+				interims++
+			}
+			if frame.Get("serverContent.inputTranscription").Exists() {
+				final = frame
+			}
+		}
+		assert.Positive(t, interims, "the transcript grows while the speaker talks")
+		require.True(t, final.Exists(), "the speech ends with its final transcript")
+		transcript := final.Get("serverContent.inputTranscription.text").Str
+		assert.Contains(t, strings.ToLower(transcript), "weather")
+
+		row := waitTurnRows(t, vk, 1)[0]
+		assert.Equal(t, "success", row.Status)
+		assert.Equal(t, target.provider, row.Provider)
+		assert.Equal(t, target.model, row.Model)
+		usage := final.Get("usageMetadata")
+		assert.Equal(t, int(usage.Get("promptTokenCount").Int()), row.TokenUsage.Input, "the turn is billed from the usage Live reported with the transcript")
+		assert.Equal(t, int(usage.Get("responseTokenCount").Int()+usage.Get("candidatesTokenCount").Int()), row.TokenUsage.Output)
+		assert.Positive(t, row.Cost, "the model has a price, so the utterance is billed")
+		assert.Contains(t, row.outputText(), transcript, "the turn is logged with the transcript")
+
+		if fake == nil {
+			return
+		}
+		up := fake.WaitSession(t, c.marker)
+		assert.Equal(t, target.wantPath, up.Setup().Get("model").Str)
+		assert.Equal(t, up.WaitTurns(t, 1)[0].Usage.Prompt, row.TokenUsage.Input)
+	})
+}
+
 // The provider ends a session mid-turn: the client gets the provider's own close, and the turn is an error row.
 func TestLiveNative_ProviderCloseIsRelayedAndLogged(t *testing.T) {
 	requireFake(t)
