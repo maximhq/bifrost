@@ -36,8 +36,8 @@ func usageKeyOf(external map[string]ExternalGovernance, id string, budgets []con
 	return UsageSortKey(budgets, []*configstoreTables.TableRateLimit{rateLimit}, sortBy)
 }
 
-// sortEntities orders records of one type by sortBy.
-func (h *GovernanceHandler) sortEntities(ctx context.Context, entityType string, records []configstoreTables.TableEntity, sortBy string, desc bool) {
+// SortRecords orders records of one type by sortBy.
+func (h *GovernanceHandler) SortRecords(ctx context.Context, entityType string, records []configstoreTables.TableEntity, sortBy string, desc bool) {
 	var external map[string]ExternalGovernance
 	if IsUsageSort(sortBy) {
 		ids := make([]string, len(records))

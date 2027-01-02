@@ -3,6 +3,7 @@ package governance
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -97,6 +98,28 @@ type GovernanceData struct {
 	Budgets      map[string]*configstoreTables.TableBudget            `json:"budgets"`
 	RateLimits   map[string]*configstoreTables.TableRateLimit         `json:"rate_limits"`
 	ModelConfigs []*configstoreTables.TableModelConfig                `json:"model_configs"`
+}
+
+// MarshalJSON adds the deprecated teams and customers maps, built from Entities, so cutting Entities
+// down to what a caller may see cuts them too.
+func (d GovernanceData) MarshalJSON() ([]byte, error) {
+	type plain GovernanceData
+	out := struct {
+		plain
+		Teams     map[string]configstoreTables.TeamView     `json:"teams"`
+		Customers map[string]configstoreTables.CustomerView `json:"customers"`
+	}{plain: plain(d), Teams: map[string]configstoreTables.TeamView{}, Customers: map[string]configstoreTables.CustomerView{}}
+	for id, team := range d.Entities[schemas.EntityTypeTeam] {
+		if team != nil {
+			out.Teams[id] = configstoreTables.NewTeamView(team)
+		}
+	}
+	for id, customer := range d.Entities[schemas.EntityTypeCustomer] {
+		if customer != nil {
+			out.Customers[id] = configstoreTables.NewCustomerView(customer)
+		}
+	}
+	return json.Marshal(out)
 }
 
 // GovernanceSnapshot is what a governance store holds in memory: the live-store records of every

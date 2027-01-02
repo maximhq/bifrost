@@ -97,7 +97,7 @@ func TestBifrostMCPExposesEveryOperation(t *testing.T) {
 	}
 	tools := listBifrostMCPTools(t, bifrostMCPTestOptions(true))
 	for _, op := range repoSpecOperations(t) {
-		if op.Deprecated || bifrostMCPDeniedRoutes[bifrostMCPRouteKey(op.Method, op.Path)] || knownUnsupported[op.ID] {
+		if (op.Deprecated && !bifrostMCPKeepsDeprecated(op)) || bifrostMCPDeniedRoutes[bifrostMCPRouteKey(op.Method, op.Path)] || knownUnsupported[op.ID] {
 			continue
 		}
 		if _, ok := tools[op.ID]; !ok {
@@ -147,6 +147,45 @@ func TestBifrostMCPDeniedRoutesMatchSpec(t *testing.T) {
 	}
 }
 
+// The deprecated team, customer and business unit operations stay tools under their names, marked as
+// deprecated, while their /api aliases and every other deprecated operation stay out.
+func TestBifrostMCPKeepsTheOptedInDeprecatedOperations(t *testing.T) {
+	tools := listBifrostMCPTools(t, bifrostMCPTestOptions(true))
+	for _, name := range []string{
+		"listTeams", "createTeam", "getTeam", "updateTeam", "deleteTeam",
+		"listCustomers", "createCustomer", "getCustomer", "updateCustomer", "deleteCustomer",
+		"listBusinessUnits", "createBusinessUnit", "getBusinessUnit", "updateBusinessUnit", "deleteBusinessUnit",
+	} {
+		tool, ok := tools[name]
+		if !ok {
+			t.Errorf("%s is not served", name)
+			continue
+		}
+		if !strings.Contains(tool.Description, "[deprecated]") {
+			t.Errorf("%s does not say it is deprecated: %q", name, tool.Description)
+		}
+	}
+	opted := 0
+	for _, op := range repoSpecOperations(t) {
+		if !op.Deprecated {
+			continue
+		}
+		_, served := tools[op.ID]
+		if served != bifrostMCPKeepsDeprecated(op) {
+			t.Errorf("deprecated operation %s served = %t", op.ID, served)
+		}
+		if served {
+			opted++
+			if !strings.Contains(op.Path, "/teams") && !strings.Contains(op.Path, "/customers") && !strings.Contains(op.Path, "/business-units") {
+				t.Errorf("%s %s opts into the MCP server but is not a team, customer or business unit operation", op.Method, op.Path)
+			}
+		}
+	}
+	if opted == 0 {
+		t.Error("the spec opts no deprecated operation in")
+	}
+}
+
 func TestBifrostMCPCuration(t *testing.T) {
 	ops := []openapimcp.Operation{
 		{ID: "listProviders", Method: http.MethodGet, Path: "/api/providers"},
@@ -154,6 +193,7 @@ func TestBifrostMCPCuration(t *testing.T) {
 		{ID: "chatCompletion", Method: http.MethodPost, Path: "/v1/chat/completions"},
 		{ID: "login", Method: http.MethodPost, Path: "/api/session/login"},
 		{ID: "listTeamsLegacy", Method: http.MethodGet, Path: "/api/teams", Deprecated: true},
+		{ID: "aliasOfAnOptedInOperation", Method: http.MethodGet, Path: "/api/teams/{team_id}", Deprecated: true, Extensions: map[string]any{"x-bifrost-mcp": true, "x-bifrost-successor": "/api/governance/teams/{team_id}"}},
 		// A spec renaming a denied operation, or its path parameter, keeps it out:
 		// the route is what is denied.
 		{ID: "signIn", Method: http.MethodPost, Path: "/api/session/login"},
