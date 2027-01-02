@@ -203,6 +203,17 @@ func TestListModels_MergesInferenceProfiles(t *testing.T) {
 		assert.Contains(t, queries[1], "nextToken=page2")
 	})
 
+	t.Run("a key with no Bedrock settings lists from the default region", func(t *testing.T) {
+		ts, _ := newListModelsServer(t, http.StatusOK)
+		p := newTestProviderWithServer(t, ts)
+
+		key := listModelsTestKey("us-key", "")
+		key.BedrockKeyConfig = nil
+		resp, bifrostErr := p.ListModels(testBedrockCtx(), []schemas.Key{key}, &schemas.BifrostListModelsRequest{Provider: schemas.Bedrock})
+		require.Nil(t, bifrostErr)
+		assert.Contains(t, modelIDs(resp.Data), "bedrock/us.anthropic.claude-sonnet-4-6")
+	})
+
 	t.Run("us and eu keys list both geo profiles and one global", func(t *testing.T) {
 		ts, _ := newListModelsServer(t, http.StatusOK)
 		p := newTestProviderWithServer(t, ts)

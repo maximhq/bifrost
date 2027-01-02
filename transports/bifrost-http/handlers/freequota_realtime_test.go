@@ -80,7 +80,7 @@ func TestFreeOnlyRealtimeTransportsRefuseBeforeUpstream(t *testing.T) {
 	pool := bfws.NewPool(&schemas.WSPoolConfig{})
 	defer pool.Close()
 	r := router.New()
-	responses, err := NewWSResponsesHandler(client, config, pool)
+	responses, err := NewWSResponsesHandler(client, config, pool, func(*schemas.BifrostContext) (schemas.Access, error) { return nil, nil })
 	require.NoError(t, err)
 	responses.RegisterRoutes(r)
 	defer responses.Close()

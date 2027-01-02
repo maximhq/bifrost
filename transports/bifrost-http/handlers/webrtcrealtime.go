@@ -328,7 +328,7 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 	}
 	// Third admission question: a key not granted this provider or model is refused before a
 	// provider key is selected and before the SDP exchange reaches the provider.
-	if modelErr := refuseUngrantedRealtimeModel(bifrostCtx, providerKey, model); modelErr != nil {
+	if modelErr := refuseUngrantedRealtimeModel(bifrostCtx, h.config, providerKey, model); modelErr != nil {
 		SendBifrostError(ctx, modelErr)
 		return
 	}
@@ -374,6 +374,8 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 	}
 
 	relayCtx, relayCancel := newRealtimeRelayContext(bifrostCtx)
+	// The relay exchanges its SDP through rtProvider, and every turn derives from relayCtx.
+	recordUpstreamProcessingRegion(relayCtx, rtProvider)
 	session := bfws.NewSession(nil)
 	browserAnswer, relayErr := h.establishRelay(relayCtx, relayCancel, session, rtProvider, providerKey, model, selectedKey, sdpOffer, transcriptionSession, boundExchange)
 	if relayErr != nil {
@@ -440,7 +442,9 @@ func lookupRealtimeEphemeralKeyMapping(keys *livestore.Table[string, lib.Realtim
 }
 
 // applyRealtimeEphemeralKeyMapping puts the key and virtual key an ephemeral token maps to on the
-// request's context, so the session runs as the client that minted the token.
+// request's context, so the session runs as the client that minted the token. The token stands for
+// the key it was minted on, so it is a direct key only when a direct key minted it, whatever header it
+// arrives with; the marker would otherwise pass a configured key off as the caller's own.
 func applyRealtimeEphemeralKeyMapping(bifrostCtx *schemas.BifrostContext, mapping lib.RealtimeKeyMapping) {
 	if bifrostCtx == nil {
 		return
@@ -450,6 +454,9 @@ func applyRealtimeEphemeralKeyMapping(bifrostCtx *schemas.BifrostContext, mappin
 		// The ephemeral key stood in for the virtual key it was minted from, so the request is
 		// that key's.
 		lib.RecordCredential(bifrostCtx, grant.NewCredential(grant.CredentialVirtualKey, mapping.VirtualKey))
+	}
+	if direct, ok := bifrostCtx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); ok && direct.ID != mapping.KeyID {
+		bifrostCtx.ClearValue(schemas.BifrostContextKeyDirectKey)
 	}
 	if mapping.KeyID != "" {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyAPIKeyID, mapping.KeyID)
@@ -741,6 +748,7 @@ func newRealtimeRelayContext(requestCtx *schemas.BifrostContext) (*schemas.Bifro
 		schemas.BifrostContextKeyVirtualKey,
 		schemas.BifrostContextKeyAPIKeyName,
 		schemas.BifrostContextKeyAPIKeyID,
+		schemas.BifrostContextKeyDirectKey,
 		schemas.BifrostContextKeyExtraHeaders,
 		schemas.BifrostContextKeyRequestHeaders,
 		schemas.BifrostContextKeyUserAgent,

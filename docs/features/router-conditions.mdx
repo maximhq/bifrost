@@ -22,6 +22,8 @@ provider       // Current provider (string), empty when the request named none
 request_type   // Request type, e.g. "chat_completion", "embedding", "image_generation"; streaming requests end in "_stream", e.g. "chat_completion_stream"
 ```
 
+A Responses turn sent over WebSocket (`GET /v1/responses` upgrade, then `response.create`) has the request type `websocket_responses`. That holds for turns Bifrost relays through its HTTP bridge to a provider without native WebSocket mode as well, so a condition on `request_type == "responses_stream"` does not match WebSocket turns.
+
 `model` and `provider` describe the request as the previous routers left it: a [chained router](/features/routers#chaining) that changed the model or provider changes what a later router's condition reads.
 
 ### Headers and parameters

@@ -106,6 +106,30 @@ func TestPermitViewFollowsWhatItReads(t *testing.T) {
 	require.False(t, access().IsMCPToolAllowed("docs-read"), "a disabled virtual MCP grants nothing")
 }
 
+// TestAPermitViewBuiltBeforeARenameNamesTheClientByItsNewName checks that a key that used its grant
+// of an MCP client before the client was renamed grants the client's tools under the new name, and
+// no longer under the old one, once the client's record is refreshed, with the key's own record
+// never reloaded: its grant holds the client's ID, and its permit view is built again on any MCP
+// client change.
+func TestAPermitViewBuiltBeforeARenameNamesTheClientByItsNewName(t *testing.T) {
+	vk := buildVirtualKeyWithProviders("vk-1", "sk-bf-1", "one", openAIConfig())
+	vk.MCPConfigs = []configstoreTables.TableVirtualKeyMCPConfig{vkMCPConfig("client-1", "search", "find")}
+	h := newLiveHarness(t, &configstore.GovernanceConfig{VirtualKeys: []configstoreTables.TableVirtualKey{*vk}}, &liveFixture{
+		configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}},
+	})
+	gs := h.mustGovernanceStore(NewMockLogger(), nil)
+	access := func() schemas.Access {
+		return grant.NewAccess([]schemas.Permit{permitOfKey(t, gs, emptyCtx(), "vk-1")}, "", nil, "", nil)
+	}
+	require.True(t, access().IsMCPToolAllowed("search-find"), "the key uses its grant before the rename")
+
+	require.NoError(t, h.db.Model(&configstoreTables.TableMCPClient{}).Where("client_id = ?", "client-1").UpdateColumn("name", "lookup").Error)
+	h.refresh(livestore.Ref{Kind: livestore.KindMCPClient, ID: "client-1"})
+
+	require.True(t, access().IsMCPToolAllowed("lookup-find"), "the grant follows the client's new name")
+	require.False(t, access().IsMCPToolAllowed("search-find"), "the old name grants nothing")
+}
+
 // TestPermitViewReportsPerRequest checks what each permit built from a shared view still does for
 // its own request: it records its assigned virtual MCPs as addressable on its own request, and warns
 // about an MCP client with no configured name under its own key's name.

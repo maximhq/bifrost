@@ -16,6 +16,7 @@ import (
 func parseVertexError(resp *fasthttp.Response) *schemas.BifrostError {
 	bifrostErr := parseVertexErrorBody(resp)
 	providerUtils.ApplyRetryAfter(bifrostErr, &resp.Header)
+	providerUtils.ApplyProviderRequestIDs(bifrostErr, &resp.Header)
 	return bifrostErr
 }
 
@@ -124,4 +125,24 @@ func parseVertexErrorBody(resp *fasthttp.Response) *schemas.BifrostError {
 	}
 	gemini.ApplyRetryInfo(bifrostErr, single.Error.Details)
 	return bifrostErr
+}
+
+// claudeNativeSchemaRejections are the 400s Claude returns for an output_config.format schema it will
+// not compile; the same request succeeds with the schema as the synthetic tool.
+var claudeNativeSchemaRejections = []string{"output_config.format.schema:", "compiled grammar is too large", "grammar compilation timed out", "schema is too complex"}
+
+// markClaudeNativeSchemaRejection flags a Claude request sent with output_config.format whose schema
+// Vertex rejected, so core re-sends it once with the synthetic tool.
+func markClaudeNativeSchemaRejection(ctx *schemas.BifrostContext, jsonBody []byte, bifrostErr *schemas.BifrostError) {
+	if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != fasthttp.StatusBadRequest || bifrostErr.Error == nil ||
+		!providerUtils.JSONFieldExists(jsonBody, "output_config.format") {
+		return
+	}
+	message := strings.ToLower(bifrostErr.Error.Message)
+	for _, rejection := range claudeNativeSchemaRejections {
+		if strings.Contains(message, rejection) {
+			ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputGrammarRejected)
+			return
+		}
+	}
 }

@@ -15,7 +15,6 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -249,6 +248,13 @@ type MCPCredentialStore interface {
 	// other resolver type errors: there's no separate "admin" credential
 	// distinct from the shared one for those auth types.
 	AdminConnectionHeaders(ctx context.Context, config *MCPClientConfig) (http.Header, error)
+
+	// TryAdminConnectionHeaders hands try the headers AdminConnectionHeaders
+	// resolves and returns try's error, or the error resolving them when try
+	// never ran. A per_user_oauth client whose admin credential a caller's
+	// sign-in stands in for has more than one to offer: a sign-in try reports
+	// rejected is followed by the one before it.
+	TryAdminConnectionHeaders(ctx context.Context, config *MCPClientConfig, try func(http.Header) (rejected bool, err error)) error
 }
 
 // MCPConfig represents the configuration for MCP integration in Bifrost.
@@ -608,8 +614,11 @@ func (c *MCPToolManagerConfig) UnmarshalJSON(data []byte) error {
 }
 
 const (
-	DefaultMaxAgentDepth        = 10
-	DefaultToolExecutionTimeout = 30 * time.Second
+	DefaultMaxAgentDepth = 10
+	// DefaultToolExecutionTimeout bounds one MCP tool call when neither tool_manager_config nor
+	// the client sets a timeout. Tools backed by mail, SSH or remote build servers routinely run
+	// past 30s; 3 minutes still bounds a hung server.
+	DefaultToolExecutionTimeout = 180 * time.Second
 
 	// Byte bounds on forwarded instructions. A gateway aggregating tens of upstreams can
 	// otherwise hand every caller an unbounded prefix, which on the inference path is billed
@@ -1067,143 +1076,6 @@ func (c *MCPClientCredentialsConfig) TargetChangedFrom(existing *MCPClientCreden
 		strings.TrimSpace(c.AssertionAudience) != strings.TrimSpace(existing.AssertionAudience)
 }
 
-// DefaultAWSSigV4Service is the SigV4 signing name of Amazon Bedrock AgentCore, used
-// when an aws_sigv4 block names no service.
-const DefaultAWSSigV4Service = "bedrock-agentcore"
-
-// AllowedAWSSigV4Services are the signing names an aws_sigv4 MCP client may sign for:
-// the AWS services that host MCP servers or HTTP APIs. Any other service would let
-// whoever registers an MCP client call that AWS API as Bifrost's own identity.
-var AllowedAWSSigV4Services = []string{DefaultAWSSigV4Service, "aws-mcp", "lambda", "execute-api"}
-
-var (
-	awsRegionPattern      = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`)
-	awsRoleARNPattern     = regexp.MustCompile(`^arn:aws[a-z-]*:iam::[0-9]{12}:role/[\w+=,.@/-]+$`)
-	awsSessionNamePattern = regexp.MustCompile(`^[\w+=,.@-]{2,64}$`)
-)
-
-// MCPAWSSigV4Config configures auth_type aws_sigv4: Bifrost signs every request to
-// the MCP server with SigV4, using the AWS identity it runs as (environment, Pod
-// Identity, IRSA, instance profile), optionally assuming RoleARN first.
-type MCPAWSSigV4Config struct {
-	Region      *SecretVar `json:"region"`                 // signing region, required
-	Service     string     `json:"service,omitempty"`      // signing name; empty: bedrock-agentcore
-	RoleARN     *SecretVar `json:"role_arn,omitempty"`     // role to assume before signing
-	ExternalID  *SecretVar `json:"external_id,omitempty"`  // sts:ExternalId of the AssumeRole call
-	SessionName *SecretVar `json:"session_name,omitempty"` // role session name; empty: bifrost-session
-}
-
-// SigningService returns the service requests are signed for.
-func (c *MCPAWSSigV4Config) SigningService() string {
-	if service := strings.TrimSpace(c.Service); service != "" {
-		return service
-	}
-	return DefaultAWSSigV4Service
-}
-
-// Validate checks the block without network access. A value held in a secret reference
-// is checked as it resolves.
-func (c *MCPAWSSigV4Config) Validate() error {
-	if c == nil {
-		return fmt.Errorf("aws_sigv4 is required for aws_sigv4 auth type")
-	}
-	if !awsRegionPattern.MatchString(strings.TrimSpace(c.Region.GetValue())) {
-		if c.Region.IsFromSecret() {
-			return fmt.Errorf("aws_sigv4.region references %s, which does not resolve to an AWS region", c.Region.GetRawRef())
-		}
-		return fmt.Errorf("aws_sigv4.region must be an AWS region such as us-east-1")
-	}
-	if !slices.Contains(AllowedAWSSigV4Services, c.SigningService()) {
-		return fmt.Errorf("aws_sigv4.service must be one of %s", strings.Join(AllowedAWSSigV4Services, ", "))
-	}
-	hasRole := c.RoleARN.IsSet()
-	if hasRole && !awsRoleARNPattern.MatchString(strings.TrimSpace(c.RoleARN.GetValue())) {
-		if c.RoleARN.IsFromSecret() {
-			return fmt.Errorf("aws_sigv4.role_arn references %s, which does not resolve to an IAM role ARN", c.RoleARN.GetRawRef())
-		}
-		return fmt.Errorf("aws_sigv4.role_arn must be an IAM role ARN such as arn:aws:iam::123456789012:role/name")
-	}
-	if c.ExternalID.IsSet() && !hasRole {
-		return fmt.Errorf("aws_sigv4.external_id requires role_arn")
-	}
-	if c.SessionName.IsSet() {
-		if !hasRole {
-			return fmt.Errorf("aws_sigv4.session_name requires role_arn")
-		}
-		if !awsSessionNamePattern.MatchString(strings.TrimSpace(c.SessionName.GetValue())) {
-			return fmt.Errorf("aws_sigv4.session_name must be 2 to 64 letters, digits or +=,.@_- characters")
-		}
-	}
-	return nil
-}
-
-// Equal reports whether c and o hold the same settings.
-func (c *MCPAWSSigV4Config) Equal(o *MCPAWSSigV4Config) bool {
-	if c == nil || o == nil {
-		return c == o
-	}
-	return c.Region.Equals(o.Region) && c.SigningService() == o.SigningService() && c.RoleARN.Equals(o.RoleARN) &&
-		c.ExternalID.Equals(o.ExternalID) && c.SessionName.Equals(o.SessionName)
-}
-
-// Redacted returns a copy for an API response. The external ID is always masked; the
-// other fields are identifiers and read back as set unless held in an env or vault
-// reference.
-func (c *MCPAWSSigV4Config) Redacted() *MCPAWSSigV4Config {
-	if c == nil {
-		return nil
-	}
-	cfg := *c
-	cfg.Region = c.Region.RedactedIfSecret()
-	cfg.RoleARN = c.RoleARN.RedactedIfSecret()
-	cfg.ExternalID = c.ExternalID.Redacted()
-	cfg.SessionName = c.SessionName.RedactedIfSecret()
-	return &cfg
-}
-
-// KeepMaskedFrom replaces each masked value in c with existing's stored one, so an
-// update that sends back what a read returned keeps the stored references.
-func (c *MCPAWSSigV4Config) KeepMaskedFrom(existing *MCPAWSSigV4Config) {
-	if c == nil || existing == nil {
-		return
-	}
-	if c.Region.IsMaskedPlaceholder() {
-		c.Region = existing.Region
-	}
-	if c.RoleARN.IsMaskedPlaceholder() {
-		c.RoleARN = existing.RoleARN
-	}
-	if c.ExternalID.IsMaskedPlaceholder() {
-		c.ExternalID = existing.ExternalID
-	}
-	if c.SessionName.IsMaskedPlaceholder() {
-		c.SessionName = existing.SessionName
-	}
-}
-
-// CheckAWSSigV4Headers refuses a configured header, or a header callers may
-// forward, that the SigV4 signer sets on an aws_sigv4 client.
-func CheckAWSSigV4Headers(headers map[string]SecretVar, allowedExtraHeaders WhiteList) error {
-	for name := range headers {
-		if IsAWSSigV4ReservedHeader(name) {
-			return fmt.Errorf("header %q is set by the SigV4 signer and cannot be configured", name)
-		}
-	}
-	for _, name := range allowedExtraHeaders {
-		if IsAWSSigV4ReservedHeader(name) {
-			return fmt.Errorf("allowed_extra_headers cannot include %q: it is set by the SigV4 signer", name)
-		}
-	}
-	return nil
-}
-
-// IsAWSSigV4ReservedHeader reports whether a header is set by the SigV4 signer, so an
-// aws_sigv4 client may neither configure it nor accept it from a caller.
-func IsAWSSigV4ReservedHeader(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	return lower == "authorization" || strings.HasPrefix(lower, "x-amz-")
-}
-
 // IsHTTPSOrLoopbackURL reports whether raw is an https URL, or plain http on a
 // loopback host for local testing. It checks only the URL: whether the host may
 // be dialed is decided by the OAuth client's private-target guard.
@@ -1315,10 +1187,10 @@ type MCPClientConfig struct {
 	ClientCredentials *MCPClientCredentialsConfig `json:"client_credentials,omitempty"`
 	// AWSSigV4 configures SigV4 request signing. Required when AuthType ==
 	// aws_sigv4; ignored otherwise.
-	AWSSigV4            *MCPAWSSigV4Config `json:"aws_sigv4,omitempty"`
-	AllowedExtraHeaders WhiteList          `json:"allowed_extra_headers,omitempty"` // Allowlist of request-level headers that callers may forward to this MCP server at execution time
-	InProcessServer     *server.MCPServer  `json:"-"`                               // MCP server instance for in-process connections (Go package only)
-	ToolsToExecute      WhiteList          `json:"tools_to_execute,omitempty"`      // Include-only list.
+	AWSSigV4            *AWSSigV4Config   `json:"aws_sigv4,omitempty"`
+	AllowedExtraHeaders WhiteList         `json:"allowed_extra_headers,omitempty"` // Allowlist of request-level headers that callers may forward to this MCP server at execution time
+	InProcessServer     *server.MCPServer `json:"-"`                               // MCP server instance for in-process connections (Go package only)
+	ToolsToExecute      WhiteList         `json:"tools_to_execute,omitempty"`      // Include-only list.
 	// ToolsToExecute semantics:
 	// - ["*"] => all tools are included
 	// - []    => no tools are included (deny-by-default)
@@ -1377,6 +1249,9 @@ type MCPClientConfig struct {
 	// nil means not declared and reads as off; a pointer so an update or a
 	// config.json entry that omits it can keep the stored value.
 	PerUserDiscovery *bool `json:"per_user_discovery,omitempty"`
+
+	// LastUserCredential lets a caller's sign-in stand in for a dead admin discovery credential (per_user_oauth); empty inherits the global setting.
+	LastUserCredential MCPLastUserCredential `json:"last_user_credential"`
 
 	PendingVerification bool `json:"-"` // Server-set: the client still needs its one-time admin sign-in or verification
 
@@ -1482,24 +1357,80 @@ const (
 	MCPServerTypeOnSlugDisabled MCPServerTypeOnSlug = "disabled"
 )
 
-// mcpServerTypeOnSlugInheritWire is the wire value of MCPServerTypeOnSlugInherit.
-const mcpServerTypeOnSlugInheritWire = "inherit"
+// MCPLastUserCredential is a client's last_user_credential setting. The empty value inherits the
+// global mcp_last_user_credential and is written as "inherit" on the wire.
+type MCPLastUserCredential string
 
-// ParseMCPServerTypeOnSlug converts a server_type_on_slug wire value, refusing an unknown one.
-func ParseMCPServerTypeOnSlug(value string) (MCPServerTypeOnSlug, error) {
-	switch mode := MCPServerTypeOnSlug(value); mode {
-	case mcpServerTypeOnSlugInheritWire:
-		return MCPServerTypeOnSlugInherit, nil
-	case MCPServerTypeOnSlugEnabled, MCPServerTypeOnSlugDisabled:
-		return mode, nil
+const (
+	MCPLastUserCredentialInherit  MCPLastUserCredential = ""
+	MCPLastUserCredentialEnabled  MCPLastUserCredential = "enabled"
+	MCPLastUserCredentialDisabled MCPLastUserCredential = "disabled"
+)
+
+// mcpInheritWire is the wire value of an inherit/enabled/disabled setting's empty (inherit) value.
+const mcpInheritWire = "inherit"
+
+// validateMCPInheritableSetting refuses a value that is not inherit, enabled or disabled.
+func validateMCPInheritableSetting(field, value string) error {
+	switch value {
+	case "", "enabled", "disabled":
+		return nil
 	}
-	return MCPServerTypeOnSlugInherit, fmt.Errorf("invalid server_type_on_slug %q: must be one of %q, %q, %q", value, mcpServerTypeOnSlugInheritWire, MCPServerTypeOnSlugEnabled, MCPServerTypeOnSlugDisabled)
+	return fmt.Errorf("invalid %s %q: must be one of %q, %q, %q", field, value, mcpInheritWire, "enabled", "disabled")
+}
+
+// unmarshalMCPInheritableSetting reads an inherit/enabled/disabled wire value; Validate checks it.
+func unmarshalMCPInheritableSetting[T ~string](data []byte, field string) (T, error) {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return "", fmt.Errorf("invalid %s: %w", field, err)
+	}
+	if value == mcpInheritWire {
+		return "", nil
+	}
+	return T(value), nil
+}
+
+// String returns the wire value.
+func (m MCPLastUserCredential) String() string {
+	if m == MCPLastUserCredentialInherit {
+		return mcpInheritWire
+	}
+	return string(m)
+}
+
+// On reports whether the setting is on for a client, given the global setting it inherits.
+func (m MCPLastUserCredential) On(global bool) bool {
+	if m == MCPLastUserCredentialInherit {
+		return global
+	}
+	return m == MCPLastUserCredentialEnabled
+}
+
+// MarshalJSON writes the wire value.
+func (m MCPLastUserCredential) MarshalJSON() ([]byte, error) {
+	return json.Marshal(m.String())
+}
+
+// Validate refuses an unknown value.
+func (m MCPLastUserCredential) Validate() error {
+	return validateMCPInheritableSetting("last_user_credential", string(m))
+}
+
+// UnmarshalJSON reads a wire value.
+func (m *MCPLastUserCredential) UnmarshalJSON(data []byte) error {
+	mode, err := unmarshalMCPInheritableSetting[MCPLastUserCredential](data, "last_user_credential")
+	if err != nil {
+		return err
+	}
+	*m = mode
+	return nil
 }
 
 // String returns the wire value.
 func (m MCPServerTypeOnSlug) String() string {
 	if m == MCPServerTypeOnSlugInherit {
-		return mcpServerTypeOnSlugInheritWire
+		return mcpInheritWire
 	}
 	return string(m)
 }
@@ -1514,13 +1445,14 @@ func (m MCPServerTypeOnSlug) MarshalJSON() ([]byte, error) {
 	return json.Marshal(m.String())
 }
 
-// UnmarshalJSON reads a wire value, refusing an unknown one.
+// Validate refuses an unknown value.
+func (m MCPServerTypeOnSlug) Validate() error {
+	return validateMCPInheritableSetting("server_type_on_slug", string(m))
+}
+
+// UnmarshalJSON reads a wire value.
 func (m *MCPServerTypeOnSlug) UnmarshalJSON(data []byte) error {
-	var value string
-	if err := json.Unmarshal(data, &value); err != nil {
-		return fmt.Errorf("invalid server_type_on_slug: %w", err)
-	}
-	mode, err := ParseMCPServerTypeOnSlug(value)
+	mode, err := unmarshalMCPInheritableSetting[MCPServerTypeOnSlug](data, "server_type_on_slug")
 	if err != nil {
 		return err
 	}

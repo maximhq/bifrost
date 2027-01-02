@@ -6,9 +6,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -203,6 +205,54 @@ func TestCustomOpenAIRerankPreservesUpstreamDocument(t *testing.T) {
 	// Index 0 had no upstream document — backfilled from the request.
 	if response.Results[1].Document == nil || response.Results[1].Document.Text != "request doc A" {
 		t.Fatalf("expected request document backfill for index 0, got %#v", response.Results[1].Document)
+	}
+}
+
+// Voyage's rerank endpoint returns the ranked list under "data" instead of "results". The call
+// succeeds upstream, so the converted response must carry those results rather than an empty list.
+func TestCustomOpenAIRerankReadsVoyageDataResults(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"object":"list",
+			"data":[
+				{"relevance_score":0.25,"index":0,"document":"doc A"},
+				{"relevance_score":0.875,"index":1,"document":"doc B"}
+			],
+			"model":"rerank-2.5",
+			"usage":{"total_tokens":26}
+		}`))
+	}))
+	defer server.Close()
+
+	provider := NewOpenAIProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL},
+		CustomProviderConfig: &schemas.CustomProviderConfig{
+			CustomProviderKey: "voyage-compat",
+			BaseProviderType:  schemas.OpenAI,
+			AllowedRequests:   &schemas.AllowedRequests{Rerank: true},
+		},
+	}, testNoopLogger{})
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	returnDocuments := true
+	response, bifrostErr := provider.Rerank(ctx, schemas.Key{Value: *schemas.NewSecretVar("test-key")}, &schemas.BifrostRerankRequest{
+		Model:     "rerank-2.5",
+		Query:     "What is Bifrost?",
+		Documents: []schemas.RerankDocument{{Text: "doc A"}, {Text: "doc B"}},
+		Params:    &schemas.RerankParameters{ReturnDocuments: &returnDocuments},
+	})
+	if bifrostErr != nil {
+		t.Fatalf("expected rerank to succeed, got %v", bifrostErr)
+	}
+	if response == nil || len(response.Results) != 2 {
+		t.Fatalf("expected two rerank results from the data array, got %#v", response)
+	}
+	if response.Results[0].Index != 1 || response.Results[0].RelevanceScore != 0.875 {
+		t.Fatalf("expected index 1 (score 0.875) first, got %#v", response.Results[0])
+	}
+	if response.Results[0].Document == nil || response.Results[0].Document.Text != "doc B" {
+		t.Fatalf("expected the upstream document for index 1, got %#v", response.Results[0].Document)
 	}
 }
 
@@ -401,5 +451,38 @@ func TestCustomOpenAIRerankLargePayloadStreamsBody(t *testing.T) {
 	}
 	if response == nil || len(response.Results) != 2 {
 		t.Fatalf("expected two rerank results from passthrough response, got %#v", response)
+	}
+}
+
+// BenchmarkOpenAIRerankResponseConversion measures decoding a 50-result rerank body and converting
+// it, for the Cohere-style `results` array and the Voyage-style `data` array.
+func BenchmarkOpenAIRerankResponseConversion(b *testing.B) {
+	const n = 50
+	ranked := func(field string) []byte {
+		var sb strings.Builder
+		sb.WriteString(`{"id":"rr","` + field + `":[`)
+		for i := range n {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(`{"index":` + strconv.Itoa(i) + `,"relevance_score":0.` + strconv.Itoa(n-i) + `}`)
+		}
+		sb.WriteString(`],"usage":{"total_tokens":26}}`)
+		return []byte(sb.String())
+	}
+	for _, field := range []string{"results", "data"} {
+		body := ranked(field)
+		b.Run(field, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var resp OpenAIRerankResponse
+				if err := sonic.Unmarshal(body, &resp); err != nil {
+					b.Fatal(err)
+				}
+				if out := resp.ToBifrostRerankResponse(nil, false); len(out.Results) != n {
+					b.Fatalf("converted %d results", len(out.Results))
+				}
+			}
+		})
 	}
 }
