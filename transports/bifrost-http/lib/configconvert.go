@@ -7,20 +7,23 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"gorm.io/gorm"
 )
 
 // ConvertConfigCommand is how an operator converts a config.json written for the retired
-// organization blocks. Boot errors name it.
+// organization blocks. The boot warning names it.
 const ConvertConfigCommand = "bifrost-http -convert-config <path to config.json> -out <path to write>"
 
-// ConfigSectionConverter rewrites one retired part of an old config.json into the current shape. A
-// build registers one for each retired section it owns, so the converter and the boot check cover
-// it without this package knowing the section.
+// ConfigSectionConverter rewrites one retired part of an old config.json into the current shape. Each
+// build registers one per section it owns.
 type ConfigSectionConverter struct {
 	// Name labels the converter in notes.
 	Name string
@@ -28,6 +31,9 @@ type ConfigSectionConverter struct {
 	Retired func(doc map[string]any) []string
 	// Convert rewrites the retired fields in place, reporting anything it drops or changes through note.
 	Convert func(doc map[string]any, note func(format string, args ...any)) error
+	// RetiredHashes returns the hashes a converted record may have been stored under in the retired shape,
+	// nil for other types.
+	RetiredHashes func(record configstore.EntityConfig, listed []string) ([]string, error)
 }
 
 var (
@@ -62,21 +68,89 @@ func RetiredConfigFields(doc map[string]any) []string {
 	return paths
 }
 
-// checkRetiredConfigFields fails boot when config.json still uses retired fields, naming them and
-// the converter command.
-func checkRetiredConfigFields(doc map[string]any, path string) error {
+// loadRetiredConfig converts retired fields in memory and warns once with what it converted and dropped.
+// The file itself is not changed.
+func loadRetiredConfig(data []byte, doc map[string]any, path string) ([]byte, map[string]any, error) {
 	retired := RetiredConfigFields(doc)
 	if len(retired) == 0 {
-		return nil
+		return data, doc, nil
+	}
+	converted, notes, err := ConvertConfig(data)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to convert the deprecated fields of %s: %w", path, err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(converted, &out); err != nil {
+		return nil, nil, fmt.Errorf("failed to read the converted config: %w", err)
 	}
 	const shown = 10
-	listed := retired
 	more := ""
-	if len(listed) > shown {
-		listed, more = listed[:shown], fmt.Sprintf(" and %d more", len(retired)-shown)
+	if len(retired) > shown {
+		more = fmt.Sprintf(" and %d more", len(retired)-shown)
 	}
-	return fmt.Errorf("config file %s uses fields this version no longer reads: %s%s. Organization records are declared in governance.entities, in one section per entity type, and a virtual key names its owner with owner {type, id}. Convert the file with: %s",
-		path, strings.Join(listed, ", "), more, ConvertConfigCommand)
+	message := fmt.Sprintf("config file %s uses deprecated fields, loaded as governance.entities records and owner {type, id}: %s%s.", path, strings.Join(retired[:min(len(retired), shown)], ", "), more)
+	if len(notes) > 0 {
+		message += " Notes: " + strings.Join(notes, "; ") + "."
+	}
+	logger.Warn("%s Convert the file with: %s", message, ConvertConfigCommand)
+	return converted, out, nil
+}
+
+// storedUnderRetiredHash reports whether hash is one the record was stored under while the file used
+// the retired shape, which means the file has not changed it since.
+func storedUnderRetiredHash(hash string, record configstore.EntityConfig, budgets []tables.TableBudget) bool {
+	if hash == "" {
+		return false
+	}
+	var listed []string
+	for i := range budgets {
+		if b := &budgets[i]; b.OwnerType != nil && b.OwnerID != nil && *b.OwnerType == record.Type && *b.OwnerID == record.ID {
+			listed = append(listed, b.ID)
+		}
+	}
+	for _, c := range sectionConverters() {
+		if c.RetiredHashes == nil {
+			continue
+		}
+		hashes, err := c.RetiredHashes(record, listed)
+		if err != nil {
+			logger.Warn("failed to generate the earlier hash of %s record %s: %v", record.Type, record.ID, err)
+			continue
+		}
+		if slices.Contains(hashes, hash) {
+			return true
+		}
+	}
+	return false
+}
+
+// budgetStoredBeforeOwners reports whether a stored budget differs from the file's only in that its
+// hash was taken before hashes covered the owner.
+func budgetStoredBeforeOwners(stored, file tables.TableBudget) bool {
+	if file.OwnerType == nil || file.OwnerID == nil || stored.OwnerType == nil || stored.OwnerID == nil ||
+		*file.OwnerType != *stored.OwnerType || *file.OwnerID != *stored.OwnerID {
+		return false
+	}
+	file.OwnerType, file.OwnerID = nil, nil
+	hash, err := configstore.GenerateBudgetHash(file)
+	return err == nil && hash == stored.ConfigHash
+}
+
+// configHashStamp replaces the hash a row is stored under, leaving the rest of the row alone.
+type configHashStamp struct {
+	row  any // the row with its primary key set
+	hash string
+}
+
+// stampConfigHashes writes the current hash on rows kept under an earlier form of it, so the next
+// change to the file is told apart from them.
+func stampConfigHashes(tx *gorm.DB, stamps []configHashStamp) error {
+	for _, s := range stamps {
+		if err := tx.Model(s.row).UpdateColumn("config_hash", s.hash).Error; err != nil {
+			return fmt.Errorf("failed to update a config hash: %w", err)
+		}
+	}
+	return nil
 }
 
 // ConvertConfig rewrites a config.json document that uses retired fields into the current shape, and
@@ -185,6 +259,9 @@ var organizationConverter = ConfigSectionConverter{
 	Name:    "organization",
 	Retired: retiredOrganizationFields,
 	Convert: convertOrganization,
+	// Teams and customers were hashed with the budgets they declared, and by some releases' upgrades
+	// with the listed budgets they owned too.
+	RetiredHashes: configstore.RetiredEntityHashes,
 }
 
 // retiredOwnerFields are the per-kind owner fields keys and budgets no longer read.
