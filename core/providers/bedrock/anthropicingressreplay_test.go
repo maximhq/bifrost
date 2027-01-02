@@ -251,10 +251,10 @@ func TestAnthropicIngressBedrockPreservesInterleavedThinkingOrder(t *testing.T) 
 			name:  "redacted_thinking, text, tool_use",
 			order: func(step int) []map[string]any { return []map[string]any{redacted(step), text(step), toolUse(step)} },
 			want: []string{
-				"reasoning:EmwKAhgBEgy_redacted_0", // Converse carries redacted_thinking as reasoningText with the data in signature
+				"redacted:RW13S0FoZ0JFZ3lfcmVkYWN0ZWRfMA==", // redacted_thinking reaches Converse as redactedContent: the data, base64-encoded once
 				"text:calling the tool, step 0",
 				"toolUse:toolu_01Step00",
-				"reasoning:EmwKAhgBEgy_redacted_1", // Converse carries redacted_thinking as reasoningText with the data in signature
+				"redacted:RW13S0FoZ0JFZ3lfcmVkYWN0ZWRfMQ==", // redacted_thinking reaches Converse as redactedContent: the data, base64-encoded once
 				"text:calling the tool, step 1",
 				"toolUse:toolu_01Step01",
 			},
@@ -266,11 +266,11 @@ func TestAnthropicIngressBedrockPreservesInterleavedThinkingOrder(t *testing.T) 
 			},
 			want: []string{
 				"reasoning:ErUBCkYIBxgCKkA_signature_0",
-				"reasoning:EmwKAhgBEgy_redacted_0", // Converse carries redacted_thinking as reasoningText with the data in signature
+				"redacted:RW13S0FoZ0JFZ3lfcmVkYWN0ZWRfMA==", // redacted_thinking reaches Converse as redactedContent: the data, base64-encoded once
 				"text:calling the tool, step 0",
 				"toolUse:toolu_01Step00",
 				"reasoning:ErUBCkYIBxgCKkA_signature_1",
-				"reasoning:EmwKAhgBEgy_redacted_1", // Converse carries redacted_thinking as reasoningText with the data in signature
+				"redacted:RW13S0FoZ0JFZ3lfcmVkYWN0ZWRfMQ==", // redacted_thinking reaches Converse as redactedContent: the data, base64-encoded once
 				"text:calling the tool, step 1",
 				"toolUse:toolu_01Step01",
 			},

@@ -99,6 +99,21 @@ func TestApplyProviderConfigUpdates_InjectedToolsReplaced(t *testing.T) {
 
 // An empty allowed_routes is not the same as no policy: [] forwards nothing, while a
 // cleared policy forwards every route. The update must keep that distinction.
+func TestApplyProviderConfigUpdates_OnClientDisconnect(t *testing.T) {
+	config := savedConfig()
+	payload, fields := decodeUpdate(t, `{"on_client_disconnect":{"unary":"complete_if_billed"}}`)
+	applyProviderConfigUpdates(&config, payload, fields)
+	assert.Equal(t, &schemas.ClientDisconnectPolicy{Unary: schemas.ClientDisconnectCompleteIfBilled}, config.OnClientDisconnect)
+
+	payload, fields = decodeUpdate(t, `{"passthrough":{"allowed_routes":[]}}`)
+	applyProviderConfigUpdates(&config, payload, fields)
+	assert.NotNil(t, config.OnClientDisconnect, "an update that does not mention it leaves it in place")
+
+	payload, fields = decodeUpdate(t, `{"on_client_disconnect":null}`)
+	applyProviderConfigUpdates(&config, payload, fields)
+	assert.Nil(t, config.OnClientDisconnect, "null clears it back to cancel")
+}
+
 func TestApplyProviderConfigUpdates_PassthroughReplaced(t *testing.T) {
 	config := savedConfig()
 	payload, fields := decodeUpdate(t, `{"passthrough":{"allowed_routes":[{"methods":["GET"],"path":"/v1/files/*"}]}}`)

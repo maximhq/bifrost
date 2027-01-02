@@ -1,6 +1,6 @@
 // Governance types that match the Go backend structures
 
-import { ModelProviderName, RequestType } from "./config";
+import { AliasConfig, ModelProviderName, RequestType } from "./config";
 import type { RelayGrant } from "./relays";
 
 /** Window settings the reset duration cannot express. Only valid on "1Q". */
@@ -92,6 +92,8 @@ export interface DBKey {
 	provider: ModelProviderName; // Provider name
 	// Omitted by the API when unset, which the Go side reads as enabled.
 	enabled?: boolean;
+	// Map of alias name -> target model config returned by GET /api/keys when configured.
+	aliases?: Record<string, AliasConfig>;
 }
 
 export interface RedactedDBKey {
@@ -580,6 +582,8 @@ export interface PricingOverridePatch {
 	output_cost_per_token_ultrafast?: number;
 	input_cost_per_token_flex?: number;
 	output_cost_per_token_flex?: number;
+	input_cost_per_token_deferred?: number;
+	output_cost_per_token_deferred?: number;
 	input_cost_per_token_decisions?: number;
 	output_cost_per_token_decisions?: number;
 	input_cost_per_character?: number;
@@ -599,6 +603,8 @@ export interface PricingOverridePatch {
 	input_cost_per_token_above_200k_tokens_priority?: number;
 	output_cost_per_token_above_200k_tokens?: number;
 	output_cost_per_token_above_200k_tokens_priority?: number;
+	input_cost_per_token_above_200k_tokens_deferred?: number;
+	output_cost_per_token_above_200k_tokens_deferred?: number;
 	// 272k tier
 	input_cost_per_token_above_272k_tokens?: number;
 	input_cost_per_token_above_272k_tokens_priority?: number;
@@ -614,6 +620,7 @@ export interface PricingOverridePatch {
 	cache_creation_input_token_cost_above_200k_tokens?: number;
 	cache_read_input_token_cost_above_200k_tokens?: number;
 	cache_read_input_token_cost_above_200k_tokens_priority?: number;
+	cache_read_input_token_cost_above_200k_tokens_deferred?: number;
 	cache_creation_input_token_cost_above_1hr?: number;
 	cache_creation_input_token_cost_above_1hr_above_200k_tokens?: number;
 	cache_creation_input_token_cost_above_100k_tokens?: number;
@@ -623,6 +630,7 @@ export interface PricingOverridePatch {
 	cache_read_input_token_cost_priority?: number;
 	cache_read_input_token_cost_ultrafast?: number;
 	cache_read_input_token_cost_flex?: number;
+	cache_read_input_token_cost_deferred?: number;
 	cache_read_input_image_token_cost?: number;
 	cache_read_input_token_cost_above_272k_tokens?: number;
 	cache_read_input_token_cost_above_272k_tokens_priority?: number;
@@ -715,6 +723,8 @@ export interface PricingOverridePatch {
 	input_cost_per_query?: number;
 	code_interpreter_cost_per_session?: number;
 	inference_geo_us_multiplier?: number;
+	regional_processing_uplift_multiplier_us?: number;
+	regional_processing_uplift_multiplier_eu?: number;
 	cost_per_request?: number;
 	// OCR
 	ocr_cost_per_page?: number;

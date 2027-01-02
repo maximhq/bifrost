@@ -12,6 +12,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/providers/openai"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -447,6 +448,103 @@ func TestToAnthropicResponsesRequest_StructuredOutput_NativeOutputConfig_Anthrop
 		if tool.Name == "bf_so_my_schema" {
 			t.Errorf("did not expect a synthetic tool for Anthropic, got %q", tool.Name)
 		}
+	}
+}
+
+// TestBuildAnthropicResponsesRequestBody_VertexNativeStructuredOutput is the Responses counterpart.
+// Claude rejects an assistant prefill and a message document with citations alongside native structured
+// outputs, so an opted-in Vertex request whose converted messages carry either keeps the synthetic tool,
+// built exactly as it is without the opt-in. A cited document inside a tool result is accepted natively.
+// Anthropic direct drops the schema beside citations as before.
+func TestBuildAnthropicResponsesRequestBody_VertexNativeStructuredOutput(t *testing.T) {
+	citedBlock := schemas.ResponsesMessageContentBlock{
+		Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+		ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileData: schemas.Ptr("Budget: $4.2M."), Filename: schemas.Ptr("budget.txt"), FileType: schemas.Ptr("text/plain")},
+		Citations:                             &schemas.Citations{Enabled: new(true)},
+	}
+	cited := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{citedBlock}},
+	}
+	plain := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")},
+	}
+	prefill := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("{")},
+	}
+	emptyUser := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("")},
+	}
+	emptyAssistant := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("")},
+	}
+	call := schemas.ResponsesMessage{
+		Type:                 schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call_1"), Name: schemas.Ptr("read_budget"), Arguments: schemas.Ptr("{}")},
+	}
+	citedOutput := schemas.ResponsesMessage{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call_1"), Output: &schemas.ResponsesToolMessageOutputStruct{
+			ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{citedBlock},
+		}},
+	}
+	for _, tc := range []struct {
+		name      string
+		provider  schemas.ModelProvider
+		model     string
+		optIn     bool
+		input     []schemas.ResponsesMessage
+		noPrefill bool
+		forceTool bool
+		want      string
+	}{
+		{name: "vertex opt-in", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{plain}, want: "native"},
+		{name: "vertex opt-in with citations keeps the tool", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{cited}, want: "tool"},
+		{name: "vertex opt-in on opus 4.1 keeps the tool", provider: schemas.Vertex, model: "claude-opus-4-1", optIn: true, input: []schemas.ResponsesMessage{plain}, want: "tool"},
+		{name: "vertex opt-in with an assistant prefill keeps the tool", provider: schemas.Vertex, model: "claude-sonnet-4-5", optIn: true, input: []schemas.ResponsesMessage{plain, prefill}, want: "tool"},
+		{name: "vertex opt-in with a prefill the model trims goes native", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{plain, prefill}, noPrefill: true, want: "native"},
+		{name: "vertex opt-in re-send after a schema rejection keeps the tool", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{plain}, forceTool: true, want: "tool"},
+		{name: "vertex opt-in with a prefill before an empty user turn keeps the tool", provider: schemas.Vertex, model: "claude-sonnet-4-5", optIn: true, input: []schemas.ResponsesMessage{plain, prefill, emptyUser}, want: "tool"},
+		{name: "vertex opt-in with an empty assistant turn goes native", provider: schemas.Vertex, model: "claude-sonnet-4-5", optIn: true, input: []schemas.ResponsesMessage{plain, emptyAssistant}, want: "native"},
+		{name: "vertex opt-in with citations in a tool output goes native", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{plain, call, citedOutput}, want: "native"},
+		{name: "vertex without the opt-in", provider: schemas.Vertex, model: "claude-sonnet-5-5", input: []schemas.ResponsesMessage{plain}, want: "tool"},
+		{name: "vertex without the opt-in with citations", provider: schemas.Vertex, model: "claude-sonnet-5-5", input: []schemas.ResponsesMessage{cited}, want: "tool"},
+		{name: "anthropic", provider: schemas.Anthropic, model: "claude-sonnet-5-5", input: []schemas.ResponsesMessage{plain}, want: "native"},
+		{name: "anthropic with citations drops the schema", provider: schemas.Anthropic, model: "claude-sonnet-5-5", input: []schemas.ResponsesMessage{cited}, want: "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			build := func(optIn bool) []byte {
+				req := &schemas.BifrostResponsesRequest{
+					Provider: tc.provider,
+					Model:    tc.model,
+					Input:    tc.input,
+					Params:   &schemas.ResponsesParameters{Text: makeResponsesTextFormat("my_schema")},
+				}
+				ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+				if tc.noPrefill {
+					ctx.SetValue(schemas.BifrostContextKeySupportsAssistantPrefill, false)
+				}
+				if tc.forceTool {
+					ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputForceTool)
+				}
+				body, bifrostErr := BuildAnthropicResponsesRequestBody(ctx, req, AnthropicRequestBuildConfig{
+					Provider: tc.provider, Model: tc.model, NativeStructuredOutput: optIn,
+				})
+				if bifrostErr != nil {
+					t.Fatalf("build failed: %s", bifrostErr.GetErrorString())
+				}
+				return body
+			}
+			body := build(tc.optIn)
+			requireStructuredOutputShape(t, body, "bf_so_my_schema", tc.want)
+			if off := build(false); tc.optIn && tc.want == "tool" && string(off) != string(body) {
+				t.Errorf("an opted-in request that keeps the tool must be built as it is without the opt-in\nopt-in:  %s\nopt-out: %s", body, off)
+			}
+		})
 	}
 }
 
@@ -1399,12 +1497,26 @@ func TestToAnthropicResponsesRequest_PerMessageEffortSurvivesTextFallbacks(t *te
 
 	t.Run("unsupported surface emits no override on the hoist", func(t *testing.T) {
 		t.Parallel()
-		msgs, wire, _ := convert(t, schemas.Vertex, `[
+		var input []schemas.ResponsesMessage
+		if err := schemas.Unmarshal([]byte(`[
 			{"type":"message","role":"system","content":"Be terse.","output_config":{"effort":"low"}},
 			{"type":"message","role":"user","content":"Say hello."}
-		]`)
+		]`), &input); err != nil {
+			t.Fatalf("decode neutral input: %v", err)
+		}
+		// Bedrock rejects per-message effort on Opus 5 ("Extra inputs are not permitted").
+		out, err := ToAnthropicResponsesRequest(effortTestCtx(t), &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock,
+			Model:    "global.anthropic.claude-opus-5",
+			Input:    input,
+			Params:   &schemas.ResponsesParameters{MaxOutputTokens: schemas.Ptr(128)},
+		})
+		if err != nil {
+			t.Fatalf("ToAnthropicResponsesRequest: %v", err)
+		}
+		msgs, wire := jsonArrayOfObjects(t, out.Messages)
 		if len(msgs) != 1 || msgs[0]["role"] != "user" {
-			t.Fatalf("Vertex must receive only the user turn: %s", wire)
+			t.Fatalf("Bedrock Opus 5 must receive only the user turn: %s", wire)
 		}
 	})
 }
@@ -1430,6 +1542,106 @@ func TestAnthropicRoundTrip_PerMessageEffortDroppedWhenModelLacksSupport(t *test
 	}
 	if out.OutputConfig == nil || out.OutputConfig.Effort == nil || *out.OutputConfig.Effort != "high" {
 		t.Errorf("top-level output_config.effort = %v, want high (unchanged)", out.OutputConfig)
+	}
+}
+
+// TestBuildAnthropicResponsesRequestBody_PerMessageEffortInEffect drives the typed builder
+// (Anthropic, Vertex, Foundry, Mantle and Bedrock InvokeModel all build through it) with what
+// Pi sends: the top level pinned to "low" for caching and the active level in a trailing
+// effort-only message. A pair that takes per-message effort gets the marker and the pinned top
+// level untouched; any other pair runs the reply at the marker's level, not at "low".
+func TestBuildAnthropicResponsesRequestBody_PerMessageEffortInEffect(t *testing.T) {
+	t.Parallel()
+	pi := func(model, topLevel, thinking string) string {
+		top := ""
+		if topLevel != "" {
+			top = `"output_config":{"effort":"` + topLevel + `"},`
+		}
+		return `{"model":"` + model + `","max_tokens":1024,"thinking":` + thinking + `,` + top +
+			`"messages":[{"role":"user","content":"Review this diff."},{"role":"system","content":[],"output_config":{"effort":"xhigh"}}]}`
+	}
+	const adaptive = `{"type":"adaptive"}`
+	for _, tc := range []struct {
+		name       string
+		provider   schemas.ModelProvider
+		model      string
+		body       string
+		wantTop    string
+		wantMarker bool
+	}{
+		{"anthropic opus 5.5 forwards the marker", schemas.Anthropic, "claude-opus-5-5", pi("claude-opus-5-5", "low", adaptive), "low", true},
+		{"anthropic haiku 5.5 forwards the marker", schemas.Anthropic, "claude-haiku-5-5", pi("claude-haiku-5-5", "low", adaptive), "low", true},
+		{"vertex opus 5.5 forwards the marker", schemas.Vertex, "claude-opus-5-5", pi("claude-opus-5-5", "low", adaptive), "low", true},
+		{"azure sonnet 5.5 forwards the marker", schemas.Azure, "claude-sonnet-5-5", pi("claude-sonnet-5-5", "low", adaptive), "low", true},
+		{"bedrock invoke opus 5.5 forwards the marker", schemas.Bedrock, "global.anthropic.claude-opus-5-5", pi("global.anthropic.claude-opus-5-5", "low", adaptive), "low", true},
+		{"bedrock invoke opus 5 runs at the marker's level", schemas.Bedrock, "global.anthropic.claude-opus-5", pi("global.anthropic.claude-opus-5", "low", adaptive), "xhigh", false},
+		{"mantle opus 5 runs at the marker's level", schemas.BedrockMantle, "anthropic.claude-opus-5", pi("anthropic.claude-opus-5", "low", adaptive), "xhigh", false},
+		{"anthropic fable 5 runs at the marker's level", schemas.Anthropic, "claude-fable-5", pi("claude-fable-5", "low", adaptive), "xhigh", false},
+		// Opus 4.6 has no xhigh: the moved level snaps onto its ladder (ties round up), never past it.
+		{"anthropic opus 4.6 snaps the marker's level onto its ladder", schemas.Anthropic, "claude-opus-4-6", pi("claude-opus-4-6", "low", adaptive), "max", false},
+		// The caller sent no top-level effort, so the native-surface restore clears the
+		// converter's default; the marker's level must survive that.
+		{"no top-level effort still runs at the marker's level", schemas.Anthropic, "claude-fable-5", pi("claude-fable-5", "", adaptive), "xhigh", false},
+		{"thinking disabled keeps the request-level effort", schemas.Bedrock, "global.anthropic.claude-opus-5", pi("global.anthropic.claude-opus-5", "low", `{"type":"disabled"}`), "low", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := effortTestCtx(t)
+			req := decodeAnthropicMessagesBody(t, tc.body).ToBifrostResponsesRequest(ctx)
+			req.Provider = tc.provider
+			req.Model = tc.model
+			out, bifrostErr := BuildAnthropicResponsesRequestBody(ctx, req, AnthropicRequestBuildConfig{Provider: tc.provider})
+			if bifrostErr != nil {
+				t.Fatalf("BuildAnthropicResponsesRequestBody: %v", bifrostErr.Error)
+			}
+			if got := providerUtils.GetJSONField(out, "output_config.effort").String(); got != tc.wantTop {
+				t.Errorf("top-level output_config.effort = %q, want %q; body=%s", got, tc.wantTop, out)
+			}
+			msgs := providerUtils.GetJSONField(out, "messages").Array()
+			hasMarker := len(msgs) == 2 && msgs[1].Get("output_config.effort").String() == "xhigh"
+			if hasMarker != tc.wantMarker || (!tc.wantMarker && len(msgs) != 1) {
+				t.Errorf("messages = %s, want marker forwarded = %v", providerUtils.GetJSONField(out, "messages").Raw, tc.wantMarker)
+			}
+		})
+	}
+}
+
+// BenchmarkHoistPerMessageEffort measures what the typed builder's hoist costs per request:
+// every Claude request without markers, and Pi's markers on a host that forwards them
+// natively and on one where the level is moved to the top level.
+func BenchmarkHoistPerMessageEffort(b *testing.B) {
+	history := func(turns int, markers bool) []schemas.ResponsesMessage {
+		var input []schemas.ResponsesMessage
+		for i := range turns {
+			if markers {
+				input = append(input, schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleSystem), Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{}}, OutputConfig: &schemas.ResponsesMessageOutputConfig{Effort: new("high")}})
+			}
+			input = append(input,
+				schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleAssistant), Content: &schemas.ResponsesMessageContent{ContentStr: new(fmt.Sprintf("reply %d", i))}},
+				schemas.ResponsesMessage{Type: new(schemas.ResponsesMessageTypeMessage), Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new(fmt.Sprintf("turn %d", i))}},
+			)
+		}
+		return input
+	}
+	for _, tc := range []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+		markers  bool
+	}{
+		{"no_marker_bedrock_sonnet_4_6", schemas.Bedrock, "global.anthropic.claude-sonnet-4-6", false},
+		{"pi_markers_vertex_sonnet_5_5_native", schemas.Vertex, "claude-sonnet-5-5", true},
+		{"pi_markers_bedrock_sonnet_5_5_hoisted", schemas.Bedrock, "global.anthropic.claude-sonnet-5-5", true},
+	} {
+		for _, turns := range []int{100, 1000} {
+			input := history(turns, tc.markers)
+			b.Run(fmt.Sprintf("%s_%d_items", tc.name, len(input)), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					hoistPerMessageEffort(&AnthropicMessageRequest{}, input, tc.provider, tc.model)
+				}
+			})
+		}
 	}
 }
 
@@ -2659,7 +2871,7 @@ func TestServerToolCacheControlStripLeavesSourceUnchanged(t *testing.T) {
 	strippedForVertex := func(t *testing.T, tools []AnthropicTool) {
 		t.Helper()
 		req := &AnthropicMessageRequest{Model: model, Tools: tools}
-		stripUnsupportedAnthropicFields(req, schemas.Vertex, model)
+		stripUnsupportedAnthropicFields(req, schemas.Vertex, model, false)
 		if cc := req.Tools[0].CacheControl; cc != nil && cc.Scope != nil {
 			t.Fatalf("precondition: Vertex strip kept the scope %q", *cc.Scope)
 		}
@@ -5159,7 +5371,166 @@ func reasoningFieldValue(t *testing.T, field reflect.StructField, variant int) r
 		return reflect.ValueOf(new(variant))
 	case reflect.TypeOf((*schemas.ReasoningBlockBinding)(nil)):
 		return reflect.ValueOf(&schemas.ReasoningBlockBinding{PrefixMismatchBehavior: new(fmt.Sprintf("binding-%d", variant))})
+	case reflect.TypeOf((*schemas.ResponsesReasoningExperimental)(nil)):
+		return reflect.ValueOf(&schemas.ResponsesReasoningExperimental{Persistent: &schemas.ResponsesReasoningPersistent{Deadline: new(fmt.Sprintf("deadline-%d", variant))}})
 	}
 	t.Fatalf("cannot fill %s (%s): add it here, to copyResponsesReasoning and to neutralReasoningUnchanged", field.Name, field.Type)
 	return reflect.Value{}
+}
+
+// TestToAnthropicResponsesResponse_TrailingSignatureAfterText: a signature-only reasoning block that
+// follows the answer's text with nothing after it is left out, so the answer ends in its text, as the stream
+// drops it. One with more thinking or content after it, and one with no text before it, are kept in order.
+func TestToAnthropicResponsesResponse_TrailingSignatureAfterText(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{
+			name:    "a signature after the text is left out",
+			content: `[{"type":"text","text":"Hello."},{"type":"redacted_thinking","data":"sig1"}]`,
+			want:    "text",
+		},
+		{
+			name:    "several signatures after the text are left out",
+			content: `[{"type":"thinking","thinking":"th0 plan","signature":"sig0"},{"type":"text","text":"Hello."},{"type":"redacted_thinking","data":"sig1"},{"type":"redacted_thinking","data":"sig2"}]`,
+			want:    "thinking:th0 plan,text",
+		},
+		{
+			name:    "a signature followed by thinking stays",
+			content: `[{"type":"text","text":"Part one."},{"type":"redacted_thinking","data":"sig1"},{"type":"thinking","thinking":"th2 plan part two","signature":"sig2"}]`,
+			want:    "text,redacted_thinking,thinking:th2 plan part two",
+		},
+		{
+			name:    "a signature with no text before it stays",
+			content: `[{"type":"redacted_thinking","data":"sig1"}]`,
+			want:    "redacted_thinking",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp AnthropicMessageResponse
+			if err := json.Unmarshal([]byte(`{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-6",
+"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":10},"content":`+tc.content+`}`), &resp); err != nil {
+				t.Fatalf("unmarshal response: %v", err)
+			}
+			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+			back := ToAnthropicResponsesResponse(ctx, resp.ToBifrostResponsesResponse(ctx))
+			if got := strings.Join(thinkingAwareBlockTypes(back.Content), ","); got != tc.want {
+				t.Fatalf("/anthropic/v1/messages response content\n got: %s\nwant: %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// trailingReasoningAnswer is an answer whose text is followed by the given reasoning items.
+func trailingReasoningAnswer(reasoning ...schemas.ResponsesMessage) *schemas.BifrostResponsesResponse {
+	return &schemas.BifrostResponsesResponse{ID: schemas.Ptr("resp_1"), Model: "gpt-5", Output: append([]schemas.ResponsesMessage{{
+		ID: schemas.Ptr("msg_1"), Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+			Type: schemas.ResponsesOutputMessageContentTypeText, Text: schemas.Ptr("Hello."),
+		}}},
+	}}, reasoning...)}
+}
+
+// reasoningItem is a reasoning item with the given encrypted content and, when summary is not empty, a visible
+// summary.
+func reasoningItem(id, summary, encrypted string) schemas.ResponsesMessage {
+	reasoning := &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}}
+	if summary != "" {
+		reasoning.Summary = append(reasoning.Summary, schemas.ResponsesReasoningSummary{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: summary})
+	}
+	if encrypted != "" {
+		reasoning.EncryptedContent = &encrypted
+	}
+	return schemas.ResponsesMessage{ID: &id, Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning), ResponsesReasoning: reasoning}
+}
+
+// TestTrailingReasoningEndsAlikeStreamedAndUnary: reasoning after the answer's text ends the answer the same
+// way in the stream and in the unary answer. Encrypted content stays when its own item has a visible summary,
+// and is left out when the item holds nothing else.
+func TestTrailingReasoningEndsAlikeStreamedAndUnary(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		reasoning []schemas.ResponsesMessage
+		late      bool // the first reasoning item's encrypted content is only in the stream's output_item.done
+		want      string
+	}{
+		{"a summary with encrypted content", []schemas.ResponsesMessage{reasoningItem("rs_1", "plan", "enc1")}, false, "text,thinking,redacted_thinking"},
+		{"encrypted content alone", []schemas.ResponsesMessage{reasoningItem("rs_1", "", "enc1")}, false, "text"},
+		{"a summary with encrypted content, then encrypted content alone",
+			[]schemas.ResponsesMessage{reasoningItem("rs_1", "plan", "enc1"), reasoningItem("rs_2", "", "enc2")}, false, "text,thinking,redacted_thinking"},
+		{"a summary alone, then encrypted content alone",
+			[]schemas.ResponsesMessage{reasoningItem("rs_1", "plan", ""), reasoningItem("rs_2", "", "enc2")}, false, "text,thinking"},
+		{"encrypted content alone, then a summary with encrypted content",
+			[]schemas.ResponsesMessage{reasoningItem("rs_1", "", "enc1"), reasoningItem("rs_2", "plan", "enc2")}, false, "text,redacted_thinking,thinking,redacted_thinking"},
+		{"encrypted content alone at the end of its item", []schemas.ResponsesMessage{reasoningItem("rs_1", "", "enc1")}, true, "text"},
+		{"encrypted content alone at the end of its item, then a summary with encrypted content",
+			[]schemas.ResponsesMessage{reasoningItem("rs_1", "", "enc1"), reasoningItem("rs_2", "plan", "enc2")}, true, "text,redacted_thinking,thinking,redacted_thinking"},
+		{"a summary with encrypted content at the end of its item", []schemas.ResponsesMessage{reasoningItem("rs_1", "plan", "enc1")}, true, "text,thinking,redacted_thinking"},
+		{"neither", []schemas.ResponsesMessage{reasoningItem("rs_1", "", "")}, false, "text"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answer := trailingReasoningAnswer(tc.reasoning...)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			var unary []string
+			for _, block := range ToAnthropicResponsesResponse(ctx, answer).Content {
+				unary = append(unary, string(block.Type))
+			}
+			if got := strings.Join(unary, ","); got != tc.want {
+				t.Errorf("unary blocks %s, want %s", got, tc.want)
+			}
+
+			streamCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			streamCtx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+			var streamed []string
+			send := func(event *schemas.BifrostResponsesStreamResponse) {
+				for _, frame := range ToAnthropicResponsesStreamResponse(streamCtx, event) {
+					if frame != nil && frame.Type == AnthropicStreamEventTypeContentBlockStart {
+						streamed = append(streamed, string(frame.ContentBlock.Type))
+					}
+				}
+			}
+			for i := range answer.Output {
+				item := &answer.Output[i]
+				added := *item
+				if tc.late && i == 1 {
+					added = reasoningItem(*item.ID, "", "")
+				}
+				send(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: &i, ItemID: item.ID, Item: &added})
+				if i == 0 {
+					send(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, OutputIndex: &i, ItemID: item.ID,
+						ContentIndex: schemas.Ptr(0), Delta: schemas.Ptr("Hello.")})
+				}
+				send(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemDone, OutputIndex: &i, ItemID: item.ID, Item: item})
+			}
+			send(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted, Response: answer})
+			if got := strings.Join(streamed, ","); got != tc.want {
+				t.Errorf("streamed blocks %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// BenchmarkToAnthropicResponsesResponse_TrailingReasoning measures a unary answer with no reasoning, with a
+// signature-only item after its text, and with a summary and encrypted content after its text.
+func BenchmarkToAnthropicResponsesResponse_TrailingReasoning(b *testing.B) {
+	for _, bc := range []struct {
+		name   string
+		answer *schemas.BifrostResponsesResponse
+	}{
+		{"text_only", trailingReasoningAnswer()},
+		{"signature_after_text", trailingReasoningAnswer(reasoningItem("rs_1", "", "enc1"))},
+		{"summary_and_encrypted_after_text", trailingReasoningAnswer(reasoningItem("rs_1", "plan", "enc1"))},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			b.ReportAllocs()
+			for b.Loop() {
+				ToAnthropicResponsesResponse(ctx, bc.answer)
+			}
+		})
+	}
 }
