@@ -32907,3 +32907,33 @@ func TestMergeMCPConfig_SQLite_RemovedTLSBlockTurnsInsecureSkipVerifyOff(t *test
 	require.True(t, row.AllowByDefault)
 	require.Nil(t, row.TLSConfig)
 }
+
+func TestMergeMCPConfig_SQLite_FileTLSConfigSurvivesAnEditOfAnotherField(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	for _, tc := range mcpHashFieldCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			store := createTestSQLiteConfigStore(t, t.TempDir())
+			declared := func() *schemas.MCPClientConfig {
+				c := hashFieldClient()
+				c.TLSConfig = &schemas.MCPTLSConfig{InsecureSkipVerify: true, CACertPEM: schemas.NewSecretVar("-----BEGIN CERTIFICATE-----file-ca")}
+				return c
+			}
+			mergeMCPConfigIntoStore(t, store, declared())
+			row, err := store.GetMCPClientByName(ctx, "echo_http")
+			require.NoError(t, err)
+			require.NotNil(t, row.TLSConfig)
+
+			file := declared()
+			tc.edit(file)
+			mergeMCPConfigIntoStore(t, store, file)
+
+			row, err = store.GetMCPClientByName(ctx, "echo_http")
+			require.NoError(t, err)
+			tc.check(t, *row)
+			require.NotNil(t, row.TLSConfig, "an edit of %s must keep the tls_config the file declares", tc.name)
+			require.True(t, row.TLSConfig.InsecureSkipVerify)
+			require.Equal(t, "-----BEGIN CERTIFICATE-----file-ca", row.TLSConfig.CACertPEM.GetValue())
+		})
+	}
+}
