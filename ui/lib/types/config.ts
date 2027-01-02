@@ -145,6 +145,7 @@ export interface VertexKeyConfig {
 	auth_credentials?: SecretVar;
 	force_single_region?: boolean;
 	use_session_routing?: boolean;
+	use_native_structured_output?: boolean;
 	aws_workload_identity?: VertexAWSWorkloadIdentityConfig;
 	batch_gcs_config?: BatchGCSConfig;
 }
@@ -168,6 +169,7 @@ export const DefaultVertexKeyConfig: VertexKeyConfig = {
 	auth_credentials: { value: "", ref: "" },
 	force_single_region: false,
 	use_session_routing: false,
+	use_native_structured_output: false,
 } as const satisfies Required<Omit<VertexKeyConfig, "aws_workload_identity" | "batch_gcs_config">>;
 
 export interface S3BucketConfig {
@@ -672,6 +674,7 @@ export interface CustomProviderConfig {
 // OpenAIConfig holds OpenAI-specific provider configuration.
 export interface OpenAIConfig {
 	disable_store?: boolean;
+	exclude_chatgpt_passthrough_from_limits?: boolean;
 }
 
 // CacheControlInjectionPoint names one place to add a cache breakpoint.
@@ -706,6 +709,14 @@ export interface InjectedTool {
 export interface PassthroughRouteRule {
 	methods?: string[];
 	path: string;
+}
+
+// What happens to the upstream call when the client disconnects; absent means cancel.
+export type ClientDisconnectMode = "cancel" | "complete" | "complete_if_billed";
+
+export interface ClientDisconnectPolicy {
+	unary?: ClientDisconnectMode;
+	stream?: ClientDisconnectMode;
 }
 
 // PassthroughPolicy limits the routes a provider's passthrough endpoint forwards. Absent
@@ -743,6 +754,7 @@ export interface ModelProviderConfig {
 	prompt_cache?: PromptCacheConfig;
 	injected_tools?: InjectedTool[] | null;
 	passthrough?: PassthroughPolicy | null;
+	on_client_disconnect?: ClientDisconnectPolicy | null;
 	status?: "unknown" | "success" | "list_models_failed";
 	description?: string;
 }
@@ -777,6 +789,7 @@ export interface AddProviderRequest {
 	prompt_cache?: PromptCacheConfig;
 	injected_tools?: InjectedTool[] | null;
 	passthrough?: PassthroughPolicy | null;
+	on_client_disconnect?: ClientDisconnectPolicy | null;
 }
 
 // UpdateProviderRequest matching Go's UpdateProviderRequest
@@ -795,6 +808,7 @@ export interface UpdateProviderRequest {
 	prompt_cache?: PromptCacheConfig;
 	injected_tools?: InjectedTool[] | null;
 	passthrough?: PassthroughPolicy | null;
+	on_client_disconnect?: ClientDisconnectPolicy | null;
 }
 
 export interface CreateProviderKeyRequest extends ModelProviderKey {}
@@ -1009,6 +1023,9 @@ export interface CoreConfig {
 	enforce_auth_on_inference: boolean;
 	dual_credential_conflict_behavior?: "error" | "prefer_vk" | "prefer_idp";
 	safeguards_classifier?: SafeguardsClassifier | null;
+	// Thresholds for gateway review, 1 to 100; null or unset means 50.
+	safeguards_classifier_threshold?: number | null;
+	safeguards_reviewer_threshold?: number | null;
 	extra_fields_placement?: "body" | "headers";
 	allowed_origins: string[];
 	allowed_headers: string[];
@@ -1028,7 +1045,9 @@ export interface CoreConfig {
 	bifrost_mcp_allow_writes?: boolean;
 	mcp_code_mode_limits?: MCPCodeModeLimits;
 	mcp_enable_temp_token_auth: boolean;
+	mcp_last_user_credential: boolean;
 	mcp_oauth_private_allowlist?: string[];
+	mcp_oauth_return_url_allowlist?: string[];
 	a2a_private_allowlist?: string[];
 	async_job_result_ttl: number;
 	required_headers: string[];

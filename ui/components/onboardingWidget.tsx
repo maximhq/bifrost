@@ -1,8 +1,8 @@
 import { useTranslation } from "react-i18next";
-import { Calendar } from "@/components/ui/calendar";
 import { Card, CardContent, CardFooter, CardHeader } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Skeleton } from "@/components/ui/skeleton";
 import {
 	HIDDEN_UNTIL_NAV_COOKIE,
 	METADATA_DISMISSED_KEY,
@@ -12,15 +12,17 @@ import {
 	useOnboardingChecklist,
 	type OnboardingStep as Step,
 } from "@/hooks/useOnboardingChecklist";
-import { getErrorMessage, useLazyGetCoreConfigQuery } from "@/lib/store";
-import { useUpdateClientMetadataMutation } from "@/lib/store/apis/configApi";
+import { getErrorMessage } from "@/lib/store/apis/baseApi";
+import { useLazyGetCoreConfigQuery, useUpdateClientMetadataMutation } from "@/lib/store/apis/configApi";
 import { cn } from "@/lib/utils";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import type confetti from "canvas-confetti";
 import { AlertTriangle, ChevronRight, Minus, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useCookies } from "react-cookie";
 import { toast } from "sonner";
+
+const Calendar = lazy(() => import("@/components/ui/calendar").then((mod) => ({ default: mod.Calendar })));
 
 const MAX_SNOOZE_DAYS = 14;
 
@@ -403,14 +405,16 @@ export default function OnboardingWidget() {
 									</button>
 								</div>
 							) : (
-								<Calendar
-									mode="single"
-									autoFocus
-									defaultMonth={addDaysFromToday(1)}
-									disabled={{ before: addDaysFromToday(1), after: addDaysFromToday(MAX_SNOOZE_DAYS) }}
-									onSelect={(date) => date && handleRemindAt(date)}
-									className="p-0"
-								/>
+								<Suspense fallback={<Skeleton className="h-[252px] w-full" />}>
+									<Calendar
+										mode="single"
+										autoFocus
+										defaultMonth={addDaysFromToday(1)}
+										disabled={{ before: addDaysFromToday(1), after: addDaysFromToday(MAX_SNOOZE_DAYS) }}
+										onSelect={(date) => date && handleRemindAt(date)}
+										className="p-0"
+									/>
+								</Suspense>
 							)}
 						</PopoverContent>
 					</Popover>

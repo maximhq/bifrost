@@ -570,10 +570,11 @@ func TestPostLLMHookDoesNotTrackABackgroundResponseCreatedThroughPassthrough(t *
 	assert.Empty(t, reporter.all(), "and no later read charges it")
 }
 
-// The docs also say a streamed or WebSocket background create the client disconnected from is not
-// charged. Such a create is charged from its own stream when it runs to the end; one that stops on
-// a queued event is never tracked, so no later read charges it.
-func TestPostLLMHookDoesNotTrackAStreamedOrWebSocketBackgroundCreate(t *testing.T) {
+// A streamed or WebSocket background create is charged from its own stream when it runs to the end.
+// One whose last chunk is a queued event reports no response to settle, so it is not tracked and no
+// later read charges it. A stream that ends in an error reporting its response is tracked instead
+// (TestPostLLMHookChargesABackgroundResponseOnceWhenItsStreamBreaks).
+func TestPostLLMHookDoesNotTrackABackgroundCreateWhoseStreamReportsNoResponse(t *testing.T) {
 	for _, requestType := range []schemas.RequestType{schemas.ResponsesStreamRequest, schemas.WebSocketResponsesRequest} {
 		t.Run(string(requestType), func(t *testing.T) {
 			plugin, bs, reporter := newBackgroundResponsePlugin(t)
@@ -605,6 +606,134 @@ func TestPostLLMHookDoesNotTrackAStreamedOrWebSocketBackgroundCreate(t *testing.
 			assert.Empty(t, reporter.all(), "and no later read charges it")
 		})
 	}
+}
+
+// sendBrokenResponsesStream drives a background Responses create on provider whose stream ends in an
+// error through the plugin the way the gateway does. The error is the stream's final chunk and
+// reports run, the stored run the stream started, as the provider hands it over, with billed, the
+// usage the stream was charged for, when it was charged any. providerCall runs between the two hooks.
+func sendBrokenResponsesStream(t *testing.T, plugin *LoggerPlugin, requestID string, provider schemas.ModelProvider, run *schemas.BifrostPassthroughJob, billed *schemas.BifrostLLMUsage, providerCall func(ctx *schemas.BifrostContext)) {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
+	ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, "key-"+requestID)
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-"+requestID)
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, []string{"budget-" + requestID})
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, []string{"rl-" + requestID})
+	_, _, err := plugin.PreLLMHook(ctx, &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesStreamRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: provider, Model: testBackgroundModel,
+			Params: &schemas.ResponsesParameters{Background: new(true)}},
+	})
+	require.NoError(t, err)
+	if providerCall != nil {
+		providerCall(ctx)
+	}
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	_, _, err = plugin.PostLLMHook(ctx, nil, &schemas.BifrostError{
+		StatusCode: new(502),
+		Error:      &schemas.ErrorField{Message: schemas.ErrProviderStreamTruncated},
+		ExtraFields: schemas.BifrostErrorExtraFields{
+			RequestType: schemas.ResponsesStreamRequest,
+			Provider:    provider,
+			RoutingInfo: schemas.RoutingInfo{Provider: provider, Model: testBackgroundModel},
+			BilledUsage: billed,
+			ProviderJob: run,
+		},
+	})
+	require.NoError(t, err)
+}
+
+// A background create keeps running when its stream breaks or its client leaves, and is charged
+// once, the same as a unary background create. The error that ends the stream records the response
+// with the tool settings its create kept, the stream's own row charges nothing, and the first read
+// that finds the response finished charges the limits the create was admitted under. A stream that
+// was already charged usage of its own was charged from it: its response is not recorded, and no
+// later read charges it again.
+func TestPostLLMHookChargesABackgroundResponseOnceWhenItsStreamBreaks(t *testing.T) {
+	const settings = `{"tools":[{"type":"image_generation","model":"gpt-image-1-mini"}]}`
+	// started is the background response a stream reports when it ends before the response does.
+	started := func(id string) *schemas.BifrostPassthroughJob {
+		return &schemas.BifrostPassthroughJob{ID: id, Status: "queued", Created: true, PollPath: "/v1/responses/" + id}
+	}
+
+	t.Run("the stream charged nothing", func(t *testing.T) {
+		plugin, bs, reporter := newBackgroundResponsePlugin(t)
+		sendBrokenResponsesStream(t, plugin, "req-bgs-create", schemas.OpenAI, started("resp_bgs"), nil, func(ctx *schemas.BifrostContext) {
+			ctx.SetValue(schemas.BifrostContextKeyResponsesToolPricingContext, settings)
+		})
+
+		job, err := bs.GetProviderJob(context.Background(), responseJobID("resp_bgs"))
+		require.NoError(t, err, "the broken stream records its response as a background response")
+		assert.Equal(t, cstables.ProviderJobKindResponse, job.Kind)
+		assert.Equal(t, testBackgroundModel, job.Model)
+		assert.Equal(t, "queued", job.ProviderStatus)
+		assert.Equal(t, cstables.ProviderJobAccountingStatusPending, job.AccountingStatus)
+		assert.Equal(t, "key-req-bgs-create", job.SelectedKeyID)
+		require.NotNil(t, job.VirtualKeyID)
+		assert.Equal(t, "vk-req-bgs-create", *job.VirtualKeyID)
+		require.NotNil(t, job.SourceLogID)
+		assert.Equal(t, "req-bgs-create", *job.SourceLogID)
+		require.NotNil(t, job.NextCheckAt, "an unfinished response is left due for the sweeper")
+		require.NotNil(t, job.Params, "the tool settings the create kept are saved with the job")
+		assert.JSONEq(t, settings, *job.Params)
+		_, asInteraction := bs.jobs[cstables.ProviderJobID(cstables.ProviderJobKindInteraction, string(schemas.OpenAI), "resp_bgs")]
+		assert.False(t, asInteraction, "a background response is not recorded as an interaction")
+		assert.Empty(t, reporter.all(), "the broken stream charges nothing for the response")
+
+		sendResponsesCall(t, plugin, "req-bgs-poll-1", schemas.ResponsesRetrieveRequest, responseObject("resp_bgs", "completed", 42000, 9000))
+		reports := reporter.all()
+		require.Len(t, reports, 1, "the first read that finds the response finished charges it")
+		assert.Equal(t, int64(51000), reports[0].TokensUsed)
+		assert.InDelta(t, backgroundCost(42000, 9000), reports[0].Cost, 1e-9)
+		assert.Equal(t, []string{"budget-req-bgs-create"}, reports[0].BudgetIDs, "the create's budgets are charged, not the reader's")
+		assert.Equal(t, []string{"rl-req-bgs-create"}, reports[0].RateLimitIDs)
+		assert.True(t, reports[0].SkipRequestCount, "the stream already counted as the request")
+
+		sendResponsesCall(t, plugin, "req-bgs-poll-2", schemas.ResponsesRetrieveRequest, responseObject("resp_bgs", "completed", 42000, 9000))
+		assert.Len(t, reporter.all(), 1, "a later read charges nothing more")
+		require.NoError(t, plugin.Cleanup())
+
+		row, err := plugin.store.FindByID(context.Background(), responseSettlementID("resp_bgs"))
+		require.NoError(t, err, "the response's cost row is written")
+		require.NotNil(t, row.Cost)
+		assert.InDelta(t, backgroundCost(42000, 9000), *row.Cost, 1e-9)
+		require.NotNil(t, row.ParentRequestID)
+		assert.Equal(t, "req-bgs-create", *row.ParentRequestID, "the cost sits under the stream that created the response")
+		stream, err := plugin.store.FindByID(context.Background(), "req-bgs-create")
+		require.NoError(t, err)
+		assert.True(t, stream.Cost == nil || *stream.Cost == 0, "the stream's row carries no cost of its own: cost=%v", stream.Cost)
+	})
+
+	t.Run("the stream charged usage of its own", func(t *testing.T) {
+		plugin, bs, reporter := newBackgroundResponsePlugin(t)
+		sendBrokenResponsesStream(t, plugin, "req-bgs-billed", schemas.OpenAI, started("resp_bgs_billed"),
+			&schemas.BifrostLLMUsage{PromptTokens: 1000, CompletionTokens: 100, TotalTokens: 1100}, nil)
+		sendResponsesCall(t, plugin, "req-bgs-billed-poll", schemas.ResponsesRetrieveRequest, responseObject("resp_bgs_billed", "completed", 42000, 9000))
+		require.NoError(t, plugin.Cleanup())
+
+		_, tracked := bs.jobs[responseJobID("resp_bgs_billed")]
+		assert.False(t, tracked, "a stream charged usage of its own does not record its response")
+		assert.Empty(t, reporter.all(), "no read charges the response again")
+		stream, err := plugin.store.FindByID(context.Background(), "req-bgs-billed")
+		require.NoError(t, err)
+		require.NotNil(t, stream.Cost, "the stream's row carries the usage it was charged")
+		assert.InDelta(t, backgroundCost(1000, 100), *stream.Cost, 1e-9)
+	})
+
+	// A stored interaction a stream leaves running is read back at its own path, and stays with
+	// interaction accounting.
+	t.Run("an interaction stays an interaction", func(t *testing.T) {
+		plugin, bs, _ := newBackgroundResponsePlugin(t)
+		sendBrokenResponsesStream(t, plugin, "req-int-create", schemas.Gemini,
+			&schemas.BifrostPassthroughJob{ID: "v1_int", Status: "in_progress", Created: true, PollPath: "/interactions/v1_int"}, nil, nil)
+		require.NoError(t, plugin.Cleanup())
+
+		_, asInteraction := bs.jobs[cstables.ProviderJobID(cstables.ProviderJobKindInteraction, string(schemas.Gemini), "v1_int")]
+		assert.True(t, asInteraction, "the interaction is recorded for interaction accounting")
+		_, asResponse := bs.jobs[cstables.ProviderJobID(cstables.ProviderJobKindResponse, string(schemas.Gemini), "v1_int")]
+		assert.False(t, asResponse, "an interaction is not recorded as a background response")
+	})
 }
 
 // The docs also say a response Bifrost stopped polling because the provider refused it stays

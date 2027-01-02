@@ -547,13 +547,16 @@ func processGeminiStreamedFunctionCallPart(part *Part, state *GeminiResponsesStr
 		if closeResponses := state.closeTextItemIfOpen(sequenceNumber); closeResponses != nil {
 			responses = append(responses, closeResponses...)
 		}
+		toolUseID := state.assignCallID(fc)
+		// The signature goes out in a reasoning item ahead of the call, using the same allocated ID.
+		if len(part.ThoughtSignature) > 0 {
+			responses = append(responses, signatureReasoningEvents(state, sequenceNumber+len(responses), callSignatureContent(toolUseID, part.ThoughtSignature), nil)...)
+		}
 		outputIndex := state.nextOutputIndex()
-		toolUseID := upstreamCallID(fc.ID, fc.Name, state.callIDTaken)
 		itemID := "fc_" + schemas.GetRandomString(50)
 		state.ItemIDs[outputIndex] = itemID
 		state.ToolCallIDs[outputIndex] = toolUseID
 		state.ToolCallNames[outputIndex] = fc.Name
-		toolUseID = joinThoughtSignature(toolUseID, part.ThoughtSignature)
 		call.begin(outputIndex, toolUseID, fc.Name)
 		call.itemID = itemID
 		state.HasStartedToolCall = true

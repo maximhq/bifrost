@@ -31,19 +31,35 @@ const TimeFilterPages = new Set([
 	"/workspace/relay-logs",
 ]);
 
+/**
+ * Extracts only the time-filter query params (`start_time`, `end_time`, `period`)
+ * when on a page that carries them across navigation. Returning a normalized
+ * string lets the sidebar ignore unrelated query-param updates (pagination,
+ * filters, selected_log, tabs).
+ */
+export const selectTimeFilterSearch = (pathname: string, searchStr?: string): string => {
+	if (!TimeFilterPages.has(pathname) || !searchStr) return "";
+	const currentParams = new URLSearchParams(searchStr);
+	const startTime = currentParams.get("start_time");
+	const endTime = currentParams.get("end_time");
+	const period = currentParams.get("period");
+	if (!((startTime && endTime) || period)) return "";
+	const params = new URLSearchParams();
+	if (startTime) params.set("start_time", startTime);
+	if (endTime) params.set("end_time", endTime);
+	if (period) params.set("period", period);
+	return params.toString();
+};
+
+export const hasTimeFilterSubItems = (item: Pick<NavItem, "subItems">): boolean =>
+	!!item.subItems?.some((sub) => TimeFilterPages.has(sub.url));
+
 export const preserveTimeFilters = (baseHref: string, subItemUrl: string, pathname: string, search: string): string => {
 	if (TimeFilterPages.has(subItemUrl) && TimeFilterPages.has(pathname)) {
-		const currentParams = new URLSearchParams(search);
-		const startTime = currentParams.get("start_time");
-		const endTime = currentParams.get("end_time");
-		const period = currentParams.get("period");
-		if ((startTime && endTime) || period) {
-			const params = new URLSearchParams();
-			if (startTime) params.set("start_time", startTime);
-			if (endTime) params.set("end_time", endTime);
-			if (period) params.set("period", period);
+		const timeSearch = selectTimeFilterSearch(pathname, search);
+		if (timeSearch) {
 			const sep = baseHref.includes("?") ? "&" : "?";
-			return `${baseHref}${sep}${params.toString()}`;
+			return `${baseHref}${sep}${timeSearch}`;
 		}
 	}
 	return baseHref;

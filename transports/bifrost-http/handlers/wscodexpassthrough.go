@@ -736,7 +736,7 @@ func (r *codexRelay) startTurn(frame []byte) error {
 	if !ok {
 		return nil
 	}
-	passthroughReq, err := integrations.NewChatGPTCodexTurn(turnCtx, frame, r.turnHeaders)
+	passthroughReq, err := integrations.NewChatGPTCodexTurn(turnCtx, r.handler.handlerStore, frame, r.turnHeaders)
 	if err != nil {
 		cancel()
 		r.writeTurnError(lane, fasthttp.StatusBadRequest, "invalid_request_error", err.Error())
@@ -853,6 +853,9 @@ func (r *codexRelay) newTurnContext() (*schemas.BifrostContext, context.CancelFu
 	if parent, _ := turnCtx.Value(schemas.BifrostContextKeyParentRequestID).(string); parent == "" {
 		turnCtx.SetValue(schemas.BifrostContextKeyParentRequestID, r.sessionID)
 	}
+	// The turn goes to chatgpt.com, not the OpenAI provider's endpoint, so no regional uplift
+	// applies whatever base URL the provider is configured with.
+	turnCtx.SetValue(schemas.BifrostContextKeyProcessingRegion, schemas.ProcessingRegionNone)
 	// Never called with r.mu held: it takes the lock to unregister.
 	return turnCtx, func() {
 		r.mu.Lock()

@@ -8,6 +8,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -67,7 +68,7 @@ func (m *MCPManager) dialLegacyListening(ctx context.Context, config *schemas.MC
 	}
 	if err := listening.Start(m.ctx); err != nil {
 		m.closeConnHandles(nil, listening, config.Name)
-		return nil, nil, fmt.Errorf("failed to start listening transport: %w", err)
+		return nil, nil, fmt.Errorf("failed to start listening transport: %w", network.WithoutURL(err))
 	}
 	request.Params.ProtocolVersion = version
 	result, err := initializeClient(ctx, listening, request, m.maxProtocolVersionFor(config))
@@ -139,7 +140,7 @@ func (m *MCPManager) listenForToolChanges(clientID, clientName string, conn *cli
 	wait := listenRetryInitial
 	for m.isCurrentConn(clientID, conn, generation) {
 		opened := time.Now()
-		err := conn.Listen(m.ctx, filter)
+		err := network.WithoutURL(conn.Listen(m.ctx, filter))
 		if m.ctx.Err() != nil || !m.isCurrentConn(clientID, conn, generation) {
 			return
 		}

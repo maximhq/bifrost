@@ -49,9 +49,7 @@ type mockProviderManager struct {
 	access       schemas.Access
 	resolveCalls int
 	narrowCalls  int
-	// reloadNew is, for each reload, whether it was told the provider was just added.
-	reloadNew []bool
-	remove    func(context.Context, schemas.ModelProvider) error // stands in for the server's config removal
+	remove       func(context.Context, schemas.ModelProvider) error // stands in for the server's config removal
 	// live, when set, is the handler's live store, which the reloads make follow a write as the
 	// server's do (see withLiveProviders).
 	live *livestore.Store
@@ -101,8 +99,7 @@ func (m *mockProviderManager) NarrowListModelsProviders(bifrostCtx *schemas.Bifr
 }
 
 // ReloadProvider records the reload, then answers reloadErr or brings the provider's row into memory.
-func (m *mockProviderManager) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) error {
-	m.reloadNew = append(m.reloadNew, isNew)
+func (m *mockProviderManager) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, opts ...livestore.RefreshOption) error {
 	m.reloadCalls = append(m.reloadCalls, provider)
 	if m.reloadErr != nil {
 		return m.reloadErr
@@ -139,18 +136,13 @@ func (m *mockProviderManager) ReloadPricing(_ context.Context) error {
 	return m.pricingErr
 }
 
-// OnKeyAdded brings the added key's row into memory.
-func (m *mockProviderManager) OnKeyAdded(ctx context.Context, _ schemas.ModelProvider, key schemas.Key, _ ...livestore.RefreshOption) error {
+// ReloadProviderKey brings the added or updated key's row into memory.
+func (m *mockProviderManager) ReloadProviderKey(ctx context.Context, _ schemas.ModelProvider, key schemas.Key, _ ...livestore.RefreshOption) error {
 	return m.follow(ctx, livestore.Ref{Kind: livestore.KindProviderKey, ID: key.ID})
 }
 
-// OnKeyUpdated brings the updated key's row into memory.
-func (m *mockProviderManager) OnKeyUpdated(ctx context.Context, _ schemas.ModelProvider, key schemas.Key, _ ...livestore.RefreshOption) error {
-	return m.follow(ctx, livestore.Ref{Kind: livestore.KindProviderKey, ID: key.ID})
-}
-
-// OnKeyDeleted drops the key; the live store re-reads the keys that granted it.
-func (m *mockProviderManager) OnKeyDeleted(ctx context.Context, _ schemas.ModelProvider, keyID string) error {
+// RemoveProviderKey drops the key; the live store re-reads the keys that granted it.
+func (m *mockProviderManager) RemoveProviderKey(ctx context.Context, _ schemas.ModelProvider, keyID string) error {
 	if m.live == nil {
 		return nil
 	}
@@ -585,6 +577,111 @@ func TestProviderWrites_RejectMalformedInjectedTools(t *testing.T) {
 	}
 }
 
+// TestProviderWrites_RefuseADecisionsModelAsReviewer checks that both provider write paths refuse
+// a classifier pair whose reviewer is a decisions model, which cannot reason or name a rule, and
+// leave the provider as it was, while a decisions model is accepted as the classifier.
+func TestProviderWrites_RefuseADecisionsModelAsReviewer(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	const decisionsReviewer = `{"classifier": {"provider": "openai", "model": "gpt-6-luna"}, "reviewer": {"provider": "openai", "model": "gpt-6-luna"}}`
+	t.Run("add", func(t *testing.T) {
+		h := withLiveProviders(&ProviderHandler{
+			config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil),
+			manager: &mockProviderManager{},
+		})
+		ctx := newBareRequestCtx()
+		ctx.Request.SetBody([]byte(`{"provider": "mock-openai", "custom_provider_config": {"base_provider_type": "openai", "is_key_less": true}, "safeguards_classifier": ` + decisionsReviewer + `}`))
+		h.addProvider(ctx)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		require.Contains(t, string(ctx.Response.Body()), "the reviewer must be a chat model")
+		require.Empty(t, libtest.Providers(h.config), "a refused provider was stored")
+	})
+	t.Run("update", func(t *testing.T) {
+		providerManager := &mockProviderManager{}
+		h := withLiveProviders(&ProviderHandler{
+			config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
+				"mock-openai": {
+					ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4},
+					CustomProviderConfig:     &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true},
+				},
+			}, nil),
+			manager: providerManager,
+		})
+		attachBifrostClient(t, h.config)
+		ctx := newBareRequestCtx()
+		ctx.Request.Header.SetMethod(fasthttp.MethodPut)
+		ctx.Request.SetRequestURI("/api/providers/mock-openai")
+		ctx.Request.SetBody([]byte(`{"concurrency_and_buffer_size": {"concurrency": 2, "buffer_size": 4}, "custom_provider_config": {"base_provider_type": "openai", "is_key_less": true}, "safeguards_classifier": ` + decisionsReviewer + `}`))
+		ctx.SetUserValue("provider", "mock-openai")
+		h.updateProvider(ctx)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		require.Contains(t, string(ctx.Response.Body()), "the reviewer must be a chat model")
+		stored := libtest.Providers(h.config)["mock-openai"]
+		require.Equal(t, 1, stored.ConcurrencyAndBufferSize.Concurrency, "a refused update changed the provider")
+		require.Nil(t, stored.SafeguardsClassifier)
+		require.Empty(t, providerManager.reloadCalls, "a refused update reloaded the provider")
+	})
+}
+
+// TestProviderWrites_CheckThePairAgainstTheCustomConfigBeingSaved checks that a provider save
+// judges its classifier pair by the custom config the request saves for that provider, not the
+// one stored before it, on both write paths.
+func TestProviderWrites_CheckThePairAgainstTheCustomConfigBeingSaved(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	const selfReview = `{"classifier": {"provider": "mock-openai", "model": "gpt-4o-mini"}, "reviewer": {"provider": "mock-openai", "model": "gpt-4o-mini"}}`
+	const noChat = `{"base_provider_type": "openai", "is_key_less": true, "allowed_requests": {"list_models": true}}`
+	const chat = `{"base_provider_type": "openai", "is_key_less": true, "allowed_requests": {"list_models": true, "chat_completion": true}}`
+	stored := func(allowed *schemas.AllowedRequests) *ProviderHandler {
+		h := withLiveProviders(&ProviderHandler{
+			config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
+				"mock-openai": {
+					ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4},
+					CustomProviderConfig:     &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true, AllowedRequests: allowed},
+				},
+			}, nil),
+			manager: &mockProviderManager{},
+		})
+		attachBifrostClient(t, h.config)
+		return h
+	}
+	update := func(h *ProviderHandler, custom string) *fasthttp.RequestCtx {
+		ctx := newBareRequestCtx()
+		ctx.Request.Header.SetMethod(fasthttp.MethodPut)
+		ctx.Request.SetRequestURI("/api/providers/mock-openai")
+		ctx.Request.SetBody([]byte(`{"concurrency_and_buffer_size": {"concurrency": 1, "buffer_size": 4}, "custom_provider_config": ` + custom + `, "safeguards_classifier": ` + selfReview + `}`))
+		ctx.SetUserValue("provider", "mock-openai")
+		h.updateProvider(ctx)
+		return ctx
+	}
+	t.Run("an add that allows no chat cannot name itself reviewer", func(t *testing.T) {
+		h := withLiveProviders(&ProviderHandler{
+			config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil),
+			manager: &mockProviderManager{},
+		})
+		ctx := newBareRequestCtx()
+		ctx.Request.SetBody([]byte(`{"provider": "mock-openai", "custom_provider_config": ` + noChat + `, "safeguards_classifier": ` + selfReview + `}`))
+		h.addProvider(ctx)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		require.Contains(t, string(ctx.Response.Body()), "cannot")
+		require.Empty(t, libtest.Providers(h.config), "a refused provider was stored")
+	})
+	t.Run("an update that turns chat on can name itself reviewer", func(t *testing.T) {
+		h := stored(&schemas.AllowedRequests{ListModels: true})
+		ctx := update(h, chat)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		require.NotNil(t, libtest.Providers(h.config)["mock-openai"].SafeguardsClassifier, "the saved pair was not stored")
+	})
+	t.Run("an update that turns chat off cannot stay its own reviewer", func(t *testing.T) {
+		h := stored(nil)
+		ctx := update(h, noChat)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		require.Contains(t, string(ctx.Response.Body()), "cannot")
+		require.Nil(t, libtest.Providers(h.config)["mock-openai"].SafeguardsClassifier, "a refused update stored the pair")
+		require.Nil(t, libtest.Providers(h.config)["mock-openai"].CustomProviderConfig.AllowedRequests, "a refused update changed the provider")
+	})
+}
+
 // A passthrough block the typed payload would silently reshape must be rejected: a
 // misspelled or missing allowed_routes decodes to an empty list, which forwards no routes
 // at all, and a rule the matcher cannot honour would block routes without saying why.
@@ -646,6 +743,24 @@ func TestProviderWrites_RejectMalformedPassthrough(t *testing.T) {
 				t.Fatalf("rejected update reloaded the provider: %v", providerManager.reloadCalls)
 			}
 		})
+	}
+}
+
+func TestProviderWrites_RejectUnknownClientDisconnectMode(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	h := withLiveProviders(&ProviderHandler{
+		config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil),
+		manager: &mockProviderManager{},
+	})
+	ctx := newBareRequestCtx()
+	ctx.Request.SetBody([]byte(`{"provider": "mock-openai", "custom_provider_config": {"base_provider_type": "openai", "is_key_less": true}, "on_client_disconnect": {"stream": "finish"}}`))
+	h.addProvider(ctx)
+	if ctx.Response.StatusCode() != fasthttp.StatusBadRequest || !strings.Contains(string(ctx.Response.Body()), "on_client_disconnect") {
+		t.Fatalf("expected on_client_disconnect rejection, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+	if len(libtest.Providers(h.config)) != 0 {
+		t.Fatal("invalid provider was persisted")
 	}
 }
 
@@ -1071,9 +1186,9 @@ func TestUpdateProvider_BaseURLGuardComparesStoredConfigWhenAuthBypassed(t *test
 	}
 }
 
-// TestProviderWrites_TellTheReloadWhetherTheyAdded pins that the reload after an update, keyless or
-// not, is told the provider is not new, and the add endpoint's reload is told it is.
-func TestProviderWrites_TellTheReloadWhetherTheyAdded(t *testing.T) {
+// TestProviderWrites_ReloadTheProviderOnce pins that an update, keyless or not, and an add each
+// reload the provider once.
+func TestProviderWrites_ReloadTheProviderOnce(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
 
@@ -1083,10 +1198,9 @@ func TestProviderWrites_TellTheReloadWhetherTheyAdded(t *testing.T) {
 		name     string
 		provider schemas.ModelProvider
 		body     providerUpdatePayload
-		isNew    bool
 	}{
-		{name: "edit of a provider with keys", provider: schemas.OpenAI, body: providerUpdatePayload{ConcurrencyAndBufferSize: sizes}, isNew: false},
-		{name: "edit of a keyless provider", provider: "mock-openai", body: providerUpdatePayload{ConcurrencyAndBufferSize: sizes, CustomProviderConfig: keyless}, isNew: false},
+		{name: "edit of a provider with keys", provider: schemas.OpenAI, body: providerUpdatePayload{ConcurrencyAndBufferSize: sizes}},
+		{name: "edit of a keyless provider", provider: "mock-openai", body: providerUpdatePayload{ConcurrencyAndBufferSize: sizes, CustomProviderConfig: keyless}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1122,8 +1236,8 @@ func TestProviderWrites_TellTheReloadWhetherTheyAdded(t *testing.T) {
 			if ctx.Response.StatusCode() != fasthttp.StatusOK {
 				t.Fatalf("status got %d, want 200; body=%s", ctx.Response.StatusCode(), ctx.Response.Body())
 			}
-			if len(mgr.reloadNew) != 1 || mgr.reloadNew[0] != tc.isNew {
-				t.Fatalf("reloads told the provider is new: got %v, want [%v]", mgr.reloadNew, tc.isNew)
+			if len(mgr.reloadCalls) != 1 || mgr.reloadCalls[0] != tc.provider {
+				t.Fatalf("reloads got %v, want [%s]", mgr.reloadCalls, tc.provider)
 			}
 		})
 	}
@@ -1142,8 +1256,8 @@ func TestProviderWrites_TellTheReloadWhetherTheyAdded(t *testing.T) {
 	if ctx.Response.StatusCode() != fasthttp.StatusOK {
 		t.Fatalf("add status got %d, want 200; body=%s", ctx.Response.StatusCode(), ctx.Response.Body())
 	}
-	if len(mgr.reloadNew) != 1 || !mgr.reloadNew[0] {
-		t.Fatalf("an added provider's reload must be told it is new, got %v", mgr.reloadNew)
+	if len(mgr.reloadCalls) != 1 || mgr.reloadCalls[0] != "mock-new" {
+		t.Fatalf("an added provider is reloaded once, got %v", mgr.reloadCalls)
 	}
 }
 
@@ -2007,17 +2121,18 @@ func TestListModels_DecisionsBasetenListsDecisionModels(t *testing.T) {
 
 // TestListModels_DecisionsGeminiListsDecisionModels pins that decisions=true lists
 // Gemini's Decision models, which its Decision call serves on /v1beta/decisions, and
-// not its chat models, for Gemini itself and for a custom provider on the Gemini
-// base, which its Decision gates by the same name.
+// not its chat models, for Gemini itself, for a custom provider on the Gemini
+// base, which its Decision gates by the same name, and for Vertex, which serves
+// them on its own decisions endpoint and gates them the same way.
 func TestListModels_DecisionsGeminiListsDecisionModels(t *testing.T) {
 	SetLogger(&mockLogger{})
 	schemas.SetCapabilityResolver(func(schemas.ModelProvider, string) *schemas.ModelCapabilities { return nil })
 	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
 
-	for _, provider := range []schemas.ModelProvider{schemas.Gemini, "my-gemini"} {
+	for _, provider := range []schemas.ModelProvider{schemas.Gemini, "my-gemini", schemas.Vertex} {
 		models := []string{"gemini-decision-1", "gemini-3-flash", "gemini-embedding-001"}
 		h := providerHandlerForTest(t, provider, []schemas.Key{{ID: "key-a"}}, models, models)
-		if provider != schemas.Gemini {
+		if provider == "my-gemini" {
 			config := libtest.Providers(h.config)[provider]
 			config.CustomProviderConfig = &schemas.CustomProviderConfig{BaseProviderType: schemas.Gemini, AllowedRequests: &schemas.AllowedRequests{ListModels: true, Decision: true}}
 			libtest.SetProvider(t, h.config, provider, config, nil)
@@ -3260,7 +3375,7 @@ func TestParseVKValueFromRequest(t *testing.T) {
 // accessForProviderPermits builds the access a key-authenticated caller carries, so these tests
 // express what the caller may reach rather than a copy of the key's rows.
 func accessForProviderPermits(permits ...schemas.ProviderPermit) schemas.Access {
-	permit := grant.NewPermit(grant.PermitVirtualKey, "vk-test", "Test VK", true, false, permits, nil)
+	permit := grant.NewPermit(grant.PermitVirtualKey, "vk-test", "Test VK", true, false, grant.WithProviderPermits(permits))
 	return grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)
 }
 
@@ -3269,7 +3384,7 @@ func accessForProviderPermits(permits ...schemas.ProviderPermit) schemas.Access 
 // permit, so the permit carries its whole grant and every consumer reads one list.
 func accessAllowingAllProviders(configured []string, permits ...schemas.ProviderPermit) schemas.Access {
 	permit := grant.NewPermit(grant.PermitVirtualKey, "vk-test", "Test VK", true, false,
-		governanceplugin.AppendAllProviderPermits(permits, configured), nil,
+		grant.WithProviderPermits(governanceplugin.AppendAllProviderPermits(permits, configured)),
 		grant.WithAllowAllProviders(true))
 	return grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)
 }
@@ -3682,7 +3797,7 @@ func TestListModels_UnfilteredListingSkipsCallerAccess(t *testing.T) {
 	SetLogger(&mockLogger{})
 
 	sessionAccess := func(permits ...schemas.ProviderPermit) schemas.Access {
-		permit := grant.NewPermit(grant.PermitAccessProfile, "profile-test", "Test Profile", true, false, permits, nil)
+		permit := grant.NewPermit(grant.PermitAccessProfile, "profile-test", "Test Profile", true, false, grant.WithProviderPermits(permits))
 		return grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)
 	}
 	signedIn := func(ctx *fasthttp.RequestCtx) {
@@ -4319,7 +4434,7 @@ func TestListModels_IncludeAliases(t *testing.T) {
 				h.config.ModelCatalog = catalog
 				h.config.ModelCatalog.SetKeyConfigForProvider(schemas.OpenAI, keys)
 				permit := grant.NewPermit(grant.PermitAccessProfile, "profile-test", "Test Profile", true, false,
-					[]schemas.ProviderPermit{{Provider: "openai", AllowedModels: []string{"gpt-4o"}}}, nil)
+					grant.WithProviderPermits([]schemas.ProviderPermit{{Provider: "openai", AllowedModels: []string{"gpt-4o"}}}))
 				h.manager.(*mockProviderManager).access = grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)
 
 				ctx := &fasthttp.RequestCtx{}
