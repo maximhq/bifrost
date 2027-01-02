@@ -333,6 +333,30 @@ func TestNewBifrostContext_ErrSeesParentCancelSynchronously(t *testing.T) {
 	}
 }
 
+// Err must report the context's own passed deadline on the very next call, not only
+// once the watcher goroutine's timer has run. The retry loop and the fallback chain
+// ask Err() after a provider attempt that its own Deadline()-based timeout ended; a
+// nil there starts another attempt past the request deadline.
+func TestNewBifrostContext_ErrSeesOwnDeadlineSynchronously(t *testing.T) {
+	for i := 0; i < 1000; i++ {
+		deadline := time.Now().Add(20 * time.Microsecond)
+		ctx := NewBifrostContext(context.Background(), deadline)
+		for time.Now().Before(deadline) {
+		}
+		if err := ctx.Err(); err != context.DeadlineExceeded {
+			t.Fatalf("iteration %d: Err() right after the deadline = %v, want context.DeadlineExceeded", i, err)
+		}
+		// The watcher's timer may have stored the error and not yet closed Done(), so
+		// Err() can return the stored error before Done() closes; wait for it, bounded.
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+			t.Fatalf("iteration %d: Done() still open 1s after Err() reported the deadline", i)
+		}
+		ctx.Cancel()
+	}
+}
+
 func BenchmarkBifrostContextErr(b *testing.B) {
 	parent, parentCancel := context.WithCancel(context.Background())
 	defer parentCancel()
