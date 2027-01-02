@@ -1078,3 +1078,31 @@ func TestWebRTCRealtimeRefusesAModelTheKeyWasNotGranted(t *testing.T) {
 	handler.runWebRTCRelay(granted, &openaiProvider.OpenAIProvider{}, schemas.OpenAI, "gpt-realtime", browserOffer, nil, false, exchange)
 	require.Equal(t, 1, exchanges, "a granted model still reaches the exchange")
 }
+
+// TestRealtimeContextsCarryEveryOrgAttribution checks both realtime paths carry every organization key, so
+// a session is attributed like any other request.
+func TestRealtimeContextsCarryEveryOrgAttribution(t *testing.T) {
+	keys := []schemas.BifrostContextKey{
+		schemas.BifrostContextKeyGovernanceTeamID, schemas.BifrostContextKeyGovernanceTeamName,
+		schemas.BifrostContextKeyGovernanceCustomerID, schemas.BifrostContextKeyGovernanceCustomerName,
+		schemas.BifrostContextKeyGovernanceBusinessUnitID, schemas.BifrostContextKeyGovernanceBusinessUnitName,
+		schemas.BifrostContextKeyGovernanceTeamIDs, schemas.BifrostContextKeyGovernanceTeamNames,
+		schemas.BifrostContextKeyGovernanceCustomerIDs, schemas.BifrostContextKeyGovernanceCustomerNames,
+		schemas.BifrostContextKeyGovernanceBusinessUnitIDs, schemas.BifrostContextKeyGovernanceBusinessUnitNames,
+		schemas.BifrostContextKeyGovernanceEntities,
+	}
+	requestCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	for _, key := range keys {
+		if !slices.Contains(realtimeMiddlewareKeys, any(key)) {
+			t.Errorf("realtimeMiddlewareKeys should snapshot %q", key)
+		}
+		requestCtx.SetValue(key, string(key))
+	}
+	relayCtx, relayCancel := newRealtimeRelayContext(requestCtx)
+	defer relayCancel()
+	for _, key := range keys {
+		if got, _ := relayCtx.Value(key).(string); got != string(key) {
+			t.Errorf("WebRTC relay context lost %q", key)
+		}
+	}
+}
