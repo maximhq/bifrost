@@ -269,6 +269,75 @@ func TestResolveAliasMissing(t *testing.T) {
 	}
 }
 
+// TestAnyKeyResolves pins the per-key answer: each usable key is asked with its own lists and
+// aliases, and a provider whose keys the store does not hold is reported unknown.
+func TestAnyKeyResolves(t *testing.T) {
+	const keyless = schemas.ModelProvider("keyless")
+	all := schemas.WhiteList{"*"}
+	s, _ := newStoreFromFixture(t, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {
+			{ID: "exact", Name: "exact-name", Models: schemas.WhiteList{"shared"}, Aliases: schemas.KeyAliases{"Shared": {ModelID: "exact-target"}}},
+			{ID: "regex", Models: all, BlacklistedModels: schemas.BlackList{"blocked"}, Aliases: schemas.KeyAliases{"regex:(shared|blocked)": {ModelID: "regex-$1"}}},
+			{ID: "off", Enabled: ptrBool(false), Models: all, Aliases: schemas.KeyAliases{"shared": {ModelID: "off-target"}}},
+			{ID: "other", Models: schemas.WhiteList{"other"}, Aliases: schemas.KeyAliases{"shared": {ModelID: "other-target"}}},
+		},
+	})
+	s.SetKeylessProvider(keyless, nil)
+	for _, tc := range []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+		sel      KeySelection
+		asked    []string
+		held     bool // the provider holds the pinned key
+		unknown  bool
+	}{
+		{name: "each usable key resolves its own alias", model: "shared", asked: []string{"exact-target", "regex-shared"}},
+		{name: "a blacklisted name", model: "blocked"},
+		{name: "no alias keeps the name", model: "other", asked: []string{"other", "other"}},
+		{name: "a pattern is not a model name", model: "regex:(shared|blocked)", asked: []string{"regex:(shared|blocked)"}},
+		{name: "pinned by ID", model: "shared", sel: KeySelection{PinnedID: "regex", PinnedName: "exact-name"}, asked: []string{"regex-shared"}, held: true},
+		{name: "pinned by name", model: "shared", sel: KeySelection{PinnedName: "exact-name"}, asked: []string{"exact-target"}, held: true},
+		{name: "pinned to a disabled key", model: "shared", sel: KeySelection{PinnedID: "off"}, held: true},
+		{name: "pinned to a key the provider does not hold", model: "shared", sel: KeySelection{PinnedID: "absent"}},
+		{name: "pinned by ID to a missing key, by name to a held one", model: "shared", sel: KeySelection{PinnedID: "absent", PinnedName: "exact-name"}},
+		{name: "pinned to a key the restriction leaves out", model: "shared", sel: KeySelection{PinnedID: "exact", Restricted: true, AllowedIDs: []string{"regex"}}, held: true},
+		{name: "restricted to one key", model: "shared", sel: KeySelection{Restricted: true, AllowedIDs: []string{"exact"}}, asked: []string{"exact-target"}},
+		{name: "restricted to none", model: "shared", sel: KeySelection{Restricted: true}},
+		{name: "unknown provider", provider: "absent", model: "shared", unknown: true},
+		{name: "keyless provider", provider: keyless, model: "shared", unknown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := tc.provider
+			if provider == "" {
+				provider = schemas.OpenAI
+			}
+			var asked []string
+			resolves, known := s.AnyKeyResolves(provider, tc.model, tc.sel, func(canonical string) bool {
+				asked = append(asked, canonical)
+				return false
+			})
+			if held := s.HoldsPinnedKey(provider, tc.sel); held != tc.held {
+				t.Fatalf("holds the pinned key: %t, want %t", held, tc.held)
+			}
+			if resolves || known == tc.unknown || !slices.Equal(asked, tc.asked) {
+				t.Fatalf("resolves %t, known %t, asked %v; want false, %t, %v", resolves, known, asked, !tc.unknown, tc.asked)
+			}
+			if anyModel, _ := s.AnyKeyResolves(provider, tc.model, tc.sel, nil); anyModel != (len(tc.asked) > 0) {
+				t.Fatalf("with no accept: resolves %t, want %t", anyModel, len(tc.asked) > 0)
+			}
+			if len(tc.asked) == 0 {
+				return
+			}
+			calls := 0
+			resolves, known = s.AnyKeyResolves(provider, tc.model, tc.sel, func(string) bool { calls++; return true })
+			if !resolves || !known || calls != 1 {
+				t.Fatalf("accepting the first key: resolves %t, known %t, %d calls; want true, true, 1", resolves, known, calls)
+			}
+		})
+	}
+}
+
 func TestAliasCollisionLastEnabledWinsAndLogs(t *testing.T) {
 	s, log := newStoreFromFixture(t, map[schemas.ModelProvider][]schemas.Key{
 		schemas.OpenAI: {

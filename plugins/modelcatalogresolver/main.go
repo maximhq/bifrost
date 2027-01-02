@@ -11,7 +11,9 @@ import (
 	"slices"
 	"strings"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 )
 
@@ -29,21 +31,26 @@ var integrationTypeToDefaultProvider = map[string]schemas.ModelProvider{
 	"bedrock":   schemas.Bedrock,
 	"cohere":    schemas.Cohere,
 	"azure":     schemas.Azure,
+	"typesafe":  schemas.Typesafe,
 }
 
 // Plugin resolves the default provider for unprefixed model strings using the model catalog.
 type Plugin struct {
 	catalog *modelcatalog.ModelCatalog
+	live    *livestore.Store // provider configs for allowed_requests and custom base types; nil knows no custom provider
 	logger  schemas.Logger
 }
 
 // Init returns a new resolver plugin. The catalog is required; if nil, the plugin returns
 // an error rather than silently no-op'ing — a nil catalog at boot is a misconfiguration.
-func Init(catalog *modelcatalog.ModelCatalog, logger schemas.Logger) (*Plugin, error) {
+// live supplies the provider configurations. With nil, no provider has allowed_requests, and every
+// provider is judged by its own name as a built-in one, so a custom provider cannot count as able to
+// serve a decision; the server always passes its live store.
+func Init(catalog *modelcatalog.ModelCatalog, live *livestore.Store, logger schemas.Logger) (*Plugin, error) {
 	if catalog == nil {
 		return nil, fmt.Errorf("model-catalog-resolver: catalog is required")
 	}
-	return &Plugin{catalog: catalog, logger: logger}, nil
+	return &Plugin{catalog: catalog, live: live, logger: logger}, nil
 }
 
 // GetName implements schemas.BasePlugin.
@@ -58,7 +65,9 @@ func (p *Plugin) Cleanup() error { return nil }
 //
 // When the catalog returns multiple providers for an unprefixed model, the resolver prefers the
 // integration's canonical provider (looked up from BifrostContextKeyIntegrationType set by the
-// integration router) if it's in the candidate list. Otherwise it picks the first candidate.
+// integration router) if it's in the candidate list. Otherwise it picks the first candidate, except
+// for a decision request, which it leaves unresolved with req.ProviderResolutionError set so core
+// answers 400 naming the candidates.
 //
 // If the catalog returns zero providers, the resolver leaves req.Provider empty — the
 // empty-provider validation in handleRequest/handleStreamRequest then returns a clear error.
@@ -87,6 +96,60 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 		))
 		return nil
 	}
+
+	// A provider that cannot serve the decision is refused by core on every attempt, so it is not a
+	// candidate: it neither makes the model ambiguous nor becomes the pick. Check the model, the
+	// keys the request may use and the operations the provider would actually run, including
+	// decision emulation.
+	// When no candidate can serve the request none is recommended or picked, not even by the
+	// route's own provider: the 400 says why instead.
+	if req.RequestType == schemas.DecisionRequest && len(candidates) > 1 {
+		allowed := p.allowedForDecision(ctx, candidates, model)
+		if len(allowed) == 0 {
+			gated := make([]string, len(candidates))
+			for i, prov := range candidates {
+				gated[i] = string(prov)
+			}
+			req.ProviderResolutionError = fmt.Sprintf(
+				"decision model %s is served only by providers that cannot serve this decision (%s): they do not support this model for decisions, or their keys or allowed_requests block it; send provider/model for a provider that can serve this decision",
+				model, strings.Join(gated, ", "),
+			)
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelCatalog, schemas.LogLevelWarn, fmt.Sprintf(
+				"No provider specified for decision model %s and no catalog option can serve this decision: [%s]; leaving req.Provider empty",
+				model, strings.Join(gated, ", "),
+			))
+			return nil
+		}
+		if len(allowed) < len(candidates) {
+			candidates = allowed
+			if !slices.Contains(candidates, selected) {
+				selected = candidates[0]
+			}
+		}
+	}
+
+	candidateStrs := make([]string, len(candidates))
+	for i, prov := range candidates {
+		candidateStrs[i] = string(prov)
+	}
+
+	// The same decision model id can name a different model on each provider that serves it, and a
+	// caller-fault error on the alphabetical pick never reaches the inferred fallbacks. Unless the route the request came in on names its provider, a decision
+	// request is left unresolved with a reason core returns as the 400, rather than sent to one of
+	// the candidates the caller did not choose. A router that sets the provider runs before
+	// this resolver, so it still serves as an alias for the bare id.
+	if req.RequestType == schemas.DecisionRequest && len(candidates) > 1 && integrationPreferredProvider(ctx, candidates) == "" {
+		reason := fmt.Sprintf(
+			"decision model %s is served by more than one provider (%s); send it as provider/model, for example %s/%s, or add a router that sets the provider",
+			model, strings.Join(candidateStrs, ", "), candidates[0], model,
+		)
+		req.ProviderResolutionError = reason
+		ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelCatalog, schemas.LogLevelWarn, fmt.Sprintf(
+			"No provider specified for decision model %s and the model catalog has %d options: [%s]; leaving req.Provider empty",
+			model, len(candidates), strings.Join(candidateStrs, ", "),
+		))
+		return nil
+	}
 	req.SetProvider(selected)
 
 	// The catalog had no usable provider and key selection is bypassed: the selection is the
@@ -100,10 +163,6 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 		return nil
 	}
 
-	candidateStrs := make([]string, len(candidates))
-	for i, prov := range candidates {
-		candidateStrs[i] = string(prov)
-	}
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelCatalog, schemas.LogLevelInfo, fmt.Sprintf(
 		"No provider specified for model %s, found %d options in model catalog: [%s], selected: %s",
 		model, len(candidates), strings.Join(candidateStrs, ", "), selected,
@@ -176,6 +235,122 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 func ResolveProviderFromCatalog(ctx *schemas.BifrostContext, catalog *modelcatalog.ModelCatalog, model string) (schemas.ModelProvider, []schemas.ModelProvider) {
 	selected, candidates, _ := resolveProvider(ctx, catalog, model)
 	return selected, candidates
+}
+
+// allowedForDecision checks the operation compat will dispatch on each provider, and that the
+// request may use one of its keys. The rule for choosing emulation is separate from the provider's
+// own model gate.
+func (p *Plugin) allowedForDecision(ctx *schemas.BifrostContext, providers []schemas.ModelProvider, model string) []schemas.ModelProvider {
+	override, _ := ctx.Value(schemas.BifrostContextKeyCompatConvertDecisionToResponses).(bool)
+	configured, _ := ctx.Value(schemas.BifrostContextKeyCompatConfiguredDecisionEmulation).(bool)
+	emulated := override || configured
+	pin := p.heldPin(ctx, providers)
+	allowed := make([]schemas.ModelProvider, 0, len(providers))
+	for _, prov := range providers {
+		base, custom := p.providerBase(prov)
+		gated := false // the handler accepts decision models only
+		if emulated && schemas.DecisionEmulated(prov, model) {
+			if !canEmulateDecision(base, custom) {
+				continue
+			}
+		} else {
+			if !schemas.ProviderServesDecisions(base) || !custom.IsOperationAllowed(schemas.DecisionRequest) {
+				continue
+			}
+			// Only these handlers gate Decision on model capabilities.
+			gated = (base == schemas.OpenAI && custom == nil) || base == schemas.Gemini || base == schemas.Vertex || base == schemas.Databricks
+		}
+		if !p.hasDecisionKey(ctx, base, prov, model, pin, ignoresKeys(custom), gated) {
+			continue
+		}
+		allowed = append(allowed, prov)
+	}
+	return allowed
+}
+
+// providerBase returns the provider type whose handler serves prov, and its custom configuration,
+// nil for a built-in provider.
+func (p *Plugin) providerBase(prov schemas.ModelProvider) (schemas.ModelProvider, *schemas.CustomProviderConfig) {
+	if p.live != nil {
+		if stored, ok := p.live.Collections.Providers.Get(string(prov)); ok {
+			if custom := stored.Config.CustomProviderConfig; custom != nil {
+				return custom.BaseProviderType, custom
+			}
+		}
+	}
+	return prov, nil
+}
+
+// ignoresKeys reports whether core sends the provider's requests without selecting a key: a keyless
+// custom provider, except on Bedrock, which always takes one.
+func ignoresKeys(custom *schemas.CustomProviderConfig) bool {
+	return custom != nil && custom.IsKeyLess && custom.BaseProviderType != schemas.Bedrock
+}
+
+// hasDecisionKey reports whether a key the request may use on prov serves model and, when the
+// handler is gated, resolves it to a model that handler accepts. Core resolves the alias on the key
+// it selects, so one such key is enough. A direct key bypasses the configured keys and has no
+// aliases, a keyless provider ignores any it still stores, and a provider the catalog holds no keys
+// for has none to check: there only the gate applies, to the name itself.
+func (p *Plugin) hasDecisionKey(ctx *schemas.BifrostContext, base, prov schemas.ModelProvider, model string, pin modelcatalog.KeySelection, keyless, gated bool) bool {
+	var accepts func(canonical string) bool
+	if gated {
+		accepts = func(canonical string) bool { return schemas.DecisionModelAllowed(base, prov, canonical) }
+	}
+	if _, direct := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); !direct && !keyless {
+		sel := pin
+		sel.NeedsCredential = !bifrost.CanProviderKeyValueBeEmpty(base)
+		if g := ctx.Grant(); g != nil {
+			if access := g.Access(); access != nil {
+				sel.AllowedIDs, sel.Restricted = access.KeysForModel(string(prov), model)
+			}
+		}
+		if serves, known := p.catalog.AnyKeyResolves(prov, model, sel, accepts); known {
+			return serves
+		}
+	}
+	return accepts == nil || accepts(model)
+}
+
+// heldPin returns the request's key pin, in the order core applies them (a router's, the caller's
+// key ID, the caller's key name), when one of providers holds that key: core serves a pinned request
+// only from the provider holding the key. A pin none of them holds is left out, since it would
+// exclude them all and say nothing about which can serve the decision.
+func (p *Plugin) heldPin(ctx *schemas.BifrostContext, providers []schemas.ModelProvider) modelcatalog.KeySelection {
+	read := func(key schemas.BifrostContextKey) string {
+		value, _ := ctx.Value(key).(string)
+		return strings.TrimSpace(value)
+	}
+	pin := modelcatalog.KeySelection{PinnedID: read(schemas.BifrostContextKeyRoutingPinnedAPIKeyID)}
+	if pin.PinnedID == "" {
+		pin.PinnedID = read(schemas.BifrostContextKeyAPIKeyID)
+	}
+	if pin.PinnedID == "" {
+		pin.PinnedName = read(schemas.BifrostContextKeyAPIKeyName)
+	}
+	if pin.HasPin() {
+		for _, prov := range providers {
+			if _, custom := p.providerBase(prov); !ignoresKeys(custom) && p.catalog.HoldsPinnedKey(prov, pin) {
+				return pin
+			}
+		}
+	}
+	return modelcatalog.KeySelection{}
+}
+
+// canEmulateDecision reports whether compat's emulation can answer a decision on a provider:
+// it must serve Responses and allow the operations its handler runs to do so.
+func canEmulateDecision(base schemas.ModelProvider, custom *schemas.CustomProviderConfig) bool {
+	if !schemas.ProviderServesResponses(base) {
+		return false
+	}
+	// Hugging Face always calls ChatCompletion from Responses. OpenAI only
+	// does so as a fallback when a custom provider disables Responses.
+	if base == schemas.HuggingFace && !custom.IsOperationAllowed(schemas.ChatCompletionRequest) {
+		return false
+	}
+	return custom.IsOperationAllowed(schemas.ResponsesRequest) ||
+		(base == schemas.OpenAI && custom.OpenAIResponsesViaChat(schemas.ResponsesRequest, schemas.ChatCompletionRequest))
 }
 
 // resolveProvider is ResolveProviderFromCatalog plus whether the selection was pinned by the
@@ -313,11 +488,19 @@ func resolveFromCatalog(ctx *schemas.BifrostContext, catalog *modelcatalog.Model
 		}
 	}
 
-	selected := providers[0]
-	if preferred := integrationProvider(ctx); preferred != "" && slices.Contains(providers, preferred) {
-		selected = preferred
+	if preferred := integrationPreferredProvider(ctx, providers); preferred != "" {
+		return preferred, providers
 	}
-	return selected, providers
+	return providers[0], providers
+}
+
+// integrationPreferredProvider is integrationProvider when it is among providers, and "" when there is
+// no route hint or the hinted provider is not a candidate.
+func integrationPreferredProvider(ctx *schemas.BifrostContext, providers []schemas.ModelProvider) schemas.ModelProvider {
+	if preferred := integrationProvider(ctx); slices.Contains(providers, preferred) {
+		return preferred
+	}
+	return ""
 }
 
 // PreLLMHook implements schemas.LLMPlugin (no-op).

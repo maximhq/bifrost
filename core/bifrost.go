@@ -10778,9 +10778,20 @@ func (p *PluginPipeline) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sc
 			ctx.SetValue(schemas.BifrostContextKeySpanID, spanID)
 		}
 
+		// A reason an earlier plugin gave for leaving the provider unset describes the model it saw.
+		priorReason, priorModel := req.ProviderResolutionError, ""
+		if priorReason != "" {
+			_, priorModel, _ = req.GetRequestFields()
+		}
+
 		pluginCtx := ctx.WithPluginScope(&pluginName)
 		err := plugin.PreRequestHook(pluginCtx, req)
 		pluginCtx.ReleasePluginScope()
+		if priorReason != "" && req.ProviderResolutionError == priorReason {
+			if _, model, _ := req.GetRequestFields(); model != priorModel {
+				req.ProviderResolutionError = ""
+			}
+		}
 
 		if err != nil {
 			p.tracer.SetAttribute(handle, "error", err.Error())
@@ -12227,6 +12238,7 @@ func resetBifrostRequest(req *schemas.BifrostRequest) {
 	req.ContainerFileContentRequest = nil
 	req.ContainerFileDeleteRequest = nil
 	req.PassthroughRequest = nil
+	req.ProviderResolutionError = ""
 }
 
 // getBifrostRequest gets a BifrostRequest from the pool

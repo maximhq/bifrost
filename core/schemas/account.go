@@ -666,12 +666,18 @@ func ResolveFamily(ctx *BifrostContext, fallbackModel string) ModelFamily {
 // returned unchanged, preserving pre-refactor behavior.
 func ResolveCanonicalModel(ctx *BifrostContext, fallbackModel string) string {
 	if ra := GetResolvedAlias(ctx); ra != nil && ra.Config != nil {
-		if ra.Config.ModelName != nil && *ra.Config.ModelName != "" {
-			return *ra.Config.ModelName
-		}
-		if ra.Config.ModelID != "" {
-			return ra.Config.ModelID
-		}
+		return ra.Config.CanonicalModel(fallbackModel)
+	}
+	return fallbackModel
+}
+
+// CanonicalModel resolves an alias before or after a provider has been selected.
+func (ac *AliasConfig) CanonicalModel(fallbackModel string) string {
+	if ac.ModelName != nil && *ac.ModelName != "" {
+		return *ac.ModelName
+	}
+	if ac.ModelID != "" {
+		return ac.ModelID
 	}
 	return fallbackModel
 }

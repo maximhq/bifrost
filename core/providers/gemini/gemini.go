@@ -1610,7 +1610,7 @@ func (provider *GeminiProvider) Decision(ctx *schemas.BifrostContext, key schema
 		return nil, err
 	}
 	capModel := schemas.ResolveCanonicalModel(ctx, request.Model)
-	if !schemas.ResolveModelCaps(request.Provider, capModel).SupportsDecisions(schemas.IsGeminiDecisionModel(capModel)) {
+	if !schemas.DecisionModelAllowed(schemas.Gemini, request.Provider, capModel) {
 		return nil, providerUtils.NewUnsupportedOperationError(schemas.DecisionRequest, provider.GetProviderKey())
 	}
 
