@@ -363,22 +363,16 @@ function ExpiryPickerField({ value, onChange, deleteAfterExpire, onDeleteAfterEx
 	);
 }
 
-// A key owned by a profile-holding entity record is governed by that profile: the
-// server discards the key's own providers, budgets, rate limits and MCP access. The editors for
-// those are hidden, so drop whatever they still hold rather than send values that are thrown away.
+// The owner's profile governs this key, so drop what the hidden editors still hold. The key's own budgets
+// stay.
 function withoutKeyGovernance<T extends CreateVirtualKeyRequest | UpdateVirtualKeyRequest>(request: T): T {
 	const {
 		provider_configs: _providerConfigs,
 		mcp_configs: _mcpConfigs,
 		agent_grants: _agentGrants,
 		relay_configs: _relayConfigs,
-		budgets: _budgets,
 		rate_limit: _rateLimit,
-		calendar_aligned: _calendarAligned,
 		allow_all_providers: _allowAllProviders,
-		// Only declared on UpdateVirtualKeyRequest, so it is dropped here rather than deleted off the
-		// rest object, which TypeScript treats as a required property once narrowed.
-		reset_budget_usage: _resetBudgetUsage,
 		...rest
 	} = request as UpdateVirtualKeyRequest;
 	return rest as T;
@@ -432,6 +426,8 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 	// owner's key: it is edited, reassigned and unassigned here like any other, and only its
 	// governance fields follow the owner's profile (isGovernedByOwnerProfile below).
 	const isManagedByProfile = (isEditing && isUserProfileManaged) || willBeGovernedOnCreate;
+	// On an owner-governed key `budgets` lists the profile's too, so edit only the key's own.
+	const keyBudgets = (isOwnerGoverned ? virtualKey?.own_budgets : virtualKey?.budgets) ?? [];
 	// User assignment is enterprise-only: OSS registers no picker, so the option stays hidden.
 	const UserPicker = getUserPicker();
 	// Owner types come from the deployment's type list.
@@ -542,7 +538,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 		}
 	};
 	const persistedOverrideBudgets = [
-		...(virtualKey?.budgets ?? []).map((budget) => ({
+		...keyBudgets.map((budget) => ({
 			budget,
 			label: t("virtualKeys.sentenceVirtualKey"),
 		})),
@@ -631,15 +627,12 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 						return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 					})()
 				: null,
-			budgets:
-				virtualKey?.budgets && virtualKey.budgets.length > 0
-					? virtualKey.budgets.map((b) => ({
-							id: b.id,
-							max_limit: b.max_limit,
-							reset_duration: b.reset_duration ?? "1M",
-							reset_config: b.reset_config,
-						}))
-					: [],
+			budgets: keyBudgets.map((b) => ({
+				id: b.id,
+				max_limit: b.max_limit,
+				reset_duration: b.reset_duration ?? "1M",
+				reset_config: b.reset_config,
+			})),
 			budgetCalendarAligned: virtualKey?.calendar_aligned ?? false,
 			tokenMaxLimit: virtualKey?.rate_limit?.token_max_limit ?? undefined,
 			tokenResetDuration: virtualKey?.rate_limit?.token_reset_duration || "1h",
@@ -803,16 +796,19 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 				(supportsCalendarAlignment(b.reset_duration || "1M") || isMultiUnitDuration(b.reset_duration || "1M")),
 		);
 	const hasAnyAlignableRateLimit =
-		(watchedTokenMaxLimit !== undefined &&
+		!isGovernedByOwnerProfile &&
+		((watchedTokenMaxLimit !== undefined &&
 			watchedTokenMaxLimit !== null &&
 			(supportsCalendarAlignment(watchedTokenResetDuration || "1h") || isMultiUnitDuration(watchedTokenResetDuration || "1h"))) ||
-		(watchedRequestMaxLimit !== undefined &&
-			watchedRequestMaxLimit !== null &&
-			(supportsCalendarAlignment(watchedRequestResetDuration || "1h") || isMultiUnitDuration(watchedRequestResetDuration || "1h")));
+			(watchedRequestMaxLimit !== undefined &&
+				watchedRequestMaxLimit !== null &&
+				(supportsCalendarAlignment(watchedRequestResetDuration || "1h") || isMultiUnitDuration(watchedRequestResetDuration || "1h"))));
 	const showCalendarAlignToggle =
 		hasAnyAlignableBudget ||
 		hasAnyAlignableRateLimit ||
-		calendarWindowDurations(providerConfigs).some((duration) => supportsCalendarAlignment(duration) || isMultiUnitDuration(duration));
+		calendarWindowDurations(isGovernedByOwnerProfile ? [] : providerConfigs).some(
+			(duration) => supportsCalendarAlignment(duration) || isMultiUnitDuration(duration),
+		);
 
 	// Handle adding a new MCP client configuration
 	const handleAddMCPClient = (mcpClientName: string) => {
@@ -1036,12 +1032,12 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 	};
 
 	const getBudgetUsageWarning = (data: FormData) => {
-		if (!isEditing || !virtualKey || isManagedByProfile || isGovernedByOwnerProfile) {
+		if (!isEditing || !virtualKey || isManagedByProfile) {
 			return null;
 		}
 
-		const vkWarning = findBudgetUsageWarning(data.budgets, virtualKey.budgets, t("virtualKeys.sentenceVirtualKey"));
-		if (vkWarning) {
+		const vkWarning = findBudgetUsageWarning(data.budgets, keyBudgets, t("virtualKeys.sentenceVirtualKey"));
+		if (vkWarning || isGovernedByOwnerProfile) {
 			return vkWarning;
 		}
 
@@ -1066,14 +1062,14 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 	};
 
 	const hasBudgetResetRelevantChanges = (data: FormData) => {
-		if (!isEditing || !virtualKey || isManagedByProfile || isGovernedByOwnerProfile) {
+		if (!isEditing || !virtualKey || isManagedByProfile) {
 			return false;
 		}
 
 		const currentBudgets = (data.budgets || []).filter(
 			(budget): budget is { id?: string; max_limit: number; reset_duration: string } => budget.max_limit !== undefined,
 		);
-		const existingBudgets = virtualKey.budgets || [];
+		const existingBudgets = keyBudgets;
 		const hasBudgetFields =
 			currentBudgets.length > 0 ||
 			existingBudgets.length > 0 ||
@@ -1087,6 +1083,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 		if (hasBudgetFields && data.budgetCalendarAligned !== (virtualKey.calendar_aligned ?? false)) {
 			return true;
 		}
+		if (isGovernedByOwnerProfile) return false;
 
 		const existingProviderConfigs = new Map<string, NonNullable<VirtualKey["provider_configs"]>[number]>();
 		(virtualKey.provider_configs || []).forEach((config) => {
@@ -1210,7 +1207,6 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 					// An update that names no entity owner clears it with null.
 					owner: entityOwner ?? (clearsEntity ? null : undefined),
 					is_active: data.isActive,
-					calendar_aligned: data.budgetCalendarAligned,
 					allow_all_providers: data.allowAllProviders,
 					reset_budget_usage: resetBudgetUsage,
 					// null clears the key back to inheriting the client setting; the server keeps omitted and
@@ -1230,11 +1226,16 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 					(b): b is { id?: string; max_limit: number; reset_duration: string; reset_config?: { quarter_start_month?: number } } =>
 						b.max_limit !== undefined,
 				);
-				const hadBudget = virtualKey.budgets && virtualKey.budgets.length > 0;
+				const hadBudget = keyBudgets.length > 0;
 				if (validBudgets.length > 0) {
 					updateData.budgets = validBudgets;
 				} else if (hadBudget) {
 					updateData.budgets = [];
+				}
+
+				// The flag shown on a governed key without budgets of its own is the profile's, not the key's.
+				if (!isGovernedByOwnerProfile || validBudgets.length > 0 || hadBudget) {
+					updateData.calendar_aligned = data.budgetCalendarAligned;
 				}
 
 				// Add rate limit if enabled
@@ -1587,7 +1588,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 											)}
 										/>
 									</div>
-									{/* The owner's access profile supplies providers, MCP access, budgets and rate limits,
+									{/* The owner's access profile supplies providers, MCP access and rate limits,
 									    so the key's own editors are hidden while a profile-holding owner is selected. */}
 									{!isGovernedByOwnerProfile && (
 										<>
@@ -1657,195 +1658,204 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 												value={form.watch("relayGrants") ?? []}
 												onChange={(next) => form.setValue("relayGrants", next, { shouldDirty: true })}
 											/>
-											<DottedSeparator className="mt-6 mb-5" />
-											{/* Budget Configuration */}
-											<div className="space-y-4">
-												<MultiBudgetLines
-													data-testid="vk-budget-lines"
-													label={t("virtualKeys.budgetConfiguration")}
-													lines={form.watch("budgets") ?? []}
-													onChange={(lines) => {
-														form.setValue("budgets", lines, { shouldDirty: true });
-													}}
-													onReset={clearVirtualKeyBudget}
-													showReset={isEditing && !!(virtualKey?.budgets?.length || (watchedBudgets && watchedBudgets.length > 0))}
-												/>
+										</>
+									)}
+									<DottedSeparator className="mt-6 mb-5" />
+									{/* Budget Configuration. Shown for an owner-governed key too: its own budgets apply next to the profile's. */}
+									<div className="space-y-4">
+										<MultiBudgetLines
+											data-testid="vk-budget-lines"
+											label={t("virtualKeys.budgetConfiguration")}
+											lines={form.watch("budgets") ?? []}
+											onChange={(lines) => {
+												form.setValue("budgets", lines, { shouldDirty: true });
+											}}
+											onReset={clearVirtualKeyBudget}
+											showReset={isEditing && !!(keyBudgets.length || (watchedBudgets && watchedBudgets.length > 0))}
+										/>
+										{isGovernedByOwnerProfile && (
+											<p className="text-muted-foreground text-xs" data-testid="vk-own-budget-help">
+												{t("virtualKeys.ownBudgetHelp")}
+											</p>
+										)}
 
-												{isEditing && !isManagedByProfile && persistedOverrideBudgets.length > 0 ? (
-													<div className="space-y-3 rounded-sm border p-4" data-testid="vk-budget-overrides-section">
-														<div>
-															<h4 className="text-sm font-medium">{t("virtualKeys.budgetOverrides")}</h4>
-															<p className="text-muted-foreground text-xs">{t("virtualKeys.budgetOverridesHelp")}</p>
-														</div>
-														<div className="divide-y">
-															{persistedOverrideBudgets.map(({ budget, label }) => (
-																<div key={budget.id} className="flex items-center justify-between gap-4 py-3 first:pt-0 last:pb-0">
-																	<div className="min-w-0">
-																		<p className="truncate text-sm font-medium">
-																			{label} ·{" "}
-																			{isNeverResetDuration(budget.reset_duration)
-																				? t("virtualKeys.neverResets")
-																				: t("virtualKeys.resetsEvery", { period: parseResetPeriod(budget.reset_duration) })}
-																		</p>
-																		<p className="text-muted-foreground text-xs">
-																			{t("virtualKeys.baseAmount", { amount: formatCurrency(budget.max_limit) })}
-																			{hasActiveBudgetOverride(budget)
-																				? ` · ${t("virtualKeys.effectiveAmount", { amount: formatCurrency(getEffectiveBudgetLimit(budget)) })}`
-																				: ""}
-																		</p>
-																	</div>
-																	<BudgetOverrideDialog
-																		budget={budget}
-																		onSave={(data) => saveBudgetOverride(budget.id, data)}
-																		onRemove={() => clearBudgetOverride(budget.id)}
-																		disabled={!hasUpdateAccess}
-																		calendarAligned={virtualKey.calendar_aligned}
-																	/>
-																</div>
-															))}
-														</div>
-													</div>
-												) : null}
-											</div>
-											{/* Rate Limiting Configuration */}
-											<div className="space-y-4">
-												<div className="flex items-center justify-between gap-2">
-													<Label className="text-sm font-medium">{t("virtualKeys.rateLimitingConfiguration")}</Label>
-													{isEditing && (virtualKey?.rate_limit || watchedTokenMaxLimit || watchedRequestMaxLimit) && (
-														<Button
-															type="button"
-															variant="ghost"
-															size="sm"
-															onClick={clearVirtualKeyRateLimits}
-															data-testid="vk-rate-limit-reset-button"
-														>
-															<RotateCcw className="h-4 w-4" />
-															{t("providers.reset")}
-														</Button>
-													)}
+										{isEditing && !isManagedByProfile && persistedOverrideBudgets.length > 0 ? (
+											<div className="space-y-3 rounded-sm border p-4" data-testid="vk-budget-overrides-section">
+												<div>
+													<h4 className="text-sm font-medium">{t("virtualKeys.budgetOverrides")}</h4>
+													<p className="text-muted-foreground text-xs">{t("virtualKeys.budgetOverridesHelp")}</p>
 												</div>
-
-												<FormField
-													control={form.control}
-													name="tokenMaxLimit"
-													render={({ field }) => (
-														<FormItem>
-															<NumberAndSelect
-																id="tokenMaxLimit"
-																labelClassName="font-normal"
-																label={t("modelLimits.maximumTokens")}
-																value={field.value}
-																selectValue={form.watch("tokenResetDuration") || "1h"}
-																onChangeNumber={(value) => {
-																	field.onChange(value);
-																}}
-																onChangeSelect={(value) =>
-																	form.setValue("tokenResetDuration", value, {
-																		shouldDirty: true,
-																	})
-																}
-																options={resetDurationOptions}
+												<div className="divide-y">
+													{persistedOverrideBudgets.map(({ budget, label }) => (
+														<div key={budget.id} className="flex items-center justify-between gap-4 py-3 first:pt-0 last:pb-0">
+															<div className="min-w-0">
+																<p className="truncate text-sm font-medium">
+																	{label} ·{" "}
+																	{isNeverResetDuration(budget.reset_duration)
+																		? t("virtualKeys.neverResets")
+																		: t("virtualKeys.resetsEvery", { period: parseResetPeriod(budget.reset_duration) })}
+																</p>
+																<p className="text-muted-foreground text-xs">
+																	{t("virtualKeys.baseAmount", { amount: formatCurrency(budget.max_limit) })}
+																	{hasActiveBudgetOverride(budget)
+																		? ` · ${t("virtualKeys.effectiveAmount", { amount: formatCurrency(getEffectiveBudgetLimit(budget)) })}`
+																		: ""}
+																</p>
+															</div>
+															<BudgetOverrideDialog
+																budget={budget}
+																onSave={(data) => saveBudgetOverride(budget.id, data)}
+																onRemove={() => clearBudgetOverride(budget.id)}
+																disabled={!hasUpdateAccess}
+																calendarAligned={virtualKey.calendar_aligned}
 															/>
-															<FormMessage />
-														</FormItem>
-													)}
-												/>
-
-												<FormField
-													control={form.control}
-													name="requestMaxLimit"
-													render={({ field }) => (
-														<FormItem>
-															<NumberAndSelect
-																id="requestMaxLimit"
-																labelClassName="font-normal"
-																label={t("modelLimits.maximumRequests")}
-																value={field.value}
-																selectValue={form.watch("requestResetDuration") || "1h"}
-																onChangeNumber={(value) => {
-																	field.onChange(value);
-																}}
-																onChangeSelect={(value) =>
-																	form.setValue("requestResetDuration", value, {
-																		shouldDirty: true,
-																	})
-																}
-																options={resetDurationOptions}
-															/>
-															<FormMessage />
-														</FormItem>
-													)}
-												/>
+														</div>
+													))}
+												</div>
 											</div>
-											{/* Calendar alignment: VK-wide setting that applies to both budgets and rate limits */}
-											<CalendarAlignmentNotice
-												enabled={watchedBudgetCalendarAligned}
-												durations={[
-													...calendarWindowDurations([
-														{
-															budgets: watchedBudgets,
-															rate_limit: {
+										) : null}
+									</div>
+									{/* Rate Limiting Configuration */}
+									{!isGovernedByOwnerProfile && (
+										<div className="space-y-4">
+											<div className="flex items-center justify-between gap-2">
+												<Label className="text-sm font-medium">{t("virtualKeys.rateLimitingConfiguration")}</Label>
+												{isEditing && (virtualKey?.rate_limit || watchedTokenMaxLimit || watchedRequestMaxLimit) && (
+													<Button
+														type="button"
+														variant="ghost"
+														size="sm"
+														onClick={clearVirtualKeyRateLimits}
+														data-testid="vk-rate-limit-reset-button"
+													>
+														<RotateCcw className="h-4 w-4" />
+														{t("providers.reset")}
+													</Button>
+												)}
+											</div>
+
+											<FormField
+												control={form.control}
+												name="tokenMaxLimit"
+												render={({ field }) => (
+													<FormItem>
+														<NumberAndSelect
+															id="tokenMaxLimit"
+															labelClassName="font-normal"
+															label={t("modelLimits.maximumTokens")}
+															value={field.value}
+															selectValue={form.watch("tokenResetDuration") || "1h"}
+															onChangeNumber={(value) => {
+																field.onChange(value);
+															}}
+															onChangeSelect={(value) =>
+																form.setValue("tokenResetDuration", value, {
+																	shouldDirty: true,
+																})
+															}
+															options={resetDurationOptions}
+														/>
+														<FormMessage />
+													</FormItem>
+												)}
+											/>
+
+											<FormField
+												control={form.control}
+												name="requestMaxLimit"
+												render={({ field }) => (
+													<FormItem>
+														<NumberAndSelect
+															id="requestMaxLimit"
+															labelClassName="font-normal"
+															label={t("modelLimits.maximumRequests")}
+															value={field.value}
+															selectValue={form.watch("requestResetDuration") || "1h"}
+															onChangeNumber={(value) => {
+																field.onChange(value);
+															}}
+															onChangeSelect={(value) =>
+																form.setValue("requestResetDuration", value, {
+																	shouldDirty: true,
+																})
+															}
+															options={resetDurationOptions}
+														/>
+														<FormMessage />
+													</FormItem>
+												)}
+											/>
+										</div>
+									)}
+									{/* Calendar alignment: VK-wide setting that applies to both budgets and rate limits */}
+									<CalendarAlignmentNotice
+										enabled={watchedBudgetCalendarAligned}
+										durations={[
+											...calendarWindowDurations([
+												{
+													budgets: watchedBudgets,
+													rate_limit: isGovernedByOwnerProfile
+														? undefined
+														: {
 																token_max_limit: watchedTokenMaxLimit,
 																token_reset_duration: watchedTokenResetDuration,
 																request_max_limit: watchedRequestMaxLimit,
 																request_reset_duration: watchedRequestResetDuration,
 															},
-														},
-														...providerConfigs,
-													]),
-												]}
+												},
+												...(isGovernedByOwnerProfile ? [] : providerConfigs),
+											]),
+										]}
+									/>
+									{showCalendarAlignToggle && (
+										<div className="flex items-center justify-between gap-4 rounded-md border px-3 py-2">
+											<div className="space-y-0.5">
+												<Label htmlFor="vk-budget-calendar-aligned-toggle" className="text-sm font-normal">
+													{t("virtualKeys.alignCalendar")}
+												</Label>
+												<p id="vk-budget-calendar-aligned-description" className="text-muted-foreground text-xs">
+													{t("virtualKeys.alignCalendarHelp")}
+												</p>
+											</div>
+											<Switch
+												id="vk-budget-calendar-aligned-toggle"
+												aria-describedby="vk-budget-calendar-aligned-description"
+												checked={watchedBudgetCalendarAligned}
+												onCheckedChange={handleCalendarAlignedChange}
+												data-testid="vk-budget-calendar-aligned-toggle"
 											/>
-											{showCalendarAlignToggle && (
-												<div className="flex items-center justify-between gap-4 rounded-md border px-3 py-2">
-													<div className="space-y-0.5">
-														<Label htmlFor="vk-budget-calendar-aligned-toggle" className="text-sm font-normal">
-															{t("virtualKeys.alignCalendar")}
-														</Label>
-														<p id="vk-budget-calendar-aligned-description" className="text-muted-foreground text-xs">
-															{t("virtualKeys.alignCalendarHelp")}
-														</p>
-													</div>
-													<Switch
-														id="vk-budget-calendar-aligned-toggle"
-														aria-describedby="vk-budget-calendar-aligned-description"
-														checked={watchedBudgetCalendarAligned}
-														onCheckedChange={handleCalendarAlignedChange}
-														data-testid="vk-budget-calendar-aligned-toggle"
-													/>
-												</div>
-											)}
-
-											{/* Warning dialog shown when enabling calendar alignment on an existing VK */}
-											<AlertDialog open={showCalendarAlignWarning} onOpenChange={setShowCalendarAlignWarning}>
-												<AlertDialogContent>
-													<AlertDialogHeader>
-														<AlertDialogTitle>{t("virtualKeys.resetUsageTitle")}</AlertDialogTitle>
-														<AlertDialogDescription>
-															<Trans
-																i18nKey="virtualKeys.resetUsageDescription"
-																ns="models"
-																components={{ strong: <span className="font-semibold" /> }}
-															/>
-														</AlertDialogDescription>
-													</AlertDialogHeader>
-													<AlertDialogFooter>
-														<AlertDialogCancel data-testid="vk-calendar-align-cancel-btn">{tc("cancel")}</AlertDialogCancel>
-														<AlertDialogAction
-															data-testid="vk-calendar-align-enable-btn"
-															onClick={() => {
-																form.setValue("budgetCalendarAligned", true, {
-																	shouldDirty: true,
-																});
-																setShowCalendarAlignWarning(false);
-															}}
-														>
-															{t("virtualKeys.enableCalendarAlignment")}
-														</AlertDialogAction>
-													</AlertDialogFooter>
-												</AlertDialogContent>
-											</AlertDialog>
-										</>
+										</div>
 									)}
+
+									{/* Warning dialog shown when enabling calendar alignment on an existing VK */}
+									<AlertDialog open={showCalendarAlignWarning} onOpenChange={setShowCalendarAlignWarning}>
+										<AlertDialogContent>
+											<AlertDialogHeader>
+												<AlertDialogTitle>{t("virtualKeys.resetUsageTitle")}</AlertDialogTitle>
+												<AlertDialogDescription>
+													<Trans
+														i18nKey="virtualKeys.resetUsageDescription"
+														ns="models"
+														components={{ strong: <span className="font-semibold" /> }}
+													/>
+												</AlertDialogDescription>
+											</AlertDialogHeader>
+											<AlertDialogFooter>
+												<AlertDialogCancel data-testid="vk-calendar-align-cancel-btn">{tc("cancel")}</AlertDialogCancel>
+												<AlertDialogAction
+													data-testid="vk-calendar-align-enable-btn"
+													onClick={() => {
+														form.setValue("budgetCalendarAligned", true, {
+															shouldDirty: true,
+														});
+														setShowCalendarAlignWarning(false);
+													}}
+												>
+													{t("virtualKeys.enableCalendarAlignment")}
+												</AlertDialogAction>
+											</AlertDialogFooter>
+										</AlertDialogContent>
+									</AlertDialog>
 									{/* Reassign owner confirmation dialog */}
 									<AlertDialog
 										open={showReassignOwnerWarning}
