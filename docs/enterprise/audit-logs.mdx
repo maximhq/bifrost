@@ -235,26 +235,33 @@ Every event Bifrost records by name, grouped by area. Events marked "System even
 
 v3.0.0 replaced routing rules and the Complexity Router with routers, so the `routing_rule.*`, `complexity_analyzer_config.*` and `complexity_analyzer.warmup_retried` events are no longer recorded; changes to routers are recorded as the `model_router.*` events above. See [Migrating to v3.0.0](/migration-guides/v3.0.0).
 
-### Teams, customers, business units and projects
+### Organization records and projects
+
+Teams, customers, business units and custom entity types record the same events, named after the type. `<type>` below is the type's slug: `team.created`, `customer.updated`, `business_unit.deleted`, or `region.created` for a custom type `region`.
 
 | Event                              | What it means and when it occurs                                                  |
 | ---------------------------------- | --------------------------------------------------------------------------------- |
-| `team.created`                     | A team is created.                                                                |
-| `team.updated`                     | A team's settings or budget change, or a member is added or removed.              |
-| `team.deleted`                     | A team is deleted.                                                                |
+| `<type>.created`                   | A record of the type is created.                                                  |
+| `<type>.updated`                   | A record's name, settings, budgets or rate limits change.                         |
+| `<type>.deleted`                   | A record of the type is deleted.                                                  |
+| `team.updated`                     | Also recorded when a user is added to or removed from a team.                     |
 | `team.customer_attached`           | A team is placed under a customer.                                                |
-| `team.customer_detached`           | A team is removed from its customer.                                              |
-| `customer.created`                 | A customer is created.                                                            |
-| `customer.updated`                 | A customer's settings or budget change.                                           |
-| `customer.deleted`                 | A customer is deleted.                                                            |
-| `business_unit.created`            | A business unit is created.                                                       |
-| `business_unit.updated`            | A business unit's name or settings change.                                        |
-| `business_unit.deleted`            | A business unit is deleted.                                                       |
-| `business_unit.governance_updated` | A business unit's budget or rate limits are set, changed or removed.              |
+| `team.customer_detached`           | A team is removed from a customer.                                                |
+| `business_unit.governance_updated` | A business unit's budgets or rate limit change through its `/governance` routes.  |
 | `business_unit.user_added`         | A user is added to a business unit.                                               |
 | `business_unit.user_removed`       | A user is removed from a business unit.                                           |
-| `business_unit.customer_attached`  | A customer is placed under a business unit.                                       |
-| `business_unit.customer_detached`  | A customer is removed from a business unit.                                       |
+| `business_unit.customer_attached`  | A business unit is placed under a customer.                                       |
+| `business_unit.customer_detached`  | A business unit is removed from a customer.                                       |
+| `<type>.linked`                    | A record is placed under any other parent, such as a team under a custom type.    |
+| `<type>.unlinked`                  | A record is removed from any other parent.                                        |
+| `entity.member_added`              | A user is added to a record of a custom type. The target is `<type>:<record id>`. |
+| `entity.member_removed`            | A user is removed from a record of a custom type.                                 |
+| `entity.memberships_replaced`      | A user's memberships of custom types are replaced. The target is the user.        |
+| `entity_type.created`              | An entity type is created, or business units are turned on.                       |
+| `entity_type.updated`              | An entity type's name, icon or order changes.                                     |
+| `entity_type.deleted`              | An entity type is deleted with its records.                                       |
+| `entity_type.attachment_changed`   | What an entity type's records hold changes: users, or records of other types.     |
+| `entity_type.change_previewed`    | A change to what entity types hold is previewed. Nothing is saved.                |
 | `project.created`                  | A project is created.                                                             |
 | `project.updated`                  | A project's settings change.                                                      |
 | `project.deleted`                  | A project is deleted.                                                             |
@@ -271,7 +278,7 @@ v3.0.0 replaced routing rules and the Complexity Router with routers, so the `ro
 | `user.created`                       | A user is created by an admin, or provisioned on their first sign-in.                             |
 | `user.deleted`                       | A user is deleted by an admin. Also a high-severity system event, with initiator `system:identity_deprovision`, when Bifrost removes a user your identity provider removed or deactivated: found by directory sync, background sync or a failed session refresh. The message says which. |
 | `user.role_assigned`                 | A user is given a different role. Severity `high`.                                                |
-| `user.teams_updated`                 | The set of teams a user belongs to changes.                                                       |
+| `user.teams_updated`                 | The set of teams a user belongs to is replaced in one request.                                    |
 | `user.access_profile_detached`       | An access profile is detached from a user.                                                        |
 | `user.budget_override_updated`       | A budget override is set on a user's copy of an access profile.                                   |
 | `user.budget_override_removed`       | A user's budget override is cleared.                                                              |
@@ -303,6 +310,7 @@ v3.0.0 replaced routing rules and the Complexity Router with routers, so the `ro
 | -------------------------------- | ------------------------------------------------------------------------------------------------------- |
 | `identity_provider.created`      | An SSO identity provider is configured. Severity `high`.                                                |
 | `identity_provider.updated`      | An identity provider's settings change. Severity `high`.                                                |
+| `identity_provider.attribute_mappings_updated` | A provider's mapping rules are saved, or lose the rules of an entity type that was deleted or stopped taking users. |
 | `identity_provider.deleted`      | An identity provider is removed. Severity `high`.                                                       |
 | `scim.provisioning_token_rotated` | The SCIM provisioning token is replaced. Severity `high`.                                              |
 | `directory.sync_started`         | An admin starts a directory sync of users, teams or business units.                                     |
