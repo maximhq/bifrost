@@ -112,7 +112,7 @@ type TableMCPClient struct {
 	// SigV4 signing configuration for auth_type='aws_sigv4'. NULL for all
 	// other auth types. Holds no AWS secret, but is encrypted like the other
 	// auth blocks: the role ARN names the account.
-	AWSSigV4JSON *string `gorm:"column:aws_sigv4_json;type:text" json:"-"` // JSON serialized schemas.MCPAWSSigV4Config
+	AWSSigV4JSON *string `gorm:"column:aws_sigv4_json;type:text" json:"-"` // JSON serialized schemas.AWSSigV4Config
 
 	// AllowByDefault opens the client to every caller not assigned it explicitly. The column keeps the
 	// name the flag was introduced under; only the wire name moved.
@@ -165,7 +165,7 @@ type TableMCPClient struct {
 	PerUserHeaderKeys   []string                            `gorm:"-" json:"per_user_header_keys"`
 	TokenExchange       *schemas.MCPTokenExchangeConfig     `gorm:"-" json:"token_exchange,omitempty"`     // Runtime mirror of TokenExchangeJSON
 	ClientCredentials   *schemas.MCPClientCredentialsConfig `gorm:"-" json:"client_credentials,omitempty"` // Runtime mirror of ClientCredentialsJSON
-	AWSSigV4            *schemas.MCPAWSSigV4Config          `gorm:"-" json:"aws_sigv4,omitempty"`          // Runtime mirror of AWSSigV4JSON
+	AWSSigV4            *schemas.AWSSigV4Config             `gorm:"-" json:"aws_sigv4,omitempty"`          // Runtime mirror of AWSSigV4JSON
 	PendingOAuthConfig  *schemas.OAuth2Config               `gorm:"-" json:"oauth_config,omitempty"`       // Runtime mirror of PendingOAuthConfigJSON
 	OpenAPIConfig       *schemas.MCPOpenAPIConfig           `gorm:"-" json:"openapi_config,omitempty"`     // Runtime mirror of OpenAPISpec + OpenAPIConfigJSON
 
@@ -687,7 +687,7 @@ func (c *TableMCPClient) AfterFind(tx *gorm.DB) error {
 		c.ClientCredentials = &cfg
 	}
 	if c.AWSSigV4JSON != nil && *c.AWSSigV4JSON != "" {
-		var cfg schemas.MCPAWSSigV4Config
+		var cfg schemas.AWSSigV4Config
 		if err := sonic.Unmarshal([]byte(*c.AWSSigV4JSON), &cfg); err != nil {
 			return err
 		}

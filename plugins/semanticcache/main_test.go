@@ -345,6 +345,44 @@ func TestCompletionUsageSurvivesCache(t *testing.T) {
 	}
 }
 
+func TestCachedCustomToolStreams(t *testing.T) {
+	for _, restored := range []bool{false, true} {
+		extra := schemas.BifrostResponseExtraFields{Provider: schemas.OpenAI, RawResponse: `{"type":"function_call"}`, CustomToolsRestored: restored}
+		chat := newChatStreamChunk(0, "", nil)
+		chat.ChatResponse.ExtraFields = extra
+		chat.ChatResponse.Usage = &schemas.BifrostLLMUsage{CompletionTokensExplicitZero: true}
+		chat.ChatResponse.Choices[0].Delta.ToolCalls = []schemas.ChatAssistantMessageToolCall{
+			{Custom: &schemas.ChatAssistantMessageToolCallCustom{Input: "PING"}},
+		}
+		for api, res := range map[string]*schemas.BifrostResponse{
+			"chat": chat,
+			"responses": {ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Type: schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta, Delta: schemas.Ptr("PING"), ExtraFields: extra,
+			}},
+		} {
+			t.Run(fmt.Sprintf("%s/restored=%t", api, restored), func(t *testing.T) {
+				data, err := marshalCachedResponse(res)
+				require.NoError(t, err)
+				require.Equal(t, extra.RawResponse, res.GetExtraFields().RawResponse, "logging retains the original capture")
+				var hit schemas.BifrostResponse
+				require.NoError(t, unmarshalCachedResponse(data, &hit))
+				if restored {
+					require.Nil(t, hit.GetExtraFields().RawResponse, "replay must not pass through the upstream wrapper")
+				} else {
+					require.Equal(t, extra.RawResponse, hit.GetExtraFields().RawResponse)
+				}
+				if api == "chat" {
+					require.True(t, hit.ChatResponse.Usage.CompletionTokensExplicitZero)
+					require.Equal(t, "PING", hit.ChatResponse.Choices[0].Delta.ToolCalls[0].Custom.Input)
+				} else {
+					require.Equal(t, schemas.ResponsesStreamResponseTypeCustomToolCallInputDelta, hit.ResponsesStreamResponse.Type)
+					require.Equal(t, schemas.Ptr("PING"), hit.ResponsesStreamResponse.Delta)
+				}
+			})
+		}
+	}
+}
+
 func BenchmarkCachedCompletionUsage(b *testing.B) {
 	for _, tc := range []struct {
 		name  string
@@ -353,10 +391,14 @@ func BenchmarkCachedCompletionUsage(b *testing.B) {
 		{"nonzero", &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12}},
 		{"zero", &schemas.BifrostLLMUsage{PromptTokensExplicitZero: true, CompletionTokensExplicitZero: true}},
 		{"missing", &schemas.BifrostLLMUsage{TotalTokens: 12}},
+		{"restored", nil},
 		{"responses", nil},
 		{"embedding", nil},
 	} {
 		response := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{ID: "bench", Model: "fixture", Usage: tc.usage}}
+		if tc.name == "restored" {
+			response.ChatResponse.ExtraFields = schemas.BifrostResponseExtraFields{RawResponse: `{"type":"function_call"}`, CustomToolsRestored: true}
+		}
 		if tc.name == "responses" {
 			response = &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{ID: schemas.Ptr("bench"), Model: "fixture", Usage: &schemas.ResponsesResponseUsage{InputTokens: 10, OutputTokens: 2, TotalTokens: 12}}}
 		}

@@ -1400,3 +1400,164 @@ func TestExecutedToolSummaryNamesMedia(t *testing.T) {
 		}
 	}
 }
+
+// TestCreateResponseWithExecutedToolsPreservesSameNameResults verifies repeated tool-call results remain individually addressable.
+func TestCreateResponseWithExecutedToolsPreservesSameNameResults(t *testing.T) {
+	toolName := "charge"
+	firstCallID := "call-alpha"
+	secondCallID := "call-beta"
+	executedToolCalls := []schemas.ChatAssistantMessageToolCall{
+		{
+			ID: &firstCallID,
+			Function: schemas.ChatAssistantMessageToolCallFunction{
+				Name: &toolName,
+			},
+		},
+		{
+			ID: &secondCallID,
+			Function: schemas.ChatAssistantMessageToolCallFunction{
+				Name: &toolName,
+			},
+		},
+	}
+	executedToolResults := []*schemas.ChatMessage{
+		{
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("receipt alpha")},
+			ChatToolMessage: &schemas.ChatToolMessage{
+				ToolCallID: &firstCallID,
+			},
+		},
+		{
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("receipt beta")},
+			ChatToolMessage: &schemas.ChatToolMessage{
+				ToolCallID: &secondCallID,
+			},
+		},
+	}
+
+	tests := []struct {
+		name    string
+		content func([]schemas.ChatAssistantMessageToolCall) string
+	}{
+		{
+			name: "chat completions",
+			content: func(toolCalls []schemas.ChatAssistantMessageToolCall) string {
+				response := createChatResponseWithExecutedToolsAndNonAutoExecutableCalls(
+					&schemas.BifrostChatResponse{},
+					executedToolResults,
+					toolCalls,
+					nil,
+				)
+				return *response.Choices[0].ChatNonStreamResponseChoice.Message.Content.ContentStr
+			},
+		},
+		{
+			name: "responses",
+			content: func(toolCalls []schemas.ChatAssistantMessageToolCall) string {
+				response := createResponsesResponseWithExecutedToolsAndNonAutoExecutableCalls(
+					&schemas.BifrostResponsesResponse{},
+					executedToolResults,
+					toolCalls,
+					nil,
+				)
+				return *response.Output[0].Content.ContentBlocks[0].Text
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			summaryJSON := func(content string) string {
+				t.Helper()
+				const prefix = "The Output from allowed tools calls is - "
+				jsonSummary, found := strings.CutPrefix(content, prefix)
+				if !found {
+					t.Fatalf("missing executed tool results prefix: %s", content)
+				}
+				jsonSummary, _, found = strings.Cut(jsonSummary, "\n\n")
+				if !found {
+					t.Fatalf("missing executed tool results delimiter: %s", content)
+				}
+				return jsonSummary
+			}
+
+			jsonSummary := summaryJSON(test.content(executedToolCalls))
+			var got map[string]interface{}
+			if err := json.Unmarshal([]byte(jsonSummary), &got); err != nil {
+				t.Fatalf("invalid executed tool result summary: %v; summary: %s", err, jsonSummary)
+			}
+			resultsByCallID, ok := got[toolName].(map[string]interface{})
+			if !ok {
+				t.Fatalf("repeated tool results are not grouped by call ID: %s", jsonSummary)
+			}
+			if len(resultsByCallID) != 2 || resultsByCallID[firstCallID] != "receipt alpha" || resultsByCallID[secondCallID] != "receipt beta" {
+				t.Errorf("repeated tool results = %#v, want both call IDs and outputs", resultsByCallID)
+			}
+
+			uniqueToolCalls := append([]schemas.ChatAssistantMessageToolCall(nil), executedToolCalls...)
+			uniqueToolCalls[1].Function.Name = schemas.Ptr("credit")
+			uniqueSummary := summaryJSON(test.content(uniqueToolCalls))
+			if uniqueSummary != `{"charge":"receipt alpha","credit":"receipt beta"}` {
+				t.Errorf("unique-name summary changed: %s", uniqueSummary)
+			}
+		})
+	}
+}
+
+// TestAddExecutedToolResultKeysMissingCallIDsByIndex verifies results without call IDs do not overwrite each other.
+func TestAddExecutedToolResultKeysMissingCallIDsByIndex(t *testing.T) {
+	toolResults := make(map[string]interface{})
+	toolCallIDsByName := make(map[string]string)
+	addExecutedToolResult(toolResults, toolCallIDsByName, "unknown_tool", "", 0, "first")
+	addExecutedToolResult(toolResults, toolCallIDsByName, "unknown_tool", "", 1, "second")
+
+	resultsByIndex, ok := toolResults["unknown_tool"].(map[string]interface{})
+	if !ok || len(resultsByIndex) != 2 || resultsByIndex["0"] != "first" || resultsByIndex["1"] != "second" {
+		t.Errorf("results without call IDs = %#v, want both keyed by index", toolResults["unknown_tool"])
+	}
+}
+
+// BenchmarkExecutedToolSummary measures building the response that carries the summary of executed
+// tool results beside one pending tool call, for chat and responses, with n results of 1 KB each
+// under unique tool names or one repeated name.
+func BenchmarkExecutedToolSummary(b *testing.B) {
+	payload := strings.Repeat("x", 1024)
+	pending := []schemas.ChatAssistantMessageToolCall{{ID: schemas.Ptr("pending"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("deploy")}}}
+	chatOriginal := &schemas.BifrostChatResponse{}
+	responsesOriginal := &schemas.BifrostResponsesResponse{}
+
+	for _, n := range []int{1, 10, 100} {
+		for _, naming := range []string{"unique", "repeated"} {
+			results := make([]*schemas.ChatMessage, 0, n)
+			executed := make([]schemas.ChatAssistantMessageToolCall, 0, n)
+			for i := 0; i < n; i++ {
+				callID := fmt.Sprintf("call%d", i)
+				name := "charge"
+				if naming == "unique" {
+					name = fmt.Sprintf("tool%d", i)
+				}
+				results = append(results, &schemas.ChatMessage{
+					Role:            schemas.ChatMessageRoleTool,
+					ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: schemas.Ptr(callID)},
+					Content:         &schemas.ChatMessageContent{ContentStr: schemas.Ptr(payload)},
+				})
+				executed = append(executed, schemas.ChatAssistantMessageToolCall{ID: schemas.Ptr(callID), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(name)}})
+			}
+
+			b.Run(fmt.Sprintf("chat/n=%d/%s", n, naming), func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					createChatResponseWithExecutedToolsAndNonAutoExecutableCalls(chatOriginal, results, executed, pending)
+				}
+			})
+			b.Run(fmt.Sprintf("responses/n=%d/%s", n, naming), func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					createResponsesResponseWithExecutedToolsAndNonAutoExecutableCalls(responsesOriginal, results, executed, pending)
+				}
+			})
+		}
+	}
+}

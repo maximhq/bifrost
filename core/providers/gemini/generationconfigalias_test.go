@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -241,4 +242,19 @@ func TestToGeminiChatCompletionRequest_ReasoningSummaryNone(t *testing.T) {
 	defaultWire, err := json.Marshal(outDefault)
 	require.NoError(t, err)
 	assert.Contains(t, string(defaultWire), `"includeThoughts":true`)
+}
+
+// TestGenerationConfig_TopKAcceptsWholeNumberFloat pins topK sent as a whole-number float (5.0), which
+// the google-genai SDK and other JSON encoders produce; decoding it into an int used to fail the
+// whole request with "Invalid JSON". A fractional value cannot become an integer top-k and still fails.
+func TestGenerationConfig_TopKAcceptsWholeNumberFloat(t *testing.T) {
+	for _, body := range []string{`{"topK":5.0}`, `{"top_k":5.0}`, `{"topK":5}`, `{"topK":5.0,"top_k":9}`} {
+		var cfg GenerationConfig
+		require.NoError(t, sonic.Unmarshal([]byte(body), &cfg), body)
+		require.NotNil(t, cfg.TopK, body)
+		assert.Equal(t, 5, *cfg.TopK, body)
+	}
+
+	var cfg GenerationConfig
+	assert.Error(t, sonic.Unmarshal([]byte(`{"topK":5.5}`), &cfg))
 }

@@ -246,11 +246,11 @@ func build(live *livestore.Store) {
 	a, _ := live.NewTable[string, string](ctx, "a", livestore.WithLabels(labels))
 	b, _ := live.NewTable[string, string](ctx, "b", livestore.WithLabels(labels))
 	// caller-keyed: forgotten tickets
-	c, _ := live.NewCache[string](ctx, "c")
+	c, _ := live.NewCache[string, string](ctx, "c", key, load)
 	d, _ := live.NewTable[string, string](ctx, "d")
-	e, _ := live.NewCache[string](ctx, "e", livestore.WithCacheLabels(labels))
+	e, _ := live.NewCache[string, string](ctx, "e", key, load, livestore.WithCacheLabels(labels))
 	opts := []livestore.CacheOption[string]{livestore.WithCacheLabels(labels)}
-	f, _ := live.NewCache[string](ctx, "f", opts...)
+	f, _ := live.NewCache[string, string](ctx, "f", key, load, opts...)
 	g, _ := live.NewTable[string, string](ctx, "g", append(base, livestore.WithLabels(labels))...)
 	// caller-keyed: nothing below
 	_, _, _, _, _, _, _ = a, b, c, d, e, f, g

@@ -1,5 +1,5 @@
 import { DefaultNetworkConfig, DefaultPerformanceConfig } from "@/lib/constants/config";
-import { ClientDisconnectMode, ClientDisconnectPolicy, ModelProvider, UpdateProviderRequest } from "@/lib/types/config";
+import { ClientDisconnectMode, ClientDisconnectPolicy, ModelProvider, OpenAIConfig, UpdateProviderRequest } from "@/lib/types/config";
 
 export const buildProviderUpdatePayload = (provider: ModelProvider, updates: Partial<UpdateProviderRequest>) => {
 	const { name } = provider;
@@ -31,4 +31,25 @@ export const buildProviderUpdatePayload = (provider: ModelProvider, updates: Par
 export function toClientDisconnectPolicy(unary: ClientDisconnectMode, stream: ClientDisconnectMode): ClientDisconnectPolicy | null {
 	if (unary === "cancel" && stream === "cancel") return null;
 	return { unary, stream };
+}
+
+// exclude_chatgpt_passthrough_from_limits is only read on the openai provider.
+export function supportsExcludeChatGPTPassthroughFromLimits(providerName: string): boolean {
+	return providerName === "openai";
+}
+
+// buildOpenAIConfigPayload omits exclude_chatgpt_passthrough_from_limits when false or for non-openai providers.
+export function buildOpenAIConfigPayload(
+	providerName: string,
+	data: { disable_store: boolean; exclude_chatgpt_passthrough_from_limits?: boolean },
+): OpenAIConfig {
+	if (supportsExcludeChatGPTPassthroughFromLimits(providerName) && data.exclude_chatgpt_passthrough_from_limits) {
+		return {
+			disable_store: data.disable_store,
+			exclude_chatgpt_passthrough_from_limits: true,
+		};
+	}
+	return {
+		disable_store: data.disable_store,
+	};
 }
