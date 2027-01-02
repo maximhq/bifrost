@@ -36,6 +36,10 @@ import (
 // A prompt naming the weather calls the first function the setup declared; "what did I say" and "what code
 // did I ask you to remember" are answered from the session's history, which a resumption handle carries to
 // the next connection.
+//
+// A model that only transcribes answers no prompt. It reports the speech it hears starting, an interim
+// transcript of fakeTranscript a word every 250 ms of it, and at the speech's end the final transcript with
+// its usage, generationComplete and the end, and never a turnComplete; silence ends with no transcript.
 type fakeLive struct {
 	ln       net.Listener
 	srv      *http.Server
@@ -62,7 +66,10 @@ const (
 )
 
 // liveModels are the models the fake serves; any other model closes the session as Google does.
-var liveModels = map[string]bool{"gemini-3.8-live": true, "gemini-3.1-flash-live-preview": true}
+var liveModels = map[string]bool{"gemini-3.8-live": true, "gemini-3.1-flash-live-preview": true, liveTranscriptionModel: true}
+
+// liveTranscriptionModel is the model that only transcribes, on both Gemini and Vertex.
+const liveTranscriptionModel = "gemini-transcribe-live-1"
 
 // fakeUnknownModel is a model the fake profile's key lets through and the fake refuses, as Google refuses
 // a model the project cannot use.
@@ -222,6 +229,11 @@ type liveUpstream struct {
 	gen         *liveGeneration
 	toolWait    *liveToolWait
 	function    string // the declared function the model calls, which a context update can replace
+
+	transcriber  bool // the model only transcribes
+	utterance    bool // speech has started, or the client marked an utterance, and has not ended
+	speechBytes  int  // the audio of the utterance, from its first speech
+	interimWords int  // the words of fakeTranscript the interim transcript has shown
 }
 
 type liveGeneration struct {
@@ -346,6 +358,11 @@ func (u *liveUpstream) run() {
 		u.closeWith(code, reason)
 		return
 	}
+	u.transcriber = u.setup.Get("model").Str == "models/"+liveTranscriptionModel
+	if u.transcriber && strings.Contains(u.setup.Get("generationConfig.responseModalities").Raw, "AUDIO") {
+		u.closeWith(1007, "The requested combination of response modalities (AUDIO) is not supported by the model. models/"+liveTranscriptionModel)
+		return
+	}
 	u.manual = u.setup.Get("realtimeInputConfig.automaticActivityDetection.disabled").Bool()
 	u.function = u.setup.Get("tools.0.functionDeclarations.0.name").Str
 	if resumption := u.setup.Get("sessionResumption"); resumption.Exists() {
@@ -385,6 +402,10 @@ func (u *liveUpstream) run() {
 // hear takes in a chunk of 16 kHz PCM. With automatic activity detection on, the speaker has finished once
 // 700 ms of silence follows speech, as the provider's detection decides it, and the fake answers.
 func (u *liveUpstream) hear(pcm []byte) {
+	if u.transcriber {
+		u.transcribe(pcm)
+		return
+	}
 	u.audioIn += len(pcm)
 	loud := pcmIsLoud(pcm)
 	switch {
@@ -416,8 +437,71 @@ func base64Decoded(s string) []byte {
 	return raw
 }
 
+// transcribe takes in a chunk of 16 kHz PCM for a model that only transcribes. Speech starts an utterance, the
+// interim transcript grows a word every 250 ms of it, and with automatic activity detection on, the utterance
+// ends once 700 ms of silence follows the speech.
+func (u *liveUpstream) transcribe(pcm []byte) {
+	loud := pcmIsLoud(pcm)
+	if loud && !u.utterance {
+		u.startUtterance()
+	}
+	if loud {
+		u.heardSpeech, u.silentBytes = true, 0
+	} else if u.heardSpeech {
+		u.silentBytes += len(pcm)
+	}
+	if !u.heardSpeech {
+		return
+	}
+	u.speechBytes += len(pcm)
+	words := strings.Fields(fakeTranscript)
+	if shown := min(u.speechBytes/(16000*2/4), len(words)); shown > u.interimWords {
+		u.interimWords = shown
+		_ = u.write(map[string]any{"serverContent": map[string]any{"interimInputTranscription": map[string]any{"text": strings.Join(words[:shown], " ")}}})
+	}
+	if !u.manual && u.silentBytes >= 16000*2*700/1000 {
+		u.endUtterance()
+	}
+}
+
+func (u *liveUpstream) startUtterance() {
+	u.utterance = true
+	_ = u.write(map[string]any{"serverContent": map[string]any{}, "voiceActivity": map[string]any{"type": "ACTIVITY_START", "audioOffset": "0s"}})
+}
+
+// endUtterance ends an utterance as a model that only transcribes does: the final transcript with the usage of the
+// speech, 25 tokens a second of it in and two a word out, then generationComplete and the end of the speech.
+// Silence ends with no transcript and bills nothing.
+func (u *liveUpstream) endUtterance() {
+	if !u.utterance {
+		return
+	}
+	if u.heardSpeech {
+		usage := liveUsage{Prompt: u.speechBytes * 25 / (16000 * 2), Output: 2 * len(strings.Fields(fakeTranscript))}
+		_ = u.write(map[string]any{
+			"serverContent": map[string]any{"inputTranscription": map[string]any{"text": fakeTranscript, "languageCode": "en"}},
+			"usageMetadata": u.usageFrame(usage, true, false),
+		})
+		_ = u.write(map[string]any{"serverContent": map[string]any{"generationComplete": true}})
+		u.mu.Lock()
+		u.turns = append(u.turns, liveTurn{Reply: fakeTranscript, Usage: usage})
+		u.mu.Unlock()
+	}
+	_ = u.write(map[string]any{"serverContent": map[string]any{}, "voiceActivity": map[string]any{"type": "ACTIVITY_END", "audioOffset": fmt.Sprintf("%.3fs", float64(u.speechBytes)/(16000*2))}})
+	u.utterance, u.heardSpeech, u.silentBytes, u.speechBytes, u.interimWords = false, false, 0, 0, 0
+}
+
 // onFrame dispatches one client frame.
 func (u *liveUpstream) onFrame(frame gjson.Result) {
+	if u.transcriber {
+		switch {
+		case frame.Get("realtimeInput.activityStart").Exists():
+			u.startUtterance()
+		case frame.Get("realtimeInput.activityEnd").Exists(), frame.Get("realtimeInput.audioStreamEnd").Exists():
+			u.endUtterance()
+		}
+		return
+	}
 	switch {
 	case frame.Get("toolResponse").Exists():
 		u.onToolResponse(frame.Get("toolResponse"))

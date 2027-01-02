@@ -558,6 +558,8 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 			return
 		}
 		buffered = []realtimeWebSocketFrame{{messageType: buffered[0].messageType, data: setup}}
+		// The client names no intent; the resolved model sets it, so a model that only transcribes runs a transcription session.
+		intent = nativeProvider.NativeRealtimeIntent(model)
 	}
 
 	// Compute raw storage flag from provider config + per-request header overrides.

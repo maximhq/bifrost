@@ -173,7 +173,8 @@ func (o *liveOutput) marshal(value any) json.RawMessage {
 	return frame
 }
 
-func (o *liveOutput) client(event *liveEvent) {
+// client queues an event for the client: a liveEvent, or a liveTranscriptionEvent of a transcription session.
+func (o *liveOutput) client(event any) {
 	if frame := o.marshal(event); frame != nil {
 		o.Client = append(o.Client, frame)
 	}

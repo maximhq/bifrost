@@ -64,6 +64,19 @@ func liveSession(marker string, extra map[string]any) map[string]any {
 	return config
 }
 
+// servingTranscription lists the model that only transcribes on each provider the mode serves, as an OpenAI Realtime
+// client names it; Vertex AI has no fake.
+func servingTranscription() []translatedTarget {
+	targets := []translatedTarget{
+		{"vertex", "vertex/" + liveTranscriptionModel, "vertex", ""},
+		{"gemini", "gemini/" + liveTranscriptionModel, "gemini", "models/" + liveTranscriptionModel},
+	}
+	if fake != nil {
+		return targets[1:]
+	}
+	return targets
+}
+
 // openTranslated connects an OpenAI Realtime client to a Live model and configures it.
 func openTranslated(t *testing.T, target translatedTarget, vk virtualKey, extra map[string]any) (*session, string) {
 	t.Helper()
@@ -104,6 +117,62 @@ func TestLiveTranslated_TextTurnIsTranslatedAndLogged(t *testing.T) {
 }
 
 // The user's message is one entry of the turn's input, as it is for OpenAI.
+// A transcription session on a model that only transcribes: the speech comes back as OpenAI transcription events
+// for one item, and the utterance is a turn of its own, billed as a transcription from the usage Live reports.
+func TestLiveTranslated_TranscriptionSessionIsTranslatedAndLogged(t *testing.T) {
+	for _, target := range servingTranscription() {
+		t.Run(target.name, func(t *testing.T) {
+			requireUpstream(t)
+			t.Parallel()
+			marker := liveMarker()
+			c := connect(t, dial{query: "intent=transcription"})
+
+			c.send(sessionUpdate(map[string]any{"type": "transcription", "audio": map[string]any{"input": map[string]any{
+				"transcription": map[string]any{"model": target.model, "language": "en", "custom_vocabulary": []string{marker}},
+			}}}))
+			c.until("session.updated")
+			c.streamAudio("testdata/ask-weather.wav")
+			frames := c.until("conversation.item.input_audio_transcription.completed")
+
+			completed := frames[len(frames)-1]
+			transcript := completed.Get("transcript").Str
+			assert.Contains(t, strings.ToLower(transcript), "weather")
+			assert.Equal(t, "tokens", completed.Get("usage.type").Str, "Live reports the tokens of each utterance")
+			assert.Positive(t, completed.Get("usage.input_token_details.audio_tokens").Int())
+			item := completed.Get("item_id").Str
+			for _, eventType := range []string{"input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped", "input_audio_buffer.committed"} {
+				assert.Equal(t, item, findType(frames, eventType).Get("item_id").Str, eventType)
+			}
+			var deltas []string
+			for _, frame := range frames {
+				if frame.Get("type").Str == "conversation.item.input_audio_transcription.delta" {
+					assert.Equal(t, item, frame.Get("item_id").Str)
+					deltas = append(deltas, frame.Get("delta").Str)
+				}
+			}
+			assert.NotEmpty(t, deltas, "the transcript streams while the speaker talks")
+
+			row := waitTurnRows(t, c.vk, 1)[0]
+			assert.Equal(t, "success", row.Status)
+			assert.Equal(t, target.provider, row.Provider)
+			assert.Equal(t, liveTranscriptionModel, row.Model)
+			assert.Equal(t, c.vk.ID, row.VirtualKeyID)
+			assert.Equal(t, int(completed.Get("usage.input_tokens").Int()), row.TokenUsage.Input)
+			assert.Equal(t, int(completed.Get("usage.output_tokens").Int()), row.TokenUsage.Output)
+			assert.Positive(t, row.Cost, "the model has a price, so the utterance is billed")
+			assert.Contains(t, row.raw.Raw, transcript)
+
+			if fake == nil {
+				return
+			}
+			up := fake.WaitSession(t, marker)
+			assert.Equal(t, target.wantPath, up.Setup().Get("model").Str)
+			assert.JSONEq(t, `["en"]`, up.Setup().Get("inputAudioTranscription.languageCodes").Raw, "the language reaches Live")
+			assert.Equal(t, up.WaitTurns(t, 1)[0].Usage.Prompt, row.TokenUsage.Input)
+		})
+	}
+}
+
 func TestLiveTranslated_UserMessageIsLoggedOnce(t *testing.T) {
 	for _, target := range servingTranslated() {
 		t.Run(target.name, func(t *testing.T) {

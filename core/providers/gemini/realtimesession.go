@@ -35,7 +35,7 @@ type liveSessionUpdate struct {
 	MaxResponseOutputTokens liveMaxTokens                   `json:"max_response_output_tokens"`
 	InputAudioFormat        string                          `json:"input_audio_format"`
 	OutputAudioFormat       string                          `json:"output_audio_format"`
-	InputAudioTranscription liveOptional[struct{}]          `json:"input_audio_transcription"`
+	InputAudioTranscription liveOptional[liveTranscription] `json:"input_audio_transcription"`
 	TurnDetection           liveOptional[liveTurnDetection] `json:"turn_detection"`
 	Tools                   []liveTool                      `json:"tools"`
 	ToolChoice              liveToolChoice                  `json:"tool_choice"`
@@ -50,8 +50,35 @@ type liveAudioConfig struct {
 
 type liveAudioInput struct {
 	Format        liveSessionAudioFormat          `json:"format"`
-	Transcription liveOptional[struct{}]          `json:"transcription"`
+	Transcription liveOptional[liveTranscription] `json:"transcription"`
 	TurnDetection liveOptional[liveTurnDetection] `json:"turn_detection"`
+}
+
+// liveTranscription is audio.input.transcription, or input_audio_transcription in the beta protocol. Model,
+// language and prompt are OpenAI's; language_codes, custom_vocabulary and mode are Live's own options, named as
+// Live names them. Live takes no prompt, so it is not sent.
+type liveTranscription struct {
+	Model            string   `json:"model,omitempty"`
+	Language         string   `json:"language,omitempty"`
+	Prompt           string   `json:"prompt,omitempty"`
+	LanguageCodes    []string `json:"language_codes,omitempty"`
+	CustomVocabulary []string `json:"custom_vocabulary,omitempty"`
+	Mode             string   `json:"mode,omitempty"`
+}
+
+// config returns the transcription settings Live takes for these: the language first, then the other codes.
+// Only verbatim transcription is served, where each transcript is the words of one utterance.
+func (t *liveTranscription) config() (*GeminiLiveAudioTranscription, error) {
+	if t.Mode != "" && !strings.EqualFold(t.Mode, "verbatim") {
+		return nil, fmt.Errorf("transcription mode %q is not supported by gemini live, only verbatim is", t.Mode)
+	}
+	config := &GeminiLiveAudioTranscription{CustomVocabulary: t.CustomVocabulary}
+	for _, code := range append([]string{t.Language}, t.LanguageCodes...) {
+		if code != "" && !slices.Contains(config.LanguageCodes, code) {
+			config.LanguageCodes = append(config.LanguageCodes, code)
+		}
+	}
+	return config, nil
 }
 
 type liveAudioOutput struct {
@@ -250,8 +277,14 @@ func newLiveConfig(model string, update *liveSessionUpdate) (*liveConfig, error)
 		level := strings.ToLower(update.Reasoning.Effort)
 		setup.GenerationConfig.ThinkingConfig = &GenerationConfigThinkingConfig{ThinkingLevel: &level}
 	}
-	if update.InputAudioTranscription.Value != nil || input.Transcription.Value != nil {
-		setup.InputAudioTranscription = &GeminiLiveAudioTranscription{}
+	transcription := input.Transcription
+	if !transcription.Set {
+		transcription = update.InputAudioTranscription
+	}
+	if transcription.Value != nil {
+		if setup.InputAudioTranscription, err = transcription.Value.config(); err != nil {
+			return nil, err
+		}
 	}
 
 	detection := input.TurnDetection

@@ -1472,6 +1472,128 @@ func TestGeminiLiveRouteRelaysANativeSession(t *testing.T) {
 		"both inputs belong to the one turn that Live ended")
 }
 
+// One utterance of a session on a model that only transcribes, trimmed from a gemini-transcribe-live-1 capture: Live
+// hears the speech start, sends interim transcripts, then the final one with the utterance's usage, and the speech end.
+var liveTestUtterance = []string{
+	`{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"0.200s"}}`,
+	`{"serverContent":{"interimInputTranscription":{"text":"Hello, this is"}}}`,
+	`{"serverContent":{"inputTranscription":{"text":"Hello, this is a short test.","languageCode":"en"}},"usageMetadata":{"promptTokenCount":172,"responseTokenCount":21,"totalTokenCount":193,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":172}],"responseTokensDetails":[{"modality":"TEXT","tokenCount":21}]}}`,
+	`{"serverContent":{"generationComplete":true}}`,
+	`{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"6.880s"}}`,
+}
+
+// TestGeminiLiveRouteLogsATranscriptionSessionPerUtterance drives a session on a model that only transcribes through
+// the real handler: the frames reach the client as they are, and each utterance is a turn of its own, opened by its
+// first transcript and ended by its final one, logged with that transcript and billed as a transcription from the
+// usage the final frame carries.
+func TestGeminiLiveRouteLogsATranscriptionSessionPerUtterance(t *testing.T) {
+	recorder := &liveTurnRecorder{}
+	upstream := newFakeGeminiLive(t, func(frame []byte, _ int) []string {
+		switch {
+		case gjson.GetBytes(frame, "setup").Exists():
+			return []string{`{"setupComplete":{}}`}
+		case gjson.GetBytes(frame, "realtimeInput.audioStreamEnd").Bool():
+			return liveTestUtterance
+		}
+		return nil
+	})
+	conn := dialGeminiLive(t, newGeminiLiveGateway(t, upstream, false, recorder))
+
+	setup := `{"setup":{"model":"models/gemini-transcribe-live-1","generationConfig":{"responseModalities":["TEXT"]},"inputAudioTranscription":{}}}`
+	require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(setup)))
+	frame, _ := readGeminiLiveFrame(t, conn)
+	require.Equal(t, `{"setupComplete":{}}`, frame)
+
+	for utterance := 1; utterance <= 2; utterance++ {
+		require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(`{"realtimeInput":{"audio":{"data":"AQID","mimeType":"audio/pcm;rate=16000"}}}`)))
+		require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(`{"realtimeInput":{"audioStreamEnd":true}}`)))
+		for _, want := range liveTestUtterance {
+			frame, _ = readGeminiLiveFrame(t, conn)
+			require.Equal(t, want, frame, "every frame reaches the client as Live sent it")
+		}
+		require.Eventually(t, func() bool {
+			requests, responses := recorder.turns()
+			return requests == utterance && responses == utterance
+		}, 2*time.Second, 10*time.Millisecond,
+			"utterance %d is a turn of its own", utterance)
+	}
+
+	recorder.mu.Lock()
+	response := recorder.responses[0].ResponsesResponse
+	recorder.mu.Unlock()
+	require.Equal(t, schemas.TranscriptionRequest, response.ExtraFields.PricingRequestType, "the turn is billed as a transcription")
+	require.Equal(t, 172, response.Usage.InputTokens)
+	require.Equal(t, 172, response.Usage.InputTokensDetails.AudioTokens, "the audio the model heard")
+	require.Equal(t, 21, response.Usage.OutputTokens, "the transcript it wrote")
+	require.Contains(t, string(mustMarshal(t, response.Output)), "Hello, this is a short test.", "the turn is logged with the final transcript")
+}
+
+// TestGeminiRealtimeTranscriptionSession drives an OpenAI Realtime transcription session on a Gemini model that only
+// transcribes through the real handler: the session.update becomes Live's setup, the utterance Live transcribes comes
+// back as OpenAI transcription events, and the turn is logged and billed as a transcription from Live's own usage.
+func TestGeminiRealtimeTranscriptionSession(t *testing.T) {
+	recorder := &liveTurnRecorder{}
+	upstream := newFakeGeminiLive(t, func(frame []byte, _ int) []string {
+		switch {
+		case gjson.GetBytes(frame, "setup").Exists():
+			return []string{`{"setupComplete":{}}`}
+		case gjson.GetBytes(frame, "realtimeInput.audioStreamEnd").Bool():
+			return liveTestUtterance
+		}
+		return nil
+	})
+	liveRoute := newGeminiLiveGateway(t, upstream, false, recorder)
+	url := strings.Replace(liveRoute, "/genai/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent", "/v1/realtime?intent=transcription", 1)
+	conn, _, err := ws.DefaultDialer.Dial(url, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	// readUntil returns the type of every event the client receives, up to and including the first of the given type.
+	readUntil := func(eventType string) ([]string, gjson.Result) {
+		var types []string
+		for {
+			event := gjson.Parse(readRealtimeTestFrame(t, conn))
+			types = append(types, event.Get("type").String())
+			if event.Get("type").String() == eventType {
+				return types, event
+			}
+		}
+	}
+
+	session := `{"type":"session.update","session":{"type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":16000},"transcription":{"model":"gemini/gemini-transcribe-live-1","language":"en"}}}}}`
+	require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(session)))
+	types, _ := readUntil("session.updated")
+	require.Equal(t, []string{"session.created", "session.updated"}, types)
+	require.Eventually(t, func() bool { return len(upstream.received()) == 1 }, 2*time.Second, 10*time.Millisecond)
+	require.JSONEq(t, `{"setup":{"model":"models/gemini-transcribe-live-1","generationConfig":{"responseModalities":["TEXT"]},"inputAudioTranscription":{"languageCodes":["en"]}}}`, upstream.received()[0])
+
+	require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(`{"type":"input_audio_buffer.append","audio":"AQID"}`)))
+	require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte(`{"type":"input_audio_buffer.commit"}`)))
+	types, completed := readUntil("conversation.item.input_audio_transcription.completed")
+	require.Equal(t, []string{
+		"input_audio_buffer.speech_started",
+		"conversation.item.input_audio_transcription.delta",
+		"input_audio_buffer.speech_stopped",
+		"input_audio_buffer.committed",
+		"conversation.item.added",
+		"conversation.item.input_audio_transcription.delta",
+		"conversation.item.input_audio_transcription.completed",
+	}, types)
+	require.Equal(t, "Hello, this is a short test.", completed.Get("transcript").String())
+	require.Equal(t, `{"realtimeInput":{"audio":{"data":"AQID","mimeType":"audio/pcm;rate=16000"}}}`, upstream.received()[1])
+
+	require.Eventually(t, func() bool { _, responses := recorder.turns(); return responses == 1 }, 2*time.Second, 10*time.Millisecond)
+	recorder.mu.Lock()
+	request, response := recorder.requests[0].ResponsesRequest, recorder.responses[0].ResponsesResponse
+	recorder.mu.Unlock()
+	require.Equal(t, schemas.Gemini, request.Provider)
+	require.Equal(t, schemas.TranscriptionRequest, response.ExtraFields.PricingRequestType, "the turn is billed as a transcription")
+	require.Equal(t, 172, response.Usage.InputTokens)
+	require.Equal(t, 172, response.Usage.InputTokensDetails.AudioTokens)
+	require.Equal(t, 21, response.Usage.OutputTokens)
+	require.Contains(t, string(mustMarshal(t, response.Output)), "Hello, this is a short test.")
+}
+
 // TestGeminiLiveRouteRefusesWhatLiveWouldRefuse checks a bad connection fails the way Live fails one: with a
 // close frame whose code and reason say why, before anything is sent upstream.
 func TestGeminiLiveRouteRefusesWhatLiveWouldRefuse(t *testing.T) {
