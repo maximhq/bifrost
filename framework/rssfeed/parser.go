@@ -50,28 +50,68 @@ type rssDocument struct {
 }
 
 type rssItem struct {
-	Title       string `xml:"title"`
-	Link        string `xml:"link"`
-	GUID        string `xml:"guid"`
-	Description string `xml:"description"`
-	Content     string `xml:"http://purl.org/rss/1.0/modules/content/ encoded"`
-	PubDate     string `xml:"pubDate"`
-	DCDate      string `xml:"http://purl.org/dc/elements/1.1/ date"`
+	XMLName     xml.Name
+	Title       feedText `xml:"title"`
+	Link        feedText `xml:"link"`
+	GUID        string   `xml:"guid"`
+	Description feedText `xml:"description"`
+	Content     string   `xml:"http://purl.org/rss/1.0/modules/content/ encoded"`
+	PubDate     string   `xml:"pubDate"`
+	DCDate      string   `xml:"http://purl.org/dc/elements/1.1/ date"`
 }
 
 type atomEntry struct {
+	XMLName   xml.Name
 	ID        string     `xml:"id"`
-	Title     string     `xml:"title"`
+	Title     feedText   `xml:"title"`
 	Links     []atomLink `xml:"link"`
-	Summary   string     `xml:"summary"`
-	Content   string     `xml:"content"`
+	Summary   feedText   `xml:"summary"`
+	Content   feedText   `xml:"content"`
 	Published string     `xml:"published"`
 	Updated   string     `xml:"updated"`
 }
 
+// feedText collects every child element with one local name. A tag without a
+// namespace matches any namespace, so an extension element such as media:title,
+// itunes:title or atom:link lands in the same field as the item's own.
+type feedText []struct {
+	XMLName xml.Name
+	Value   string `xml:",chardata"`
+}
+
+// split separates the values in the item's own namespace from the extensions'.
+func (t feedText) split(space string) (own, extensions []string) {
+	for _, element := range t {
+		if element.XMLName.Space == space {
+			own = append(own, element.Value)
+		} else {
+			extensions = append(extensions, element.Value)
+		}
+	}
+	return own, extensions
+}
+
+// firstText returns the first value that still has text once cleaned, trying the
+// groups in order. It cleans no further than that value, since a summary can be
+// a whole HTML article.
+func firstText(clean func(string) string, groups ...[]string) string {
+	for _, group := range groups {
+		for _, value := range group {
+			if text := clean(value); text != "" {
+				return text
+			}
+		}
+	}
+	return ""
+}
+
+func cleanTitle(value string) string   { return cleanText(value, maxTitleRunes) }
+func cleanSummary(value string) string { return cleanText(value, maxSummaryRunes) }
+
 type atomLink struct {
-	Href string `xml:"href,attr"`
-	Rel  string `xml:"rel,attr"`
+	XMLName xml.Name
+	Href    string `xml:"href,attr"`
+	Rel     string `xml:"rel,attr"`
 }
 
 // Parse decodes an RSS 2.0, RSS 1.0 or Atom document into at most
@@ -118,15 +158,16 @@ func Parse(data []byte) ([]Item, error) {
 }
 
 func normalizeRSSItem(raw *rssItem) (Item, bool) {
-	link := strings.TrimSpace(raw.Link)
-	title := cleanText(raw.Title, maxTitleRunes)
+	space := raw.XMLName.Space
+	ownLink, extensionLink := raw.Link.split(space)
+	link := firstText(strings.TrimSpace, ownLink, extensionLink)
+	ownTitle, extensionTitle := raw.Title.split(space)
+	title := firstText(cleanTitle, ownTitle, extensionTitle)
 	if link == "" || title == "" {
 		return Item{}, false
 	}
-	summary := raw.Description
-	if strings.TrimSpace(summary) == "" {
-		summary = raw.Content
-	}
+	ownDescription, extensionDescription := raw.Description.split(space)
+	summary := firstText(cleanSummary, ownDescription, []string{raw.Content}, extensionDescription)
 	guid := strings.TrimSpace(raw.GUID)
 	if guid == "" {
 		guid = link
@@ -135,28 +176,33 @@ func normalizeRSSItem(raw *rssItem) (Item, bool) {
 	if strings.TrimSpace(date) == "" {
 		date = raw.DCDate
 	}
-	return Item{GUID: guid, Title: title, Link: link, Summary: cleanText(summary, maxSummaryRunes), PublishedAt: parseDate(date)}, true
+	return Item{GUID: guid, Title: title, Link: link, Summary: summary, PublishedAt: parseDate(date)}, true
 }
 
 func normalizeAtomEntry(raw *atomEntry) (Item, bool) {
+	space := raw.XMLName.Space
 	link := ""
 	for _, l := range raw.Links {
-		if l.Rel == "" || l.Rel == "alternate" {
-			link = strings.TrimSpace(l.Href)
+		href := strings.TrimSpace(l.Href)
+		if href == "" {
+			continue
+		}
+		if l.XMLName.Space == space && (l.Rel == "" || l.Rel == "alternate") {
+			link = href
 			break
 		}
+		if link == "" {
+			link = href
+		}
 	}
-	if link == "" && len(raw.Links) > 0 {
-		link = strings.TrimSpace(raw.Links[0].Href)
-	}
-	title := cleanText(raw.Title, maxTitleRunes)
+	ownTitle, extensionTitle := raw.Title.split(space)
+	title := firstText(cleanTitle, ownTitle, extensionTitle)
 	if link == "" || title == "" {
 		return Item{}, false
 	}
-	summary := raw.Summary
-	if strings.TrimSpace(summary) == "" {
-		summary = raw.Content
-	}
+	ownSummary, extensionSummary := raw.Summary.split(space)
+	ownContent, extensionContent := raw.Content.split(space)
+	summary := firstText(cleanSummary, ownSummary, ownContent, extensionSummary, extensionContent)
 	guid := strings.TrimSpace(raw.ID)
 	if guid == "" {
 		guid = link
@@ -165,7 +211,7 @@ func normalizeAtomEntry(raw *atomEntry) (Item, bool) {
 	if strings.TrimSpace(date) == "" {
 		date = raw.Updated
 	}
-	return Item{GUID: guid, Title: title, Link: link, Summary: cleanText(summary, maxSummaryRunes), PublishedAt: parseDate(date)}, true
+	return Item{GUID: guid, Title: title, Link: link, Summary: summary, PublishedAt: parseDate(date)}, true
 }
 
 var (
