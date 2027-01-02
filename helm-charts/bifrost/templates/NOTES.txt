@@ -2,9 +2,11 @@ Bifrost has been installed!
 {{- /* Trailing slash trimmed so "/bifrost/" and "/" never print a double slash. */ -}}
 {{- $basePath := .Values.bifrost.server.basePath | default "" | trimSuffix "/" }}
 
+{{- $route := .Values.httpRoute | default dict }}
 {{- $isLegacy := true }}
+{{- $anyNamedEnabled := false }}
 {{- range $k, $v := .Values.ingress }}
-{{- if and (kindIs "map" $v) (hasKey $v "enabled") }}{{- $isLegacy = false }}{{- end }}
+{{- if and (kindIs "map" $v) (hasKey $v "enabled") }}{{- $isLegacy = false }}{{- if $v.enabled }}{{- $anyNamedEnabled = true }}{{- end }}{{- end }}
 {{- end }}
 {{- if and .Values.ingress $isLegacy .Values.ingress.enabled }}
 
@@ -13,7 +15,7 @@ Bifrost has been installed!
    http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}{{ $basePath }}
 {{- end }}
 
-{{- else if and .Values.ingress (not $isLegacy) }}
+{{- else if and .Values.ingress (not $isLegacy) $anyNamedEnabled }}
 
 1. Access Bifrost at:
 {{- range (keys .Values.ingress | sortAlpha) }}
@@ -23,6 +25,22 @@ Bifrost has been installed!
    http{{ if $ing.tls }}s{{ end }}://{{ .host }}{{ $basePath }}
 {{- end }}
 {{- end }}
+{{- end }}
+
+{{- else if and $route.enabled $route.parentRefs }}
+
+1. Bifrost is exposed by an HTTPRoute on the Gateway listener(s) in parentRefs
+   (use the listener's scheme: https on a TLS listener, http otherwise).
+{{- with $route.hostnames }}
+   Hostnames:
+{{- range . }}
+   {{ . }}{{ $basePath }}{{ if hasPrefix "*" . }}  (wildcard: use a hostname it matches that resolves to the Gateway){{ end }}
+{{- end }}
+{{- else }}
+   No hostname is set: use the Gateway's address{{ $basePath }}.
+{{- end }}
+{{- if $route.rules }}
+   Only the paths matched by httpRoute.rules are routed.
 {{- end }}
 
 {{- else if eq .Values.service.type "LoadBalancer" }}
