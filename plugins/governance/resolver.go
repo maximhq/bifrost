@@ -3,6 +3,7 @@ package governance
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	bifrost "github.com/maximhq/bifrost/core"
@@ -282,26 +283,37 @@ func spendingChecksSkipped(ctx *schemas.BifrostContext) bool {
 
 // denialReason is what the caller is told when a request is refused: what was refused, and, when
 // there are named permits in the way, which of their permits refused it. A caller holding several
-// permits that all refused is told so, since fixing any one of them would not have helped.
+// permits that all refused is told so, since fixing any one of them would not have helped. Permits of
+// one kind are listed together, under that kind.
 func denialReason(refusal string, denying []schemas.Permit) string {
-	var named []string
-	kind := ""
+	type group struct {
+		kind  string
+		names []string
+	}
+	var groups []group
 	for _, permit := range denying {
 		if permit == nil || permit.Name() == "" {
 			continue
 		}
-		named = append(named, fmt.Sprintf("'%s'", permit.Name()))
-		if kind == "" {
-			kind = grant.PermitType(permit.Type()).PrettyString()
+		kind := grant.PermitType(permit.Type()).PrettyString()
+		i := slices.IndexFunc(groups, func(g group) bool { return g.kind == kind })
+		if i < 0 {
+			groups = append(groups, group{kind: kind})
+			i = len(groups) - 1
 		}
+		groups[i].names = append(groups[i].names, fmt.Sprintf("'%s'", permit.Name()))
 	}
-	if len(named) == 0 {
+	if len(groups) == 0 {
 		return refusal
 	}
-	if len(named) > 1 {
-		return fmt.Sprintf("%s for %ss %s", refusal, kind, strings.Join(named, ", "))
+	parts := make([]string, 0, len(groups))
+	for _, g := range groups {
+		if len(g.names) > 1 {
+			g.kind += "s"
+		}
+		parts = append(parts, g.kind+" "+strings.Join(g.names, ", "))
 	}
-	return fmt.Sprintf("%s for %s %s", refusal, kind, named[0])
+	return refusal + " for " + strings.Join(parts, " and ")
 }
 
 // isRateLimitViolation returns true if the decision indicates a rate limit violation

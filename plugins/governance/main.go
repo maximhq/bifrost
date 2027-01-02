@@ -16,6 +16,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/entitygraph"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/jobaccounting"
 	"github.com/maximhq/bifrost/framework/livestore"
@@ -1530,11 +1531,10 @@ func (p *GovernancePlugin) PostA2AHook(ctx *schemas.BifrostContext, resp *schema
 	return resp, bifrostErr, nil
 }
 
-// teamContentLoggingStamper is a store that can stamp a team's content-logging decision from its
-// team records. The connect path uses it when the store offers it; GovernanceStore does not
-// require it, so a store without teams stamps no team layer.
-type teamContentLoggingStamper interface {
-	StampTeamContentLogging(ctx *schemas.BifrostContext, teamID string)
+// entityContentLoggingStamper is a store that can stamp a record's content-logging decision. It is
+// optional, so a store without records stamps nothing.
+type entityContentLoggingStamper interface {
+	StampEntityContentLogging(ctx *schemas.BifrostContext, ref entitygraph.Ref)
 }
 
 // PreMCPConnectionHook resolves the caller's identity onto the BifrostContext
@@ -1578,8 +1578,10 @@ func (p *GovernancePlugin) PreMCPConnectionHook(ctx *schemas.BifrostContext, req
 	if _, resolved := ctx.Value(schemas.BifrostContextKeyGovernanceDisableContentLogging).(bool); !resolved {
 		stampVirtualKeyContentLogging(ctx, vk)
 	}
-	if stamper, ok := p.store.(teamContentLoggingStamper); ok && vk.TeamID != "" {
-		stamper.StampTeamContentLogging(ctx, vk.TeamID)
+	if stamper, ok := p.store.(entityContentLoggingStamper); ok {
+		if owner, owned := VirtualKeyOwner(vk); owned {
+			stamper.StampEntityContentLogging(ctx, owner)
+		}
 	}
 	stampVirtualKeyMetadata(ctx, vk)
 	keyOrganizationOf(p.live, vk).stamp(ctx)

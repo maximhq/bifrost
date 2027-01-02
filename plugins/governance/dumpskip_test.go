@@ -453,16 +453,16 @@ func TestDurableResetEvidenceRestart(t *testing.T) {
 	budget := store.LoadBudget(ctx, "b1")
 	rate := store.LoadRateLimit(ctx, "r1")
 	budgetConfig := *budget
-	budgetConfig.ResetDuration = "1d"
+	budgetConfig.ResetDuration = "1w"
 	require.NoError(t, fixture.configStore.UpdateBudget(ctx, &budgetConfig))
 	refreshLimit(t, store, livestore.KindBudget, budget.ID, false)
 	rateConfig := *rate
-	day := "1d"
-	rateConfig.TokenResetDuration, rateConfig.RequestResetDuration = &day, &day
+	week := "1w"
+	rateConfig.TokenResetDuration, rateConfig.RequestResetDuration = &week, &week
 	require.NoError(t, fixture.configStore.UpdateRateLimit(ctx, &rateConfig))
 	refreshLimit(t, store, livestore.KindRateLimit, rate.ID, false)
-	budgetBoundary := budget.LastReset.Add(time.Hour)
-	tokenBoundary := rate.TokenLastReset.Add(time.Hour)
+	budgetBoundary := budget.LastReset.Add(time.Second)
+	tokenBoundary := rate.TokenLastReset.Add(time.Second)
 	resetBudget, ok := store.ResetBudgetAt(ctx, budget.ID, budgetBoundary)
 	require.True(t, ok)
 	resetRate, ok := store.ResetRateLimitAt(ctx, rate.ID, &tokenBoundary, nil)
@@ -477,8 +477,10 @@ func TestDurableResetEvidenceRestart(t *testing.T) {
 	require.Zero(t, restarted.LoadBudget(ctx, budget.ID).CurrentUsage)
 	require.Zero(t, restarted.LoadRateLimit(ctx, rate.ID).TokenCurrentUsage)
 	require.Equal(t, rate.RequestCurrentUsage, restarted.LoadRateLimit(ctx, rate.ID).RequestCurrentUsage)
-	require.True(t, restarted.AdoptCalendarAlignmentInMemory(ctx, budget.ID, budgetBoundary.Add(48*time.Hour)))
-	require.True(t, restarted.AdoptRateLimitCalendarAlignmentInMemory(ctx, rate.ID, tokenBoundary.Add(48*time.Hour)))
+	// Next Monday is past the calendar boundary but inside the rolling week, so the windows adopt rather than expire.
+	monday := configstoreTables.GetCalendarPeriodStart(week, budgetBoundary.Add(7*24*time.Hour), configstoreTables.QuarterStartNotApplicable)
+	require.True(t, restarted.AdoptCalendarAlignmentInMemory(ctx, budget.ID, monday))
+	require.True(t, restarted.AdoptRateLimitCalendarAlignmentInMemory(ctx, rate.ID, monday))
 	adoptedRate := restarted.LoadRateLimit(ctx, rate.ID)
 	require.NoError(t, restarted.GetBudgetDumper(ctx, nil)(ctx))
 	require.NoError(t, restarted.GetRateLimitDumper(ctx, nil, nil)(ctx))

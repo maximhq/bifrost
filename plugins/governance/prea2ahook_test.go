@@ -200,7 +200,7 @@ func TestPreA2AHook_DefaultAgentAccessShapesTheRefusal(t *testing.T) {
 		p, h := newPluginForA2A(t, map[string]bool{"alpha": true, "beta": false, "gamma": false}, a2aVK("gamma"))
 		decision, message := refusal(t, p, a2aVKCtx(a2aTestVKValue), "beta")
 		assert.Equal(t, string(DecisionAgentBlocked), decision)
-		assert.Equal(t, "Agent 'beta' is not allowed for virtual keys 'a2a-vk', 'default agent access'", message)
+		assert.Equal(t, "Agent 'beta' is not allowed for virtual key 'a2a-vk' and agent_default 'default agent access'", message)
 
 		h.setAgents(map[string]bool{"alpha": false, "beta": false, "gamma": false})
 		decision, message = refusal(t, p, a2aVKCtx(a2aTestVKValue), "beta")

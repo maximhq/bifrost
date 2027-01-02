@@ -3,5 +3,8 @@
 - feat: virtual keys are read from the `xi-api-key` header for ElevenLabs clients
 - fix: updating the budget of a config.json virtual key no longer fails with `invalid reset duration format` (thanks [@High-PO](https://github.com/High-PO)!)
 - fix: a team's cached virtual keys follow its new customer
+- fix: a request lists every team, customer and business unit above its key, including those reached through a custom entity type
+- feat: records of custom entity types that hold people decide content logging for their keys, in the same layer as teams
+- fix: a refused request names each virtual key, team, customer or other record by its own kind
 - fix: calendar-aligned rate limits stay enforced on the last day of the period [@pratyagarwal](https://github.com/pratyagarwal)
 - chore: upgraded Go to 1.27.4, core to v1.16.0 and framework to v1.13.0
