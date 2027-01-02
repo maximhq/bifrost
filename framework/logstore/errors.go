@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -115,8 +116,10 @@ func isPostgresTransientError(err error) bool {
 // lock_timeout, pgx connect and timeout errors) is Postgres only, via
 // isPostgresTransientError. SQLite's SQLITE_BUSY and SQLITE_LOCKED ("database
 // is locked": another connection holds the single writer lock) are recognised
-// via isSQLiteTransientError. ClickHouse exception codes are not recognised, so
-// on that store only the driver-agnostic checks fire and everything else takes
+// via isSQLiteTransientError. ClickHouse server exceptions that describe the
+// server or the connection (a query timeout, too many simultaneous queries, no
+// free connection, a socket timeout, a network error, a read-only table) are
+// recognised via isClickHouseTransientError; every other ClickHouse code takes
 // the row-isolating fallback.
 //
 // Anything not recognised here (including data errors such as SQLSTATE class
@@ -135,5 +138,39 @@ func IsTransientWriteError(err error) bool {
 	if errors.As(err, &netErr) {
 		return true
 	}
-	return isPostgresTransientError(err) || isSQLiteTransientError(err)
+	return isPostgresTransientError(err) || isSQLiteTransientError(err) || isClickHouseTransientError(err)
+}
+
+// ClickHouse server exception codes that describe the server or the
+// connection rather than the rows of the statement.
+const (
+	chCodeTimeoutExceeded            int32 = 159
+	chCodeTooManySimultaneousQueries int32 = 202
+	chCodeNoFreeConnection           int32 = 203
+	chCodeSocketTimeout              int32 = 209
+	chCodeNetworkError               int32 = 210
+	chCodeTableIsReadOnly            int32 = 242
+)
+
+// isClickHouseTransientError reports whether err carries a ClickHouse server
+// exception whose code says the statement failed because of the server or the
+// connection: the query ran past its time limit, the server had too many
+// queries or no free connection, a socket timed out, the network failed, or
+// the table is read only (a replica lost its Keeper session). Retrying the
+// statement whole can succeed once the server recovers; splitting it into one
+// statement per row cannot. Data errors (cannot parse, type mismatch) and 319
+// (the insert may have landed, so a whole retry could duplicate it) are not
+// transient. The check uses the driver's typed exception only, never the error
+// text.
+func isClickHouseTransientError(err error) bool {
+	var exc *clickhouse.Exception
+	if !errors.As(err, &exc) {
+		return false
+	}
+	switch exc.Code {
+	case chCodeTimeoutExceeded, chCodeTooManySimultaneousQueries, chCodeNoFreeConnection,
+		chCodeSocketTimeout, chCodeNetworkError, chCodeTableIsReadOnly:
+		return true
+	}
+	return false
 }

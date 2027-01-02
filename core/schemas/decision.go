@@ -278,14 +278,18 @@ func (c *DecisionInputContent) UnmarshalJSON(data []byte) error {
 	return fmt.Errorf("decision message content must be a string or an array of parts")
 }
 
-// scopeFileFields clears url and mime_type on every part that is not an
-// input_file. Before input_file existed a part dropped those keys on decode, and
-// providers that forward parts as they are (OpenAI's input, Typesafe's state)
-// must keep receiving them without the keys.
+// scopeFileFields keeps media fields only on the parts that can carry them.
 func scopeFileFields(parts []DecisionInputPart) {
 	for i := range parts {
-		if parts[i].Type != DecisionInputPartTypeFile {
-			parts[i].URL, parts[i].MimeType = nil, nil
+		p := &parts[i]
+		if p.Type != DecisionInputPartTypeFile {
+			p.URL, p.Processing, p.Channels, p.SampleRate, p.VideoName = nil, nil, nil, nil, nil
+			if p.Type != DecisionInputPartTypeImage {
+				p.MimeType = nil
+			}
+		}
+		if p.Type != DecisionInputPartTypeText && p.Type != DecisionInputPartTypeOutputText && p.Type != DecisionInputPartTypeImage {
+			p.Annotations = nil
 		}
 	}
 }
@@ -325,21 +329,61 @@ const (
 // base64 on the wire, or in a multipart request's file part named by Name,
 // whose bytes the route moves into Data. An asset with a Name is sent to
 // Typesafe as a file part again under the same name. Data holds an input_json
-// part's object or array instead (see DecisionData). URL and MimeType belong to
-// input_file only and are cleared on any other part as it is decoded.
+// part's object or array instead (see DecisionData). An image URI without an extension can
+// supply MimeType explicitly. VideoName labels the video independently of Name.
 type DecisionInputPart struct {
 	Type     string        `json:"type"`
 	Text     *DecisionText `json:"text,omitempty"`
 	ImageURL *string       `json:"image_url,omitempty"` // inline image: base64 data URL or HTTP(S) URL
-	Detail   *string       `json:"detail,omitempty"`    // "low", "high", "auto", or "original": an image's detail, or a video file's resolution
+	Detail   *string       `json:"detail,omitempty"`    // image, video, or document resolution
 	ID       *string       `json:"id,omitempty"`        // Typesafe asset reference
 	Data     DecisionData  `json:"data,omitzero"`       // an asset's or input_file's bytes, or input_json's object or array
 	Name     *string       `json:"name,omitempty"`      // multipart file part holding the bytes
 	URL      *string       `json:"url,omitempty"`       // input_file: HTTPS URL or provider file URI to fetch it from
-	MimeType *string       `json:"mime_type,omitempty"` // input_file: the file's media type, such as "application/pdf"
+	MimeType *string       `json:"mime_type,omitempty"` // required for files, optional for image URLs
+
+	Processing  *DecisionMediaProcessing                      `json:"processing,omitempty"`
+	Channels    *int                                          `json:"channels,omitempty"`
+	SampleRate  *int                                          `json:"sample_rate,omitempty"`
+	VideoName   *string                                       `json:"video_name,omitempty"`
+	Annotations []ResponsesOutputMessageContentTextAnnotation `json:"annotations,omitempty"`
 
 	Refusal               *string                `json:"refusal,omitempty"`                 // refusal part
 	PromptCacheBreakpoint *PromptCacheBreakpoint `json:"prompt_cache_breakpoint,omitempty"` // text or image part ending a cacheable prefix
+}
+
+// DecisionMediaProcessing selects a portion of a file. Audio uses only the
+// offsets from VideoMetadata. Video can also specify FPS and content layers.
+type DecisionMediaProcessing struct {
+	Type string `json:"type,omitempty"`
+	*VideoMetadata
+	ContentLayers      []string                    `json:"content_layers,omitempty"`
+	PageOptions        *DecisionPageOptions        `json:"page_options,omitempty"`
+	SpreadsheetOptions *DecisionSpreadsheetOptions `json:"spreadsheet_options,omitempty"`
+}
+
+// UnmarshalJSON accepts a processing mode or an object with processing options.
+func (p *DecisionMediaProcessing) UnmarshalJSON(data []byte) error {
+	type options DecisionMediaProcessing
+	if raw := bytes.TrimSpace(data); len(raw) > 0 && raw[0] == '"' {
+		*p = DecisionMediaProcessing{}
+		return Unmarshal(raw, &p.Type)
+	}
+	return Unmarshal(data, (*options)(p))
+}
+
+// DecisionPageOptions selects an inclusive, one-based page range and its layers.
+type DecisionPageOptions struct {
+	StartPage     *int     `json:"start_page,omitempty"`
+	EndPage       *int     `json:"end_page,omitempty"`
+	ContentLayers []string `json:"content_layers,omitempty"`
+}
+
+// DecisionSpreadsheetOptions selects a one-based sheet and an A1 cell range.
+type DecisionSpreadsheetOptions struct {
+	SheetIndex    *int     `json:"sheet_index,omitempty"`
+	VisibleCells  *string  `json:"visible_cells,omitempty"`
+	ContentLayers []string `json:"content_layers,omitempty"`
 }
 
 // DecisionData is a part's "data", which part types send under the same key:

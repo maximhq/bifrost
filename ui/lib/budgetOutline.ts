@@ -3,7 +3,7 @@
 // compact mono budget labels, allocation-bar math, and the neutral swatch ramp
 // consistent across every screen that renders a provider config.
 
-import { fiscalQuarterNote } from "./constants/governance";
+import { budgetWindowName, fiscalQuarterNote, isNeverResetDuration } from "./constants/governance";
 
 export interface BudgetLineLike {
 	max_limit?: number | null;
@@ -26,10 +26,12 @@ const SHORT_PERIOD: Record<string, string> = {
 	"1M": "mo",
 	"1Q": "qtr",
 	"1Y": "yr",
+	never: "lifetime",
 };
 
 export function shortPeriod(duration?: string | null): string {
 	if (!duration) return "";
+	if (isNeverResetDuration(duration)) return budgetWindowName(duration);
 	return SHORT_PERIOD[duration] ?? duration;
 }
 

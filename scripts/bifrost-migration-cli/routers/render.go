@@ -43,6 +43,7 @@ func routerJSON(router configstore.ModelRouter) ([]byte, error) {
 		{key: "name", value: router.Name},
 		{key: "description", value: router.Description, skip: router.Description == ""},
 		{key: "mode", value: mode},
+		{key: "migration", value: router.Migration, skip: router.Migration == nil},
 	}
 	if mode == tables.ModelRouterModeClassifier {
 		settings := router.ComplexityAnalyzerConfig

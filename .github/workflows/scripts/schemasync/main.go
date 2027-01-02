@@ -133,6 +133,7 @@ var ignoreGoFields = map[string]string{
 	// (TestValidateConfigSchema_InjectedTools pins that).
 	"/properties/governance/properties/providers/items|injected_tools":        "gorm:\"-\" field never read from governance.providers; configured under providers.<name>.injected_tools",
 	"/properties/governance/properties/providers/items|passthrough":           "gorm:\"-\" field never read from governance.providers; configured under providers.<name>.passthrough",
+	"/properties/governance/properties/providers/items|on_client_disconnect":  "gorm:\"-\" field never read from governance.providers; configured under providers.<name>.on_client_disconnect",
 	"/properties/governance/properties/providers/items|safeguards_classifier": "never read from governance.providers (the loader writes only budget_id and rate_limit_id); configured under providers.<name>.safeguards_classifier",
 
 	// Removed with routing rules and the global Complexity Router: config.json still parses them only
@@ -242,15 +243,15 @@ var narrowedEnumPaths = map[string]struct {
 		reason:   "global proxy rejects socks5/tcp at load (lib/configproxy.go) and on the API; only http is supported today",
 	},
 	"/properties/agents/items/properties/discovery_auth/properties/type": {
-		excluded: []string{"per_user_headers", "per_user_oauth", "token_exchange", "client_credentials", "aws_sigv4"},
-		reason:   "UpstreamAuth reuses MCPAuthType; Agent Gateway accepts only none, headers, and oauth (agent.validateUpstreamAuth)",
+		excluded: []string{"per_user_headers", "per_user_oauth", "token_exchange", "client_credentials"},
+		reason:   "UpstreamAuth reuses MCPAuthType; Agent Gateway accepts only none, headers, oauth, and aws_sigv4 (agent.validateUpstreamAuth)",
 	},
 	"/properties/agents/items/properties/runtime_auth/properties/type": {
-		excluded: []string{"per_user_headers", "per_user_oauth", "token_exchange", "client_credentials", "aws_sigv4"},
-		reason:   "UpstreamAuth reuses MCPAuthType; Agent Gateway accepts only none, headers, and oauth (agent.validateUpstreamAuth)",
+		excluded: []string{"per_user_headers", "per_user_oauth", "token_exchange", "client_credentials"},
+		reason:   "UpstreamAuth reuses MCPAuthType; Agent Gateway accepts only none, headers, oauth, and aws_sigv4 (agent.validateUpstreamAuth)",
 	},
 	"/properties/governance/properties/providers/items/properties/custom_provider_config/properties/base_provider_type": {
-		excluded: []string{"baseten", "byteplus", "coreweave_forge", "gemini_interactions", "kimchi", "machgen", "minimax", "sagemaker", "soniox"},
+		excluded: []string{"alchemy", "baseten", "byteplus", "coreweave_forge", "gemini_interactions", "kimchi", "machgen", "minimax", "sagemaker", "soniox"},
 		reason:   "not in schemas.SupportedBaseProviders; IsSupportedBaseProvider rejects them as a custom provider base at load (gemini_interactions is passthroughparse's wire label, not a provider)",
 	},
 }
@@ -261,6 +262,8 @@ var narrowedEnumPaths = map[string]struct {
 var wireRenamedEnumConsts = map[string]map[string]string{
 	// MCPServerTypeOnSlugInherit is "" in Go and storage, written as "inherit" (MCPServerTypeOnSlug.String).
 	"/properties/mcp/properties/client_configs/items/properties/server_type_on_slug": {"": "inherit"},
+	// MCPLastUserCredentialInherit is "" in Go and storage, written as "inherit" (MCPLastUserCredential.String).
+	"/properties/mcp/properties/client_configs/items/properties/last_user_credential": {"": "inherit"},
 }
 
 // opaqueLeafTypes are named Go types that have custom JSON marshalling and

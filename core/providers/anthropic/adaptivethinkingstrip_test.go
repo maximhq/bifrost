@@ -50,7 +50,7 @@ func TestAdaptiveOnlyThinkingStrip(t *testing.T) {
 		for _, model := range adaptiveOnly {
 			body := []byte(`{"model":"` + model + `","max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":10000}}`)
 
-			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model)
+			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model, false)
 			if err != nil {
 				t.Fatalf("%s: unexpected error: %v", model, err)
 			}
@@ -69,7 +69,7 @@ func TestAdaptiveOnlyThinkingStrip(t *testing.T) {
 		for _, model := range legacyOK {
 			body := []byte(`{"model":"` + model + `","max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":10000}}`)
 
-			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model)
+			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model, false)
 			if err != nil {
 				t.Fatalf("%s: unexpected error: %v", model, err)
 			}
@@ -93,7 +93,7 @@ func TestAdaptiveOnlyThinkingStrip(t *testing.T) {
 				Thinking:  &AnthropicThinking{Type: "enabled", BudgetTokens: schemas.Ptr(10000)},
 			}
 
-			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model)
+			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model, false)
 
 			if req.Thinking == nil {
 				t.Fatalf("%s: thinking was dropped entirely, want type \"adaptive\"", model)
@@ -115,7 +115,7 @@ func TestAdaptiveOnlyThinkingStrip(t *testing.T) {
 				Thinking:  &AnthropicThinking{Type: "enabled", BudgetTokens: schemas.Ptr(10000)},
 			}
 
-			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model)
+			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model, false)
 
 			if req.Thinking == nil || req.Thinking.Type != "enabled" {
 				t.Errorf("%s: expected \"enabled\" preserved, got %+v", model, req.Thinking)
@@ -144,7 +144,7 @@ func TestAdaptiveOnlyThinkingStrip(t *testing.T) {
 		for _, model := range adaptiveOnly {
 			body := []byte(`{"model":"` + model + `","max_tokens":4096,"thinking":{"type":"adaptive","budget_tokens":10000}}`)
 
-			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model)
+			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model, false)
 			if err != nil {
 				t.Fatalf("%s: unexpected error: %v", model, err)
 			}
@@ -168,7 +168,7 @@ func TestAdaptiveOnlyThinkingStrip(t *testing.T) {
 				Thinking:  &AnthropicThinking{Type: "adaptive", BudgetTokens: schemas.Ptr(10000)},
 			}
 
-			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model)
+			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model, false)
 
 			if req.Thinking == nil {
 				t.Fatalf("%s: thinking was dropped entirely, want type \"adaptive\"", model)
@@ -190,7 +190,7 @@ func TestAdaptiveOnlyThinkingStrip(t *testing.T) {
 		for _, model := range legacyOK {
 			body := []byte(`{"model":"` + model + `","max_tokens":16000,"thinking":{"type":"adaptive","budget_tokens":10000}}`)
 
-			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model)
+			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model, false)
 			if err != nil {
 				t.Fatalf("%s: unexpected error: %v", model, err)
 			}
@@ -228,7 +228,7 @@ func TestAdaptiveThinkingOnPreAdaptiveModels(t *testing.T) {
 	t.Run("raw_body_rewrites_adaptive_to_budget", func(t *testing.T) {
 		for _, model := range preAdaptive {
 			body := []byte(`{"model":"` + model + `","max_tokens":64000,"thinking":{"type":"adaptive","display":"summarized"}}`)
-			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model)
+			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model, false)
 			if err != nil {
 				t.Fatalf("%s: unexpected error: %v", model, err)
 			}
@@ -248,7 +248,7 @@ func TestAdaptiveThinkingOnPreAdaptiveModels(t *testing.T) {
 		// Opus 4.5 takes effort alongside a budget; Haiku 4.5 has no effort parameter.
 		for model, keepsEffort := range map[string]bool{"claude-opus-4-5": true, "claude-haiku-4-5": false} {
 			body := []byte(`{"model":"` + model + `","max_tokens":64000,"thinking":{"type":"adaptive"},"output_config":{"effort":"low"}}`)
-			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model)
+			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model, false)
 			if err != nil {
 				t.Fatalf("%s: unexpected error: %v", model, err)
 			}
@@ -263,7 +263,7 @@ func TestAdaptiveThinkingOnPreAdaptiveModels(t *testing.T) {
 
 	t.Run("raw_body_keeps_caller_budget", func(t *testing.T) {
 		body := []byte(`{"model":"claude-haiku-4-5","max_tokens":64000,"thinking":{"type":"adaptive","budget_tokens":10000}}`)
-		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-haiku-4-5")
+		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-haiku-4-5", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -280,7 +280,7 @@ func TestAdaptiveThinkingOnPreAdaptiveModels(t *testing.T) {
 	t.Run("raw_body_replaces_caller_budget_that_does_not_fit", func(t *testing.T) {
 		for _, budget := range []string{"80000", "64000", "500"} {
 			body := []byte(`{"model":"claude-haiku-4-5","max_tokens":64000,"thinking":{"type":"adaptive","budget_tokens":` + budget + `}}`)
-			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-haiku-4-5")
+			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-haiku-4-5", false)
 			if err != nil {
 				t.Fatalf("budget %s: unexpected error: %v", budget, err)
 			}
@@ -293,7 +293,7 @@ func TestAdaptiveThinkingOnPreAdaptiveModels(t *testing.T) {
 	t.Run("raw_body_budget_from_model_default_without_max_tokens", func(t *testing.T) {
 		// Token counting strips max_tokens before sanitizing; Haiku 4.5 defaults to 64000.
 		body := []byte(`{"model":"claude-haiku-4-5","thinking":{"type":"adaptive"}}`)
-		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-haiku-4-5")
+		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-haiku-4-5", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -304,7 +304,7 @@ func TestAdaptiveThinkingOnPreAdaptiveModels(t *testing.T) {
 
 	t.Run("raw_body_drops_thinking_without_room_for_a_budget", func(t *testing.T) {
 		body := []byte(`{"model":"claude-haiku-4-5","max_tokens":1024,"thinking":{"type":"adaptive"}}`)
-		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-haiku-4-5")
+		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-haiku-4-5", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -316,7 +316,7 @@ func TestAdaptiveThinkingOnPreAdaptiveModels(t *testing.T) {
 	t.Run("raw_body_leaves_adaptive_capable_models", func(t *testing.T) {
 		for _, model := range adaptiveCapable {
 			body := []byte(`{"model":"` + model + `","max_tokens":64000,"thinking":{"type":"adaptive"}}`)
-			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model)
+			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model, false)
 			if err != nil {
 				t.Fatalf("%s: unexpected error: %v", model, err)
 			}
@@ -331,7 +331,7 @@ func TestAdaptiveThinkingOnPreAdaptiveModels(t *testing.T) {
 
 	t.Run("raw_body_leaves_non_claude_models", func(t *testing.T) {
 		body := []byte(`{"model":"deepseek-chat","max_tokens":8192,"thinking":{"type":"adaptive"}}`)
-		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.DeepSeek, "deepseek-chat")
+		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.DeepSeek, "deepseek-chat", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -347,7 +347,7 @@ func TestAdaptiveThinkingOnPreAdaptiveModels(t *testing.T) {
 				MaxTokens: 64000,
 				Thinking:  &AnthropicThinking{Type: "adaptive", Display: new("summarized")},
 			}
-			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model)
+			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model, false)
 			if req.Thinking == nil || req.Thinking.Type != "enabled" {
 				t.Fatalf("%s: thinking = %+v, want type \"enabled\"", model, req.Thinking)
 			}
@@ -368,7 +368,7 @@ func TestAdaptiveThinkingOnPreAdaptiveModels(t *testing.T) {
 				Thinking:     &AnthropicThinking{Type: "adaptive"},
 				OutputConfig: &AnthropicOutputConfig{Effort: new("low")},
 			}
-			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model)
+			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model, false)
 			if req.Thinking == nil || req.Thinking.BudgetTokens == nil || *req.Thinking.BudgetTokens != lowBudget {
 				t.Errorf("%s: thinking = %+v, want budget %d", model, req.Thinking, lowBudget)
 			}
@@ -384,7 +384,7 @@ func TestAdaptiveThinkingOnPreAdaptiveModels(t *testing.T) {
 			MaxTokens: 64000,
 			Thinking:  &AnthropicThinking{Type: "adaptive", BudgetTokens: new(10000)},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-haiku-4-5")
+		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-haiku-4-5", false)
 		if req.Thinking == nil || req.Thinking.Type != "enabled" || req.Thinking.BudgetTokens == nil || *req.Thinking.BudgetTokens != 10000 {
 			t.Errorf("thinking = %+v, want enabled with budget 10000", req.Thinking)
 		}
@@ -397,7 +397,7 @@ func TestAdaptiveThinkingOnPreAdaptiveModels(t *testing.T) {
 				MaxTokens: 64000,
 				Thinking:  &AnthropicThinking{Type: "adaptive", BudgetTokens: new(budget)},
 			}
-			stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-haiku-4-5")
+			stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-haiku-4-5", false)
 			if req.Thinking == nil || req.Thinking.BudgetTokens == nil || *req.Thinking.BudgetTokens != highBudget {
 				t.Errorf("budget %d: thinking = %+v, want budget %d", budget, req.Thinking, highBudget)
 			}
@@ -410,7 +410,7 @@ func TestAdaptiveThinkingOnPreAdaptiveModels(t *testing.T) {
 			MaxTokens: 1024,
 			Thinking:  &AnthropicThinking{Type: "adaptive"},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-haiku-4-5")
+		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-haiku-4-5", false)
 		if req.Thinking != nil {
 			t.Errorf("thinking = %+v, want dropped", req.Thinking)
 		}
@@ -423,7 +423,7 @@ func TestAdaptiveThinkingOnPreAdaptiveModels(t *testing.T) {
 				MaxTokens: 64000,
 				Thinking:  &AnthropicThinking{Type: "adaptive"},
 			}
-			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model)
+			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model, false)
 			if req.Thinking == nil || req.Thinking.Type != "adaptive" || req.Thinking.BudgetTokens != nil {
 				t.Errorf("%s: thinking = %+v, want adaptive kept", model, req.Thinking)
 			}
@@ -436,7 +436,7 @@ func TestAdaptiveThinkingOnPreAdaptiveModels(t *testing.T) {
 			MaxTokens: 8192,
 			Thinking:  &AnthropicThinking{Type: "adaptive"},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.DeepSeek, "deepseek-chat")
+		stripUnsupportedAnthropicFields(req, schemas.DeepSeek, "deepseek-chat", false)
 		if req.Thinking == nil || req.Thinking.Type != "adaptive" {
 			t.Errorf("thinking = %+v, want adaptive kept", req.Thinking)
 		}
@@ -477,7 +477,7 @@ func TestDisabledThinkingStrip(t *testing.T) {
 				Thinking:  &AnthropicThinking{Type: "disabled"},
 			}
 
-			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model)
+			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model, false)
 
 			if req.Thinking != nil && req.Thinking.Type == "disabled" {
 				t.Errorf("%s: thinking.Type = \"disabled\" survived; upstream rejects it with a 400", model)
@@ -492,7 +492,7 @@ func TestDisabledThinkingStrip(t *testing.T) {
 			Thinking:  &AnthropicThinking{Type: "disabled", Display: schemas.Ptr("omitted")},
 		}
 
-		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-fable-5")
+		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-fable-5", false)
 
 		if req.Thinking == nil {
 			t.Fatalf("thinking dropped entirely; display:\"omitted\" was the caller's way to hide thinking text")
@@ -514,7 +514,7 @@ func TestDisabledThinkingStrip(t *testing.T) {
 				OutputConfig: &AnthropicOutputConfig{Effort: schemas.Ptr(effort)},
 			}
 
-			stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-5")
+			stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-5", false)
 
 			if req.Thinking != nil && req.Thinking.Type == "disabled" {
 				t.Errorf("effort %q: thinking.Type = \"disabled\" survived; Opus 5 rejects it above effort \"high\"", effort)
@@ -534,7 +534,7 @@ func TestDisabledThinkingStrip(t *testing.T) {
 				OutputConfig: &AnthropicOutputConfig{Effort: schemas.Ptr(effort)},
 			}
 
-			stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-5")
+			stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-5", false)
 
 			if req.Thinking == nil || req.Thinking.Type != "disabled" {
 				t.Errorf("effort %q: Opus 5 accepts \"disabled\" at effort \"high\" or below, got %+v", effort, req.Thinking)
@@ -549,7 +549,7 @@ func TestDisabledThinkingStrip(t *testing.T) {
 			Thinking:  &AnthropicThinking{Type: "disabled"},
 		}
 
-		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-5")
+		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-5", false)
 
 		if req.Thinking == nil || req.Thinking.Type != "disabled" {
 			t.Errorf("no effort set means the default (below xhigh), so \"disabled\" is accepted; got %+v", req.Thinking)
@@ -565,7 +565,7 @@ func TestDisabledThinkingStrip(t *testing.T) {
 				OutputConfig: &AnthropicOutputConfig{Effort: schemas.Ptr("xhigh")},
 			}
 
-			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model)
+			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model, false)
 
 			if req.Thinking == nil || req.Thinking.Type != "disabled" {
 				t.Errorf("%s: accepts \"disabled\" at any effort, got %+v", model, req.Thinking)
@@ -577,7 +577,7 @@ func TestDisabledThinkingStrip(t *testing.T) {
 		for _, model := range alwaysOn {
 			body := []byte(`{"model":"` + model + `","max_tokens":4096,"thinking":{"type":"disabled"}}`)
 
-			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model)
+			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model, false)
 			if err != nil {
 				t.Fatalf("%s: unexpected error: %v", model, err)
 			}
@@ -593,7 +593,7 @@ func TestDisabledThinkingStrip(t *testing.T) {
 			body := []byte(`{"model":"claude-opus-5","max_tokens":4096,"output_config":{"effort":"` + effort +
 				`"},"thinking":{"type":"disabled"}}`)
 
-			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-opus-5")
+			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-opus-5", false)
 			if err != nil {
 				t.Fatalf("effort %q: unexpected error: %v", effort, err)
 			}
@@ -610,7 +610,7 @@ func TestDisabledThinkingStrip(t *testing.T) {
 	t.Run("raw_body_preserves_disabled_on_opus5_at_low_effort", func(t *testing.T) {
 		body := []byte(`{"model":"claude-opus-5","max_tokens":4096,"output_config":{"effort":"high"},"thinking":{"type":"disabled"}}`)
 
-		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-opus-5")
+		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-opus-5", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -624,7 +624,7 @@ func TestDisabledThinkingStrip(t *testing.T) {
 		for _, model := range disabledOK {
 			body := []byte(`{"model":"` + model + `","max_tokens":4096,"thinking":{"type":"disabled"}}`)
 
-			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model)
+			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model, false)
 			if err != nil {
 				t.Fatalf("%s: unexpected error: %v", model, err)
 			}
@@ -655,7 +655,7 @@ func TestDisabledThinkingStrip(t *testing.T) {
 				Thinking:     &AnthropicThinking{Type: "disabled"},
 				OutputConfig: &AnthropicOutputConfig{Effort: schemas.Ptr(tc.effort)},
 			}
-			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model)
+			stripUnsupportedAnthropicFields(req, schemas.Anthropic, model, false)
 			if req.Thinking == nil || req.Thinking.Type != tc.want {
 				t.Errorf("typed, effort %q: thinking = %+v, want type %q", tc.effort, req.Thinking, tc.want)
 			}
@@ -665,7 +665,7 @@ func TestDisabledThinkingStrip(t *testing.T) {
 
 			body := []byte(`{"model":"` + model + `","max_tokens":4096,"output_config":{"effort":"` + tc.effort +
 				`"},"thinking":{"type":"disabled"}}`)
-			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model)
+			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model, false)
 			if err != nil {
 				t.Fatalf("raw, effort %q: unexpected error: %v", tc.effort, err)
 			}
@@ -685,7 +685,7 @@ func TestDisabledThinkingStrip(t *testing.T) {
 		setOverride(t, "claude-opus-5-5", schemas.ModelCapabilities{SupportsReasoningDisable: &yes})
 		body := []byte(`{"model":"claude-opus-5-5","max_tokens":4096,"thinking":{"type":"disabled"}}`)
 
-		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-opus-5-5")
+		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-opus-5-5", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -699,7 +699,7 @@ func TestDisabledThinkingStrip(t *testing.T) {
 		setOverride(t, "claude-opus-4-8", schemas.ModelCapabilities{SupportsReasoningDisable: &no})
 		body := []byte(`{"model":"claude-opus-4-8","max_tokens":4096,"thinking":{"type":"disabled"}}`)
 
-		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-opus-4-8")
+		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-opus-4-8", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -732,7 +732,7 @@ func TestMythosPreviewKeepsExtendedThinking(t *testing.T) {
 	t.Run("raw_body_preserves_enabled_and_budget_tokens", func(t *testing.T) {
 		body := []byte(`{"model":"` + model + `","max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":10000}}`)
 
-		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model)
+		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model, false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -753,7 +753,7 @@ func TestMythosPreviewKeepsExtendedThinking(t *testing.T) {
 			Thinking:  &AnthropicThinking{Type: "enabled", BudgetTokens: schemas.Ptr(10000)},
 		}
 
-		stripUnsupportedAnthropicFields(req, schemas.Anthropic, model)
+		stripUnsupportedAnthropicFields(req, schemas.Anthropic, model, false)
 
 		if req.Thinking == nil {
 			t.Fatalf("thinking dropped entirely, want \"enabled\" preserved")
@@ -772,7 +772,7 @@ func TestMythosPreviewKeepsExtendedThinking(t *testing.T) {
 	t.Run("raw_body_still_strips_budget_tokens_when_adaptive", func(t *testing.T) {
 		body := []byte(`{"model":"` + model + `","max_tokens":4096,"thinking":{"type":"adaptive","budget_tokens":10000}}`)
 
-		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model)
+		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model, false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -787,7 +787,7 @@ func TestMythosPreviewKeepsExtendedThinking(t *testing.T) {
 	t.Run("raw_body_still_rewrites_disabled", func(t *testing.T) {
 		body := []byte(`{"model":"` + model + `","max_tokens":4096,"thinking":{"type":"disabled"}}`)
 
-		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model)
+		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model, false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -803,7 +803,7 @@ func TestMythosPreviewKeepsExtendedThinking(t *testing.T) {
 		for _, sibling := range []string{"claude-fable-5", "claude-mythos-5"} {
 			body := []byte(`{"model":"` + sibling + `","max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":10000}}`)
 
-			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, sibling)
+			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, sibling, false)
 			if err != nil {
 				t.Fatalf("%s: unexpected error: %v", sibling, err)
 			}
@@ -838,7 +838,7 @@ func TestBetweenToolsThinkingStrip(t *testing.T) {
 				Thinking:  &AnthropicThinking{Type: "between_tools"},
 			}
 
-			stripUnsupportedAnthropicFields(req, schemas.Anthropic, tc.model)
+			stripUnsupportedAnthropicFields(req, schemas.Anthropic, tc.model, false)
 
 			if req.Thinking == nil || req.Thinking.Type != tc.wantType {
 				t.Errorf("%s: thinking = %+v, want type %q", tc.model, req.Thinking, tc.wantType)
@@ -850,7 +850,7 @@ func TestBetweenToolsThinkingStrip(t *testing.T) {
 		for _, tc := range cases {
 			body := []byte(`{"model":"` + tc.model + `","max_tokens":4096,"thinking":{"type":"between_tools"}}`)
 
-			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, tc.model)
+			result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, tc.model, false)
 			if err != nil {
 				t.Fatalf("%s: unexpected error: %v", tc.model, err)
 			}
@@ -865,7 +865,7 @@ func TestBetweenToolsThinkingStrip(t *testing.T) {
 	t.Run("raw_disabled_on_sonnet55_is_rewritten", func(t *testing.T) {
 		body := []byte(`{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":{"type":"disabled"}}`)
 
-		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-sonnet-5-5")
+		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-sonnet-5-5", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -879,7 +879,7 @@ func TestBetweenToolsThinkingStrip(t *testing.T) {
 		setOverride(t, "claude-sonnet-5-5", schemas.ModelCapabilities{SupportsBetweenToolsThinking: &no})
 		body := []byte(`{"model":"claude-sonnet-5-5","max_tokens":4096,"thinking":{"type":"between_tools"}}`)
 
-		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-sonnet-5-5")
+		result, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, "claude-sonnet-5-5", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -926,7 +926,7 @@ func TestThinkingDisplayUpdatesStrip(t *testing.T) {
 							MaxTokens: 4096,
 							Thinking:  &AnthropicThinking{Type: thinkingType, Display: new(display)},
 						}
-						stripUnsupportedAnthropicFields(req, provider, model)
+						stripUnsupportedAnthropicFields(req, provider, model, false)
 						if req.Thinking == nil || req.Thinking.Display == nil || *req.Thinking.Display != want {
 							t.Errorf("thinking = %+v, want display %q", req.Thinking, want)
 						}
@@ -935,7 +935,7 @@ func TestThinkingDisplayUpdatesStrip(t *testing.T) {
 					t.Run("raw/"+name, func(t *testing.T) {
 						setThinkingDisplayUpdates(t, provider, keeps)
 						body := []byte(`{"model":"` + model + `","max_tokens":4096,"thinking":{"type":"` + thinkingType + `","display":"` + display + `"}}`)
-						out, err := StripUnsupportedFieldsFromRawBody(body, provider, model)
+						out, err := StripUnsupportedFieldsFromRawBody(body, provider, model, false)
 						if err != nil {
 							t.Fatalf("unexpected error: %v", err)
 						}
@@ -951,11 +951,11 @@ func TestThinkingDisplayUpdatesStrip(t *testing.T) {
 	t.Run("absent display stays absent", func(t *testing.T) {
 		setThinkingDisplayUpdates(t, schemas.Bedrock, false)
 		req := &AnthropicMessageRequest{Model: model, MaxTokens: 4096, Thinking: &AnthropicThinking{Type: "adaptive"}}
-		stripUnsupportedAnthropicFields(req, schemas.Bedrock, model)
+		stripUnsupportedAnthropicFields(req, schemas.Bedrock, model, false)
 		if req.Thinking.Display != nil {
 			t.Errorf("display = %q, want it left unset", *req.Thinking.Display)
 		}
-		out, err := StripUnsupportedFieldsFromRawBody([]byte(`{"model":"`+model+`","thinking":{"type":"adaptive"}}`), schemas.Bedrock, model)
+		out, err := StripUnsupportedFieldsFromRawBody([]byte(`{"model":"`+model+`","thinking":{"type":"adaptive"}}`), schemas.Bedrock, model, false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1008,7 +1008,7 @@ func TestThinkingDisplayUpdatesModelGate(t *testing.T) {
 			t.Run("typed/"+name, func(t *testing.T) {
 				setResolver(t)
 				req := &AnthropicMessageRequest{Model: tc.model, MaxTokens: 4096, Thinking: &AnthropicThinking{Type: "adaptive", Display: new("updates")}}
-				stripUnsupportedAnthropicFields(req, provider, tc.model)
+				stripUnsupportedAnthropicFields(req, provider, tc.model, false)
 				if req.Thinking == nil || req.Thinking.Display == nil || *req.Thinking.Display != tc.want {
 					t.Errorf("thinking = %+v, want display %q", req.Thinking, tc.want)
 				}
@@ -1026,7 +1026,7 @@ func TestThinkingDisplayUpdatesModelGate(t *testing.T) {
 			t.Run("raw/"+name, func(t *testing.T) {
 				setResolver(t)
 				body := []byte(`{"model":"` + tc.model + `","max_tokens":4096,"thinking":{"type":"adaptive","display":"updates"}}`)
-				out, err := StripUnsupportedFieldsFromRawBody(body, provider, tc.model)
+				out, err := StripUnsupportedFieldsFromRawBody(body, provider, tc.model, false)
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
