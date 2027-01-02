@@ -25,6 +25,7 @@ var keptParsedFields = map[string]bool{
 	"TeamNamesParsed":         true,
 	"CustomerIDsParsed":       true,
 	"CustomerNamesParsed":     true,
+	"EntityIDsParsed":         true,
 	"BusinessUnitIDsParsed":   true,
 	"BusinessUnitNamesParsed": true,
 }

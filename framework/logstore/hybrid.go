@@ -2533,6 +2533,16 @@ func (h *HybridLogStore) GetDimensionModelUsage(ctx context.Context, filters Sea
 	return h.inner.GetDimensionModelUsage(ctx, filters, dimension)
 }
 
+// GetEntityUsage delegates to the inner store and returns usage per record of one entity type.
+func (h *HybridLogStore) GetEntityUsage(ctx context.Context, filters SearchFilters, entityType string, ids []string, compare bool) ([]DimensionUsageEntry, error) {
+	return h.inner.GetEntityUsage(ctx, filters, entityType, ids, compare)
+}
+
+// GetEntityModelUsage delegates to the inner store and returns the model mix per record.
+func (h *HybridLogStore) GetEntityModelUsage(ctx context.Context, filters SearchFilters, entityType string, ids []string) ([]DimensionModelUsageEntry, error) {
+	return h.inner.GetEntityModelUsage(ctx, filters, entityType, ids)
+}
+
 // GetDimensionCostHistogram delegates to the inner store and returns a cost
 // histogram bucketed by bucketSizeSeconds and grouped by the given dimension.
 func (h *HybridLogStore) GetDimensionCostHistogram(ctx context.Context, filters SearchFilters, bucketSizeSeconds int64, dimension HistogramDimension) (*DimensionCostHistogramResult, error) {
@@ -2893,6 +2903,7 @@ func clearParsedForCopy(l *Log) {
 	l.TeamIDsParsed, l.TeamNamesParsed = nil, nil
 	l.CustomerIDsParsed, l.CustomerNamesParsed = nil, nil
 	l.BusinessUnitIDsParsed, l.BusinessUnitNamesParsed = nil, nil
+	l.EntityIDsParsed = nil
 }
 
 // overlayUpdateOnCopy applies a serialized update to the row copy built for
@@ -2976,6 +2987,11 @@ func (h *HybridLogStore) GetDistinctRoutingEngines(ctx context.Context, limit in
 	return h.inner.GetDistinctRoutingEngines(ctx, limit, query)
 }
 
+// GetDistinctEntityIDs delegates to the inner store. entity_ids is a column, so no blob read is needed.
+func (h *HybridLogStore) GetDistinctEntityIDs(ctx context.Context, limit int, query string) ([]string, error) {
+	return h.inner.GetDistinctEntityIDs(ctx, limit, query)
+}
+
 // GetDistinctToolCallNames delegates to the inner store. tool_call_names is
 // not a payload field, so the inner row carries it even when content is offloaded.
 func (h *HybridLogStore) GetDistinctToolCallNames(ctx context.Context, limit int, query string) ([]string, error) {
@@ -3050,6 +3066,11 @@ func (h *HybridLogStore) GetMCPTopTools(ctx context.Context, filters MCPToolLogS
 // entity's distinct tool count.
 func (h *HybridLogStore) GetMCPToolCountsByDimension(ctx context.Context, filters MCPToolLogSearchFilters, dimension RankingDimension) (map[string]int, error) {
 	return h.inner.GetMCPToolCountsByDimension(ctx, filters, dimension)
+}
+
+// GetMCPToolCountsByEntity delegates to the inner store and returns each record's distinct tool count.
+func (h *HybridLogStore) GetMCPToolCountsByEntity(ctx context.Context, filters MCPToolLogSearchFilters, entityType string, ids []string) (map[string]int, error) {
+	return h.inner.GetMCPToolCountsByEntity(ctx, filters, entityType, ids)
 }
 
 // applyMCPToolLogUpdate applies the updates from an entry to the target MCPToolLog entry.

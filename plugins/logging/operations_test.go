@@ -777,6 +777,7 @@ func TestEmitAggregateLogEmitsSettlementSpan(t *testing.T) {
 		ModelRouterID:    &routerID,
 		ModelRouterName:  &routerName,
 		BatchDebugParsed: &schemas.BifrostBatchDebug{BatchID: "batch_abc123"},
+		EntityIDsParsed:  []string{"team:team-42", "region:emea"},
 	}
 	plugin.EmitAggregateLog(context.Background(), entry)
 
@@ -813,6 +814,9 @@ func TestEmitAggregateLogEmitsSettlementSpan(t *testing.T) {
 			if strings.Contains(key, "routing_rule") {
 				t.Fatalf("span carries %q: a new span names the model router only", key)
 			}
+		}
+		if got, _ := attrs[schemas.AttrBifrostEntityIDs].([]string); len(got) != 2 || got[1] != "region:emea" {
+			t.Fatalf("span entity ids = %v, want the row's records", attrs[schemas.AttrBifrostEntityIDs])
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no settlement span injected to the observability connector")
