@@ -532,6 +532,24 @@ func TestDecisionProbeErrorFrom_RedactsShortCredentials(t *testing.T) {
 	}
 }
 
+// TestDecisionProbeErrorFrom_RedactsMintedAccessTokens pins that an access token the provider minted
+// from a key, which decisionProbeSecrets cannot list, is removed by its shape, while an error that
+// only talks about a bearer token keeps its words.
+func TestDecisionProbeErrorFrom_RedactsMintedAccessTokens(t *testing.T) {
+	part := strings.Repeat("a1", 10)
+	for message, want := range map[string]string{
+		"Incorrect API key provided: eyJ" + part + "." + part + "." + part + ".": "Incorrect API key provided: [redacted].",
+		"rejected header Authorization: Bearer " + part + ", retry":              "rejected header Authorization: [redacted], retry",
+		"invalid credentials ya29." + part:                                       "invalid credentials [redacted]",
+		"The bearer token is invalid or expired":                                 "The bearer token is invalid or expired",
+	} {
+		got := decisionProbeErrorFrom(&schemas.BifrostError{Error: &schemas.ErrorField{Message: message}}, nil)
+		if got.Message != want {
+			t.Errorf("message got %q, want %q", got.Message, want)
+		}
+	}
+}
+
 // TestDecisionProbeErrorFrom_RedactsOverlappingCredentialsInAnyOrder pins that
 // a credential overlapping a longer one, as its prefix or as a short token at
 // its end, does not cut the longer one apart and leave its rest in the text,

@@ -41,6 +41,11 @@ const decisionProbeMinSecretLength = 8
 // so it does not end the match and leave the rest of the query unmasked.
 var decisionProbeURLPattern = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"<>]+`)
 
+// decisionProbeBearerPattern finds access tokens by shape: a token after "Bearer", a JWT, or a
+// Google OAuth token. A bearer minted from a key's client credentials or service account is held
+// only in its provider's token cache, so it cannot be removed by value.
+var decisionProbeBearerPattern = regexp.MustCompile(`(?i:\bbearer\s+)[A-Za-z0-9._~+/=-]{16,}|\beyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+|\bya29\.[A-Za-z0-9._-]+`)
+
 // decisionProbeRequest is the body of POST /api/providers/{provider}/decisions/probe.
 type decisionProbeRequest struct {
 	Model string `json:"model"`
@@ -244,7 +249,8 @@ func probedRoute(provider schemas.ModelProvider, model string, routing schemas.R
 // decisionProbeErrorFrom renders a failed probe for the caller. It applies the
 // client sanitizer every error response gets, then, in every returned string
 // (type, code, and message), removes the provider's credentials by value and
-// masks userinfo, query values and fragment in any URL, since an upstream error
+// masks userinfo, query values and fragment in any URL and anything shaped like
+// an access token, since an upstream error
 // can echo the key or the URL it was sent to. URLs are masked first: a short credential
 // replaced inside a URL's scheme (a header value "http" inside "https") would
 // otherwise stop the URL from matching and leave its userinfo and query in the
@@ -264,7 +270,7 @@ func decisionProbeErrorFrom(bifrostErr *schemas.BifrostError, secrets []string) 
 				text = redactContainingToken(text, secret)
 			}
 		}
-		return text
+		return decisionProbeBearerPattern.ReplaceAllString(text, "[redacted]")
 	}
 	scrubPtr := func(text *string) *string {
 		if text == nil {
@@ -295,8 +301,9 @@ func decisionProbeErrorFrom(bifrostErr *schemas.BifrostError, secrets []string) 
 // plain-text region or endpoint, are kept. A Vertex service account JSON is
 // never echoed whole, so its secret fields are listed on their own as well.
 // Bearer tokens minted from these live in each provider's own token cache,
-// which the handler cannot read, so they are not listed. Empty values are
-// skipped, since scrubbing "" would insert the marker between every character.
+// which the handler cannot read, so they are not listed;
+// decisionProbeBearerPattern removes them by shape. Empty values are skipped,
+// since scrubbing "" would insert the marker between every character.
 func decisionProbeSecrets(config *configstore.ProviderConfig, keys []schemas.Key) []string {
 	var secrets []string
 	add := func(value string) {
