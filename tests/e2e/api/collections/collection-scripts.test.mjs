@@ -1247,7 +1247,16 @@ function runAggregateAssertion({ responseTime, body, variables = {} }) {
   return result;
 }
 
-const failedStatus = (provider) => ({ provider, status: "list_models_failed", error: { error: { message: "page deadline" } } });
+const failedStatus = (provider) => ({
+  key_id: "",
+  provider,
+  status: "list_models_failed",
+  error: {
+    is_bifrost_error: true,
+    status_code: 504,
+    error: { type: "request_timed_out", message: "request timed out waiting for provider response: context deadline exceeded" },
+  },
+});
 const validAggregate = {
   data: [{ id: `${timeoutProvider}/${timeoutModel}` }, { id: "openai/gpt-4o" }],
   key_statuses: [failedStatus(timeoutProvider)],
@@ -1278,6 +1287,24 @@ test("model-catalog-wiring: an aggregate missing the last-known model is rejecte
 test("model-catalog-wiring: a failed status for another provider does not satisfy the assertion", () => {
   const body = { ...validAggregate, key_statuses: [failedStatus("openai")] };
   assert.strictEqual(runAggregateAssertion({ responseTime: 10050, body, variables: { clean_server: "true" } }).passed, false);
+});
+
+test("model-catalog-wiring: a failed status that is not the page deadline's is rejected", () => {
+  const valid = failedStatus(timeoutProvider);
+  const withError = (error) => ({ ...valid, error: { ...valid.error, ...error } });
+  const wrong = {
+    "empty error": [{ ...valid, error: {} }],
+    "status code": [withError({ status_code: 401 })],
+    "error type": [withError({ error: { ...valid.error.error, type: "invalid_request_error" } })],
+    "error message": [withError({ error: { ...valid.error.error, message: "Invalid API key" } })],
+    "key id": [{ ...valid, key_id: "k1" }],
+    "status": [{ ...valid, status: "success" }],
+    "second status": [valid, { ...valid, key_id: "k1" }],
+  };
+  for (const [name, key_statuses] of Object.entries(wrong)) {
+    const body = { ...validAggregate, key_statuses };
+    assert.strictEqual(runAggregateAssertion({ responseTime: 10050, body, variables: { clean_server: "true" } }).passed, false, `wrong ${name} was accepted`);
+  }
 });
 
 // Exercise provider-harness assertions with valid and misleading wire responses.

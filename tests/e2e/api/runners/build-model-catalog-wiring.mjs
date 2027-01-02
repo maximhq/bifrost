@@ -162,8 +162,9 @@ function inferenceAssertLines(resolvedModel) {
 }
 
 // GET /v1/models with no provider runs the aggregate listing. Rows of this
-// scenario's provider are `<provider>/<model>`; `failedStatus` requires a
-// list_models_failed key status carrying an error for the provider;
+// scenario's provider are `<provider>/<model>`; `timedOutStatus` requires the
+// provider's one key status to be the provider-level list_models_failed that
+// carries the page deadline's error;
 // `minResponseMs` requires the listing to have taken at least that long, which
 // proves a poll was held until the page deadline rather than failing fast;
 // `maxResponseMs` requires it to have answered before that bound, which proves
@@ -171,11 +172,11 @@ function inferenceAssertLines(resolvedModel) {
 // aggregate also waits on every other configured provider, so that bound holds
 // only on a server the runner booted clean (`clean_server` is "true", set by
 // the runner's --binary mode); on an existing gateway it is skipped.
-function listAllModelsAssertLines(sid, { subset = [], failedStatus = false, minResponseMs = 0, maxResponseMs = 0 }) {
+function listAllModelsAssertLines(sid, { subset = [], timedOutStatus = false, minResponseMs = 0, maxResponseMs = 0 }) {
   return [
     `var providerName = ${jsProviderName(sid)};`,
     `var expectSubset = ${JSON.stringify(subset)};`,
-    `var expectFailedStatus = ${failedStatus ? "true" : "false"};`,
+    `var expectTimedOutStatus = ${timedOutStatus ? "true" : "false"};`,
     `var minResponseMs = ${minResponseMs};`,
     `var maxResponseMs = ${maxResponseMs};`,
     "if (pm.response.code !== 200) { throw new Error('/v1/models status ' + pm.response.code + ': ' + pm.response.text()); }",
@@ -187,11 +188,13 @@ function listAllModelsAssertLines(sid, { subset = [], failedStatus = false, minR
     "expectSubset.forEach(function (m) {",
     "  if (ids.indexOf(providerName + '/' + m) < 0) { throw new Error('expected ' + providerName + '/' + m + ' in ' + JSON.stringify(ids)); }",
     "});",
-    "if (expectFailedStatus) {",
-    "  var failed = (body.key_statuses || []).filter(function (ks) {",
-    "    return ks.provider === providerName && ks.status === 'list_models_failed' && ks.error;",
-    "  });",
-    "  if (failed.length === 0) { throw new Error('no list_models_failed key status with an error for ' + providerName + ': ' + JSON.stringify(body.key_statuses || [])); }",
+    "if (expectTimedOutStatus) {",
+    "  var statuses = (body.key_statuses || []).filter(function (ks) { return ks.provider === providerName; });",
+    "  if (statuses.length !== 1) { throw new Error('expected one key status for ' + providerName + ', got ' + JSON.stringify(body.key_statuses || [])); }",
+    "  var err = statuses[0].error || {};",
+    "  var actual = JSON.stringify([statuses[0].status, statuses[0].key_id, err.status_code, (err.error || {}).type, (err.error || {}).message]);",
+    "  var expected = JSON.stringify(['list_models_failed', '', 504, 'request_timed_out', 'request timed out waiting for provider response: context deadline exceeded']);",
+    "  if (actual !== expected) { throw new Error('expected the page deadline key status ' + expected + ' for ' + providerName + ', got ' + actual); }",
     "}",
   ];
 }
@@ -534,7 +537,7 @@ const GLOBAL_SCENARIOS = [
     steps: [
       { type: "addProvider", baseUrl: "{{silent_upstream_url}}", requestTimeoutSeconds: 15, keys: [key({ id: "k1", models: [PROVIDERS[0].modelA] })] },
       { type: "assertModels", subset: [PROVIDERS[0].modelA], waitSeconds: 2, label: "catalog holds the key allow-list" },
-      { type: "assertListAllModels", subset: [PROVIDERS[0].modelA], failedStatus: true, minResponseMs: 9500, maxResponseMs: 13000, label: "aggregate keeps last-known models and reports the failed poll" },
+      { type: "assertListAllModels", subset: [PROVIDERS[0].modelA], timedOutStatus: true, minResponseMs: 9500, maxResponseMs: 13000, label: "aggregate keeps last-known models and reports the failed poll" },
       { type: "cleanup" },
     ],
   },
