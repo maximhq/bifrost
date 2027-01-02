@@ -324,7 +324,7 @@ func SeedEnv(prefix string) map[string]string {
 //
 // The VirtualKey value for each tiggings shape is teamVK when the team
 // dimension is present without a user, so the team-only VK ownership path
-// (governance_virtual_keys.team_id) gets exercised. Every other VK-bearing
+// (a VK owned by the team record) gets exercised. Every other VK-bearing
 // shape uses userVK so the user-attached VK ownership path is exercised too.
 func BuildShapes(prefix string) []Shape {
 	tiggingsUser := prefix + "-user-tiggings"
@@ -583,7 +583,7 @@ func WriteJSONFile(path string, value any) error {
 // CountKnownTables returns row counts for tables touched by the shared seed.
 func CountKnownTables(ctx context.Context, configDB, logsDB *gorm.DB) (map[string]int64, error) {
 	out := map[string]int64{}
-	for _, table := range []string{"config_providers", "config_keys", "config_models", "governance_customers", "governance_teams", "governance_virtual_keys", "governance_virtual_key_provider_configs", "governance_budgets", "governance_rate_limits", "folders", "prompts", "prompt_versions", "config_mcp_clients"} {
+	for _, table := range []string{"config_providers", "config_keys", "config_models", "governance_entities", "governance_entity_links", "governance_virtual_keys", "governance_virtual_key_provider_configs", "governance_budgets", "governance_rate_limits", "folders", "prompts", "prompt_versions", "config_mcp_clients"} {
 		var count int64
 		if err := configDB.WithContext(ctx).Table(table).Count(&count).Error; err != nil {
 			return nil, fmt.Errorf("count table %s: %w", table, err)
@@ -648,27 +648,38 @@ func seedProviders(ctx context.Context, db *gorm.DB, prefix string, now time.Tim
 	return nil
 }
 
-// seedGovernance writes customers, teams, budgets, rate limits, VKs, and VK provider configs.
+// seedGovernance writes customer and team records, budgets, rate limits, VKs, and VK provider configs.
 func seedGovernance(ctx context.Context, db *gorm.DB, prefix string, now time.Time) error {
 	tiggingsCustomer := prefix + "-customer-tiggings"
 	outsideCustomer := prefix + "-customer-outside"
 	tiggingsTeam := prefix + "-team-tiggings"
 	outsideTeam := prefix + "-team-outside"
-	for _, customer := range []tables.TableCustomer{{ID: tiggingsCustomer, Name: "Tiggings Customer", CreatedAt: now, UpdatedAt: now}, {ID: outsideCustomer, Name: "Outside Customer", CreatedAt: now, UpdatedAt: now}} {
-		if err := db.WithContext(ctx).Where("id = ?", customer.ID).Assign(customer).FirstOrCreate(&customer).Error; err != nil {
+	for _, entity := range []tables.TableEntity{
+		{EntityType: tables.EntityTypeCustomer, ID: tiggingsCustomer, Name: "Tiggings Customer", CreatedAt: now, UpdatedAt: now},
+		{EntityType: tables.EntityTypeCustomer, ID: outsideCustomer, Name: "Outside Customer", CreatedAt: now, UpdatedAt: now},
+		{EntityType: tables.EntityTypeTeam, ID: tiggingsTeam, Name: "Tiggings", CreatedAt: now, UpdatedAt: now},
+		{EntityType: tables.EntityTypeTeam, ID: outsideTeam, Name: "Outside Team", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := db.WithContext(ctx).Where("entity_type = ? AND id = ?", entity.EntityType, entity.ID).Assign(entity).FirstOrCreate(&entity).Error; err != nil {
 			return err
 		}
 	}
-	for _, team := range []tables.TableTeam{{ID: tiggingsTeam, Name: "Tiggings", CustomerID: &tiggingsCustomer, CreatedAt: now, UpdatedAt: now}, {ID: outsideTeam, Name: "Outside Team", CustomerID: &outsideCustomer, CreatedAt: now, UpdatedAt: now}} {
-		if err := db.WithContext(ctx).Where("id = ?", team.ID).Assign(team).FirstOrCreate(&team).Error; err != nil {
+	// A team's customer is its primary link into a customer record.
+	for teamID, customerID := range map[string]string{tiggingsTeam: tiggingsCustomer, outsideTeam: outsideCustomer} {
+		link := tables.TableEntityLink{ChildType: tables.EntityTypeTeam, ChildID: teamID, ParentType: tables.EntityTypeCustomer, ParentID: customerID, IsPrimary: true, Source: tables.EntityLinkSourceManual, CreatedAt: now}
+		if err := db.WithContext(ctx).Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "child_type"}, {Name: "child_id"}, {Name: "parent_type"}, {Name: "parent_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"is_primary", "source"}),
+		}).Create(&link).Error; err != nil {
 			return err
 		}
 	}
+	teamType := tables.EntityTypeTeam
 	active := new(true)
 	for _, vk := range []tables.TableVirtualKey{
-		{ID: prefix + "-vk-user-team", Name: "E2E User Team VK", Value: *schemas.NewSecretVar(prefix + "-vk-user-team-secret"), IsActive: active, TeamID: &tiggingsTeam, CreatedAt: now, UpdatedAt: now},
-		{ID: prefix + "-vk-team-only", Name: "E2E Team Only VK", Value: *schemas.NewSecretVar(prefix + "-vk-team-only-secret"), IsActive: active, TeamID: &tiggingsTeam, CreatedAt: now, UpdatedAt: now},
-		{ID: prefix + "-vk-outside", Name: "E2E Outside VK", Value: *schemas.NewSecretVar(prefix + "-vk-outside-secret"), IsActive: active, TeamID: &outsideTeam, CreatedAt: now, UpdatedAt: now},
+		{ID: prefix + "-vk-user-team", Name: "E2E User Team VK", Value: *schemas.NewSecretVar(prefix + "-vk-user-team-secret"), IsActive: active, OwnerType: &teamType, OwnerID: &tiggingsTeam, CreatedAt: now, UpdatedAt: now},
+		{ID: prefix + "-vk-team-only", Name: "E2E Team Only VK", Value: *schemas.NewSecretVar(prefix + "-vk-team-only-secret"), IsActive: active, OwnerType: &teamType, OwnerID: &tiggingsTeam, CreatedAt: now, UpdatedAt: now},
+		{ID: prefix + "-vk-outside", Name: "E2E Outside VK", Value: *schemas.NewSecretVar(prefix + "-vk-outside-secret"), IsActive: active, OwnerType: &teamType, OwnerID: &outsideTeam, CreatedAt: now, UpdatedAt: now},
 	} {
 		if err := db.WithContext(ctx).Where("id = ?", vk.ID).Assign(vk).FirstOrCreate(&vk).Error; err != nil {
 			return err
@@ -792,7 +803,7 @@ func buildMCPLog(prefix string, shape Shape, index int) logstore.MCPToolLog {
 	if index%19 == 0 {
 		status = "error"
 	}
-	return logstore.MCPToolLog{
+	row := logstore.MCPToolLog{
 		ID:              fmt.Sprintf("%s-mcp-log-%06d", prefix, index),
 		RequestID:       fmt.Sprintf("%s-mcp-req-%06d", prefix, index),
 		Timestamp:       timestamp,
@@ -812,6 +823,9 @@ func buildMCPLog(prefix string, shape Shape, index int) logstore.MCPToolLog {
 		MetadataParsed:  map[string]any{"seed_prefix": prefix, "shape": shape.Name, "marker": shape.Marker},
 		CreatedAt:       timestamp,
 	}
+	// The gateway records the row's team, customer and business unit in entity_ids too.
+	row.ApplyEntityContext(nil)
+	return row
 }
 
 // buildLog returns one deterministic log row.
@@ -831,7 +845,7 @@ func buildLog(prefix string, shape Shape, index int) logstore.Log {
 	}
 	// Object is the request type, as the gateway's logging plugin writes it - not
 	// the OpenAI response object "chat.completion", which no objects filter matches.
-	return logstore.Log{
+	row := logstore.Log{
 		ID:               fmt.Sprintf("%s-log-%06d", prefix, index),
 		Timestamp:        timestamp,
 		Object:           string(schemas.ChatCompletionRequest),
@@ -865,6 +879,9 @@ func buildLog(prefix string, shape Shape, index int) logstore.Log {
 		RoutingEnginesUsed:  []string{"governance"},
 		CreatedAt:           timestamp,
 	}
+	// The gateway records the row's team, customer and business unit in entity_ids too.
+	row.ApplyEntityContext(nil)
+	return row
 }
 
 // defaultModel returns a model for a provider.
