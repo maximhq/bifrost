@@ -788,7 +788,7 @@ func (a *Access) DeniedPermitsForModel(provider string, model string) []schemas.
 	if a == nil {
 		return nil
 	}
-	return a.deniedBy(func(p schemas.Permit) bool { return a.permitAllowsModel(p, provider, model) }, true)
+	return withoutVirtualMCPPermits(a.deniedBy(func(p schemas.Permit) bool { return a.permitAllowsModel(p, provider, model) }, true))
 }
 
 // DeniedPermitsForAgent implements schemas.Access.
@@ -796,7 +796,7 @@ func (a *Access) DeniedPermitsForAgent(agentName string) []schemas.Permit {
 	if a == nil {
 		return nil
 	}
-	return a.deniedBy(func(p schemas.Permit) bool { return allowsAgent(p, agentName) }, false)
+	return withoutVirtualMCPPermits(a.deniedBy(func(p schemas.Permit) bool { return allowsAgent(p, agentName) }, false))
 }
 
 // DeniedPermitsForRelay implements schemas.Access.
@@ -804,7 +804,13 @@ func (a *Access) DeniedPermitsForRelay(endpointName, routeID string) []schemas.P
 	if a == nil {
 		return nil
 	}
-	return a.deniedBy(func(p schemas.Permit) bool { return allowsRelay(p, endpointName, routeID) }, true)
+	return withoutVirtualMCPPermits(a.deniedBy(func(p schemas.Permit) bool { return allowsRelay(p, endpointName, routeID) }, true))
+}
+
+// withoutVirtualMCPPermits drops the permits that only grant MCP tools from a refusal of something
+// else, since nothing set on them could have allowed it.
+func withoutVirtualMCPPermits(denied []schemas.Permit) []schemas.Permit {
+	return slices.DeleteFunc(denied, func(p schemas.Permit) bool { return IsVirtualMCPPermit(PermitType(p.Type())) })
 }
 
 // DeniedPermitsForMCPTool implements schemas.Access.

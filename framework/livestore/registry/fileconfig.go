@@ -23,8 +23,11 @@ type FileRecords struct {
 	Providers    []*Provider    // settings only; keys are ProviderKeys
 	ProviderKeys []*ProviderKey // each provider's keys, Order their position in config.json
 	VirtualKeys  []*VirtualKey
-	Teams        []*Team
-	Customers    []*Customer
+	// EntityTypes are the built-in types and the ones config.json declares; Entities and EntityLinks
+	// the records and links it declares, as GovernanceConfig.Records and RecordLinks carry them.
+	EntityTypes  []*EntityType
+	Entities     []*Entity
+	EntityLinks  []*EntityLink
 	Budgets      []*Budget
 	RateLimits   []*RateLimit
 	ModelConfigs []*ModelConfig
@@ -37,9 +40,9 @@ type FileRecords struct {
 // settings-only provider record for each provider in.Providers holds, naming the budget and rate
 // limit governance gives it, a key record for each of its keys, ordered by the key's position in
 // config.json, the governance records, and a record for each plugin. Governance is joined the way such a gateway has always joined
-// it: a key's, provider config's and customer's budgets are the ones nested under it; a team's are
-// those nested under it and the listed budgets naming it; a model config's are those nested under
-// it, or else the listed budgets naming it. A holder's rate limit is the one its rate_limit_id
+// it: a key's, provider config's and entity record's budgets are the ones nested under it (lib has
+// already joined the listed budgets a record's owner pair names into its list); a model config's are
+// those nested under it, or else the listed budgets naming it. A holder's rate limit is the one its rate_limit_id
 // names, listed or nested under it. A listed budget or rate limit replaces a nested one with the
 // same ID, and a listed one nothing holds is still loaded, with no holder. Providers come in name
 // order.
@@ -79,6 +82,9 @@ func FromConfig(in FileInput) *FileRecords {
 func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) (providerBudget, providerRateLimit map[string]string) {
 	providerBudget, providerRateLimit = map[string]string{}, map[string]string{}
 	if cfg == nil {
+		// The built-in types exist with or without a governance section, as migrations create them
+		// on a gateway with a config store.
+		g.EntityTypes = fileEntityTypes(nil)
 		return providerBudget, providerRateLimit
 	}
 	listedBudgets := make(map[string]tables.TableBudget, len(cfg.Budgets))
@@ -131,29 +137,27 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) (provi
 		return row.ID
 	}
 
-	for i := range cfg.Customers {
-		c := &cfg.Customers[i]
-		rec := &Customer{ID: c.ID, Name: c.Name, CalendarAligned: c.CalendarAligned}
-		rec.BudgetIDs = holdBudgets(c.Budgets, c.CalendarAligned, func(b *Budget) { b.CustomerID = &c.ID })
-		rec.RateLimitID = holdRateLimit(c.RateLimitID, c.RateLimit, c.CalendarAligned, func(r *RateLimit) { r.CustomerID = c.ID })
-		g.Customers = append(g.Customers, rec)
+	g.EntityTypes = fileEntityTypes(cfg.EntityTypes)
+	for i := range cfg.Records {
+		e := &cfg.Records[i]
+		key := EntityKey(e.EntityType, e.ID)
+		rec := &Entity{Key: key, Type: e.EntityType, ID: e.ID, Name: e.Name, CalendarAligned: e.CalendarAligned, DisableContentLogging: e.DisableContentLogging}
+		rec.BudgetIDs = holdBudgets(e.Budgets, e.CalendarAligned, func(b *Budget) {
+			b.EntityKey, b.OwnerType, b.OwnerID = key, &e.EntityType, &e.ID
+		})
+		var rateLimitID *string
+		if e.RateLimit != nil {
+			rateLimitID = &e.RateLimit.ID
+		}
+		rec.RateLimitID = holdRateLimit(rateLimitID, e.RateLimit, e.CalendarAligned, func(r *RateLimit) {
+			r.EntityKey, r.OwnerType, r.OwnerID = key, &e.EntityType, &e.ID
+		})
+		g.Entities = append(g.Entities, rec)
 	}
-	for i := range cfg.Teams {
-		t := &cfg.Teams[i]
-		nested := append([]tables.TableBudget(nil), t.Budgets...)
-		seen := make(map[string]bool, len(nested))
-		for _, b := range nested {
-			seen[b.ID] = true
-		}
-		for _, b := range cfg.Budgets {
-			if b.TeamID != nil && *b.TeamID == t.ID && !seen[b.ID] {
-				nested = append(nested, b)
-			}
-		}
-		rec := &Team{ID: t.ID, Name: t.Name, CustomerID: deref(t.CustomerID), CalendarAligned: t.CalendarAligned, DisableContentLogging: t.DisableContentLogging}
-		rec.BudgetIDs = holdBudgets(nested, t.CalendarAligned, func(b *Budget) { b.TeamID = &t.ID })
-		rec.RateLimitID = holdRateLimit(t.RateLimitID, t.RateLimit, t.CalendarAligned, func(r *RateLimit) { r.TeamID = t.ID })
-		g.Teams = append(g.Teams, rec)
+	for i := range cfg.RecordLinks {
+		l := &cfg.RecordLinks[i]
+		g.EntityLinks = append(g.EntityLinks, &EntityLink{ID: NumericID(uint(i + 1)), ChildType: l.ChildType, ChildID: l.ChildID,
+			ParentType: l.ParentType, ParentID: l.ParentID, Primary: l.IsPrimary})
 	}
 	for i := range cfg.ModelConfigs {
 		mc := &cfg.ModelConfigs[i]
@@ -231,4 +235,27 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) (provi
 		g.RateLimits = append(g.RateLimits, r)
 	}
 	return providerBudget, providerRateLimit
+}
+
+// fileEntityTypes is the built-in types with the ones config.json declares laid over them: a declared
+// built-in keeps its built-in mark, and a declared type without a position goes last.
+func fileEntityTypes(declared []configstore.EntityTypeConfig) []*EntityType {
+	types := []*EntityType{
+		{Slug: tables.EntityTypeTeam, Name: "Team", Attachment: tables.EntityAttachmentUsers, BuiltIn: true},
+		{Slug: tables.EntityTypeCustomer, Name: "Customer", Attachment: tables.EntityAttachmentEntities, MemberTypes: []string{tables.EntityTypeTeam}, BuiltIn: true, DisplayOrder: 100},
+	}
+	for _, d := range declared {
+		idx := slices.IndexFunc(types, func(t *EntityType) bool { return t.Slug == d.Slug })
+		t := &EntityType{Slug: d.Slug, DisplayOrder: len(types) * 100}
+		if idx >= 0 {
+			t = types[idx]
+		} else {
+			types = append(types, t)
+		}
+		t.Name, t.Attachment, t.MemberTypes = d.Name, d.Attachment, slices.Clone(d.MemberTypes)
+		if d.DisplayOrder != nil {
+			t.DisplayOrder = *d.DisplayOrder
+		}
+	}
+	return types
 }

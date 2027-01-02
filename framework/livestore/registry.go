@@ -11,6 +11,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/entitygraph"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"gorm.io/gorm"
@@ -44,12 +45,22 @@ const (
 // limits those hold, model configs, and virtual MCPs.
 const (
 	KindVirtualKey  Kind = "virtual_key"
-	KindTeam        Kind = "team"
-	KindCustomer    Kind = "customer"
 	KindBudget      Kind = "budget"
 	KindRateLimit   Kind = "rate_limit"
 	KindModelConfig Kind = "model_config"
 	KindVirtualMCP  Kind = "virtual_mcp"
+)
+
+// EntityLinksByParent names the index listing the links into one entity record; the links placing a
+// record are under ParentIndex(KindEntity).
+const EntityLinksByParent = "parent_entity_of_link"
+
+// Organization kinds: the entity types a deployment knows and the links placing one record inside
+// another. The entity graph view is derived from them.
+const (
+	KindEntityType Kind = "entity_type"
+	KindEntityLink Kind = "entity_link"
+	KindEntity     Kind = "entity"
 )
 
 // KindAgent names the agent-gateway registration collection.
@@ -108,16 +119,21 @@ type Collections struct {
 	MCPClients         *Collection[registry.MCPClient]
 	MCPUserDiscoveries *Collection[registry.MCPUserDiscovery]
 	VirtualKeys        *Collection[registry.VirtualKey]
-	Teams              *Collection[registry.Team]
-	Customers          *Collection[registry.Customer]
-	Budgets            *Collection[registry.Budget]
-	RateLimits         *Collection[registry.RateLimit]
-	ModelConfigs       *Collection[registry.ModelConfig]
-	VirtualMCPs        *Collection[registry.VirtualMCP]
-	Agents             *Collection[registry.Agent]
-	Relays             *Collection[registry.Relay]  // every relay by name, its secrets decrypted
-	Plugins            *Collection[registry.Plugin] // every saved plugin by name, its config decrypted
-	ModelRouters       *Collection[registry.ModelRouter]
+	// EntityTypes holds every entity type by slug; EntityLinks every link between two records, in
+	// creation order, re-read with either record and removed with either.
+	EntityTypes *Collection[registry.EntityType]
+	EntityLinks *Collection[registry.EntityLink]
+	// Entities holds every record of every entity type, keyed by registry.EntityKey, with the budgets and
+	// rate limit it holds.
+	Entities     *Collection[registry.Entity]
+	Budgets      *Collection[registry.Budget]
+	RateLimits   *Collection[registry.RateLimit]
+	ModelConfigs *Collection[registry.ModelConfig]
+	VirtualMCPs  *Collection[registry.VirtualMCP]
+	Agents       *Collection[registry.Agent]
+	Relays       *Collection[registry.Relay]  // every relay by name, its secrets decrypted
+	Plugins      *Collection[registry.Plugin] // every saved plugin by name, its config decrypted
+	ModelRouters *Collection[registry.ModelRouter]
 	// Folders holds every prompt folder; removing one removes the prompts in it.
 	Folders *Collection[registry.Folder]
 	Prompts *Collection[registry.Prompt]
@@ -146,8 +162,8 @@ type Collections struct {
 // FileRecords returns every record in fc, for LoadRecords: what a gateway without a config store
 // loads from config.json.
 func (c *Collections) FileRecords(fc *registry.FileRecords) []Record {
-	recs := make([]Record, 0, len(fc.Providers)+len(fc.ProviderKeys)+len(fc.VirtualKeys)+len(fc.Teams)+
-		len(fc.Customers)+len(fc.Budgets)+len(fc.RateLimits)+len(fc.ModelConfigs)+len(fc.PricingOverrides)+len(fc.Plugins))
+	recs := make([]Record, 0, len(fc.Providers)+len(fc.ProviderKeys)+len(fc.VirtualKeys)+len(fc.Entities)+
+		len(fc.EntityLinks)+len(fc.Budgets)+len(fc.RateLimits)+len(fc.ModelConfigs)+len(fc.PricingOverrides)+len(fc.Plugins))
 	for _, p := range fc.Providers {
 		recs = append(recs, Rec(c.Providers, p))
 	}
@@ -157,11 +173,14 @@ func (c *Collections) FileRecords(fc *registry.FileRecords) []Record {
 	for _, k := range fc.VirtualKeys {
 		recs = append(recs, Rec(c.VirtualKeys, k))
 	}
-	for _, t := range fc.Teams {
-		recs = append(recs, Rec(c.Teams, t))
+	for _, t := range fc.EntityTypes {
+		recs = append(recs, Rec(c.EntityTypes, t))
 	}
-	for _, cu := range fc.Customers {
-		recs = append(recs, Rec(c.Customers, cu))
+	for _, e := range fc.Entities {
+		recs = append(recs, Rec(c.Entities, e))
+	}
+	for _, l := range fc.EntityLinks {
+		recs = append(recs, Rec(c.EntityLinks, l))
 	}
 	for _, b := range fc.Budgets {
 		recs = append(recs, Rec(c.Budgets, b))
@@ -196,6 +215,9 @@ type Views struct {
 	// One immutable snapshot so a request can keep the same ownership
 	// across both ranking periods while another publish replaces it.
 	routerRankingGroups *Table[string, logstore.RouterRankingGroups]
+	// entityGraph holds the organization as one entitygraph snapshot, rebuilt by the EntityTypes and
+	// EntityLinks subscribers. Read it through EntityGraph.
+	entityGraph *Table[string, *entitygraph.Graph]
 }
 
 // RouterRankingGroups returns the shared, read-only mapping of historical
@@ -252,9 +274,16 @@ func New(opts ...StoreOption) (*Store, error) {
 	if err := s.addTable(routerRankingGroupsTable, groups, ""); err != nil {
 		return nil, err
 	}
-	s.Views = &Views{ProviderKeyLists: lists, routerRankingGroups: groups}
+	graph := newTable[string, *entitygraph.Graph](entityGraphTable, tableOptions{})
+	if err := s.addTable(entityGraphTable, graph, ""); err != nil {
+		return nil, err
+	}
+	s.Views = &Views{ProviderKeyLists: lists, routerRankingGroups: groups, entityGraph: graph}
 	cols.ModelRouters.Subscribe(s.rebuildRouterRankingGroups)
 	cols.ProviderKeys.Subscribe(s.rebuildProviderKeyLists)
+	cols.EntityTypes.Subscribe(func(context.Context, []Change[registry.EntityType]) { s.rebuildEntityGraph() })
+	cols.EntityLinks.Subscribe(func(context.Context, []Change[registry.EntityLink]) { s.rebuildEntityGraph() })
+	s.rebuildEntityGraph()
 	return s, nil
 }
 
@@ -606,35 +635,16 @@ func (s *Store) rebuildRouterRankingGroups(_ context.Context, _ []Change[registr
 // own.
 func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 	var err error
-	if c.Customers, err = s.Register(KindCustomer, []Kind{KindBudget, KindRateLimit}, Loader[registry.Customer]{
-		ID:   registry.CustomerID,
-		Page: registry.CustomersPage,
-		ByID: registry.CustomersByID,
-	},
-		UniqueIndex(registry.CustomerByName, registry.CustomerName),
-	); err != nil {
-		return err
-	}
-	if c.Teams, err = s.Register(KindTeam, []Kind{KindBudget, KindRateLimit, KindCustomer}, Loader[registry.Team]{
-		ID:   registry.TeamID,
-		Page: registry.TeamsPage,
-		ByID: registry.TeamsByID,
-	},
-		ChildOf(KindCustomer, registry.TeamCustomerID, registry.TeamsByCustomers, SetNull),
-	); err != nil {
-		return err
-	}
 	keyOpts := append([]Option[registry.VirtualKey]{
 		UniqueIndex(registry.VirtualKeyByValue, registry.VirtualKeyValue),
 		MultiIndex(registry.VirtualKeyByPreviousValue, registry.VirtualKeyPreviousValue),
 		MultiIndex(registry.VirtualKeyByCreator, func(k *registry.VirtualKey) []string { return []string{registry.VirtualKeyCreator(k)} }),
-		MultiIndex(registry.VirtualKeyByBusinessUnit, func(k *registry.VirtualKey) []string { return []string{registry.VirtualKeyBusinessUnitID(k)} }),
+		MultiIndex(registry.VirtualKeyByOwner, func(k *registry.VirtualKey) []string { return []string{registry.VirtualKeyEntityOwner(k)} }),
 		ReadInBatches[registry.VirtualKey](DefaultReadBatch),
-		ChildIDsOf(KindTeam, registry.VirtualKeyTeamID, registry.VirtualKeyIDsByTeams, SetNull),
-		ChildIDsOf(KindCustomer, registry.VirtualKeyCustomerID, registry.VirtualKeyIDsByCustomers, SetNull),
+		ChildIDsOf(KindEntity, registry.VirtualKeyEntityOwner, registry.VirtualKeyIDsByEntities, SetNull),
 		Interns(c.grantSets, func(k *registry.VirtualKey) **registry.GrantSet { return &k.Grants }),
 	}, GrantReferences(func(k *registry.VirtualKey) *registry.GrantSet { return k.Grants })...)
-	if c.VirtualKeys, err = s.Register(KindVirtualKey, []Kind{KindBudget, KindRateLimit, KindTeam, KindCustomer, KindVirtualMCP}, Loader[registry.VirtualKey]{
+	if c.VirtualKeys, err = s.Register(KindVirtualKey, []Kind{KindBudget, KindRateLimit, KindEntity, KindVirtualMCP}, Loader[registry.VirtualKey]{
 		ID:   registry.VirtualKeyID,
 		Page: registry.VirtualKeysPage,
 		ByID: registry.VirtualKeysByID,
@@ -667,8 +677,7 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		ByID: o.limits.BudgetsByID,
 	}, append([]Option[registry.Budget]{
 		ChildOf(KindVirtualKey, registry.BudgetKeyID, o.limits.BudgetsByKeys, Cascade),
-		ChildOf(KindTeam, registry.BudgetTeamID, o.limits.BudgetsByTeams, Cascade),
-		ChildOf(KindCustomer, registry.BudgetCustomerID, o.limits.BudgetsByCustomers, Cascade),
+		ChildOf(KindEntity, registry.BudgetEntityKey, o.limits.BudgetsByEntities, Cascade),
 		ChildOf(KindModelConfig, registry.BudgetModelConfigID, o.limits.BudgetsByModelConfigs, Cascade),
 		ChildOf(KindProvider, registry.BudgetProvider, o.limits.BudgetsByProviders, Cascade),
 	}, buildLimitLinks(budgetLinks)...)...); err != nil {
@@ -680,8 +689,7 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		ByID: o.limits.RateLimitsByID,
 	}, append([]Option[registry.RateLimit]{
 		ChildOf(KindVirtualKey, registry.RateLimitKeyID, o.limits.RateLimitsByKeys, Cascade),
-		ChildOf(KindTeam, registry.RateLimitTeamID, o.limits.RateLimitsByTeams, Cascade),
-		ChildOf(KindCustomer, registry.RateLimitCustomerID, o.limits.RateLimitsByCustomers, Cascade),
+		ChildOf(KindEntity, registry.RateLimitEntityKey, o.limits.RateLimitsByEntities, Cascade),
 		ChildOf(KindModelConfig, registry.RateLimitModelConfigID, o.limits.RateLimitsByModelConfigs, Cascade),
 		ChildOf(KindProvider, registry.RateLimitProvider, o.limits.RateLimitsByProviders, Cascade),
 	}, buildLimitLinks(rateLimitLinks)...)...); err != nil {
@@ -692,6 +700,36 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		Page: registry.VirtualMCPsPage,
 		ByID: registry.VirtualMCPsByID,
 	}); err != nil {
+		return err
+	}
+	if c.EntityTypes, err = s.Register(KindEntityType, nil, Loader[registry.EntityType]{
+		ID:   registry.EntityTypeSlug,
+		Page: registry.EntityTypesPage,
+		ByID: registry.EntityTypesBySlug,
+	},
+		// A deleted type leaves the member lists that named it, so the types holding it are re-read.
+		References(KindEntityType, func(t *registry.EntityType) []string { return t.MemberTypes }, SetNull),
+	); err != nil {
+		return err
+	}
+	if c.Entities, err = s.Register(KindEntity, []Kind{KindBudget, KindRateLimit, KindEntityType}, Loader[registry.Entity]{
+		ID:   registry.EntityRecordKey,
+		Page: registry.EntitiesPage,
+		ByID: registry.EntitiesByKey,
+	}, UniqueIndex(registry.EntityByName, registry.EntityRecordName)); err != nil {
+		return err
+	}
+	if c.EntityLinks, err = s.Register(KindEntityLink, []Kind{KindEntityType, KindEntity}, Loader[registry.EntityLink]{
+		ID:   registry.EntityLinkID,
+		Page: registry.EntityLinksPage,
+		ByID: registry.EntityLinksByID,
+	},
+		ChildOf(KindEntity, registry.EntityLinkChild, registry.EntityLinksByChildren, Cascade),
+		// A link only names its parent: the parent's refresh reads nothing for it, and its removal
+		// removes the links into it, found through this index.
+		MultiIndex(EntityLinksByParent, func(l *registry.EntityLink) []string { return []string{registry.EntityLinkParent(l)} }),
+		ReferencesByIndex[registry.EntityLink](KindEntity, EntityLinksByParent, nil, Cascade),
+	); err != nil {
 		return err
 	}
 	return nil

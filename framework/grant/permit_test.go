@@ -348,6 +348,8 @@ func TestPermitTypePrettyStringNamesEveryKind(t *testing.T) {
 		{PermitCustomerAccessProfile, "customer access profile"},
 		// Unlabelled on purpose: "project" is already the word a refusal should say.
 		{PermitProject, "project"},
+		{EntityVirtualMCPPermit(schemas.EntityTypeBusinessUnit), "business unit"},
+		{PermitProviderVirtualMCP, "provider"},
 	} {
 		assert.Equal(t, tc.want, tc.kind.PrettyString())
 		assert.NotContains(t, tc.kind.PrettyString(), "_", "a refusal must not read as an identifier")
@@ -356,4 +358,48 @@ func TestPermitTypePrettyStringNamesEveryKind(t *testing.T) {
 	// A kind with no case of its own still renders: a refusal that loses its subject cannot be acted
 	// on at all, so the identifier is better than nothing.
 	assert.Equal(t, "something_else", PermitType("something_else").PrettyString())
+
+	// A profile on an entity type a deployment defines reads in words too.
+	assert.Equal(t, "cost center access profile", EntityAccessProfilePermit("cost_center").PrettyString())
+}
+
+// Deriving the profile permit kind from an entity type gives the built-in types the exact kinds they
+// already have, and reverses for every entity type but never for a user's own profile.
+func TestEntityAccessProfilePermit(t *testing.T) {
+	assert.Equal(t, PermitTeamAccessProfile, EntityAccessProfilePermit(schemas.EntityTypeTeam))
+	assert.Equal(t, PermitBusinessUnitAccessProfile, EntityAccessProfilePermit(schemas.EntityTypeBusinessUnit))
+	assert.Equal(t, PermitCustomerAccessProfile, EntityAccessProfilePermit(schemas.EntityTypeCustomer))
+
+	for _, entityType := range []string{schemas.EntityTypeTeam, schemas.EntityTypeBusinessUnit, "department"} {
+		got, ok := EntityOfAccessProfilePermit(EntityAccessProfilePermit(entityType))
+		assert.True(t, ok)
+		assert.Equal(t, entityType, got)
+	}
+	for _, kind := range []PermitType{PermitAccessProfile, PermitVirtualKey, PermitProject, "_access_profile"} {
+		_, ok := EntityOfAccessProfilePermit(kind)
+		assert.False(t, ok, "%q names no entity's profile", kind)
+	}
+}
+
+// A tools-only permit adds its tools beside the key's own permit. It never admits a model or gets blamed
+// for a refusal.
+func TestVirtualMCPPermitGrantsToolsOnly(t *testing.T) {
+	key := NewPermit(PermitVirtualKey, "vk", "key", true, false,
+		WithProviderPermits([]schemas.ProviderPermit{{Provider: "openai", AllowedModels: []string{Wildcard}, KeyIDs: []string{Wildcard}}}))
+	tools := []schemas.MCPPermit{{Client: "c1", ClientName: "github", Tools: []string{"search"}}}
+	team := NewPermit(EntityVirtualMCPPermit(schemas.EntityTypeTeam), "t1", "Platform", true, false, WithMCPPermits(tools))
+	department := NewPermit(EntityVirtualMCPPermit("department"), "d1", "R&D", true, false, WithMCPPermits(tools))
+
+	for _, mode := range []CompositionMode{Union, Intersect} {
+		access := NewAccess([]schemas.Permit{key, team, department}, mode, nil, "", nil)
+		assert.Equal(t, []string{"github-search"}, access.MCPToolIncludeList(), "a tool two records give is listed once")
+		assert.True(t, access.IsMCPToolAllowed("github-search"))
+		assert.Equal(t, []schemas.Permit{key}, access.PermitsForModel("openai", "gpt-4o"), "only the key pays for a model")
+		assert.False(t, access.IsProviderAllowed("anthropic"))
+		assert.Equal(t, []schemas.Permit{key}, access.DeniedPermitsForModel("anthropic", ""))
+		assert.Equal(t, []schemas.Permit{key}, access.DeniedPermitsForAgent("agent"))
+		assert.Equal(t, []schemas.Permit{key, team, department}, access.DeniedPermitsForMCPTool("github-delete"))
+	}
+	assert.False(t, IsVirtualMCPPermit(PermitVirtualKey))
+	assert.False(t, IsVirtualMCPPermit(EntityAccessProfilePermit("department")))
 }
