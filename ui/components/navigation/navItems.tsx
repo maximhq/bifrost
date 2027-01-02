@@ -6,8 +6,6 @@ import {
 	Bot,
 	BoxIcon,
 	Boxes,
-	Building,
-	Building2,
 	ChartColumnBig,
 	ChartPie,
 	ChevronsLeftRightEllipsis,
@@ -57,13 +55,16 @@ import {
 	UserRoundCheck,
 	Users,
 	Wallet,
-	WalletCards,
 	Waypoints,
 	Webhook,
 } from "lucide-react";
 
 import { WarpIcon } from "@/components/ui/warpIcon";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { entityTypeIcon } from "@/components/entities/entityTypeIcon";
+import { useEntityRbac } from "@/hooks/useEntityRbac";
+import { useEntityTypes } from "@/hooks/useEntityTypes";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { FEATURE_FLAGS } from "@/lib/constants/featureFlags";
 import { useGetCoreConfigQuery } from "@/lib/store";
@@ -74,6 +75,7 @@ import { useTranslation } from "react-i18next";
 import i18n from "@/lib/i18n";
 
 import type { NavItem } from "./navItem";
+import { typePlural } from "@/lib/utils/entityTypeName";
 
 export { getNavItemHref, type NavItem } from "./navItem";
 
@@ -144,9 +146,6 @@ export function useNavItems(): NavItem[] {
 	const hasUsersAccess = useRbac(RbacResource.Users, RbacOperation.View);
 	const hasUserProvisioningAccess = useRbac(RbacResource.UserProvisioning, RbacOperation.View);
 	const hasAuditLogsAccess = useRbac(RbacResource.AuditLogs, RbacOperation.View);
-	const hasCustomersAccess = useRbac(RbacResource.Customers, RbacOperation.View);
-	const hasTeamsAccess = useRbac(RbacResource.Teams, RbacOperation.View);
-	const hasBusinessUnitsAccess = useRbac(RbacResource.BusinessUnits, RbacOperation.View);
 	const hasRbacAccess = useRbac(RbacResource.RBAC, RbacOperation.View);
 	const hasVirtualKeysAccess = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
 	const hasGovernanceLegacyAccess = useRbac(RbacResource.Governance, RbacOperation.View);
@@ -170,16 +169,43 @@ export function useNavItems(): NavItem[] {
 	const hasAccessProfilesAccess = useRbac(RbacResource.AccessProfiles, RbacOperation.View);
 	const hasProjectsAccess = useRbac(RbacResource.Projects, RbacOperation.View);
 	const hasFinOpsAccess = useRbac(RbacResource.FinOps, RbacOperation.View);
+	const { allows: canViewEntityType, allowsAny: hasEntitiesAccess } = useEntityRbac(RbacOperation.View);
+	const hasOrgUnitsAccess = useRbac(RbacResource.OrgUnits, RbacOperation.View);
 	const hasAnyGovernanceAccess =
 		hasVirtualKeysAccess ||
-		hasTeamsAccess ||
+		hasEntitiesAccess ||
+		hasOrgUnitsAccess ||
 		hasUsersAccess ||
-		hasCustomersAccess ||
-		hasBusinessUnitsAccess ||
 		hasRbacAccess ||
 		hasAccessProfilesAccess ||
 		hasProjectsAccess ||
 		hasGovernanceLegacyAccess;
+	// One Governance entry per entity type, in the type list's order. Until the list loads (or when it
+	// cannot be read) the built-in Team and Customer entries stand in.
+	const { types: entityTypes } = useEntityTypes();
+	// The org chart is where every type's records are seen and edited, so a viewer who has it needs no
+	// entry per type. It needs a wide screen, so phones keep the entries.
+	const isMobile = useIsMobile();
+	const showsEntitiesOnChart = IS_ENTERPRISE && hasOrgUnitsAccess && !isMobile;
+	const entityNavItems = useMemo((): NavItem[] => {
+		if (showsEntitiesOnChart) return [];
+		const builtInIds: Record<string, string> = { team: "teams", customer: "customers", business_unit: "business-units" };
+		const listed =
+			entityTypes.length > 0
+				? entityTypes.map((type) => ({ slug: type.slug, title: typePlural(type), icon: type.icon }))
+				: [
+						{ slug: "team", title: t("nav.teams"), icon: undefined },
+						{ slug: "customer", title: t("nav.customers"), icon: undefined },
+					];
+		return listed.map(({ slug, title, icon }) => ({
+			id: builtInIds[slug] ? `governance.${builtInIds[slug]}` : `governance.entities.${slug}`,
+			title,
+			url: `/workspace/governance/entities/${slug}`,
+			icon: entityTypeIcon(icon, slug),
+			testId: builtInIds[slug] ?? `entities-${slug}`,
+			hasAccess: canViewEntityType(slug),
+		}));
+	}, [showsEntitiesOnChart, entityTypes, canViewEntityType, t]);
 	const { data: coreConfig } = useGetCoreConfigQuery({});
 	const isDbConnected = coreConfig?.is_db_connected ?? false;
 
@@ -489,8 +515,7 @@ export function useNavItems(): NavItem[] {
 						enterpriseOnly: true,
 						icon: Network,
 						description: t("navDesc.orgChart"),
-						// The chart is read from business units down, so it follows the Business Units entry.
-						hasAccess: hasBusinessUnitsAccess,
+						hasAccess: hasOrgUnitsAccess,
 						new: true,
 					},
 					{
@@ -501,28 +526,7 @@ export function useNavItems(): NavItem[] {
 						icon: Users,
 						hasAccess: hasUsersAccess,
 					},
-					{
-						id: "governance.teams",
-						title: t("nav.teams"),
-						url: "/workspace/governance/teams",
-						icon: Building,
-						hasAccess: hasTeamsAccess,
-					},
-					{
-						id: "governance.business-units",
-						title: t("nav.businessUnits"),
-						url: "/workspace/governance/business-units",
-						enterpriseOnly: true,
-						icon: Building2,
-						hasAccess: hasBusinessUnitsAccess,
-					},
-					{
-						id: "governance.customers",
-						title: t("nav.customers"),
-						url: "/workspace/governance/customers",
-						icon: WalletCards,
-						hasAccess: hasCustomersAccess,
-					},
+					...entityNavItems,
 					{
 						id: "governance.user-provisioning",
 						title: t("nav.userProvisioning"),
@@ -938,9 +942,8 @@ export function useNavItems(): NavItem[] {
 			hasUsersAccess,
 			hasUserProvisioningAccess,
 			hasAuditLogsAccess,
-			hasCustomersAccess,
-			hasTeamsAccess,
-			hasBusinessUnitsAccess,
+			hasOrgUnitsAccess,
+			entityNavItems,
 			hasRbacAccess,
 			hasVirtualKeysAccess,
 			hasGovernanceLegacyAccess,
