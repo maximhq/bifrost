@@ -822,6 +822,8 @@ export interface ModelRouterTarget {
 	weight: number;
 	/** Streaming first-token deadline in milliseconds; omitted is off. */
 	ttft_timeout_ms?: number;
+	/** When true, caller-fault failures do not try fallbacks for requests routed to this target. */
+	skip_fallback_on_caller_fault?: boolean;
 	/** Replaces the request's fallback chain when this target is chosen. */
 	fallbacks?: RoutingFallbackWire[];
 }

@@ -7,11 +7,12 @@ import i18n from "@/lib/i18n";
 import type { ParseKeys } from "i18next";
 
 /** A fallback that may pin a provider key. The API accepts and returns the legacy "provider/model" string for unpinned entries. */
-/** Wire object form of a fallback, used only when it pins a provider key. */
+/** Wire object form of a fallback, used when it pins a provider key or sets skip_fallback_on_caller_fault. */
 export interface RoutingFallbackObject {
 	provider?: string;
 	model?: string;
 	key_id?: string;
+	skip_fallback_on_caller_fault?: boolean;
 }
 
 export type RoutingFallbackWire = string | RoutingFallbackObject;
@@ -21,6 +22,7 @@ export interface RoutingFallbackFormData {
 	provider: string;
 	model: string;
 	key_id: string;
+	skip_fallback_on_caller_fault?: boolean;
 }
 
 export interface RoutingTarget {
@@ -30,6 +32,8 @@ export interface RoutingTarget {
 	weight: number;
 	/** Time-to-first-token deadline (ms) for streaming requests; unset when off. */
 	ttft_timeout_ms?: number | null;
+	/** When true, caller-fault failures do not try fallbacks for requests routed to this target. */
+	skip_fallback_on_caller_fault?: boolean;
 }
 
 export interface RoutingTargetFormData {
@@ -39,6 +43,8 @@ export interface RoutingTargetFormData {
 	weight: number;
 	/** Deadline loaded from the stored target; kept so mixed values survive a save. */
 	ttft_timeout_ms?: number;
+	/** Loaded caller-fault fallback skip policy; preserved unchanged across dashboard saves. */
+	skip_fallback_on_caller_fault?: boolean;
 }
 
 export enum RoutingScope {

@@ -103,6 +103,30 @@ describe("conditionalRouter payloads", () => {
 		const form = { ...conditionalRouterForm(), targets: [{ provider: "", model: "", key_id: "", weight: 1, fallbacks: [] }] };
 		expect(conditionalRouterTargets(form, "", true)).toEqual([{ provider: undefined, model: undefined, key_id: undefined, weight: 1 }]);
 	});
+
+	it("preserves target-level and per-fallback skip_fallback_on_caller_fault across saves", () => {
+		const flaggedTargets = [
+			{
+				provider: "azure",
+				model: "gpt-4o",
+				weight: 0.6,
+				skip_fallback_on_caller_fault: true,
+				fallbacks: [
+					{ provider: "anthropic", model: "claude-sonnet", skip_fallback_on_caller_fault: true },
+					{ provider: "openai", model: "gpt-4o-mini", key_id: "key-backup", skip_fallback_on_caller_fault: true },
+					"vertex/gemini-2.5-pro",
+				],
+			},
+			{
+				provider: "openai",
+				model: "gpt-4o",
+				weight: 0.4,
+				fallbacks: [{ provider: "anthropic", skip_fallback_on_caller_fault: true }],
+			},
+		];
+		const form = conditionalRouterForm({ ...router, targets: flaggedTargets });
+		expect(conditionalRouterTargets(form, form.ttft, false)).toEqual(flaggedTargets);
+	});
 });
 
 describe("conditional router fallbacks", () => {

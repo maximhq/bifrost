@@ -42,6 +42,7 @@ export function toTierTargetForms(targets: ModelRouterTarget[] | undefined): Tie
 			key_id: target.key_id ?? "",
 			weight: target.weight,
 			ttft_timeout_ms: target.ttft_timeout_ms,
+			...(target.skip_fallback_on_caller_fault ? { skip_fallback_on_caller_fault: true } : {}),
 			fallbacks: (target.fallbacks ?? []).map(normalizeFallback),
 		}));
 }
@@ -55,6 +56,7 @@ export function toTierTargetPayload(targets: TierTargetFormData[]): ModelRouterT
 		weight: target.weight,
 		// The router's one first-token cutoff, resolved per target by withRouterTTFT.
 		...(target.ttft_timeout_ms ? { ttft_timeout_ms: target.ttft_timeout_ms } : {}),
+		...(target.skip_fallback_on_caller_fault ? { skip_fallback_on_caller_fault: true } : {}),
 		fallbacks: target.fallbacks.filter((fallback) => fallback.provider.trim()).map(denormalizeFallback),
 	}));
 }

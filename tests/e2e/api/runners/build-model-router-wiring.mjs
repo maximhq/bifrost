@@ -1254,6 +1254,9 @@ const SCENARIOS = [
       { type: "targets", ref: "r", targets: [h.target("b", h.m("400-detail", "b"))], fallbacks: [{ providerRef: "fb1", model: h.m("ok", "fb1"), skipFallbackOnCallerFault: true }], label: "single per-fallback with skip_fallback_on_caller_fault" },
       { type: "send", model: h.route("a", h.m("ok", "a")), expect: { status: 400, errorProvider: "b", errorSubstr: "exceeds context length", fallbackAttempts: [{ provider: "fb1", skipped: true }] }, label: "unary 400 skips opted-in fallback and returns primary error" },
       { type: "send", model: h.route("a", h.m("ok", "a")), stream: true, expect: { status: 400, errorProvider: "b", errorSubstr: "exceeds context length", fallbackAttempts: [{ provider: "fb1", skipped: true }] }, label: "streaming 400 skips opted-in fallback and returns primary error" },
+      // Turning per-fallback skip_fallback_on_caller_fault back off restores fallback on 400.
+      { type: "targets", ref: "r", targets: [h.target("b", h.m("400-detail", "b"))], fallbacks: [`fb1/${h.m("ok", "fb1")}`], label: "disable per-fallback skip_fallback_on_caller_fault" },
+      { type: "send", model: h.route("a", h.m("ok", "a")), expect: { provider: "fb1", fallback: true, primaryProvider: "b" }, label: "400 falls back to fb1 again once per-fallback flag is disabled" },
       { type: "cleanup" },
     ]),
 

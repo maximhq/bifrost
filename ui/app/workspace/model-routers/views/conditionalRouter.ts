@@ -59,6 +59,7 @@ export function conditionalRouterForm(router?: Pick<ModelRouter, "routing" | "ta
 						key_id: target.key_id ?? "",
 						weight: target.weight,
 						ttft_timeout_ms: target.ttft_timeout_ms,
+						...(target.skip_fallback_on_caller_fault ? { skip_fallback_on_caller_fault: true } : {}),
 						fallbacks: (target.fallbacks ?? []).map(normalizeFallback),
 					}))
 				: router
@@ -132,6 +133,7 @@ export function conditionalRouterTargets(form: ConditionalRouterForm, loadedTTFT
 			key_id: target.key_id || undefined,
 			weight: target.weight,
 			...(ttft > 0 ? { ttft_timeout_ms: ttft } : {}),
+			...(target.skip_fallback_on_caller_fault ? { skip_fallback_on_caller_fault: true } : {}),
 			...(fallbacks.length > 0 ? { fallbacks } : {}),
 		};
 	});
