@@ -227,6 +227,20 @@ func hasDirectKeyAuth(ctx *schemas.BifrostContext) bool {
 	return ok
 }
 
+// isCallerCredentialUsed reports whether the caller's own credential, not a configured key, is what
+// this attempt sends to provider: a direct key, or a token that skips key selection on a provider core
+// skips it for. The skip flag stays on the context across fallbacks, so the provider is checked the
+// way core checks it; core drops a direct key before any fallback. A keyless custom provider is sent
+// no key at all, a direct one included.
+func isCallerCredentialUsed(ctx *schemas.BifrostContext, live *livestore.Store, provider schemas.ModelProvider, requestType schemas.RequestType) bool {
+	if hasDirectKeyAuth(ctx) {
+		stored, ok := live.Collections.Providers.Get(string(provider))
+		return !ok || stored.Config.CustomProviderConfig == nil || !stored.Config.CustomProviderConfig.IsKeyLess
+	}
+	return bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipKeySelection) &&
+		bifrost.IsKeySkippingAllowed(configuredBaseProvider(live, provider), requestType)
+}
+
 // presentedGrantBearingCredential reports whether the request carried a credential that should have
 // produced a grant. Two do: a virtual key, and the identity a caller authenticated as. Each names an
 // entity whose access is configured somewhere, so failing to find that entity is a failed
@@ -406,11 +420,14 @@ func PresentedCredentialResolved(ctx *schemas.BifrostContext) bool {
 // that session, and only its turns are refused.
 //
 // It is the provider and model gate evaluateAccess applies per turn, skip flags included, read from
-// the recorded access, so admission cannot drift from what the turns enforce. A request with no
+// the recorded access, so admission cannot drift from what the turns enforce: a request whose
+// credential bypasses key selection is held to the model's literal name, and on the caller's own
+// credential an unrestricted allowlist allows every model, as it does there. live and catalog are
+// the plugin's own; without live the access is asked as recorded. A request with no
 // recorded access (a direct provider key, or no credential on an open deployment) is unrestricted,
 // as it is there. Like the other admission questions it settles no limits, so callers run
 // PreRequestHook first and admission cannot double-count usage against the turns that follow.
-func RecordedAccessReaches(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) (providerAllowed, modelAllowed bool) {
+func RecordedAccessReaches(ctx *schemas.BifrostContext, live *livestore.Store, catalog *modelcatalog.ModelCatalog, provider schemas.ModelProvider, model string, requestType schemas.RequestType) (providerAllowed, modelAllowed bool) {
 	if ctx == nil {
 		return true, true
 	}
@@ -431,6 +448,9 @@ func RecordedAccessReaches(ctx *schemas.BifrostContext, provider schemas.ModelPr
 	// no model allowlist to check against.
 	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipModelCheck) || (skipProviderCheck && !providerConfigured) {
 		return true, true
+	}
+	if live != nil && runsAsWritten(ctx) {
+		access = literalAccessFor(access, catalog, live, isCallerCredentialUsed(ctx, live, provider, requestType))
 	}
 	return true, access.IsModelAllowed(string(provider), model)
 }
@@ -710,7 +730,7 @@ func contextOf(ctx *schemas.BifrostContext) context.Context {
 // no key that can serve the name, and core refuses that request at key selection anyway; so the
 // common alias request reads nothing from the context. A request that runs as written (a direct key,
 // skip key selection) never has an alias resolved, but is admitted on the literal access (see
-// literalAccessFor), so this access only widens what such a request may be told it reaches.
+// literalAccessFor), so this access never decides what such a request may use.
 func allowedThroughKeys(ctx context.Context, catalog *modelcatalog.ModelCatalog, provider schemas.ModelProvider, model string, providerConfig *configstore.ProviderConfig, keys []schemas.Key, allowed, keyIDs []string) bool {
 	if providerConfig == nil || !modelcatalog.HasKeyAliases(keys) {
 		return catalog.IsModelAllowedForProvider(provider, model, providerConfig, nil, schemas.WhiteList(allowed))

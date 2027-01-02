@@ -5132,6 +5132,54 @@ const AUTH80 = folder("AUTH-80 A stand-in sign-in the MCP server rejects is foll
   restoreConfig("AUTH-80"),
 ]);
 
+// flowCreds keeps a start's state and code_challenge in <v>_st and <v>_cc ("save"), or checks them against the kept
+// ones: "same" for an attempt handed back unchanged, "rotated" for a fresh one.
+const flowCreds = (v, how) => A.custom(how === "save" ? "keep the state and code_challenge" : `state and code_challenge are ${how === "same" ? "the same as the first start's" : "new"}`, [
+  QS_FN,
+  "var q = qs(pm.response.json().authorize_url);",
+  ...(how === "save" ? [`pm.collectionVariables.set(${lit(v + "_st")}, q.state || '');`, `pm.collectionVariables.set(${lit(v + "_cc")}, q.code_challenge || '');`] : [
+    `pm.expect(q.state, 'state, body: ' + pm.response.text()).to${how === "same" ? "" : ".not"}.equal(pm.collectionVariables.get(${lit(v + "_st")}));`,
+    `pm.expect(q.code_challenge, 'code_challenge, body: ' + pm.response.text()).to${how === "same" ? "" : ".not"}.equal(pm.collectionVariables.get(${lit(v + "_cc")}));`,
+  ]),
+]);
+const flowExpiry = (v, how) => A.custom(how === "save" ? "keep expires_at" : "expires_at is unchanged", [how === "save"
+  ? `pm.collectionVariables.set(${lit(v + "_exp")}, pm.response.json().expires_at || '');`
+  : `pm.expect(pm.response.json().expires_at, 'body: ' + pm.response.text()).to.equal(pm.collectionVariables.get(${lit(v + "_exp")}));`]);
+// keptAttempt opens a flow as the caller, starts it, calls the tool again while it is pending, and checks the second
+// call names the same flow, with the same expiry, state and code_challenge, so the consent opened first still completes.
+const keptAttempt = (id, mode, v, caller, identity) => [
+  execTool(id, `${mode} mode: the first execute opens a flow`, "auth81-echo_tool", [A.status(400), authFlow("auth81", { saveAs: v, tempToken: true })], caller),
+  flowDetail(id, `${mode} mode: the flow is pending`, v, [A.status(200), A.jsonEquals("flow_mode", mode), A.jsonEquals("status", "pending"), flowExpiry(v, "save")], TT(v)),
+  flowStart(id, `${mode} mode: start the flow, as a browser on the consent page has`, v, [A.status(200), startUrl("auth81"), flowCreds(v, "save")], TT(v)),
+  execTool(id, `${mode} mode: executing again while consent is open names the same flow`, "auth81-echo_tool", [A.status(400), authFlow("auth81", { sameAs: v, tempToken: true })], caller),
+  execTool(id, `${mode} mode: and a third time`, "auth81-echo_tool", [A.status(400), authFlow("auth81", { sameAs: v, tempToken: true })], caller),
+  flowDetail(id, `${mode} mode: the flow's expiry has not moved`, v, [A.status(200), A.jsonEquals("status", "pending"), flowExpiry(v, "same")], TT(v)),
+  request(id, `${mode} mode: starting again returns the same state and code_challenge`, "GET", `${PU_FLOWS}{{${v}}}/start`, { ...TT(v), asserts: [A.status(200), startUrl("auth81"), flowCreds(v, "same")] }),
+  consentAs(id, `${mode} mode: consent as ${identity} on the URL from the first start`, v, identity),
+  followCallback(id, `${mode} mode: the callback for the first start completes the sign-in`, v, [A.status(302), locationEnds(PU_SUCCESS)]),
+  execTool(id, `${mode} mode: execute after the sign-in`, "auth81-echo_tool", [A.status(200)], caller),
+];
+const AUTH81 = folder("AUTH-81 A tool call while a per-user sign-in is at the consent page keeps that sign-in's state", `Setup: ${PU_TEXT(true)}; ${PU_SERVER_TEXT("auth81")}, verified as admin; two VKs granted every tool of auth81, and a caller sending x-bf-mcp-session-id auth81-sess1. Each caller opens a flow, starts it, and calls the tool again before consenting.`, [
+  ...puConfig("AUTH-81", true),
+  ...puConnect("AUTH-81", "auth81"),
+  puVK("AUTH-81", "first", "auth81", "auth81_vk1"),
+  puVK("AUTH-81", "second", "auth81", "auth81_vk2"),
+  ...keptAttempt("AUTH-81", "session", "auth81_sf", { session: "auth81-sess1" }, "alice"),
+  followCallback("AUTH-81", "session mode: the same callback a second time is refused", "auth81_sf", [A.status(302), A.custom("Location is not the success page", ["var loc = pm.response.headers.get('Location') || '';", `pm.expect(loc, 'Location: ' + loc + ', body: ' + pm.response.text()).to.include('status=failed');`])]),
+  ...keptAttempt("AUTH-81", "vk", "auth81_vf", vkExec("auth81_vk1"), "bob"),
+  execTool("AUTH-81", "vk mode: the second VK gets a flow of its own", "auth81-echo_tool", [A.status(400), keepFlow("auth81_vf2", "auth81_vf"), authFlow("auth81", { saveAs: "auth81_vf2", tempToken: true })], vkExec("auth81_vk2")),
+  mockGet("AUTH-81", "auth81", "one call each ran as alice and bob", [identityCallsAre({ alice: 1, bob: 1 })]),
+  reauthorizeTo("AUTH-81", "admin mode: reauthorize", "auth81-u", "auth81", null, [A.status(200), flowCreds("auth81_a", "save")]),
+  reauthorizeTo("AUTH-81", "admin mode: reauthorizing again rotates the state and code_challenge", "auth81-u", "auth81", null, [A.status(200), flowCreds("auth81_a", "rotated")]),
+  consentAs("AUTH-81", "admin mode: consent as admin on the second reauthorization", "auth81", "admin"),
+  followCallback("AUTH-81", "admin mode: follow the callback", "auth81", callbackSuccess()),
+  completeOAuth("AUTH-81", "admin mode: complete the reauthorization", "auth81", [A.status(200)]),
+  deleteClient("AUTH-81", "auth81-u"),
+  vkDelete("AUTH-81", "teardown: delete the first VK", "auth81_vk1"),
+  vkDelete("AUTH-81", "teardown: delete the second VK", "auth81_vk2"),
+  restoreConfig("AUTH-81"),
+]);
+
 const AUTH62 = folder("AUTH-62 Per-call OAuth client: grant revoked, then reauthorized", `Setup: ${ALLOWLIST_TEXT}; fleet server auth62 (echo_tool, add_tool) as an OAuth protected resource with dynamic registration; an OAuth client on it, per call, connected as id1, which makes one call; then the authorization server revokes the grant, so the next refresh gets invalid_grant.`, [
   ...allowlistOn("AUTH-62"),
   ...asServer("AUTH-62", "auth62"),
@@ -6262,6 +6310,34 @@ const INF38 = folder("INF-38 Mixed calls, Responses", `Setup: ${AGENT_TEXT(["ech
     "pm.expect(out[1].call_id).to.equal('a1');",
   ])]),
   agentTeardown("INF-38"),
+]);
+
+// INF-90: two auto-executed calls to the same tool beside a pending one must both reach the summary,
+// keyed by call ID, instead of the second overwriting the first.
+const INF90_PREFIX = "The Output from allowed tools calls is - ";
+const INF90_TURN = { tool_calls: [llmCall("e1", "alpha-echo", { text: "a" }), llmCall("e2", "alpha-echo", { text: "b" }), llmCall("a1", "alpha-add", { a: 1, b: 2 })] };
+const INF90_SUMMARY = (textExpr) => [
+  `var t = ${textExpr};`,
+  `pm.expect(t.indexOf(${lit(INF90_PREFIX)}), t).to.equal(0);`,
+  `var summary = JSON.parse(t.slice(${INF90_PREFIX.length}).split("\\n\\n")[0]);`,
+  `pm.expect(summary, t).to.eql({ "alpha-echo": { e1: ${lit(ECHO_RESULT("a"))}, e2: ${lit(ECHO_RESULT("b"))} } });`,
+];
+const INF90 = folder("INF-90 Mixed calls keep every result of a repeated tool", `Setup: ${AGENT_TEXT(["echo"])}; in one turn the model calls alpha-echo twice (e1 with "a", e2 with "b") and alpha-add (a1); once on chat, once on /v1/responses.`, [
+  ...agentSetup("INF-90", ["echo"]),
+  llmScript("INF-90", "inf90-chat", { turns: [INF90_TURN] }),
+  infPost("INF-90", "chat", "/v1/chat/completions", chatBody("inf90-chat"), [A.status(200), finishIs("stop"), toolCallNames(["alpha-add"]), A.custom("content keys both echo results by call ID", INF90_SUMMARY("pm.response.json().choices[0].message.content"))]),
+  llmCaptured("INF-90", "one model request offered exactly the alpha tools", "inf90-chat", [reqCount(1), toolsAre(0, ALPHA3)]),
+  llmScript("INF-90", "inf90-responses", { turns: [INF90_TURN] }),
+  infResponses("INF-90", "Responses request", "inf90-responses", [A.status(200), A.custom("the message keys both echo results by call ID and alpha-add a1 is pending", [
+    "var out = pm.response.json().output || [];",
+    "pm.expect(out.map(function (o) { return o.type; }), 'body: ' + pm.response.text()).to.eql(['message', 'function_call']);",
+    "pm.expect(out[1].call_id).to.equal('a1');",
+    "pm.expect(out[1].name).to.equal('alpha-add');",
+    ...INF90_SUMMARY("out[0].content[0].text"),
+  ])]),
+  llmCaptured("INF-90", "one model request offered exactly the alpha tools", "inf90-responses", [reqCount(1), toolsAre(0, ALPHA3)]),
+  mockGet("INF-90", "alpha", "alpha ran echo four times and add never", [callsIs("echo", 4), callsIs("add", 0)]),
+  agentTeardown("INF-90"),
 ]);
 
 const INF39 = folder("INF-39 Max depth", `Setup: ${AGENT_TEXT(["echo"])}; mcp_agent_depth 2; the model always calls alpha-echo, reporting 10 input and 5 output tokens each turn.`, [
@@ -14866,6 +14942,96 @@ const PUD92 = folder("PUD-92 Code mode catalogue for a per-user discovery client
   pudVKDelete("PUD-92", "pud92", "a"), pudVKDelete("PUD-92", "pud92", "b"), pudVKDelete("PUD-92", "pud92", "c"),
 ]);
 
+// ================================================================ PUD: who hears a caller's discovery change
+
+// waitStreaming polls driven clients, 250ms apart for up to 10s each, until each one's GET stream has answered 200.
+const waitStreaming = (names) => [
+  "var deadline = Date.now() + 10000, chaos = pm.variables.get('chaos_url');",
+  `var names = ${lit(names)};`,
+  "function poll(i) {",
+  "  if (i >= names.length) { return; }",
+  "  pm.sendRequest({ url: chaos + '/client/' + names[i], method: 'GET' }, function (err, res) {",
+  "    var open = !err && res.code === 200 && (res.json().requests || []).some(function (q) { return q.method === 'GET' && q.status === 200; });",
+  "    if (open || Date.now() >= deadline) { return poll(i + 1); }",
+  "    setTimeout(function () { poll(i); }, 250);",
+  "  });",
+  "}",
+  "poll(0);",
+];
+const sdkStreaming = sdkJSON("a GET answered 200", ["pm.expect((b.requests || []).some(function (q) { return q.method === 'GET' && q.status === 200; }), BODY).to.equal(true);"]);
+// listChangedIs counts the tools/list_changed notifications a driven client has received.
+const listChangedIs = (n) => sdkJSON(`notifications hold exactly ${n} notifications/tools/list_changed`, [`pm.expect((b.notifications || []).filter(function (m) { return m === 'notifications/tools/list_changed'; }).length, BODY).to.equal(${n});`]);
+const sdkNotified = (id, name, title, asserts, wait = 0) => request(id, title, "GET", sdkPath(name, "notifications"), {
+  base: CHAOS, noAuth: true, ...(wait ? { pre: waitNotified(name, wait) } : {}), asserts: [A.status(200), ...asserts],
+});
+
+// waitListChanged polls a driven client, 250ms apart, until it holds n tools/list_changed or seconds pass.
+const waitListChanged = (name, n, seconds) => [
+  `var deadline = Date.now() + ${seconds * 1000};`,
+  "function poll() {",
+  `  pm.sendRequest({ url: pm.variables.get('chaos_url') + '/client/${name}/notifications', method: 'GET' }, function (err, res) {`,
+  "    var got = !err && res.code === 200 ? (res.json().notifications || []) : [];",
+  `    if (got.filter(function (m) { return m === 'notifications/tools/list_changed'; }).length >= ${n} || Date.now() >= deadline) { return; }`,
+  "    setTimeout(poll, 250);",
+  "  });",
+  "}",
+  "poll();",
+];
+// sdkHeard waits up to 10s for a driven client to hold n tools/list_changed, then asserts it holds exactly n.
+const sdkHeard = (id, name, title, n) => request(id, title, "GET", sdkPath(name, "notifications"), { base: CHAOS, noAuth: true, pre: waitListChanged(name, n, 10), asserts: [A.status(200), listChangedIs(n)] });
+
+// Each change is checked on its own: VK-B holds none once VK-A's sign-in has been delivered and re-listed, and one
+// after its own. A stream delivers in order, so VK-A's refresh arriving as its second proves VK-B's change never
+// reached it.
+const PUD93 = folder("PUD-93 A caller's discovery change is announced only on that caller's streams", `Setup: ${HDOOR_TEXT("pud93")}; VK-B signed in with key-b, so pud93's names are already served; VK-A and VK-B each listen through ${SDK_TEXT} pinned to ${LEGACY_V} (the GET stream). Then VK-A signs in with key-a, VK-B's credential is revoked, and VK-A's session is refreshed; then VK-A's session asks for subscriptions/listen, which its protocol does not have, and is refreshed again.`, [
+  ...hdoor("PUD-93", "pud93"),
+  pudVK("PUD-93", "pud93", "a"), pudVK("PUD-93", "pud93", "b"),
+  ...signInH("PUD-93", "pud93", "b"),
+  sdkOpen("PUD-93", "pud93a", `setup: VK-A's client handshakes pinned to ${LEGACY_V}, listening`, { headers: { "x-bf-vk": "{{pud93_a}}" }, version: LEGACY_V, listen: true }, [A.status(200), sdkJSON("a session id is issued", [
+    "pm.expect(b.session_id, BODY).to.be.a('string').and.not.empty;",
+    "pm.collectionVariables.set('pud93_a_sess', b.session_id);",
+  ])]),
+  sdkOpen("PUD-93", "pud93b", `setup: VK-B's client handshakes pinned to ${LEGACY_V}, listening`, { headers: { "x-bf-vk": "{{pud93_b}}" }, version: LEGACY_V, listen: true }, [A.status(200)]),
+  request("PUD-93", "setup: both GET streams are open", "GET", sdkPath("pud93b"), { base: CHAOS, noAuth: true, pre: waitStreaming(["pud93a", "pud93b"]), asserts: [A.status(200), sdkStreaming] }),
+  sdkLog("PUD-93", "pud93a", "setup: VK-A's GET stream is open", [A.status(200), sdkStreaming]),
+  sdkTools("PUD-93", "pud93a", "VK-A's client lists only connect", [A.status(200), sdkNamesAre(["pud93-connect"])]),
+  ...signInH("PUD-93", "pud93", "a"),
+  sdkHeard("PUD-93", "pud93a", "VK-A's client receives one tools/list_changed within 10s", 1),
+  sdkTools("PUD-93", "pud93a", "VK-A's client now lists key-a's tools", [A.status(200), sdkNamesAre(["pud93-add_tool", "pud93-echo_tool"])]),
+  sdkNotified("PUD-93", "pud93b", "VK-B's client was not told of VK-A's sign-in", [listChangedIs(0)]),
+  credentialDelete("PUD-93", "revoke VK-B's credential", "pud93_b_cred", [A.status(204)]),
+  sdkHeard("PUD-93", "pud93b", "VK-B's client receives one tools/list_changed within 10s, for its own change", 1),
+  sdkTools("PUD-93", "pud93b", "VK-B's client lists only connect", [A.status(200), sdkNamesAre(["pud93-connect"])]),
+  rowOf("PUD-93", "setup: find VK-A's session", "pud93-h", "pud93", "a", "VK-A's row can be refreshed", ["pm.expect(row.can_refresh).to.equal(true);"], keepRowId("pud93_a_row")),
+  refreshRow("PUD-93", "refresh VK-A's session", "pud93_a_row", [A.status(200)]),
+  sdkHeard("PUD-93", "pud93a", "VK-A's client holds two tools/list_changed within 10s: its sign-in and its refresh, not VK-B's change", 2),
+  sdkNotified("PUD-93", "pud93b", "VK-B's client was not told of VK-A's refresh", [listChangedIs(1)]),
+  rpc("PUD-93", `VK-A's ${LEGACY_V} session asks for subscriptions/listen and is refused`, rpcMsg("subscriptions/listen", {}), { headers: [MCP_ACCEPT, vkOf("pud93", "a"), MCPSESS("pud93_a_sess")], asserts: [A.status(200), A.custom("the answer carries JSON-RPC error -32601", ["pm.expect(pm.response.text(), 'body: ' + pm.response.text()).to.match(/\"code\":\\s*-32601/);"])] }),
+  refreshRow("PUD-93", "refresh VK-A's session again", "pud93_a_row", [A.status(200)]),
+  sdkHeard("PUD-93", "pud93a", "VK-A's client holds three tools/list_changed within 10s: the refused listen did not stop its notifications", 3),
+  sdkNotified("PUD-93", "pud93b", "at the end VK-B's client still holds one tools/list_changed", [listChangedIs(1)]),
+  sdkNotified("PUD-93", "pud93a", "at the end VK-A's client still holds three", [listChangedIs(3)]),
+  sdkClose("PUD-93", "pud93a"), sdkClose("PUD-93", "pud93b"),
+  deleteClient("PUD-93", "pud93-h"),
+  pudVKDelete("PUD-93", "pud93", "a"), pudVKDelete("PUD-93", "pud93", "b"),
+]);
+
+const PUD94 = folder("PUD-94 A caller listening on 2026-07-28 hears their own sign-in", `Setup: ${HDOOR_TEXT("pud94")}; VK-B signed in with key-b, so pud94's names are already served; VK-A listens through ${SDK_TEXT} (subscriptions/listen on ${MODERN_V}). Then VK-A signs in with key-a.`, [
+  ...hdoor("PUD-94", "pud94"),
+  pudVK("PUD-94", "pud94", "a"), pudVK("PUD-94", "pud94", "b"),
+  ...signInH("PUD-94", "pud94", "b"),
+  sdkOpen("PUD-94", "pud94a", `setup: VK-A's client handshakes on ${MODERN_V}, listening`, { headers: { "x-bf-vk": "{{pud94_a}}" }, listen: true }, [A.status(200)]),
+  request("PUD-94", "setup: the subscription is acknowledged", "GET", sdkPath("pud94a", "notifications"), {
+    base: CHAOS, noAuth: true, pre: waitAcked(["pud94a"]), asserts: [A.status(200), sdkJSON("notifications include notifications/subscriptions/acknowledged", ["pm.expect(b.notifications, BODY).to.include('notifications/subscriptions/acknowledged');"])],
+  }),
+  ...signInH("PUD-94", "pud94", "a"),
+  sdkNotified("PUD-94", "pud94a", "VK-A's client receives tools/list_changed within 10s", [sdkJSON("notifications include notifications/tools/list_changed", ["pm.expect(b.notifications, BODY).to.include('notifications/tools/list_changed');"])], 10),
+  sdkTools("PUD-94", "pud94a", "VK-A's client now lists key-a's tools", [A.status(200), sdkNamesAre(["pud94-add_tool", "pud94-echo_tool"])]),
+  sdkClose("PUD-94", "pud94a"),
+  deleteClient("PUD-94", "pud94-h"),
+  pudVKDelete("PUD-94", "pud94", "a"), pudVKDelete("PUD-94", "pud94", "b"),
+]);
+
 // ================================================================ BMC: Bifrost MCP on /v1/mcp
 
 // The Bifrost MCP serves the gateway's own HTTP API as tools on /v1/mcp, one per operation in its OpenAPI spec,
@@ -15948,17 +16114,17 @@ const collection = {
   ],
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92, ADM93, ADM94, ADM95, ADM96]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77, AUTH78, AUTH79, AUTH80]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76, AUTH77, AUTH78, AUTH79, AUTH80, AUTH81]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, CONN31, CONN32, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET36, SET37, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39, GOV40]),
-    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF86, INF87, INF88, INF89]),
+    section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83, INF84, INF85, INF86, INF87, INF88, INF89, INF90]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28, FAIL29]),
-    section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, PUD92, GO37]),
+    section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, PUD92, GO37, PUD93, PUD94]),
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
     section("BMC Bifrost MCP on /v1/mcp", "Bifrost's own HTTP API as MCP tools on /v1/mcp: protocol, who may call it, what is served and how it is annotated, tool calls, what a call carries, settings, and the required bifrost_url.", [BMC01, BMC02, BMC03, BMC04, BMC05, BMC06, BMC07, BMC08]),
     section("WMG Warp and the Bifrost MCP", "Warp while it is not coupled to the Bifrost MCP: it offers no management tool and runs no write, whatever its settings allow. The coupled cases (WMG_COUPLED) return here when it is.", [WMG12]),

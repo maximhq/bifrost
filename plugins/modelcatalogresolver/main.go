@@ -71,9 +71,10 @@ func (p *Plugin) Cleanup() error { return nil }
 //
 // If the catalog returns zero providers, the resolver leaves req.Provider empty — the
 // empty-provider validation in handleRequest/handleStreamRequest then returns a clear error.
-// Exception: a key-selection-bypass request (BifrostContextKeySkipKeySelection) that the catalog
-// cannot resolve is pinned to the integration's canonical provider instead — see
-// ResolveProviderFromCatalog for why a zero-key OAuth-passthrough provider needs this.
+// Exception: a key-selection-bypass request (BifrostContextKeySkipKeySelection, or a caller's own
+// BifrostContextKeyDirectKey) that the catalog cannot resolve is pinned to the integration's
+// canonical provider instead — see ResolveProviderFromCatalog for why a zero-key OAuth-passthrough
+// provider needs this.
 func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
 	if req.RequestType == schemas.PassthroughRequest || req.RequestType == schemas.PassthroughStreamRequest {
 		return nil
@@ -220,14 +221,15 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 // candidates. Side effect: routing-engine logs are written to ctx when allowlist filtering
 // is applied (nil ctx skips logging).
 //
-// A key-selection-bypass request (BifrostContextKeySkipKeySelection) that the catalog leaves
-// unresolved is pinned to the integration's canonical provider, with no candidates. A zero-key
-// OAuth-passthrough provider (`anthropic` with `"keys": []` for Claude Code Max mode) contributes
-// nothing to the catalog, so without this its bare-model requests fail provider validation.
+// A key-selection-bypass request (BifrostContextKeySkipKeySelection, or a caller's own
+// BifrostContextKeyDirectKey) that the catalog leaves unresolved is pinned to the integration's
+// canonical provider, with no candidates. A zero-key OAuth-passthrough provider (`anthropic` with
+// `"keys": []` for Claude Code Max mode) contributes nothing to the catalog, so without this its
+// bare-model requests fail provider validation.
 // Whenever the catalog does resolve, its pick, candidates and fallbacks stand unchanged:
-// isKeySkippingAllowed gates the flag per attempt, so a non-Anthropic fallback uses its own
+// IsKeySkippingAllowed gates the flag per attempt, so a non-Anthropic fallback uses its own
 // stored keys. The pin also respects the routing allowlist; governance would refuse a provider
-// the allowlist excludes. On the HTTP routes only checkAnthropicPassthrough sets the flag for a
+// the allowlist excludes. On the HTTP routes only checkAnthropicPassthrough sets the skip flag for a
 // request that reaches this resolver: applyPassthroughCallerAuth sets it for generic passthrough,
 // which PreRequestHook skips, and the realtime callers pass a nil ctx.
 func ResolveProviderFromCatalog(ctx *schemas.BifrostContext, catalog *modelcatalog.ModelCatalog, model string) (schemas.ModelProvider, []schemas.ModelProvider) {
@@ -256,7 +258,7 @@ func (p *Plugin) allowedForDecision(ctx *schemas.BifrostContext, providers []sch
 				continue
 			}
 			// Only these handlers gate Decision on model capabilities.
-			gated = (base == schemas.OpenAI && custom == nil) || base == schemas.Gemini || base == schemas.Databricks
+			gated = (base == schemas.OpenAI && custom == nil) || base == schemas.Gemini || base == schemas.Vertex || base == schemas.Databricks
 		}
 		if !p.hasDecisionKey(ctx, base, prov, model, pin, ignoresKeys(custom), gated) {
 			continue
@@ -364,18 +366,34 @@ func resolveProvider(ctx *schemas.BifrostContext, catalog *modelcatalog.ModelCat
 	return "", candidates, false
 }
 
+// integrationProvider is the canonical provider of the integration route the request came in on, or
+// "" when it came in on none. An Azure OpenAI SDK calling the openai route is asking for Azure.
+func integrationProvider(ctx *schemas.BifrostContext) schemas.ModelProvider {
+	if ctx == nil {
+		return ""
+	}
+	integrationType, _ := ctx.Value(schemas.BifrostContextKeyIntegrationType).(string)
+	if integrationType == "openai" {
+		if isAzureUser, _ := ctx.Value(schemas.BifrostContextKeyIsAzureUserAgent).(bool); isAzureUser {
+			return schemas.Azure
+		}
+	}
+	return integrationTypeToDefaultProvider[integrationType]
+}
+
 // keySelectionBypassProvider returns the integration's canonical provider for a request that skips
-// key selection, or "" when the flag is unset, the route has no canonical provider, or a routing
-// allowlist excludes that provider.
+// key selection or brings its own key, or "" when it does neither, the route has no canonical
+// provider, or a routing allowlist excludes that provider.
 func keySelectionBypassProvider(ctx *schemas.BifrostContext) schemas.ModelProvider {
 	if ctx == nil {
 		return ""
 	}
-	if skip, _ := ctx.Value(schemas.BifrostContextKeySkipKeySelection).(bool); !skip {
+	skip, _ := ctx.Value(schemas.BifrostContextKeySkipKeySelection).(bool)
+	_, direct := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
+	if !skip && !direct {
 		return ""
 	}
-	integrationType, _ := ctx.Value(schemas.BifrostContextKeyIntegrationType).(string)
-	provider := integrationTypeToDefaultProvider[integrationType]
+	provider := integrationProvider(ctx)
 	if provider == "" {
 		return ""
 	}
@@ -476,25 +494,13 @@ func resolveFromCatalog(ctx *schemas.BifrostContext, catalog *modelcatalog.Model
 	return providers[0], providers
 }
 
-// integrationPreferredProvider returns the canonical provider of the integration route the request
-// came in on (azure for an Azure OpenAI SDK on the openai route) when it is among providers, and ""
-// when there is no route hint or the hinted provider is not a candidate.
+// integrationPreferredProvider is integrationProvider when it is among providers, and "" when there is
+// no route hint or the hinted provider is not a candidate.
 func integrationPreferredProvider(ctx *schemas.BifrostContext, providers []schemas.ModelProvider) schemas.ModelProvider {
-	if ctx == nil {
-		return ""
+	if preferred := integrationProvider(ctx); slices.Contains(providers, preferred) {
+		return preferred
 	}
-	integrationType, _ := ctx.Value(schemas.BifrostContextKeyIntegrationType).(string)
-	preferred := integrationTypeToDefaultProvider[integrationType]
-	if preferred == "" {
-		return ""
-	}
-	if isAzureUser, _ := ctx.Value(schemas.BifrostContextKeyIsAzureUserAgent).(bool); integrationType == "openai" && isAzureUser {
-		preferred = schemas.Azure
-	}
-	if !slices.Contains(providers, preferred) {
-		return ""
-	}
-	return preferred
+	return ""
 }
 
 // PreLLMHook implements schemas.LLMPlugin (no-op).

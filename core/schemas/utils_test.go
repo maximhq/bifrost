@@ -1,7 +1,10 @@
 package schemas
 
 import (
+	"bytes"
 	"encoding/json"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -208,6 +211,47 @@ func TestModelSupportsPromptCacheBreakpointCoversGPT6(t *testing.T) {
 	assert.False(t, ModelSupportsPromptCaching(OpenAI, "gpt-5.5"))
 }
 
+func TestSplitModelAndVersion(t *testing.T) {
+	for _, tc := range []struct{ id, base, version string }{
+		{"", "", ""},
+		{"gpt-4.1-mini-2024-09-12", "gpt-4.1-mini", "2024-09-12"},
+		{"2024-09-12", "", "2024-09-12"},
+		{"prefix2024-09-12", "prefix2024-09-12", ""},
+		{"claude-sonnet-4-20250514", "claude-sonnet-4", "20250514"},
+		{"provider/my--model-v1.2.3", "provider/my--model", "v1.2.3"},
+		{"gemini-2.5-flash-preview", "gemini-2.5-flash", "preview"},
+		{"claude-sonnet-4.5", "claude-sonnet-4.5", ""},
+		{"alpha", "alpha", ""},
+		{"trailing-", "trailing-", ""},
+	} {
+		if base, version := SplitModelAndVersion(tc.id); base != tc.base || version != tc.version {
+			t.Errorf("SplitModelAndVersion(%q) = (%q, %q), want (%q, %q)", tc.id, base, version, tc.base, tc.version)
+		}
+	}
+}
+
+func BenchmarkSplitModelAndVersion(b *testing.B) {
+	for _, id := range []string{"gpt-4o-mini", "gpt-4.1-mini-2024-09-12", "gemini-2.5-flash-preview"} {
+		b.Run(id, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				SplitModelAndVersion(id)
+			}
+		})
+	}
+}
+
+func BenchmarkParseModelString(b *testing.B) {
+	for _, id := range []string{"gpt-4o", "openai/gpt-4o", "openrouter/openai/gpt-4o", "meta-llama/Llama-3.1-8B"} {
+		b.Run(id, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ParseModelString(id, Gemini)
+			}
+		})
+	}
+}
+
 // TestParseModelString pins how a model string is split into a provider and a model: only on the
 // first slash, and only when what precedes it is a provider Bifrost knows, so a namespaced model
 // keeps its namespace. A custom provider splits while it is registered, and a standard provider
@@ -412,6 +456,45 @@ func TestSafeguardModelNames(t *testing.T) {
 	for _, input := range []string{qualified, legacy} {
 		assert.Error(t, json.Unmarshal([]byte(input), &models))
 	}
+}
+
+// TestSafeguardsClassifierKeepsTheFieldsEveryReleaseReads pins the stored pair's JSON fields.
+// Released versions decode the pair with unknown fields refused, in config.json and in the
+// client and provider config rows, so one more field here stops an older node from starting or
+// from loading any provider. A new review setting goes beside the pair instead.
+func TestSafeguardsClassifierKeepsTheFieldsEveryReleaseReads(t *testing.T) {
+	jsonFields := func(v any) []string {
+		var names []string
+		typ := reflect.TypeOf(v)
+		for i := 0; i < typ.NumField(); i++ {
+			if tag := typ.Field(i).Tag.Get("json"); tag != "-" {
+				names = append(names, strings.Split(tag, ",")[0])
+			}
+		}
+		return names
+	}
+	assert.Equal(t, []string{"classifier", "reviewer"}, jsonFields(SafeguardsClassifier{}))
+	assert.Equal(t, []string{"provider", "model"}, jsonFields(ProviderModel{}))
+
+	// The released decoder: the same shape, unknown fields refused.
+	type releasedModel struct {
+		Provider string `json:"provider"`
+		Model    string `json:"model"`
+	}
+	type releasedPair struct {
+		Classifier releasedModel `json:"classifier"`
+		Reviewer   releasedModel `json:"reviewer"`
+	}
+	stored, err := json.Marshal(&SafeguardsClassifier{
+		Classifier: ProviderModel{Provider: "openai", Model: "quick"},
+		Reviewer:   ProviderModel{Provider: "openrouter", Model: "anthropic/deep"},
+	})
+	require.NoError(t, err)
+	decoder := json.NewDecoder(bytes.NewReader(stored))
+	decoder.DisallowUnknownFields()
+	var released releasedPair
+	require.NoError(t, decoder.Decode(&released), string(stored))
+	assert.Equal(t, "anthropic/deep", released.Reviewer.Model)
 }
 
 func TestSafeguardModelWhitespace(t *testing.T) {

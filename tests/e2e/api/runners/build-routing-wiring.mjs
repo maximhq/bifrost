@@ -41,6 +41,8 @@ import {
   catalogReadyAssertLines,
   mutationTest,
   cleanupTest,
+  allowDirectKeysItems,
+  restoreClientConfigItem,
   buildCollection,
   writeCollection,
   resolveOutPath,
@@ -117,9 +119,17 @@ const PROVIDERS = {
 };
 const DEFAULT_PROVIDER = "openai";
 
+// Credentials a caller brings, made up so the provider refuses them.
+const DIRECT_KEY = { "x-bf-direct-key": "true", Authorization: "Bearer not-a-key" };
+const CLAUDE_CODE_OAUTH = { Authorization: "Bearer sk-ant-oat01-not-a-token", "User-Agent": "claude-cli/2.0.0 (external, cli)" };
+
 // Back-compat aliases for the openai-based scenarios.
 const MODEL_A = PROVIDERS.openai.altModel; // gpt-4o
 const MODEL_B = PROVIDERS.openai.model; // gpt-4o-mini
+
+// Models of the caller-credential scenario.
+const CLAUDE_A = "claude-sonnet-5-5";
+const CLAUDE_B = "claude-haiku-5-5";
 
 // --------------------------------------------------------------------------- //
 // Spec helpers
@@ -599,6 +609,7 @@ function expandScenario(sc) {
   let counter = 0;
   let ordinal = 0;
   let hasVk = false;
+  let directKeys = false;
   let compatRead = false;
   const nextId = (tag) => `rt-${sid}-${String(++counter).padStart(2, "0")}-${tag}`;
   const uniq = (label) => `${String(++ordinal).padStart(2, "0")}. ${label} [${sid}]`;
@@ -619,7 +630,8 @@ function expandScenario(sc) {
         }
       }
       const name = uniq(`wait for the catalog to list ${ref === "self" ? "the provider" : ref}'s models`);
-      const query = [{ key: "provider", value: nameOf(ref) }, { key: "limit", value: "1000" }];
+      // The endpoint hides deprecated models by default; a key can still name and serve one.
+      const query = [{ key: "provider", value: nameOf(ref) }, { key: "limit", value: "1000" }, { key: "include_deprecated", value: "true" }];
       items.push(item(nextId("await-catalog"), name, request("GET", url(["api", "models"], query), null),
         events(pollPrerequest(0), pollTest(name, catalogReadyAssertLines(jsNameOf(ref), models), cleanupTarget))));
     }
@@ -677,6 +689,12 @@ function expandScenario(sc) {
           events(null, captureVkTest(name, sid, cleanupTarget))));
         break;
       }
+      case "directKeys": {
+        // Allows direct keys for the scenario; the generated teardown restores the client config.
+        directKeys = true;
+        items.push(...allowDirectKeysItems({ sid, prefix: "rtdk", nextId, readName: uniq("read the client config"), writeName: uniq("allow direct keys"), cleanupTarget }));
+        break;
+      }
       case "route": {
         const name = uniq(step.label);
         const headers = step.useVk === false ? [] : [{ key: "x-bf-vk", value: `{{vkval_${sid}}}` }];
@@ -685,8 +703,8 @@ function expandScenario(sc) {
         if (step.pinKey) {
           headers.push({ key: "x-bf-api-key-id", value: keyId(step.pinKey) });
         }
-        // headers adds request headers as they are, e.g. an x-bf-compat override.
-        for (const h of step.headers || []) headers.push(h);
+        // headers adds the request's own, such as a credential the caller brings.
+        for (const [key, value] of Object.entries(step.headers || {})) headers.push({ key, value });
         // bareModel routes without a provider prefix so an upstream routing
         // layer (governance LB) resolves the provider. routeRef targets a
         // specific provider in a multi-provider scenario (default: self).
@@ -992,6 +1010,10 @@ function expandScenario(sc) {
     cleanupItems.push(item(`rt-${sid}-cleanup-vk`, cleanupVk,
       request("DELETE", url(["api", "governance", "virtual-keys", `{{vkid_${sid}}}`]), null),
       events(null, cleanupTest(cleanupVk))));
+  }
+  if (directKeys) {
+    const name = `cleanup: restore the client config [${sid}]`;
+    cleanupItems.push(restoreClientConfigItem({ sid, prefix: "rtdk", id: `rt-${sid}-cleanup-client-config`, name }));
   }
   // Delete every provider the scenario created (the primary plus any extra refs).
   // The primary keeps the canonical cleanup name so failing-step jumps still hit it.
@@ -1525,6 +1547,24 @@ const SCENARIOS = [
     ],
   },
   {
+    id: "vk-wildcard-caller-credential",
+    title: "VK wildcard is not bounded by the key gate for a caller's own credential",
+    description: "A VK allowed_models=[\"*\"] is matched against what the configured keys serve only when one of them serves the request. The provider's one key gates a single model; a request for another model is refused by governance on that key, and reaches the provider with a direct key or a Claude Code OAuth token. Both credentials are made up, so the provider's own 401 is the proof that the request reached it and nothing is billed. A model the VK blacklists stays refused whatever the credential.",
+    steps: [
+      { type: "addProvider", providerType: "anthropic", providerKind: "standard", keys: [key({ id: "k1", models: [CLAUDE_A] })] },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: ["*"], blacklistedModels: ["claude-opus-5-5"] })] },
+      { type: "directKeys" },
+      { type: "route", model: CLAUDE_B, expectStatus: 403, expectErrorType: "model_blocked", expectErrorSubstr: `Model '${CLAUDE_B}' is not allowed for virtual key`, label: "/v1: on the configured key a model it does not gate is blocked (403)" },
+      { type: "route", model: CLAUDE_B, headers: DIRECT_KEY, expectStatus: 401, expectErrorSubstr: "x-api-key", label: "/v1: with a direct key the same model reaches Anthropic (its 401)" },
+      { type: "route", endpoint: "anthropic", model: CLAUDE_B, headers: DIRECT_KEY, expectStatus: 401, expectErrorSubstr: "x-api-key", label: "/anthropic: with a direct key the same model reaches Anthropic (its 401)" },
+      { type: "route", endpoint: "anthropic", model: CLAUDE_B, bareModel: true, headers: DIRECT_KEY, expectStatus: 401, expectErrorSubstr: "x-api-key", label: "/anthropic: a direct key with a bare model the catalog cannot resolve goes to Anthropic (its 401)" },
+      { type: "route", endpoint: "anthropic", model: CLAUDE_B, bareModel: true, headers: CLAUDE_CODE_OAUTH, expectStatus: 401, expectErrorSubstr: "OAuth access token is invalid", label: "/anthropic: a Claude Code OAuth token reaches Anthropic with a bare model (its 401)" },
+      { type: "route", model: "claude-opus-5-5", headers: DIRECT_KEY, expectStatus: 403, expectErrorType: "model_blocked", expectErrorSubstr: "is not allowed", label: "/v1: a blacklisted model stays blocked with a direct key (403)" },
+      { type: "route", endpoint: "anthropic", model: "claude-opus-5-5", headers: CLAUDE_CODE_OAUTH, expectStatus: 403, expectErrorSubstr: "Model 'claude-opus-5-5' is not allowed for virtual key", label: "/anthropic: a blacklisted model stays blocked with an OAuth token (403)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
     id: "vk-wildcard-bounded-by-key-gate",
     title: "VK wildcard is still bounded by the key gate",
     description: "Governance's model check is catalog-aware, so a VK allowed_models=[\"*\"] does not widen past what the key actually gates; a model outside the key's allow-list is blocked by governance.",
@@ -1635,7 +1675,7 @@ const SCENARIOS = [
       { type: "addProvider", ref: "self", keys: [key({ id: "ka", models: ["catwiring-dem-{{run_id}}"], aliases: { "catwiring-dem-{{run_id}}": "gpt-6-luna" } })] },
       { type: "addProvider", ref: "b", allowedRequests: { list_models: true, decisions: false, responses: true }, keys: [key({ id: "kb", models: ["catwiring-dem-{{run_id}}"], aliases: { "catwiring-dem-{{run_id}}": "gpt-4o-mini" } })] },
       { type: "route", endpoint: "decisions", model: "catwiring-dem-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions without emulation: B cannot answer, A serves" },
-      { type: "route", endpoint: "decisions", model: "catwiring-dem-{{run_id}}", bareModel: true, useVk: false, headers: [{ key: "x-bf-compat", value: '["convert_decision_to_responses"]' }], expectStatus: 400, expectErrorSubstr: "decision model catwiring-dem-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions with the emulation override: B can answer through Responses, so the bare alias is ambiguous" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dem-{{run_id}}", bareModel: true, useVk: false, headers: { "x-bf-compat": '["convert_decision_to_responses"]' }, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dem-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions with the emulation override: B can answer through Responses, so the bare alias is ambiguous" },
       { type: "route", endpoint: "decisions", model: "catwiring-dem-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions without the override again: emulation is off for the next request, A serves" },
       { type: "cleanup" },
     ],
@@ -1668,9 +1708,9 @@ const SCENARIOS = [
       { type: "addProvider", ref: "b", providerType: "huggingface", allowedRequests: { list_models: false, decisions: false, responses: true, chat_completion: false }, keys: [key({ id: "kb", badKey: true, models: ["catwiring-dhf-{{run_id}}"], aliases: { "catwiring-dhf-{{run_id}}": PROVIDERS.huggingface.model } })] },
       { type: "addProvider", ref: "c", providerType: "huggingface", allowedRequests: { list_models: false, decisions: false, responses: true, chat_completion: true }, keys: [key({ id: "kc", badKey: true, models: ["catwiring-dhf2-{{run_id}}"], aliases: { "catwiring-dhf2-{{run_id}}": PROVIDERS.huggingface.model } })] },
       ...Object.keys(DECISION_ROUTE_PATHS).map((endpoint) => (
-        { type: "route", endpoint, model: "catwiring-dhf-{{run_id}}", bareModel: true, useVk: false, headers: [{ key: "x-bf-compat", value: '["convert_decision_to_responses"]' }], expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: `${DECISION_ROUTE_PATHS[endpoint]} with the emulation override: B forbids chat_completion, so it is not a candidate; A serves` })),
+        { type: "route", endpoint, model: "catwiring-dhf-{{run_id}}", bareModel: true, useVk: false, headers: { "x-bf-compat": '["convert_decision_to_responses"]' }, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: `${DECISION_ROUTE_PATHS[endpoint]} with the emulation override: B forbids chat_completion, so it is not a candidate; A serves` })),
       ...Object.keys(DECISION_ROUTE_PATHS).map((endpoint) => (
-        { type: "route", endpoint, model: "catwiring-dhf2-{{run_id}}", bareModel: true, useVk: false, headers: [{ key: "x-bf-compat", value: '["convert_decision_to_responses"]' }], expectStatus: 400, expectErrorSubstr: "decision model catwiring-dhf2-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "c"], label: `${DECISION_ROUTE_PATHS[endpoint]} with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C` })),
+        { type: "route", endpoint, model: "catwiring-dhf2-{{run_id}}", bareModel: true, useVk: false, headers: { "x-bf-compat": '["convert_decision_to_responses"]' }, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dhf2-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "c"], label: `${DECISION_ROUTE_PATHS[endpoint]} with the emulation override: C allows both operations, so the bare alias is refused with 400 naming A and C` })),
       { type: "cleanup" },
     ],
   },
@@ -1682,7 +1722,7 @@ const SCENARIOS = [
       { type: "addProvider", ref: "self", keys: [key({ id: "ka", models: ["catwiring-dne-{{run_id}}"], aliases: { "catwiring-dne-{{run_id}}": "gpt-6-luna" } })] },
       { type: "addProvider", ref: "b", providerType: "anthropic", keys: [key({ id: "kb", models: ["catwiring-dne-{{run_id}}"], aliases: { "catwiring-dne-{{run_id}}": PROVIDERS.anthropic.model } })] },
       { type: "route", endpoint: "decisions", model: "catwiring-dne-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions without emulation: B has no decisions endpoint, A serves" },
-      { type: "route", endpoint: "decisions", model: "catwiring-dne-{{run_id}}", bareModel: true, useVk: false, headers: [{ key: "x-bf-compat", value: '["convert_decision_to_responses"]' }], expectStatus: 400, expectErrorSubstr: "decision model catwiring-dne-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions with the emulation override: B can answer through Responses, so the bare alias is ambiguous" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dne-{{run_id}}", bareModel: true, useVk: false, headers: { "x-bf-compat": '["convert_decision_to_responses"]' }, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dne-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions with the emulation override: B can answer through Responses, so the bare alias is ambiguous" },
       { type: "cleanup" },
     ],
   },

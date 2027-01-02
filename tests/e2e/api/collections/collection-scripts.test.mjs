@@ -1204,7 +1204,8 @@ test("routing-wiring: a virtual key update builds its provider configs as litera
 // answer 200, since a 204 or 404 would leave the change in place for later scenarios.
 test("routing-wiring: a compat config change sends the config saved just before it with only its flag changed", () => {
   const requests = routingWiringRequests();
-  const puts = requests.filter((item) => item.request.method === "PUT" && item.request.url.path.join("/") === "api/config");
+  // Scenarios that change another part of the client config (allow_direct_keys) have their own steps.
+  const puts = requests.filter((item) => item.request.method === "PUT" && item.request.url.path.join("/") === "api/config" && /-(set-compat|cleanup-config)$/.test(item.id));
   const restores = puts.filter((item) => item.name.startsWith("cleanup: restore client config"));
   const enables = puts.filter((item) => item.name.includes("turn convert_decision_to_responses on"));
   const disables = puts.filter((item) => item.name.includes("turn convert_decision_to_responses off"));
