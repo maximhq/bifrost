@@ -263,6 +263,15 @@ func ClassifyFailure(err *schemas.BifrostError) schemas.FailureClass {
 	body := hasBody(message)
 	transient := slices.Contains(transientServerStatusCodes, status)
 
+	// A locally unsupported operation (NewUnsupportedOperationError: no status, code
+	// unsupported_operation) says nothing about the key or the route: no key on this
+	// provider would serve it, and generation on the same route may be healthy. Classing
+	// it unknown lets health consumers count it against the route, so it is a caller
+	// fault like any other refused request.
+	if code == "unsupported_operation" {
+		return schemas.FailureClassCallerFault
+	}
+
 	// Transport failures: the key played no part.
 	if message == schemas.ErrProviderDoRequest || message == schemas.ErrProviderNetworkError {
 		return schemas.FailureClassTransient

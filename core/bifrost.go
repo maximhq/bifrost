@@ -6076,7 +6076,9 @@ func (bifrost *Bifrost) getProviderByKey(providerKey schemas.ModelProvider) sche
 // caller gets it back instead of an answer from a provider nobody asked for. A model this
 // provider cannot reach (FailureClassModelAccess, e.g. 404 model_not_found), a primary whose
 // key pool has no key for the model (no_key_supports_model, a 400 built before any upstream
-// call that says nothing about the request), a rejected key,
+// call that says nothing about the request), a primary that does not implement the operation
+// at all (unsupported_operation, classed caller_fault for health accounting but another
+// provider may implement it), a rejected key,
 // a rate limit, a 5xx or a network failure still falls back, since another provider can
 // succeed. Chains the caller or a routing config named keep falling back on any error.
 // The extra cost is one bool load on the first fallback, and classification only on that path.
@@ -6107,7 +6109,7 @@ func (bifrost *Bifrost) shouldTryFallbacks(ctx *schemas.BifrostContext, req *sch
 		return false
 	}
 
-	if fallbacks[0].Inferred && !isNoKeySupportsModel(primaryErr) && ClassifyFailure(primaryErr) == schemas.FailureClassCallerFault {
+	if fallbacks[0].Inferred && !isNoKeySupportsModel(primaryErr) && !isUnsupportedOperation(primaryErr) && ClassifyFailure(primaryErr) == schemas.FailureClassCallerFault {
 		bifrost.logger.Debug("primary refused the request itself, not trying %d inferred fallbacks", len(fallbacks))
 		if ctx != nil {
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Primary refused the request itself (%s); skipping %d model-catalog fallback(s) the caller did not name", routingErrorSummary(primaryErr), len(fallbacks)))
@@ -6123,6 +6125,15 @@ func (bifrost *Bifrost) shouldTryFallbacks(ctx *schemas.BifrostContext, req *sch
 // the provider's keys can serve.
 func isNoKeySupportsModel(err *schemas.BifrostError) bool {
 	return err.Type != nil && *err.Type == schemas.NoKeySupportsModel
+}
+
+// isUnsupportedOperation reports whether the primary provider refused the operation
+// itself (NewUnsupportedOperationError, code unsupported_operation) rather than the
+// request: another provider may implement it, so an inferred chain still runs even
+// though the failure is classed caller_fault so health consumers do not count it
+// against the key or route.
+func isUnsupportedOperation(err *schemas.BifrostError) bool {
+	return err.Error != nil && err.Error.Code != nil && *err.Error.Code == "unsupported_operation"
 }
 
 // prepareFallbackRequest creates a fallback request and validates the provider config

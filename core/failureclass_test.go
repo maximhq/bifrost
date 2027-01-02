@@ -149,6 +149,7 @@ func TestClassifyFailure(t *testing.T) {
 		{"gemini input token count", providerError(400, "INVALID_ARGUMENT", "400", "The input token count (185586) exceeds the maximum number of tokens allowed (131072)."), schemas.FailureClassCallerFault},
 		{"cohere unknown field 422", providerError(422, "", "", "unknown field: parameter tool_content is not a valid field."), schemas.FailureClassCallerFault},
 		{"azure operation not supported", providerError(400, "", "OperationNotSupported", "The completion operation does not work with the specified model, gpt-35-turbo."), schemas.FailureClassCallerFault},
+		{"locally unsupported operation has no status", &schemas.BifrostError{Error: &schemas.ErrorField{Message: "count_tokens is not supported by bedrock_mantle provider", Code: Ptr("unsupported_operation")}}, schemas.FailureClassCallerFault},
 		{"azure network acl 403", providerError(403, "", "403", "Access denied due to Virtual Network/Firewall rules."), schemas.FailureClassCredential},
 		{"groq capacity 498", providerError(498, "", "capacity_exceeded", ""), schemas.FailureClassUnknown},
 
@@ -467,6 +468,64 @@ func TestScenarioTimedOutAttemptCarriesItsClass(t *testing.T) {
 				t.Fatalf("the attempt should carry no fail_reason, got %q", *got.FailReason)
 			case tc.failReason != "" && (got.FailReason == nil || *got.FailReason != tc.failReason):
 				t.Fatalf("the attempt should carry fail_reason %q, got %v", tc.failReason, got.FailReason)
+			}
+		})
+	}
+}
+
+// A locally unsupported operation is classed caller_fault for health accounting, but it
+// must not stop an inferred fallback chain: the primary provider does not implement the
+// operation, another provider may. A malformed request (400 with a provider error body)
+// still stops the inferred chain, and a caller-named chain falls back either way.
+func TestShouldTryFallbacksUnsupportedOperation(t *testing.T) {
+	bifrost := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
+	unsupported := &schemas.BifrostError{Error: &schemas.ErrorField{
+		Message: "count_tokens is not supported by azure provider",
+		Code:    Ptr("unsupported_operation"),
+	}}
+	if got := ClassifyFailure(unsupported); got != schemas.FailureClassCallerFault {
+		t.Fatalf("unsupported operation classified as %q, want caller_fault", got)
+	}
+	callerFault := providerError(400, "invalid_request_error", "", "logprobs must be in the range [0, 20]")
+	for _, tc := range []struct {
+		name     string
+		err      *schemas.BifrostError
+		inferred bool
+		want     bool
+	}{
+		{"inferred chain, unsupported operation falls back", unsupported, true, true},
+		{"inferred chain, caller fault stops", callerFault, true, false},
+		{"caller-named chain, unsupported operation falls back", unsupported, false, true},
+		{"caller-named chain, caller fault falls back", callerFault, false, true},
+	} {
+		req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{
+			Provider:  schemas.ModelProvider("prov-a"),
+			Model:     "m",
+			Fallbacks: []schemas.Fallback{{Provider: schemas.ModelProvider("prov-b"), Model: "m", Inferred: tc.inferred}},
+		}}
+		if got := bifrost.shouldTryFallbacks(nil, req, tc.err); got != tc.want {
+			t.Errorf("%s: shouldTryFallbacks = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// BenchmarkClassifyFailure measures the classifier on the request path
+// (executeRequestWithRetries), for the locally unsupported operation this change adds
+// and a plain caller fault.
+func BenchmarkClassifyFailure(b *testing.B) {
+	unsupported := &schemas.BifrostError{Error: &schemas.ErrorField{
+		Message: "count_tokens is not supported by azure provider",
+		Code:    Ptr("unsupported_operation"),
+	}}
+	callerFault := providerError(400, "invalid_request_error", "", "logprobs must be in the range [0, 20]")
+	for _, bc := range []struct {
+		name string
+		err  *schemas.BifrostError
+	}{{"unsupported_operation", unsupported}, {"caller_fault_400", callerFault}} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = ClassifyFailure(bc.err)
 			}
 		})
 	}
