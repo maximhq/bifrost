@@ -30,7 +30,7 @@ func NewBaseAccount(config *Config) *BaseAccount {
 // GetConfiguredProviders returns a list of all configured providers.
 // Implements the Account interface.
 func (baseAccount *BaseAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
-	if baseAccount.config == nil {
+	if baseAccount.config == nil || baseAccount.config.LiveStore == nil {
 		return nil, fmt.Errorf("config not initialized")
 	}
 	providers := []schemas.ModelProvider{}
