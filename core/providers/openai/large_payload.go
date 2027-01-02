@@ -48,6 +48,9 @@ func handleOpenAILargePayloadPassthrough(
 	if !isLargePayload {
 		return nil, nil, false
 	}
+	if providerName == schemas.OpenAI && ctx.Value(schemas.OpenAIQuotaGuardContextKey) != nil {
+		return nil, schemas.NewFreeOnlyError("free_only_request", "large-payload passthrough is not quota-bounded"), true
+	}
 
 	req := fasthttp.AcquireRequest()
 	resp := fasthttp.AcquireResponse()

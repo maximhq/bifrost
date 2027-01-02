@@ -332,6 +332,10 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 		SendBifrostError(ctx, modelErr)
 		return
 	}
+	if policyErr := h.client.CheckOpenAIQuotaRoute(bifrostCtx, providerKey, schemas.RealtimeRequest); policyErr != nil {
+		SendBifrostError(ctx, policyErr)
+		return
+	}
 
 	authKey, selectedKey, err := h.resolveRealtimeWebRTCKeys(bifrostCtx, providerKey, model, inboundToken, mapping, mapped)
 	if err != nil {

@@ -347,9 +347,16 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	}
 	s.Config.SetPluginOrderInfo(logging.PluginName, builtinPlacement, schemas.Ptr(3))
 
-	// 4. Governance (if enabled and not enterprise)
+	// 4. Governance. An explicitly configured free-only policy is mandatory:
+	// inability to load its ledger must stop startup, not merely log a warning.
+	governanceConfig, err := governanceConfigForStartup(ctx, s.getPluginConfig(governance.PluginName))
+	if err != nil {
+		return err
+	}
 	if ctx.Value(schemas.BifrostContextKeyIsEnterprise) == nil {
-		s.registerPluginWithStatus(ctx, governance.PluginName, nil, &governance.Config{}, false)
+		if err := s.registerPluginWithStatus(ctx, governance.PluginName, nil, governanceConfig, governanceConfig.OpenAIFreeOnly != nil); err != nil {
+			return err
+		}
 	} else {
 		s.markPluginDisabled(governance.PluginName)
 	}

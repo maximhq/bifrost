@@ -1189,6 +1189,13 @@ func HandleOpenAIChatCompletionRequest(
 	}
 
 	timedSetBody(ctx, req, jsonData)
+	quotaLease, quotaErr := reserveOpenAIQuota(ctx, client, req, providerName)
+	if quotaErr != nil {
+		return nil, quotaErr
+	}
+	if quotaLease != nil {
+		jsonData = req.Body()
+	}
 
 	// Make request
 	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, activeClient, req, resp)
@@ -1276,6 +1283,12 @@ func HandleOpenAIChatCompletionRequest(
 	// Set raw response if enabled
 	if providerUtils.ShouldSendBackRawResponse(ctx, sendBackRawResponse) {
 		response.ExtraFields.RawResponse = rawResponse
+	}
+
+	if quotaLease != nil && response.Usage != nil {
+		if quotaErr := settleOpenAIQuota(quotaLease, response.Usage.PromptTokens, response.Usage.CompletionTokens); quotaErr != nil {
+			return nil, quotaErr
+		}
 	}
 
 	return response, nil
@@ -1508,6 +1521,16 @@ func HandleOpenAIChatCompletionStreaming(
 	}
 
 	setStreamingRequestBody(ctx, req, jsonBody, providerName)
+	quotaLease, quotaErr := reserveOpenAIQuota(ctx, client, req, providerName)
+	if quotaErr != nil {
+		providerUtils.ReleaseStreamingResponse(ctx, resp)
+		return nil, quotaErr
+	}
+	if quotaLease != nil {
+		jsonBody = append([]byte(nil), req.Body()...)
+	}
+	quotaFinalUsage := false
+	postHookRunner = quotaStreamRunner(postHookRunner, quotaLease, &quotaFinalUsage)
 
 	// Use streaming-aware client when large payload optimization is active — ensures
 	// MaxResponseBodySize > 0 so ErrBodyTooLarge triggers StreamBody for Content-Length responses.
@@ -1807,6 +1830,9 @@ func HandleOpenAIChatCompletionStreaming(
 					// Presence is sticky once any frame reports zero; counts still merge by max.
 					usage.PromptTokensExplicitZero = usage.PromptTokensExplicitZero || response.Usage.PromptTokensExplicitZero
 					usage.CompletionTokensExplicitZero = usage.CompletionTokensExplicitZero || response.Usage.CompletionTokensExplicitZero
+					if fallbackFinishReasonSeen {
+						quotaFinalUsage = response.Usage.PromptTokens > 0 && response.Usage.CompletionTokens > 0
+					}
 					if response.Usage.PromptTokens > usage.PromptTokens {
 						usage.PromptTokens = response.Usage.PromptTokens
 					}
@@ -1920,6 +1946,9 @@ func HandleOpenAIChatCompletionStreaming(
 				// again. Decided after this frame's choices are recorded, so a frame carrying BOTH
 				// usage and the last finish_reason still counts: that upstream has nothing further to send.
 				usageInFrame := false
+				// Settlement trusts only a frame that itself carries complete totals, never
+				// counts merged from preliminary frames.
+				frameUsageComplete := false
 
 				// Handle usage-only chunks (when stream_options include_usage is true)
 				if response.Usage != nil {
@@ -1956,6 +1985,7 @@ func HandleOpenAIChatCompletionStreaming(
 					// fallback branch above, which is the only reader (the Mantle exit and the
 					// terminal-event usage attach). This branch gates on trailingUsageSeen.
 					usageInFrame = true
+					frameUsageComplete = response.Usage.PromptTokens > 0 && response.Usage.CompletionTokens > 0
 					response.Usage = nil
 				}
 
@@ -1973,6 +2003,7 @@ func HandleOpenAIChatCompletionStreaming(
 				if len(response.Choices) == 0 {
 					if usageInFrame && choicesFinished.all() {
 						trailingUsageSeen = true
+						quotaFinalUsage = frameUsageComplete
 					}
 					if !providerUtils.ProviderSendsDoneMarker(ctx, providerName) && choicesFinished.all() &&
 						providerUtils.WaitForStreamUsage(ctx) && trailingUsageSeen {
@@ -2006,6 +2037,7 @@ func HandleOpenAIChatCompletionStreaming(
 				}
 				if usageInFrame && choicesFinished.all() {
 					trailingUsageSeen = true
+					quotaFinalUsage = frameUsageComplete
 				}
 				if eventFinished && choicesFinished.all() {
 					// An upstream that parks instead of sending [DONE] can only heartbeat now.
@@ -2259,6 +2291,13 @@ func HandleOpenAIResponsesRequest(
 	}
 
 	timedSetBody(ctx, req, jsonData)
+	quotaLease, quotaErr := reserveOpenAIQuota(ctx, client, req, providerName)
+	if quotaErr != nil {
+		return nil, quotaErr
+	}
+	if quotaLease != nil {
+		jsonData = req.Body()
+	}
 
 	// Make request
 	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, activeClient, req, resp)
@@ -2347,6 +2386,12 @@ func HandleOpenAIResponsesRequest(
 	// Set raw response if enabled
 	if sendBackRawResponse {
 		response.ExtraFields.RawResponse = rawResponse
+	}
+
+	if quotaLease != nil && response.Usage != nil {
+		if quotaErr := settleOpenAIQuota(quotaLease, response.Usage.InputTokens, response.Usage.OutputTokens); quotaErr != nil {
+			return nil, quotaErr
+		}
 	}
 
 	return response, nil
@@ -2478,6 +2523,15 @@ func HandleOpenAIResponsesStreaming(
 	}
 
 	setStreamingRequestBody(ctx, req, jsonBody, providerName)
+	quotaLease, quotaErr := reserveOpenAIQuota(ctx, client, req, providerName)
+	if quotaErr != nil {
+		providerUtils.ReleaseStreamingResponse(ctx, resp)
+		return nil, quotaErr
+	}
+	if quotaLease != nil {
+		jsonBody = append([]byte(nil), req.Body()...)
+	}
+	postHookRunner = quotaStreamRunner(postHookRunner, quotaLease, nil)
 
 	// Use streaming-aware client when large payload optimization is active — ensures
 	// MaxResponseBodySize > 0 so ErrBodyTooLarge triggers StreamBody for Content-Length responses.
