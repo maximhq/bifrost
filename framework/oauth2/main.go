@@ -137,19 +137,19 @@ func NewOAuth2Provider(configStore configstore.ConfigStore, live *livestore.Stor
 		logger = bifrost.NewDefaultLogger(schemas.LogLevelInfo)
 	}
 	SetLogger(logger)
-	tokens, err := newUserTokenCache(live)
-	if err != nil {
+	p := &OAuth2Provider{configStore: configStore, clientSettings: live.Singletons.ClientSettings, retryBaseDelay: time.Second}
+	var err error
+	if p.userTokens, err = newUserTokenCache(live, p.loadUserToken); err != nil {
 		return nil, err
 	}
-	grants, err := newIDJAGGrantCache(live)
-	if err != nil {
+	if p.idjagGrants, err = newIDJAGGrantCache(live, func(ctx context.Context, req idjagGrantRequest) (*idjagGrant, error) {
+		return p.issueIDJAG(ctx, req.config, req.subject)
+	}); err != nil {
 		return nil, err
 	}
-	endpoints, err := live.NewTable[string, *resourceEndpoint](context.Background(), resourceEndpointsTable, livestore.KeyedBy(livestore.KindMCPClient), livestore.WithTTL(resourceEndpointTTL))
-	if err != nil {
+	if p.resourceEndpoints, err = live.NewTable[string, *resourceEndpoint](context.Background(), resourceEndpointsTable, livestore.KeyedBy(livestore.KindMCPClient), livestore.WithTTL(resourceEndpointTTL)); err != nil {
 		return nil, err
 	}
-	p := &OAuth2Provider{configStore: configStore, clientSettings: live.Singletons.ClientSettings, retryBaseDelay: time.Second, userTokens: tokens, idjagGrants: grants, resourceEndpoints: endpoints}
 	if configStore != nil {
 		p.refreshLocks = configstore.NewDistributedLockManager(
 			configStore,
@@ -1754,13 +1754,25 @@ func generateSecureRandomString(length int) (string, error) {
 
 // ---------- Per-User OAuth Methods ----------
 
+// keepsPendingAttempt reports whether a repeated start hands back the pending attempt as it is,
+// so a sign-in already at the provider's consent page keeps a valid state.
+func keepsPendingAttempt(flow *tables.TableMCPOauthFlow, mode schemas.MCPAuthMode, oauthConfigID, redirectURI string, now time.Time) bool {
+	if flow == nil || mode == schemas.MCPAuthModeAdmin {
+		return false
+	}
+	return flow.Status == "pending" && now.Before(flow.ExpiresAt) &&
+		flow.OauthConfigID == oauthConfigID && flow.RedirectURI == redirectURI
+}
+
 // InitiateUserOAuthFlow creates or refreshes the per-user OAuth flow row for a
 // given (mode, identity, mcp_client) binding and returns the auth landing URL.
 //
-// Determinism: there is exactly one flow row per binding. If one already exists
-// (from a prior auth attempt), it's updated in place — fresh CSRF state, fresh
-// PKCE verifier, status reset to 'pending'. Otherwise a new row is inserted.
-// Reauth never duplicates rows; revoke deletes them.
+// Determinism: there is exactly one flow row per binding. A per-user start that
+// finds an unexpired pending row for the same OAuth config and redirect URI
+// returns it unchanged (same state, PKCE verifier and expiry). Otherwise an
+// existing pending row is updated in place — fresh CSRF state, fresh PKCE
+// verifier, status reset to 'pending' — or a new row is inserted. An admin
+// reauthorize always rotates. Reauth never duplicates rows; revoke deletes them.
 //
 // The function errors out cleanly on any misconfig (missing identity, unknown
 // mode, missing template config) — no fallbacks, no generated identities.
@@ -1812,18 +1824,7 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 		return nil, "", fmt.Errorf("unknown auth mode for flow: %s", flowMode)
 	}
 
-	// 3. Generate fresh CSRF state + PKCE verifier for this attempt.
-	state, err := generateSecureRandomString(32)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to generate state token: %w", err)
-	}
-	codeVerifier, _, err := GeneratePKCEChallenge()
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to generate PKCE challenge: %w", err)
-	}
-	expiresAt := time.Now().Add(15 * time.Minute)
-
-	// 4. Single canonical lookup: one flow row per (mode, identity, mcp_client).
+	// 3. Single canonical lookup: one flow row per (mode, identity, mcp_client).
 	//
 	//    Only treat a 'pending' hit as reusable. A 'claiming' row means an
 	//    upstream callback is mid-flight for this binding — rotating its
@@ -1839,8 +1840,31 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 		existing = found
 	}
 
+	// 4. Fresh CSRF state + PKCE verifier, unless the pending attempt is kept.
+	now := time.Now()
+	keep := keepsPendingAttempt(existing, flowMode, oauthConfigID, redirectURI, now)
+	var state, codeVerifier string
+	expiresAt := now.Add(15 * time.Minute)
+	if !keep {
+		if state, err = generateSecureRandomString(32); err != nil {
+			return nil, "", fmt.Errorf("failed to generate state token: %w", err)
+		}
+		if codeVerifier, _, err = GeneratePKCEChallenge(); err != nil {
+			return nil, "", fmt.Errorf("failed to generate PKCE challenge: %w", err)
+		}
+	}
+
 	var rowID string
-	if existing != nil {
+	if keep {
+		// The latest start still decides where the callback returns to. Only those columns are
+		// written, and only while the row is pending: a callback may have claimed it since the lookup.
+		if existing.Origin != origin || existing.ReturnURL != returnURL {
+			if _, err := p.configStore.RecordOAuthFlowDestination(ctx, existing.ID, existing.State, origin, returnURL); err != nil {
+				return nil, "", fmt.Errorf("failed to update flow row destination: %w", err)
+			}
+		}
+		rowID, state, expiresAt = existing.ID, existing.State, existing.ExpiresAt
+	} else if existing != nil {
 		// Reauth path: update the same row in place. Identity columns already
 		// match (we looked them up); only rotate the OAuth-dance fields.
 		existing.OauthConfigID = oauthConfigID
@@ -2248,20 +2272,14 @@ func (p *OAuth2Provider) CompleteUserOAuthFlow(ctx context.Context, state string
 // lookups are never cached, so a caller completing OAuth (or a token being
 // reactivated) becomes visible on the very next call.
 func (p *OAuth2Provider) GetUserAccessTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (string, error) {
-	key := userTokenCacheKey(mode, identity, mcpClientID, "")
-	if cached, ok := p.userTokens.Get(key); ok {
-		return cached.accessToken, nil
-	}
-	cached, err := p.userTokens.Fill(ctx, key, func() (cachedUserToken, error) {
-		return p.loadUserAccessTokenByMode(ctx, mode, identity, mcpClientID)
-	})
+	cached, err := p.userTokens.Get(ctx, userTokenRequest{source: storedUserToken, mode: mode, identity: identity, mcpClientID: mcpClientID})
 	if err != nil {
 		return "", err
 	}
 	return cached.accessToken, nil
 }
 
-// loadUserAccessTokenByMode is GetUserAccessTokenByMode's cache-miss path:
+// loadUserAccessTokenByMode is GetUserAccessTokenByMode's cache-miss path (see loadUserToken):
 // the full database lookup, including the lazy pre-flight refresh for a
 // known-expired row with a refresh token available.
 func (p *OAuth2Provider) loadUserAccessTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (cachedUserToken, error) {

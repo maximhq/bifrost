@@ -44,7 +44,14 @@ func (s *RDBConfigStore) UpsertProviderJob(ctx context.Context, job *tables.Tabl
 	}
 
 	updates := map[string]any{"updated_at": now}
-	if job.Model != "" {
+	switch {
+	case job.TargetModel != nil:
+		// A write through a key alias changes neither model nor target on a row that already has a
+		// model, so a job keeps the model and target it was created with. Only a row created without
+		// a model takes both from the write.
+		updates["model"] = gorm.Expr("CASE WHEN COALESCE(model, '') = '' THEN ? ELSE model END", job.Model)
+		updates["target_model"] = gorm.Expr("CASE WHEN target_model IS NULL AND COALESCE(model, '') = '' THEN ? ELSE target_model END", *job.TargetModel)
+	case job.Model != "":
 		updates["model"] = job.Model
 	}
 	if job.Endpoint != "" {

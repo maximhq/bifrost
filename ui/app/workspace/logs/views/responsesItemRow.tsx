@@ -99,6 +99,10 @@ export const collectReasoningFromBlocks = (blocks: any[]): { text: string; signa
 	return { text: texts.join("\n"), signatures };
 };
 
+// Bifrost labels a reasoning signature it carries in encrypted_content
+// (bifrost:rt1:signature:<format>:<id>:<signature>); the signature is the part after the last colon.
+const REASONING_SIGNATURE_LABEL_PREFIX = "bifrost:rt1:signature:";
+
 export const extractReasoningParts = (msg: ResponsesMessage, mapping?: Record<string, string>): ReasoningParts => {
 	let summaries = (msg.summary ?? []).map((s) => (s?.text ?? "").trim()).filter(Boolean);
 	const encryptedRaw = (msg as any).encrypted_content?.trim?.();
@@ -122,6 +126,14 @@ export const extractReasoningParts = (msg: ResponsesMessage, mapping?: Record<st
 			if (!contentText && fromOutput.text) contentText = fromOutput.text;
 			signatures.push(...fromOutput.signatures);
 		}
+	}
+	// A labelled signature is shown with the other signatures, once, not as encrypted content.
+	if (encrypted?.startsWith(REASONING_SIGNATURE_LABEL_PREFIX)) {
+		const signature = encrypted.slice(encrypted.lastIndexOf(":") + 1);
+		if (signature && !signatures.includes(signature)) {
+			signatures.push(signature);
+		}
+		encrypted = undefined;
 	}
 	// Defensive: top-level text-bearing fields some variants use
 	if (!contentText) {

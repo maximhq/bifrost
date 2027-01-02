@@ -114,9 +114,8 @@ type TableBudget struct {
 
 	// Deprecated: set calendar_aligned on the parent access profile / VK / team
 	// instead. Kept for backward compatibility with older config.json files;
-	// the OSS applyV1Compat path and the enterprise access-profile reconciler
-	// promote any true value here to the owner's top-level CalendarAligned at
-	// load time.
+	// loading config.json promotes any true value here to the owner's top-level
+	// CalendarAligned.
 	CalendarAlignedInput *bool `gorm:"-" json:"calendar_aligned,omitempty"`
 
 	// Derived from the owning entity (VK / PC's parent VK / Team). Populated by
@@ -277,6 +276,14 @@ func (b *TableBudget) AdoptCalendarAlignment(now time.Time) bool {
 	}
 	b.LastReset = start
 	return true
+}
+
+// RollingWindowEnded reports whether the budget's window has already run out on its rolling schedule, so
+// its usage belongs to a period that is over. A caller that applies a calendar switch made while no node
+// ran leaves such a window to the reset sweep: AdoptCalendarAlignment would carry its usage into the
+// calendar period.
+func (b *TableBudget) RollingWindowEnded(now time.Time) bool {
+	return b != nil && rollingWindowEnded(b.ResetDuration, b.CreatedAt, b.LastReset, now)
 }
 
 // StampCalendarAlignment copies an owner's calendar-alignment flag onto the

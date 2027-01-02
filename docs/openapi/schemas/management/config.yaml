@@ -1003,7 +1003,7 @@ FeatureFlagStatus:
       description: The effective value
     source:
       type: string
-      enum: [default, db, remote, file]
+      enum: [default, db, file]
       description: Where the effective value comes from
     locked:
       type: boolean

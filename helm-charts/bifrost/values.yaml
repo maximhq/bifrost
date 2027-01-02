@@ -1102,6 +1102,7 @@ bifrost:
         #     metrics_enabled: false
         #     metrics_endpoint: ""    # e.g., http://otel-collector:4318/v1/metrics (HTTP) or otel-collector:4317 (gRPC)
         #     metrics_push_interval: 15 # Push interval in seconds (1-300)
+        #     metrics_max_export_batch_size: 1000 # Max data points per metrics export request (0 or unset = no profile limit; OTEL_METRIC_EXPORT_MAX_BATCH_SIZE still applies)
         #     headers: {}             # Sent to both endpoints (supports env.VAR_NAME prefix)
         #     trace_headers: {}       # Sent only to the trace endpoint, on top of headers (same key overrides)
         #     metrics_headers: {}     # Sent only to the metrics endpoint, on top of headers (e.g. a Databricks table name)
@@ -1133,6 +1134,7 @@ bifrost:
         metrics_enabled: false
         metrics_endpoint: "" # e.g., http://otel-collector:4318/v1/metrics (HTTP) or otel-collector:4317 (gRPC)
         metrics_push_interval: 15 # Push interval in seconds (1-300)
+        # metrics_max_export_batch_size: 1000 # Max data points per metrics export request (0 or unset = no profile limit; OTEL_METRIC_EXPORT_MAX_BATCH_SIZE still applies)
         # Custom headers sent to both the trace and metrics endpoints (supports env.VAR_NAME prefix)
         headers: {}
         # Extra headers sent only to the trace endpoint, on top of headers (same key overrides)
@@ -2018,7 +2020,7 @@ bifrost:
   #     forward_accepted_credential_overrides_auth: false # Forward it as Authorization, replacing configured runtime auth
   #     credential_origins: ["https://research.internal:9000"] # Additional origins permitted for runtime requests; card origin is automatic
   #     virtual_key_ids: []                            # Virtual key IDs granted access to this agent
-  #     discovery_auth:                                # Auth for fetching the agent card (types: none, headers, oauth)
+  #     discovery_auth:                                # Auth for fetching the agent card (types: none, headers, oauth, aws_sigv4)
   #       type: "headers"
   #       headers:
   #         Authorization: "env.AGENT_DISCOVERY_TOKEN"
@@ -2026,6 +2028,19 @@ bifrost:
   #       type: "headers"
   #       headers:
   #         Authorization: "env.AGENT_RUNTIME_AUTH"
+  #   # An agent on Amazon Bedrock AgentCore Runtime. Percent-encode the runtime ARN in the URL.
+  #   - name: "agentcore-research"
+  #     agent_card_url: "https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/<encoded-runtime-arn>/invocations/.well-known/agent-card.json?qualifier=DEFAULT"
+  #     discovery_auth:
+  #       type: "aws_sigv4"
+  #       aws_sigv4:
+  #         region: "us-east-1"
+  #         role_arn: "env.AGENTCORE_ROLE_ARN"         # Optional: role to assume before signing
+  #     runtime_auth:
+  #       type: "aws_sigv4"
+  #       aws_sigv4:
+  #         region: "us-east-1"
+  #         role_arn: "env.AGENTCORE_ROLE_ARN"
 
   # Relays: raw HTTP relays to non-LLM APIs, served at /relay/{name}/{path}. Bifrost injects the
   # relay's credential, prices each counted call and charges it to the caller's budgets. Rendered
@@ -2139,10 +2154,13 @@ bifrost:
   #     #   count_toward_budgets: false  # Count classification completion cost toward budgets (record-only, never enforced)
   #     # session:                       # Optional session-aware routing; needs semantic unless decision or llm is the primary classifier
   #     #   enabled: true                # Retain the highest tier across sequential turns for 24 hours; overlapping requests are best-effort
-  #     # suggestions:                   # Optional phrase suggestions from captured traffic; enabled needs semantic as the primary
-  #     #   enabled: true                # classifier, a model (provider and model here, or the llm block's) and a shared vectorStore
+  #     # suggestions:                   # Optional suggestions from the router's traffic; enabled needs the semantic or decision classifier
+  #     #   enabled: true                # (not llm), a model (provider and model here, or the llm block's) and a shared vectorStore
   #     #   provider: "openai"
   #     #   model: "gpt-4o-mini"
+  #     #   embedding:                   # Decision classifier only, required there when enabled, refused for semantic: the model
+  #     #     provider: "openai"         # its runs embed the router's logged requests and tier examples with
+  #     #     model: "text-embedding-3-small"
   #     keywords:                        # Required for a classifier router: reference phrases per tier
   #       simple_keywords: ["how do I reset my password?"]
   #       medium_keywords: ["why is my invoice higher than last month?"]
@@ -2248,6 +2266,17 @@ bifrost:
     #       # source_category: "security/bifrost"
     #       # source_name: "bifrost-audit"
     #       # source_host: ""
+    #       # high_severity_only: false
+    #   - type: datadog
+    #     enabled: false
+    #     config:
+    #       site: "datadoghq.com"         # datadoghq.com, us3/us5/ap1/ap2/uk1.datadoghq.com, datadoghq.eu, ddog-gov.com, us2.ddog-gov.com
+    #       api_key: "env.DD_API_KEY"
+    #       # intake_url: ""              # full URL replacing site (proxy, PrivateLink, Observability Pipelines Worker)
+    #       # service: "bifrost"
+    #       # ddtags: "env:prod"
+    #       # hostname: ""
+    #       # allow_http: false           # required for an http:// intake_url
     #       # high_severity_only: false
     #   - type: securitylake
     #     enabled: false
