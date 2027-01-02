@@ -10,7 +10,14 @@ UserObject:
     email:
       type: string
       format: email
-      description: User's email address
+      description: >
+        User's email address. A service account has no mailbox and carries a generated
+        `svc-<id>@service.local` address instead.
+    is_service_account:
+      type: boolean
+      description: >
+        True for a service account: a non-human identity for automation that holds a role, teams
+        and virtual keys, cannot sign in, and is never modified or removed by directory sync.
     role_id:
       type: integer
       nullable: true
@@ -63,9 +70,11 @@ UserObject:
 
 CreateUserRequest:
   type: object
+  description: >
+    Creates a human user or a service account. A human user needs `email`; a service account sets
+    `is_service_account` to true and sends no `email`.
   required:
     - name
-    - email
   properties:
     name:
       type: string
@@ -74,10 +83,34 @@ CreateUserRequest:
       type: string
       format: email
       pattern: '^[^\s@]+@[^\s@]+\.[^\s@]+$'
-      description: User's email address (must be unique)
+      description: >
+        User's email address (must be unique). Required for a human user. Must be omitted for a
+        service account, which gets a generated address; the request is rejected with 400 otherwise.
+        The `service.local` domain is reserved for service accounts.
+    is_service_account:
+      type: boolean
+      default: false
+      description: >
+        Set to true to create a service account: a non-human identity for automation that holds a
+        role, teams and virtual keys, cannot sign in, and is never modified or removed by directory
+        sync.
     role_id:
       type: integer
       description: Optional RBAC role ID to assign
+  # A service account takes no email; every other user needs one.
+  if:
+    properties:
+      is_service_account:
+        const: true
+    required:
+      - is_service_account
+  then:
+    not:
+      required:
+        - email
+  else:
+    required:
+      - email
 
 UserResponse:
   type: object

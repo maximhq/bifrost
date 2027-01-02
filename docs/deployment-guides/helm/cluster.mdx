@@ -19,7 +19,7 @@ Cluster mode requires **PostgreSQL** as the storage backend. SQLite is single-no
 | Scenario | Recommendation |
 |----------|---------------|
 | Single replica | Not needed |
-| Multiple replicas, shared DB only | **Enable cluster mode** - the database is not polled for changes after startup, so config, virtual keys, routing rules, and RBAC written on one replica never reach the others without gossip/gRPC |
+| Multiple replicas, shared DB only | **Enable cluster mode** - the database is not polled for changes after startup, so config, virtual keys, routers, and RBAC written on one replica never reach the others without gossip/gRPC |
 | Multiple replicas with strict per-minute rate limiting | **Enable cluster mode** - in-memory counters are synced via gossip |
 | Geographic multi-region | Enable cluster mode with DNS or Consul discovery |
 | Serverless platforms without peer-to-peer networking (e.g. Cloud Run) | Use **broker mode** instead of gossip - see note below |
@@ -432,7 +432,7 @@ bifrost:
     initialPoolSize: 1000
     dropExcessRequests: true
     enableLogging: true
-    enforceGovernanceHeader: true
+    enforceAuthOnInference: true   # require a virtual key (or other credential) on inference requests
 
   cluster:
     enabled: true
@@ -461,8 +461,6 @@ bifrost:
       enabled: true
     governance:
       enabled: true
-      config:
-        is_vk_mandatory: true
 
 affinity:
   podAntiAffinity:

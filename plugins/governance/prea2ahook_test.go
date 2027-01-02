@@ -124,7 +124,7 @@ func TestPreA2AHook_PreAuthenticatedUserAccess(t *testing.T) {
 	p, _ := newPluginForA2A(t, map[string]bool{"alpha": false}, nil)
 	ctx := a2aUserCtx()
 	ctx.Grant().SetAccess(grant.NewAccess([]schemas.Permit{
-		grant.NewPermit(grant.PermitAccessProfile, "profile-1", "agents", true, false, nil, nil, grant.WithAgentPermits([]string{"alpha"})),
+		grant.NewPermit(grant.PermitAccessProfile, "profile-1", "agents", true, false, grant.WithAgentPermits([]string{"alpha"})),
 	}, "", nil, "", nil))
 	requireA2AAllowed(t, p, ctx, operationReq("alpha"))
 }
@@ -227,7 +227,7 @@ func TestPreA2AHook_KnownUserWithoutCredentialIsGoverned(t *testing.T) {
 		p, _ := newPluginForA2A(t, map[string]bool{"alpha": false}, nil)
 		ctx := a2aKnownUserCtx()
 		ctx.Grant().SetAccess(grant.NewAccess([]schemas.Permit{
-			grant.NewPermit(grant.PermitAccessProfile, "profile-1", "agents", true, false, nil, nil, grant.WithAgentPermits([]string{"alpha"})),
+			grant.NewPermit(grant.PermitAccessProfile, "profile-1", "agents", true, false, grant.WithAgentPermits([]string{"alpha"})),
 		}, "", nil, "", nil))
 		requireA2AAllowed(t, p, ctx, operationReq("alpha"))
 	})
@@ -335,7 +335,7 @@ func BenchmarkPreA2AHook(b *testing.B) {
 	p := newPluginWithFixture(b, &liveFixture{enabledAgents: agents})
 	ctx := a2aUserCtx()
 	ctx.Grant().SetAccess(grant.NewAccess([]schemas.Permit{
-		grant.NewPermit(grant.PermitAccessProfile, "profile-1", "agents", true, false, nil, nil, grant.WithAgentPermits([]string{"agent-001"})),
+		grant.NewPermit(grant.PermitAccessProfile, "profile-1", "agents", true, false, grant.WithAgentPermits([]string{"agent-001"})),
 	}, "", nil, "", nil))
 	for _, tc := range []struct{ name, agent string }{
 		{"allowed-by-default", "agent-150"},

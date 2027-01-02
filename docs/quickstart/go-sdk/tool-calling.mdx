@@ -73,7 +73,7 @@ The Account serves MCP clients the way it serves providers: it lists their IDs a
 
 ```go
 type MyAccount struct {
-	// ... provider fields and methods as in the setup guide ...
+	// ... provider fields and methods, and the relay and agent methods, as in the setup guide ...
 	mcpClients map[string]*schemas.MCPClientConfig // by client ID
 }
 

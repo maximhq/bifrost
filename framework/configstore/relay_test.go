@@ -109,14 +109,15 @@ func TestDeleteVirtualKeyRemovesRelayGrants(t *testing.T) {
 	store := setupRDBTestStore(t)
 	require.NoError(t, store.CreateRelay(ctx, testRelay("tavily"), ""))
 	require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("v-granted"), IsActive: schemas.Ptr(true), RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
-	ids, err := store.GetRelayGrantedVirtualKeyIDs(ctx, "tavily")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"vk-granted"}, ids)
+	grantingKeys := func() []string {
+		var ids []string
+		require.NoError(t, store.DB().Model(&tables.TableVirtualKeyRelayGrant{}).Where("relay_name = ?", "tavily").Pluck("virtual_key_id", &ids).Error)
+		return ids
+	}
+	assert.Equal(t, []string{"vk-granted"}, grantingKeys())
 
 	require.NoError(t, store.DeleteVirtualKey(ctx, "vk-granted"))
-	ids, err = store.GetRelayGrantedVirtualKeyIDs(ctx, "tavily")
-	require.NoError(t, err)
-	assert.Empty(t, ids, "the deleted key's grant rows are gone")
+	assert.Empty(t, grantingKeys(), "the deleted key's grant rows are gone")
 }
 
 // TestRelayRoutesKeepIDsAcrossUpdates checks a full-replace save keeps each surviving route's ID
@@ -305,6 +306,28 @@ func TestRelayEditPrunesGrantsOnlyWhenARouteIsRemoved(t *testing.T) {
 	var rows []tables.TableVirtualKeyRelayGrant
 	require.NoError(t, store.DB().Where("virtual_key_id = ?", "vk").Find(&rows).Error)
 	assert.Empty(t, rows, "the grant on the removed route is pruned")
+}
+
+// TestRelayCreateThatLosesANameRaceAnswersTheNameIsTaken checks a create whose name another create
+// takes after this one checked it is free: the insert the database refuses is the taken name error,
+// as it is when the check finds the name, not a bare driver error.
+func TestRelayCreateThatLosesANameRaceAnswersTheNameIsTaken(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	rival, err := tables.NewTableRelay(testRelay("tavily"))
+	require.NoError(t, err)
+
+	// Stands in for another create of the same name committing right after this one counted it.
+	raced := false
+	require.NoError(t, store.DB().Callback().Query().After("gorm:query").Register("bifrost:test_take_name_after_count", func(tx *gorm.DB) {
+		if _, counted := tx.Statement.Dest.(*int64); counted && !raced && tx.Statement.Table == rival.TableName() {
+			raced = true
+			require.NoError(t, tx.Session(&gorm.Session{NewDB: true}).Create(rival).Error)
+		}
+	}))
+	err = store.CreateRelay(ctx, testRelay("tavily"), "")
+	require.True(t, raced, "the rival create ran between the check and the insert")
+	require.ErrorIs(t, err, ErrRelayExists)
 }
 
 // TestRelayGrantSaveKeepsAGrantPrunedMidSave checks a save still stores its grant when a relay edit

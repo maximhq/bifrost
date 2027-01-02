@@ -3144,6 +3144,42 @@ func TestStripResponsesEncryptedContent_AnthropicDropsSummaryWithSignature(t *te
 	}
 }
 
+// Bifrost returns a Claude thinking item with its text in content and summary and its
+// signature only in the labelled encrypted_content, and Codex sends that text back without
+// a signature beside the label. Clearing the label leaves the text unsigned, which Claude
+// refuses as readily as a blanked signature, so the retry must delete the item's text too.
+// Unsigned thinking from another model goes the same way: a Claude upstream cannot take it.
+func TestStripResponsesEncryptedContent_AnthropicDropsThinkingSignedByItsLabel(t *testing.T) {
+	text := func(s string) *schemas.ResponsesMessageContent {
+		return &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+			Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr(s)}}}
+	}
+	label := schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, "SIG_EARLIER")
+	for name, item := range map[string]schemas.ResponsesMessage{
+		"Bifrost's item (text in summary, no content)": {ID: schemas.Ptr("rs_earlier"), Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: "planning"}}, EncryptedContent: schemas.Ptr(label)}},
+		"text in content and summary beside the label": {ID: schemas.Ptr("rs_earlier"), Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning), Content: text("planning"),
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: "planning"}}, EncryptedContent: schemas.Ptr(label)}},
+		"text beside the label (Codex)": {ID: schemas.Ptr("rs_earlier"), Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning), Content: text("planning"),
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}, EncryptedContent: schemas.Ptr(label)}},
+		"another model's unsigned thinking": {ID: schemas.Ptr("rs_earlier"), Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning), Content: text("planning")},
+	} {
+		req := newAnthropicThinkingResponsesRequest()
+		req.ResponsesRequest.Input[1] = item
+		if !stripResponsesEncryptedContent(nil, req) {
+			t.Fatalf("%s: expected the replayed reasoning to be strippable", name)
+		}
+		for i, got := range req.ResponsesRequest.Input {
+			if got.Type != nil && *got.Type == schemas.ResponsesMessageTypeReasoning {
+				t.Errorf("%s: item %d: reasoning item survived the retry: %+v", name, i, got)
+			}
+		}
+		if got := len(req.ResponsesRequest.Input); got != 5 {
+			t.Errorf("%s: expected the 2 user turns, 2 tool calls and 1 tool result to survive, got %d items", name, got)
+		}
+	}
+}
+
 // The removal is Anthropic's requirement, not a universal one. OpenAI accepts a
 // reasoning summary with no encrypted_content, and the narrative is worth keeping, so
 // that path still blanks the field instead of deleting the item.
@@ -3648,6 +3684,72 @@ func TestExecuteRequestWithRetries_PrefixBindingMismatchRetriesWithDropBlock(t *
 			}
 			if flag, _ := ctx.Value(schemas.BifrostContextKeyThinkingDropBlockRetry).(bool); flag {
 				t.Errorf("the drop-block flag outlived the request; a fallback or a reused context would send drop_block on its first attempt")
+			}
+		})
+	}
+}
+
+// TestExecuteRequestWithRetries_DropBlockRetrySkippedWhenItWouldResendUnchanged pins that the
+// binding 400 earns no drop_block retry when the request's thinking config takes no binding
+// (thinking.type disabled or between_tools): the retry would resend the same bytes, fail the
+// same way and log a retry that never happened. The verdict follows the body actually sent: a
+// typed builder records it, and a raw body is judged through the raw strip the builder ran, so a
+// raw disabled that Sonnet 5.5 is sent as adaptive still retries.
+func TestExecuteRequestWithRetries_DropBlockRetrySkippedWhenItWouldResendUnchanged(t *testing.T) {
+	const bindingMessage = "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
+	rawBody := func(model, thinking string) []byte {
+		return []byte(`{"model":"` + model + `","max_tokens":1024,"thinking":` + thinking + `,"messages":[` +
+			`{"role":"user","content":"run the tests"},` +
+			`{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"EsgBsig1"},{"type":"text","text":"On it."}]},` +
+			`{"role":"user","content":"next"}]}`)
+	}
+	input := []schemas.ResponsesMessage{{
+		Role:    new(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: new("next")},
+	}}
+	const sonnet55, sonnet45 = "claude-sonnet-5-5", "claude-sonnet-4-5"
+	for _, c := range []struct {
+		name         string
+		model        string
+		raw          []byte
+		builderNoop  bool
+		wantAttempts int
+	}{
+		{"raw body sending between_tools", sonnet55, rawBody(sonnet55, `{"type":"between_tools"}`), false, 1},
+		{"raw body sending disabled", sonnet45, rawBody(sonnet45, `{"type":"disabled"}`), false, 1},
+		{"typed request its builder sent with no binding slot", sonnet55, nil, true, 1},
+		{"raw disabled sent as adaptive on a model that rejects disabled still retries", sonnet55, rawBody(sonnet55, `{"type":"disabled"}`), false, 2},
+		{"raw body with adaptive thinking still retries", sonnet55, rawBody(sonnet55, `{"type":"adaptive"}`), false, 2},
+		{"typed request with a binding slot still retries", sonnet55, nil, false, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			config := createTestConfig(0, time.Millisecond, time.Millisecond)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+			provider := schemas.Anthropic
+			req := &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: provider, Model: c.model, Input: input}}
+			if c.raw != nil {
+				provider = schemas.Azure
+				req.ResponsesRequest.Provider = provider
+				req.ResponsesRequest.RawRequestBody = c.raw
+				ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+				ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+			}
+			attempts := 0
+			handler := func(_ schemas.Key) (string, *schemas.BifrostError) {
+				attempts++
+				if attempts == 1 && c.builderNoop {
+					// What the typed builder records for a sent thinking config with no binding slot.
+					ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockNoop, true)
+				}
+				return "", &schemas.BifrostError{StatusCode: schemas.Ptr(400), Error: &schemas.ErrorField{Type: schemas.Ptr("invalid_request_error"), Message: bindingMessage}}
+			}
+			_, err := executeRequestWithRetries(ctx, config, handler, nil, schemas.ResponsesRequest, provider, c.model, req, NewDefaultLogger(schemas.LogLevelError))
+			if attempts != c.wantAttempts {
+				t.Fatalf("attempts = %d, want %d", attempts, c.wantAttempts)
+			}
+			if err == nil || err.Error == nil || err.Error.Message != bindingMessage {
+				t.Fatalf("err = %v, want the binding 400", err)
 			}
 		})
 	}

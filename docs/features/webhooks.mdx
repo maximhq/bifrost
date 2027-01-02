@@ -196,6 +196,8 @@ Other operations:
 
 <Note>
 The secret is never returned again after creation or rotation, and cannot be set or changed through the create/update body. Rotating is the only way to change it.
+
+Both responses carry `loaded`. When it is `false`, the change is saved but the gateway could not apply it yet: a new endpoint receives no deliveries, and a rotated one is still signed with its previous secret, until the endpoint is saved again or Bifrost restarts.
 </Note>
 
 </Tab>

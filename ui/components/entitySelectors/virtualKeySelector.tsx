@@ -1,5 +1,5 @@
 // Unified async virtual key selector — the single way to pick virtual keys
-// across governance surfaces (model limits, pricing overrides, routing rules,
+// across governance surfaces (model limits, pricing overrides, model routers,
 // MCP clients).
 //
 // Single mode is prop-compatible with the model limit scope picker contract

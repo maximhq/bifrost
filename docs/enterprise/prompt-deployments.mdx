@@ -151,7 +151,7 @@ curl -X POST http://localhost:8080/api/prompt-repo/deployments \
 
 ## Matching rules
 
-Matching rules are [CEL](https://github.com/google/cel-spec) expressions, the same language used by [routing rules](/features/governance/routing). An expression must evaluate to a boolean. These variables are available:
+Matching rules are [CEL](https://github.com/google/cel-spec) expressions, the same language used by [router conditions](/features/router-conditions). An expression must evaluate to a boolean. These variables are available:
 
 | Variable | Type | Description |
 |----------|------|-------------|
@@ -281,5 +281,5 @@ In a [cluster](/enterprise/clustering), every create, update, and delete reloads
 
 - **[Prompt Repository](/features/prompt-repository/playground)** - author prompts, commit versions, and find a prompt's ID.
 - **[Prompts plugin](/features/prompt-repository/prompts-plugin)** - how committed versions are injected into requests, and the header contract.
-- **[Routing rules](/features/governance/routing)** - the same CEL builder applied to provider and model selection.
+- **[Router conditions](/features/router-conditions)** - the same CEL builder applied to choosing which router takes a request.
 - **[RBAC](/enterprise/rbac)** - grant or restrict deployment management per role.

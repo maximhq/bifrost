@@ -784,3 +784,26 @@ func TestHighFixReconcileLockOrderMatchesPerVKPath(t *testing.T) {
 	require.NoError(t, db.Model(&tables.TableMCPOauthToken{}).Order("id").Pluck("status", &statuses).Error)
 	require.Equal(t, []string{"active", "orphaned"}, statuses, "the orphaned grant comes back and the revoked one is orphaned")
 }
+
+// TestProviderConfigKeyLinkDeletesReachTheDeleteCallbacks checks that removing a virtual key
+// provider config's key links, on a provider config delete and on a virtual key delete, is a GORM
+// delete, so the delete callbacks registered on the config store pool see it.
+func TestProviderConfigKeyLinkDeletesReachTheDeleteCallbacks(t *testing.T) {
+	ctx := context.Background()
+	s := setupRDBTestStore(t)
+	fx := buildProviderFixture(t, s, 1)
+	var linkDeletes atomic.Int64
+	require.NoError(t, s.DB().Callback().Delete().After("gorm:delete").Register("test:count_key_link_deletes", func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "governance_virtual_key_provider_config_keys" {
+			linkDeletes.Add(1)
+		}
+	}))
+
+	require.NoError(t, s.DeleteVirtualKeyProviderConfig(ctx, fx.targetVKPCs[0]))
+	require.EqualValues(t, 1, linkDeletes.Load(), "a provider config delete removes its key links through GORM")
+	require.Zero(t, countTableRows(t, s.DB(), "governance_virtual_key_provider_config_keys", "table_virtual_key_provider_config_id = ?", fx.targetVKPCs[0]))
+
+	require.NoError(t, s.DeleteVirtualKey(ctx, "vk-p-00"))
+	require.EqualValues(t, 2, linkDeletes.Load(), "a virtual key delete removes its provider configs' key links through GORM")
+	require.Zero(t, countTableRows(t, s.DB(), "governance_virtual_key_provider_config_keys", ""))
+}

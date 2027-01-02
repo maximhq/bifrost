@@ -368,7 +368,7 @@ func (s *Service) costFuncFor(config *schemas.WarpConfig) CostFunc {
 		// costProviderFor, not config.Provider: a provider-qualified model routes
 		// by its own prefix, and pricing must follow routing or the turn is
 		// priced off the wrong rate card.
-		return s.catalog.CalculateCostForUsage(usage, costProviderFor(config), catalogModel(config.Model), schemas.ResponsesStreamRequest, nil)
+		return s.catalog.CalculateCostForUsage(usage, schemas.RoutingInfo{Provider: costProviderFor(config), Model: catalogModel(config.Model)}, schemas.ResponsesStreamRequest, nil)
 	}
 }
 
@@ -514,6 +514,13 @@ func (s *Service) ChatUnavailableReason() schemas.WarpUnavailableReason {
 		return schemas.WarpUnavailableNoLogStore
 	}
 	return schemas.WarpUnavailableNotConfigured
+}
+
+// IndexesLogs reports whether the service has a log indexer, which needs a config store, a vector
+// store and an embedding executor. Without one IndexLog does nothing, so a caller can skip preparing
+// rows for it.
+func (s *Service) IndexesLogs() bool {
+	return s != nil && s.indexer != nil
 }
 
 // IndexLog accepts a post-persistence logging notification. It copies and

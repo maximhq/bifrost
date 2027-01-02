@@ -1,0 +1,280 @@
+---
+title: "NVIDIA Content Safety"
+description: "Classify LLM prompts and responses with an NVIDIA Nemotron content safety model in Bifrost Enterprise, on NVIDIA's hosted API or a self-hosted NIM or vLLM server."
+icon: "/media/nvidia-logo.svg"
+---
+
+## Overview
+
+Bifrost Enterprise supports **NVIDIA content safety models** as a guardrail provider for LLM requests and responses. One provider type, `nvidia-content-safety`, works with every current NVIDIA content safety model, whether NVIDIA hosts it or you run it yourself.
+
+The model rates the user prompt, and the response when there is one, as `safe` or `unsafe`, and names the safety categories it found. Bifrost enforces that verdict inline:
+
+- **Safe:** Bifrost continues the request or response unchanged.
+- **Unsafe:** Bifrost returns a guardrail intervention, or records a detection when the profile's action is `detect_only`.
+
+This provider blocks or records content. It never rewrites it.
+
+## Supported Models
+
+Models fall into three **families**. The family decides how Bifrost builds the request, how it reads the answer, and which settings apply; every family returns the same kind of verdict.
+
+| Family | `model_family` | Models | Answer format |
+|--------|----------------|--------|---------------|
+| Nemotron 3.5 Content Safety | `nemotron-3.5` | Nemotron 3.5 Content Safety | `User Safety: unsafe` lines |
+| Nemotron 3 Content Safety | `nemotron-3` | Nemotron 3 Content Safety | `User Safety: unsafe` lines |
+| Safety Guard | `safety-guard` | Llama-3.1-Nemotron-Safety-Guard-8B-v3, Llama-3.1-NemoGuard-8B-ContentSafety (v2) | JSON object |
+
+On NVIDIA's hosted API (`https://integrate.api.nvidia.com/v1`) the model IDs are:
+
+| Model | Hosted model ID |
+|-------|-----------------|
+| Nemotron 3.5 Content Safety | `nvidia/nemotron-3.5-content-safety` |
+| Llama-3.1-Nemotron-Safety-Guard-8B-v3 | `nvidia/llama-3.1-nemotron-safety-guard-8b-v3` |
+
+<Note>
+  NVIDIA has retired Nemotron 3 Content Safety and NemoGuard v2 from the hosted API; calls to them return `410 Gone`. They still run from NVIDIA's NIM containers and Hugging Face weights, so Bifrost supports them on self-hosted servers. Bifrost passes NVIDIA's error message through, so a retired model fails verification with the end-of-life date.
+</Note>
+
+`model_family` is required, and Bifrost never infers it from `model`: a self-hosted server can serve a model under any name (vLLM's `--served-model-name`, for example), so set it to the family of the model the endpoint actually runs.
+
+Each family reads a different set of optional settings. Setting one the family does not read fails validation.
+
+| Setting | `nemotron-3.5` | `nemotron-3` | `safety-guard` |
+|---------|----------------|--------------|----------------|
+| `custom_policy` | Yes | No | No |
+| `custom_taxonomy` | Yes, without `custom_policy` | No | Self-hosted only |
+| `enable_thinking` | Yes | No | No |
+| `images_enabled` | Yes | Yes | No |
+
+## Prerequisites
+
+- Bifrost Enterprise with guardrails enabled
+- One of:
+  - An NVIDIA API key from [build.nvidia.com](https://build.nvidia.com), for the hosted API
+  - A self-hosted NIM container or vLLM server running a supported model, reachable from Bifrost
+- Network egress from Bifrost to the endpoint
+
+## How It Works
+
+1. Create a Bifrost provider configuration with `provider_name: "nvidia-content-safety"`.
+2. Attach it to a guardrail rule that applies to `input`, `output`, or `both`.
+3. Bifrost sends a `POST` request to `<base_url>/chat/completions` and reads the model's verdict.
+
+**Input evaluation** sends the conversation as the user turn and enforces the `User Safety` rating. The rule's conversation history setting decides how many turns are included.
+
+**Output evaluation** sends the prompt that produced the response as the user turn and the response as the assistant turn, and enforces only the `Response Safety` rating. An unsafe prompt therefore never blocks a safe response. When no prompt is available, Bifrost classifies the response on its own and enforces its rating.
+
+### Request Format
+
+| Family and endpoint | What Bifrost sends |
+|---------------------|--------------------|
+| Nemotron 3.5 and Nemotron 3 | The prompt as a user message of text parts, the response as an assistant message (a string on NVIDIA's hosted API, text parts on a self-hosted server), and `chat_template_kwargs` that always request categories and carry `custom_policy`, `custom_taxonomy`, and `enable_thinking` when set. The model's chat template builds the classifier prompt. |
+| Safety Guard, NVIDIA's hosted API | Plain user and assistant messages. The hosted API builds the classifier prompt. |
+| Safety Guard, self-hosted | NVIDIA's published classifier prompt, built by Bifrost with the conversation and the category list (`custom_taxonomy` when set), as one user message. |
+
+Bifrost treats a profile as using NVIDIA's hosted API only when `base_url` is blank. Any URL is a self-hosted server, used as given.
+
+<Warning>
+  For the hosted API, leave `base_url` blank rather than entering `https://integrate.api.nvidia.com/v1`. With the URL set, a Safety Guard profile builds the classifier prompt itself, the hosted service wraps it a second time, and the model returns wrong categories.
+</Warning>
+
+### Decision Mapping
+
+| Model answer | Bifrost behavior |
+|--------------|------------------|
+| Deciding rating is `safe` | Content continues unchanged |
+| Deciding rating is `unsafe`, and its categories match `blocked_categories` (or the list is empty) | Guardrail intervention, or a detection with `action: "detect_only"` |
+| Deciding rating is `unsafe`, but none of its categories are in `blocked_categories` | Content continues unchanged |
+| Deciding rating is `unsafe` and names no category | Guardrail intervention, or a detection with `action: "detect_only"`, even with a category filter |
+| Answer has no rating for the phase, repeats a rating, or cannot be parsed | Provider error |
+
+The intervention reason names the categories the model reported, for example `NVIDIA content safety flagged the user prompt as unsafe: Criminal Planning/Confessions`. Bifrost also records NVIDIA's request ID and the token counts with the guardrail result, and the number of images checked or skipped when image screening is on. Screened content is not recorded.
+
+The model reports one category list for the whole exchange, so when the prompt and the response are both unsafe, an output check can see categories that only the prompt had. Bifrost uses that list as it is: with `blocked_categories` set, a response can be blocked for a category it does not contain, but a response in a blocked category is never let through. When only one side is unsafe, the categories are reported only for the phase whose rating is unsafe.
+
+### Images
+
+With `images_enabled` on a Nemotron 3.5 or Nemotron 3 profile, Bifrost also classifies the PNG and JPEG images in the prompt. Each image is sent as an `image_url` part (a base64 data URI) before the prompt text.
+
+- **One call per image:** Nemotron takes one image per request, so a prompt with several images is classified once per image, each call carrying the prompt text. Up to four calls run at a time. Each call's categories are checked against `blocked_categories` on their own, and an enforced unsafe verdict from any call decides the result. The categories and token counts of all calls are combined. Each image adds a model call, and so adds latency and tokens to the check.
+- **Output checks:** the prompt's images go with the response, so the model judges the response in the context of the images it answered. Images in the response itself are not classified, and are counted in `images_skipped`.
+- **Other image types:** images in other formats are not sent. The result records how many were left out as `images_skipped`, so an unchecked image is not mistaken for a clean one.
+- **Failed calls:** if one image's call fails but another call found an enforced unsafe verdict, Bifrost still enforces it. Otherwise the check fails as a provider error.
+- **No text:** a prompt that is only an image is still classified.
+
+## Configuration Fields
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `base_url` | string | No | NVIDIA's hosted API | Leave blank for NVIDIA's hosted API. Any other value is a self-hosted OpenAI-compatible base URL, such as `http://nim.internal:8000/v1`, used as given; Bifrost appends `/chat/completions`. Supports `env.` references. Changing it on a saved configuration requires re-entering `api_key`. |
+| `api_key` | string | Hosted API only | - | Sent as `Authorization: Bearer`. Required for NVIDIA's hosted API; self-hosted servers usually run without one. Supports `env.NVIDIA_API_KEY`. Stored encrypted and redacted in API responses. |
+| `model` | string | Yes | - | The model name the endpoint serves. |
+| `model_family` | string | Yes | - | `nemotron-3.5`, `nemotron-3`, or `safety-guard`: the family of the model the endpoint serves. Decides the request and answer format and which settings below apply; see [Supported Models](#supported-models). |
+| `action` | string | No | `block` | `block` or `detect_only`. |
+| `blocked_categories` | string[] | No | `[]` | Enforce only unsafe verdicts in these categories, compared case-insensitively. Empty enforces every unsafe verdict. |
+| `custom_taxonomy` | string | No | - | A category list that replaces the built-in one, one category per line, such as `S1: Competitor Brands.` Nemotron 3.5, or Safety Guard on a self-hosted server; NVIDIA's hosted API builds the Safety Guard prompt itself and rejects it. |
+| `custom_policy` | string | No | - | A free-text policy the model judges content against instead of its categories. Nemotron 3.5 only. Cannot be combined with `custom_taxonomy`. |
+| `enable_thinking` | boolean | No | `false` | Lets the model reason before answering. Nemotron 3.5 only. Slower and uses more tokens. |
+| `images_enabled` | boolean | No | `false` | Also classifies PNG and JPEG images in the prompt. Nemotron 3.5 and Nemotron 3 only. Each image is a separate call to the model; see [Images](#images). |
+| `max_tokens` | integer | No | `512`, or `2048` with `enable_thinking` | Output token limit, up to `4096`. An answer cut off by this limit is a provider error. |
+| `timeout` | integer | No | `30` | Provider execution timeout in seconds. A nearer request deadline takes precedence. |
+
+## Configure Bifrost
+
+<Tabs group="nvidia-content-safety-config">
+<Tab title="Web UI">
+
+<Frame>
+  <img src="/media/guardrails/nvidia-content-safety-configuration.png" alt="NVIDIA Content Safety configuration in the Bifrost Guardrails Providers screen" />
+</Frame>
+
+1. Go to **Guardrails** > **Providers**.
+2. Select **NVIDIA Content Safety** and click **Add new configuration**.
+3. Enter a descriptive **Name**.
+4. Leave **Base URL** blank for NVIDIA's hosted API and enter your **API Key**, or enter your self-hosted server's `/v1` URL.
+5. Enter the **Model** your endpoint serves and choose its **Model family**. The family decides which of the settings below are available.
+6. Optionally set the **Action**, **Blocked categories**, a **Custom policy** or **Custom categories**, **Reasoning**, and **Screen images**.
+7. Click **Verify and Save**, then enable the configuration.
+8. Under **Guardrails** > **Rules**, attach the saved profile to an input, output, or both-phase rule.
+
+<Note>
+  The configuration must be verified before it is saved. Changing anything other than **Enabled**, **Action**, or **Blocked categories** requires verifying again.
+</Note>
+
+</Tab>
+<Tab title="API">
+
+Create the provider configuration with the management API:
+
+```bash
+curl -X POST http://localhost:8080/api/guardrails/nvidia-content-safety \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "nemotron-content-safety",
+    "enabled": true,
+    "config": {
+      "api_key": "env.NVIDIA_API_KEY",
+      "model": "nvidia/nemotron-3.5-content-safety",
+      "model_family": "nemotron-3.5",
+      "blocked_categories": ["Violence", "Criminal Planning/Confessions"],
+      "timeout": 30
+    }
+  }'
+```
+
+Fetch the generated configuration ID:
+
+```bash
+curl -X GET http://localhost:8080/api/guardrails/nvidia-content-safety
+```
+
+Attach it to a rule by referencing `nvidia-content-safety:<id>` in `selectedGuardrailProfiles`:
+
+```bash
+curl -X POST http://localhost:8080/api/guardrails/rules \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "nvidia-content-safety-all-traffic",
+    "description": "Classify prompts and completions with Nemotron Content Safety",
+    "enabled": true,
+    "celExpression": "provider == \"openai\"",
+    "applyTo": "both",
+    "samplingRate": 100,
+    "timeout": 60,
+    "selectedGuardrailProfiles": ["nvidia-content-safety:27"]
+  }'
+```
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "guardrails_config": {
+    "guardrail_providers": [
+      {
+        "id": 27,
+        "provider_name": "nvidia-content-safety",
+        "policy_name": "nemotron-content-safety",
+        "enabled": true,
+        "timeout": 30,
+        "config": {
+          "api_key": "env.NVIDIA_API_KEY",
+          "model": "nvidia/nemotron-3.5-content-safety",
+          "model_family": "nemotron-3.5",
+          "blocked_categories": ["Violence", "Criminal Planning/Confessions"]
+        }
+      },
+      {
+        "id": 28,
+        "provider_name": "nvidia-content-safety",
+        "policy_name": "safety-guard-self-hosted",
+        "enabled": true,
+        "timeout": 30,
+        "config": {
+          "base_url": "http://nim.internal:8000/v1",
+          "model": "nvidia/llama-3.1-nemotron-safety-guard-8b-v3",
+          "model_family": "safety-guard"
+        }
+      }
+    ],
+    "guardrail_rules": [
+      {
+        "id": 271,
+        "name": "nvidia-content-safety-all-traffic",
+        "description": "Classify prompts and completions with Nemotron Content Safety",
+        "enabled": true,
+        "cel_expression": "provider == 'openai'",
+        "apply_to": "both",
+        "sampling_rate": 100,
+        "timeout": 60,
+        "provider_config_ids": [27]
+      }
+    ]
+  }
+}
+```
+
+</Tab>
+<Tab title="Helm">
+
+```yaml
+bifrost:
+  guardrails:
+    providers:
+      - id: 27
+        provider_name: "nvidia-content-safety"
+        policy_name: "nemotron-content-safety"
+        enabled: true
+        timeout: 30
+        config:
+          api_key: "env.NVIDIA_API_KEY"
+          model: "nvidia/nemotron-3.5-content-safety"
+          model_family: "nemotron-3.5"
+          blocked_categories: ["Violence", "Criminal Planning/Confessions"]
+
+    rules:
+      - id: 271
+        name: "nvidia-content-safety-all-traffic"
+        description: "Classify prompts and completions with Nemotron Content Safety"
+        enabled: true
+        cel_expression: "provider == 'openai'"
+        apply_to: "both"
+        sampling_rate: 100
+        timeout: 60
+        provider_config_ids: [27]
+```
+
+</Tab>
+</Tabs>
+
+## Supported Content and Limitations
+
+- **Text, plus images on Nemotron:** Bifrost sends text, including LLM tool-call arguments rendered as text. With `images_enabled`, the Nemotron 3.5 and Nemotron 3 families also classify PNG and JPEG images in the prompt; see [Images](#images). The Safety Guard family is text only.
+- **No rewriting:** the provider blocks or records content and never redacts or rewrites it.
+- **Streaming:** an enforced output check holds a streamed response until the whole response has been classified, including with `action: "detect_only"`. A rule with `output_mode: "monitor"` never pauses the stream; it classifies the completed response in the background.
+- **Hosted API:** when the hosted API answers `202 Accepted`, Bifrost polls NVIDIA's status endpoint until the verdict arrives or the timeout runs out. Rate-limit (`429`) and other non-2xx responses are provider errors.
+- **Errors:** timeouts, non-2xx responses, and answers Bifrost cannot parse are treated as provider errors.
+
+For shared rule behavior, CEL scoping, streaming replay, and audit logging, see [Guardrails](/enterprise/guardrails).

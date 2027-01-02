@@ -144,14 +144,6 @@ func TestARefreshThatCannotReadTheStoredSettingsKeepsTheRecord(t *testing.T) {
 	if err := db.UpdateProxyConfig(ctx, &tables.GlobalProxyConfig{Enabled: true, Type: network.GlobalProxyTypeHTTP, URL: "http://10.0.0.5:3128"}); err != nil {
 		t.Fatalf("proxy config: %v", err)
 	}
-	if err := db.UpdateComplexityAnalyzerConfig(ctx, &configstore.ComplexityAnalyzerConfig{
-		TierBoundaries: configstore.DefaultComplexityTierBoundaries(),
-		Keywords: configstore.ComplexityEditableKeywordConfig{
-			SimpleKeywords: []string{"hello"}, MediumKeywords: []string{"summarize"}, ComplexKeywords: []string{"prove"},
-		},
-	}); err != nil {
-		t.Fatalf("complexity config: %v", err)
-	}
 	s, err := New()
 	if err != nil {
 		t.Fatalf("store: %v", err)
@@ -166,7 +158,6 @@ func TestARefreshThatCannotReadTheStoredSettingsKeepsTheRecord(t *testing.T) {
 		held func() (record any, ok bool)
 	}{
 		{KindProxySettings, tables.ConfigProxyKey, func() (any, bool) { r := s.Singletons.ProxySettings.Get(); return r, r != nil }},
-		{KindComplexitySettings, tables.ConfigComplexityAnalyzerConfigKey, func() (any, bool) { r := s.Singletons.ComplexitySettings.Get(); return r, r != nil }},
 	} {
 		loaded, ok := c.held()
 		if !ok {
@@ -212,7 +203,7 @@ func TestSingletonsFollowTheLoadAndEveryRefresh(t *testing.T) {
 	if rec := settings.AuthSettings.Get(); rec == nil || rec.AdminUserName.GetValue() != "admin" {
 		t.Fatalf("auth settings after the load: %+v", rec)
 	}
-	if settings.ProxySettings.Get() != nil || settings.FrameworkSettings.Get() != nil || settings.ComplexitySettings.Get() != nil {
+	if settings.ProxySettings.Get() != nil || settings.FrameworkSettings.Get() != nil {
 		t.Fatal("a settings kind with nothing stored has no record")
 	}
 

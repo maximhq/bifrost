@@ -1,6 +1,6 @@
 import type { ModelProvider } from "@/lib/types/config";
 import { describe, expect, it } from "vitest";
-import { buildProviderUpdatePayload } from "./utils";
+import { buildProviderUpdatePayload, toClientDisconnectPolicy } from "./utils";
 
 const provider = {
 	name: "openai",
@@ -61,5 +61,19 @@ describe("buildProviderUpdatePayload safeguards_classifier", () => {
 	});
 	it("sends an explicit null when cleared", () => {
 		expect(buildProviderUpdatePayload(saved, { safeguards_classifier: null }).safeguards_classifier).toBeNull();
+	});
+});
+
+describe("on_client_disconnect", () => {
+	it("sends null when both modes cancel, so the server default applies", () => {
+		expect(toClientDisconnectPolicy("cancel", "cancel")).toBeNull();
+	});
+	it("sends both modes when either differs from cancel", () => {
+		expect(toClientDisconnectPolicy("complete_if_billed", "cancel")).toEqual({ unary: "complete_if_billed", stream: "cancel" });
+	});
+	it("keeps the saved policy when the update does not mention it, and clears it on null", () => {
+		const saved = { ...provider, on_client_disconnect: { unary: "complete" } } as ModelProvider;
+		expect(buildProviderUpdatePayload(saved, {}).on_client_disconnect).toEqual({ unary: "complete" });
+		expect(buildProviderUpdatePayload(saved, { on_client_disconnect: null }).on_client_disconnect).toBeNull();
 	});
 });

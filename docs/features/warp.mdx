@@ -97,7 +97,7 @@ Warp's own settings are stored in the config store. Set them in the Web UI, thro
 2. Under **Models**, choose the **Default model**: a **Provider**, a **Model**, and an **API key**. **Any key** load-balances across the provider's keys. Pin a specific key to keep Warp's spend separate from tenant traffic.
 3. Optionally, click **Add model** to offer more models in the chat panel's model switcher.
 4. Adjust **Behavior and limits** if needed (see [Settings reference](#settings-reference)).
-5. Under **Conversation search**, choose the **Embedding provider**, **Embedding model**, **Embedding API key**, and **Embedding dimension**. The dimension must match what the embedding model returns, for example `1536` for `text-embedding-3-small`.
+5. Under **Conversation search**, choose the **Embedding provider**, **Embedding model**, **Embedding API key**, and **Embedding dimension**. The dimension must match what the embedding model returns, for example `1536` for `text-embedding-3-small`. The field starts at `1536`, so change it for any model that returns another size.
 6. Turn on **Enable Warp** at the top of the page.
 7. Click **Save Changes**.
 
@@ -224,7 +224,7 @@ For each log, Warp embeds the user input and the assistant output, up to 16 KB o
 
 ### Live indexing
 
-Once Warp is configured, each new log is embedded in the background as it is written. If logs arrive faster than they can be embedded, the queue fills and further logs are dropped from the index with a warning in the server log. They stay in the logs store, and a backfill can add them to the index later.
+Once Warp is configured, each new log is embedded in the background as it is written, two at a time from a queue of 256. If logs arrive faster than they can be embedded, the queue fills and further logs are dropped from the index, each with a `warp log embedding queue is full; skipped log <id>` warning in the server log. They stay in the logs store, and a backfill can add them to the index later. Live indexing keeps up only while the embedding call is fast enough for your log volume, so if the warning repeats under steady traffic, check the embedding provider's latency and schedule backfills over the gaps.
 
 ### Backfill
 
@@ -465,6 +465,11 @@ The response body has a `reason` field:
 
 **Cause:** You changed the embedding provider, model, or dimension but kept the old namespace.
 **Fix:** Enter a new **Log embedding namespace**, save, then run a backfill to fill it.
+
+### Server log shows "embedding dimension mismatch: got N, want M"
+
+**Cause:** The embedding model returns vectors of size N, but **Embedding dimension** is set to M, so no log is indexed.
+**Fix:** Set **Embedding dimension** to N, enter a new **Log embedding namespace**, and save. The new namespace starts empty and search reads only from it, so run a backfill over all the history you want searchable, not only the window that failed.
 
 ### Saving or starting a backfill returns 409
 

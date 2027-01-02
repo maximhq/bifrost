@@ -1,0 +1,86 @@
+---
+title: "Sumo Logic"
+description: "Stream Bifrost Enterprise audit events to a Sumo Logic HTTP Logs & Metrics Source."
+icon: "chart-line"
+keywords: ["audit logs", "sumo logic", "http source", "siem"]
+---
+
+## Overview
+
+The Sumo Logic connector sends audit events to a Sumo Logic [HTTP Logs & Metrics Source](https://help.sumologic.com/docs/send-data/hosted-collectors/http-source/logs-metrics/), one JSON event per line.
+
+See [Audit log connectors](/enterprise/audit-log-connectors/overview) for setup in the dashboard or config.json, secret handling, retries and delivery status.
+
+## Create an HTTP source in Sumo Logic
+
+1. In Sumo Logic, go to **Manage Data > Collection** and open a Hosted Collector, or create one.
+2. Select **Add Source > HTTP Logs & Metrics**.
+3. Name the source, for example `bifrost-audit`, and set a **Source Category** such as `security/bifrost/audit`.
+4. Under **Timestamp Format**, keep automatic parsing on. Sumo Logic then reads `eventTime` from each event.
+5. Save and copy the source URL.
+
+The source URL holds the credential that lets anyone post to the source, so Bifrost treats it as a secret.
+
+## Configuration
+
+<Frame>
+  <img src="/media/enterprise-audit-connectors-sumo-logic.png" alt="Sumo Logic connector form" />
+</Frame>
+
+| Field | Dashboard label | Required | Description |
+| --- | --- | --- | --- |
+| `url` | HTTP Source URL | Yes | The source URL Sumo Logic gave you. Must be `https`. Secret. |
+| `source_category` | Source category | No | Sent as `X-Sumo-Category`, overriding the category set on the source. |
+| `source_name` | Source name | No | Sent as `X-Sumo-Name`. Default `bifrost-audit`. |
+| `source_host` | Source host | No | Sent as `X-Sumo-Host`. Empty lets Sumo Logic set it. |
+| `high_severity_only` | High severity only | No | Forward only `high` severity events. See [Only high severity events](/enterprise/audit-log-connectors/overview#only-high-severity-events). |
+
+```json
+{
+  "audit_logs": {
+    "connectors": [
+      {
+        "type": "sumologic",
+        "enabled": true,
+        "config": {
+          "url": "env.SUMO_AUDIT_SOURCE_URL",
+          "source_category": "security/bifrost/audit",
+          "source_host": "bifrost-prod"
+        }
+      }
+    ]
+  }
+}
+```
+
+## What Sumo Logic receives
+
+Bifrost posts batches to the source URL, gzip compressed, with one audit event per line. Each line is the same JSON audit event the dashboard shows and the export downloads, for example:
+
+```json
+{"id":"94025588-a0d4-4e2f-837b-6229675e3cd3","typeURI":"https://getbifrost.ai/schemas/auditlog.json","eventType":"activity","eventTime":"2026-12-07T11:14:48.156526Z","eventName":"virtual_key.created","action":"create","outcome":"success","severity":"info","initiator":{"id":"36","typeURI":"bifrost/api_key","name":"ci-admin-key"},"target":{"id":"0c0ef02c-54c6-4e38-997f-02c8b360ce74","typeURI":"bifrost/virtual_key","name":"team-search"},"tags":["governance","virtual-keys"],"requestMethod":"POST","requestPath":"/api/governance/virtual-keys","requestID":"20b266b8-dc86-49b9-a4eb-627b7743e0f5","authMethod":"api_key","duration":15,"signature":"v2:generated:944aeb0e..."}
+```
+
+See [What gets recorded](/enterprise/audit-logs#what-gets-recorded) for the fields and the [event reference](/enterprise/audit-logs#event-reference) for every `eventName`.
+
+The test event has `eventType` `monitor`, no `eventName`, and the tag `bifrost_connector_test`.
+
+### Searching
+
+```
+_sourceCategory=security/bifrost/audit
+| json "eventName", "outcome", "severity", "initiator.name" as event, outcome, severity, actor
+| where severity = "high"
+| count by event, actor
+```
+
+To leave test events out, add `| where !(_raw matches "*bifrost_connector_test*")`.
+
+## Troubleshooting
+
+| Status or test error | Cause |
+| --- | --- |
+| `destination answered 401` or `403` | The source URL is wrong, or the source was deleted or its URL regenerated. Bifrost drops the batch without retrying. Paste the current URL. |
+| `destination answered 429` | Sumo Logic is throttling the account. Bifrost retries for a few seconds and then drops the batch. |
+| `TLS certificate not trusted` | A proxy between Bifrost and Sumo Logic is presenting its own certificate. Add the proxy's CA to the gateway host's trust store. |
+| `url must use https` | The source URL starts with `http://`. Sumo Logic sources always accept `https`. |

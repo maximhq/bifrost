@@ -17,8 +17,6 @@
 		"datasheet": "Editor de fichas técnicas",
 		"modelProviders": "Fornecedores de modelos",
 		"budgetsLimits": "Orçamentos e limites",
-		"routingRules": "Regras de encaminhamento",
-		"complexityRouter": "Encaminhador por complexidade",
 		"routers": "Roteadores",
 		"circuitBreaker": "Disjuntor",
 		"pricingOverrides": "Substituições de preços",
@@ -109,8 +107,6 @@
 		"datasheet": "Edite limites, capacidades e preços de modelos",
 		"modelProviders": "Configurar modelos",
 		"budgetsLimits": "Orçamentos e limites de taxa",
-		"routingRules": "Regras de encaminhamento inteligente",
-		"complexityRouter": "Encaminhamento por nível de complexidade",
 		"circuitBreaker": "Fallback automático quando os endpoints principais falham",
 		"pricingOverrides": "Substituições de preços com âmbito",
 		"modelSettings": "Configuração de modelos e encaminhamento",
@@ -229,7 +225,6 @@
 			"team": "Criar equipa",
 			"customer": "Criar cliente",
 			"user": "Criar utilizador",
-			"routingRule": "Criar regra de roteamento",
 			"mcpServer": "Adicionar servidor MCP",
 			"modelLimit": "Criar limite de modelo",
 			"webhook": "Criar webhook",
@@ -247,7 +242,8 @@
 			"prompt": "Criar prompt",
 			"promptFolder": "Criar pasta de prompts",
 			"skill": "Criar skill",
-			"apiKey": "Criar chave de API"
+			"apiKey": "Criar chave de API",
+			"modelRouter": "Criar roteador"
 		},
 		"toast": {
 			"linkCopied": "Link copiado",
@@ -571,12 +567,17 @@
 			"no_bifrost_mcp": {
 				"summary": "O Warp não está configurado nesta implantação.",
 				"cause": "O Warp precisa do Bifrost MCP para ler a configuração desta implantação, e ele não está carregado.",
-				"suggestions": ["Peça a um administrador para definir a URL do Bifrost em Configurações do cliente."]
+				"suggestions": [
+					"Peça a um administrador para definir a URL do Bifrost em Configurações do cliente."
+				]
 			},
 			"not_configured": {
 				"summary": "O Warp ainda não está configurado.",
 				"cause": "Não há fornecedor nem modelo definidos, ou o Warp está desativado nas definições.",
-				"suggestions": ["Abra as definições do Warp e escolha um fornecedor e um modelo.", "Certifique-se de que Ativar Warp está ligado."]
+				"suggestions": [
+					"Abra as definições do Warp e escolha um fornecedor e um modelo.",
+					"Certifique-se de que Ativar Warp está ligado."
+				]
 			},
 			"max_iterations": {
 				"summary": "O Warp não conseguiu chegar a uma resposta.",
@@ -622,7 +623,10 @@
 			"unknown": {
 				"summary": "Algo correu mal.",
 				"cause": "O Warp devolveu um erro sem um código reconhecido.",
-				"suggestions": ["Tente a pergunta novamente.", "Se continuar a acontecer, reporte-o com os detalhes abaixo."]
+				"suggestions": [
+					"Tente a pergunta novamente.",
+					"Se continuar a acontecer, reporte-o com os detalhes abaixo."
+				]
 			},
 			"access_denied": {
 				"summary": "A sua conta não tem acesso ao modelo do Warp.",

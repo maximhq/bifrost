@@ -186,7 +186,8 @@ func assertBedrockReasoningItemSnapshot(t *testing.T, item *schemas.ResponsesMes
 
 	require.NotNil(t, item.ResponsesReasoning.EncryptedContent,
 		"summary text must not reach replay unsigned")
-	assert.Equal(t, wantSignature, *item.ResponsesReasoning.EncryptedContent)
+	assert.Equal(t, claudeSignatureLabel(wantSignature), *item.ResponsesReasoning.EncryptedContent,
+		"Claude's signature rides in encrypted_content labelled as a signature")
 }
 
 // TestBedrockReasoningItemSummaryNextTextPath covers the close path taken when a text
@@ -338,6 +339,72 @@ func TestBedrockReasoningItemSummaryFinalizePath(t *testing.T) {
 	assertBedrockReasoningItemSnapshot(t, items[0], "Thinking it through.", "sig-final")
 }
 
+// driveTwoReasoningBlocks streams two complete reasoning blocks (each closed by contentBlockStop),
+// then whatever next ends them: a tool call, answer text, or nothing before the stream ends.
+// It returns the output indices of the reasoning items in the order their output_item.done went out.
+func driveTwoReasoningBlocks(tb testing.TB, next string) []int {
+	tb.Helper()
+	state := bedrock.NewBedrockResponsesStreamState()
+	state.Model = schemas.Ptr("anthropic.claude-sonnet-4-6")
+	i0, i1, i2 := 0, 1, 2
+	events := []*bedrock.BedrockStreamEvent{
+		{Role: schemas.Ptr("assistant")},
+		{ContentBlockIndex: &i0, Delta: &bedrock.BedrockContentBlockDelta{ReasoningContent: &bedrock.BedrockReasoningContentText{Text: schemas.Ptr("first")}}},
+		{ContentBlockIndex: &i0, Delta: &bedrock.BedrockContentBlockDelta{ReasoningContent: &bedrock.BedrockReasoningContentText{Signature: schemas.Ptr("sig0")}}},
+		{ContentBlockIndex: &i0, ContentBlockStop: true},
+		{ContentBlockIndex: &i1, Delta: &bedrock.BedrockContentBlockDelta{ReasoningContent: &bedrock.BedrockReasoningContentText{Text: schemas.Ptr("second")}}},
+		{ContentBlockIndex: &i1, Delta: &bedrock.BedrockContentBlockDelta{ReasoningContent: &bedrock.BedrockReasoningContentText{Signature: schemas.Ptr("sig1")}}},
+		{ContentBlockIndex: &i1, ContentBlockStop: true},
+	}
+	switch next {
+	case "tool":
+		events = append(events, &bedrock.BedrockStreamEvent{ContentBlockIndex: &i2, Start: &bedrock.BedrockContentBlockStart{ToolUse: &bedrock.BedrockToolUseStart{ToolUseID: "tooluse_1", Name: "Bash"}}})
+	case "text":
+		events = append(events, &bedrock.BedrockStreamEvent{ContentBlockIndex: &i2, Delta: &bedrock.BedrockContentBlockDelta{Text: schemas.Ptr("answer")}})
+	}
+	events = append(events, &bedrock.BedrockStreamEvent{StopReason: schemas.Ptr("end_turn")})
+	var all []*schemas.BifrostResponsesStreamResponse
+	for i, event := range events {
+		out, bErr, _ := event.ToBifrostResponsesStream(i, state)
+		require.Nil(tb, bErr)
+		all = append(all, out...)
+	}
+	all = append(all, bedrock.FinalizeBedrockStream(state, len(events), &schemas.ResponsesResponseUsage{}, nil)...)
+	var done []int
+	for _, r := range all {
+		if r != nil && r.Type == schemas.ResponsesStreamResponseTypeOutputItemDone && r.Item != nil && r.Item.ResponsesReasoning != nil && r.OutputIndex != nil {
+			done = append(done, *r.OutputIndex)
+		}
+	}
+	return done
+}
+
+// TestBedrockReasoningBlocksCloseInArrivalOrder pins that open reasoning blocks close in the order
+// they arrived on every path that closes them: Converse closes a reasoning block only when the
+// next block starts or the stream ends, and they were closed by walking a map, so two blocks'
+// output_item.done events went out in random order. A client rebuilding the turn by arrival
+// order would replay the thinking blocks swapped, which Claude rejects as bound elsewhere.
+func TestBedrockReasoningBlocksCloseInArrivalOrder(t *testing.T) {
+	for _, next := range []string{"tool", "text", "end"} {
+		t.Run(next, func(t *testing.T) {
+			for run := 0; run < 50; run++ {
+				done := driveTwoReasoningBlocks(t, next)
+				require.Len(t, done, 2, "run %d: both reasoning items close", run)
+				require.Less(t, done[0], done[1], "run %d: reasoning items closed out of order: %v", run, done)
+			}
+		})
+	}
+}
+
+// BenchmarkBedrockReasoningBlocksCloseAtToolCall measures a turn whose two reasoning blocks are
+// closed when the tool call starts, the path that now sorts the open blocks.
+func BenchmarkBedrockReasoningBlocksCloseAtToolCall(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		driveTwoReasoningBlocks(b, "tool")
+	}
+}
+
 // TestBedrockReasoningItemTextlessBlockKeepsEmptySummary pins that a reasoning block with
 // no text still closes with an empty summary and its signature -- the signature-only
 // replay shape, which must keep working.
@@ -373,5 +440,10 @@ func TestBedrockReasoningItemTextlessBlockKeepsEmptySummary(t *testing.T) {
 	assert.Empty(t, items[0].ResponsesReasoning.Summary,
 		"a text-less block keeps the signature-only replay shape")
 	require.NotNil(t, items[0].ResponsesReasoning.EncryptedContent)
-	assert.Equal(t, "sig-only", *items[0].ResponsesReasoning.EncryptedContent)
+	assert.Equal(t, claudeSignatureLabel("sig-only"), *items[0].ResponsesReasoning.EncryptedContent)
+}
+
+// claudeSignatureLabel is how a Claude signature rides in encrypted_content.
+func claudeSignatureLabel(signature string) string {
+	return schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, signature)
 }

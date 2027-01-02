@@ -62,10 +62,6 @@ func TestSettingsReadsFindNoRecordWhenNothingIsStored(t *testing.T) {
 			r, err := SettingsByID(ReadAuthSettings)(ctx, store.DB(), []string{SettingsID})
 			return len(r), err
 		},
-		"complexity": func() (int, error) {
-			r, err := SettingsByID(ReadComplexitySettings)(ctx, store.DB(), []string{SettingsID})
-			return len(r), err
-		},
 	} {
 		n, err := recs()
 		require.NoError(t, err, name)

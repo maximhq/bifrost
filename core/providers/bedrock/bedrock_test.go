@@ -125,7 +125,7 @@ func TestDocumentCitationsResponseRoundTrip(t *testing.T) {
 			var in bedrock.BedrockConverseResponse
 			require.NoError(t, sonic.Unmarshal([]byte(`{"output":{"message":{"role":"assistant","content":[{"citationsContent":{"content":[{"text":"The budget is $4.2M."}],"citations":[`+citation+`]}}]}},"stopReason":"end_turn"}`), &in))
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-			resp, err := in.ToBifrostResponsesResponse(ctx)
+			resp, err := in.ToBifrostResponsesResponse(ctx, "")
 			require.NoError(t, err)
 			chat, err := in.ToBifrostChatResponse(ctx, "global.anthropic.claude-haiku-5-5")
 			require.NoError(t, err)
@@ -198,7 +198,7 @@ func TestDocumentCitationsWithoutGeneratedTextAnnotatePrecedingText(t *testing.T
 			var in bedrock.BedrockConverseResponse
 			require.NoError(t, sonic.Unmarshal([]byte(`{"output":{"message":{"role":"assistant","content":[{"text":"The budget is $4.2M."},`+
 				`{"citationsContent":{"content":`+content+`,"citations":[{"title":"pack","sourceContent":[{"text":"Budget: $4.2M."}],"location":{"documentChunk":{"documentIndex":0,"start":0,"end":1}}}]}}]}},"stopReason":"end_turn"}`), &in))
-			resp, err := in.ToBifrostResponsesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline))
+			resp, err := in.ToBifrostResponsesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), "")
 			require.NoError(t, err)
 			require.Len(t, resp.Output, 1, "no empty text message may be added")
 			block := resp.Output[0].Content.ContentBlocks[0]
@@ -234,7 +234,7 @@ func TestDocumentCitationsCitationOnlyItemRendersAsConverse(t *testing.T) {
 	// Converting the rendered Converse response back keeps the citation, though no text precedes it.
 	var back bedrock.BedrockConverseResponse
 	require.NoError(t, sonic.Unmarshal(wire, &back))
-	round, err := back.ToBifrostResponsesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline))
+	round, err := back.ToBifrostResponsesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), "")
 	require.NoError(t, err)
 	require.Len(t, round.Output, 1, "%s", wire)
 	block := round.Output[0].Content.ContentBlocks[0]
@@ -247,7 +247,7 @@ func TestDocumentCitationsPreserveLegacyWeb(t *testing.T) {
 	var in bedrock.BedrockConverseResponse
 	raw := `{"output":{"message":{"role":"assistant","content":[{"text":"Answer"},{"citationsContent":{"citations":[{"location":{"web":{"url":"https://example.com","domain":"example.com"}}}]}}]}},"stopReason":"end_turn"}`
 	require.NoError(t, json.Unmarshal([]byte(raw), &in))
-	resp, err := in.ToBifrostResponsesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline))
+	resp, err := in.ToBifrostResponsesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), "")
 	require.NoError(t, err)
 	require.Len(t, resp.Output[0].Content.ContentBlocks[0].Annotations, 1)
 	require.Equal(t, "url_citation", resp.Output[0].Content.ContentBlocks[0].Annotations[0].Type)
@@ -2565,9 +2565,9 @@ func TestBedrockToBifrostResponseConversion(t *testing.T) {
 			var err error
 			if tt.input == nil {
 				var bedrockResp *bedrock.BedrockConverseResponse
-				actual, err = bedrockResp.ToBifrostResponsesResponse(ctx)
+				actual, err = bedrockResp.ToBifrostResponsesResponse(ctx, "")
 			} else {
-				actual, err = tt.input.ToBifrostResponsesResponse(ctx)
+				actual, err = tt.input.ToBifrostResponsesResponse(ctx, "")
 			}
 			if tt.wantErr {
 				assert.Error(t, err)
@@ -2763,7 +2763,7 @@ func TestBedrockToBifrostResponse_TraceStoredInProviderExtraFields(t *testing.T)
 		},
 	}
 
-	bifrostResp, err := input.ToBifrostResponsesResponse(ctx)
+	bifrostResp, err := input.ToBifrostResponsesResponse(ctx, "")
 	require.NoError(t, err)
 	require.NotNil(t, bifrostResp)
 
@@ -2930,7 +2930,7 @@ func TestContentFilterMapsToIncomplete(t *testing.T) {
 				StopReason: tc.bedrockStop,
 			}
 
-			bifrostResp, err := original.ToBifrostResponsesResponse(ctx)
+			bifrostResp, err := original.ToBifrostResponsesResponse(ctx, "")
 			require.NoError(t, err)
 			require.NotNil(t, bifrostResp.Status, "status must be set, not left to default to completed")
 			assert.Equal(t, schemas.ResponsesResponseStatusIncomplete, *bifrostResp.Status)
@@ -2971,7 +2971,7 @@ func TestGuardrailTraceResponseRoundTrip(t *testing.T) {
 			},
 		}
 
-		bifrostResp, err := original.ToBifrostResponsesResponse(ctx)
+		bifrostResp, err := original.ToBifrostResponsesResponse(ctx, "")
 		require.NoError(t, err)
 		require.NotNil(t, bifrostResp.ProviderExtraFields)
 		_, hasTrace := bifrostResp.ProviderExtraFields["trace"]
@@ -3003,7 +3003,7 @@ func TestGuardrailTraceResponseRoundTrip(t *testing.T) {
 			},
 		}
 
-		bifrostResp, err := original.ToBifrostResponsesResponse(ctx)
+		bifrostResp, err := original.ToBifrostResponsesResponse(ctx, "")
 		require.NoError(t, err)
 		require.NotNil(t, bifrostResp.ProviderExtraFields)
 
@@ -3064,7 +3064,7 @@ func TestConverseResponseStopSequenceRoundTrip(t *testing.T) {
 
 	t.Run("BedrockUpstream_StopSequenceAndFields", func(t *testing.T) {
 		fields := json.RawMessage(`{"stop_sequence":"three"}`)
-		bifrostResp, err := converseStopSequenceResponse("stop_sequence", fields).ToBifrostResponsesResponse(ctx)
+		bifrostResp, err := converseStopSequenceResponse("stop_sequence", fields).ToBifrostResponsesResponse(ctx, "")
 		require.NoError(t, err)
 		require.NotNil(t, bifrostResp.StopReason)
 		assert.Equal(t, "stop", *bifrostResp.StopReason)
@@ -3077,8 +3077,26 @@ func TestConverseResponseStopSequenceRoundTrip(t *testing.T) {
 		assert.JSONEq(t, `{"stop_sequence":"three"}`, string(result.AdditionalModelResponseFields))
 	})
 
+	t.Run("ChatCompletions_StopSequenceOnChoice", func(t *testing.T) {
+		chatResp, err := converseStopSequenceResponse("stop_sequence", json.RawMessage(`{"stop_sequence":"three"}`)).ToBifrostChatResponse(ctx, "anthropic.claude-haiku-4-5")
+		require.NoError(t, err)
+		require.Len(t, chatResp.Choices, 1)
+		choice := chatResp.Choices[0]
+		require.NotNil(t, choice.FinishReason)
+		assert.Equal(t, "stop", *choice.FinishReason)
+		require.NotNil(t, choice.StopSequence, "/v1/chat/completions must report the matched sequence like /v1/responses does")
+		assert.Equal(t, "three", *choice.StopSequence)
+		require.NotNil(t, choice.ChatNonStreamResponseChoice)
+		require.NotNil(t, choice.StopString, "deprecated stop mirrors stop_sequence")
+		assert.Equal(t, "three", *choice.StopString)
+
+		endTurn, err := converseStopSequenceResponse("end_turn", json.RawMessage(`{"stop_sequence":"three"}`)).ToBifrostChatResponse(ctx, "anthropic.claude-haiku-4-5")
+		require.NoError(t, err)
+		assert.Nil(t, endTurn.Choices[0].StopSequence, "a natural end reports no matched sequence")
+	})
+
 	t.Run("BedrockUpstream_StopSequenceWithoutFields", func(t *testing.T) {
-		bifrostResp, err := converseStopSequenceResponse("stop_sequence", nil).ToBifrostResponsesResponse(ctx)
+		bifrostResp, err := converseStopSequenceResponse("stop_sequence", nil).ToBifrostResponsesResponse(ctx, "")
 		require.NoError(t, err)
 		assert.Nil(t, bifrostResp.StopSequence, "no matched sequence is invented when Bedrock did not report one")
 
@@ -3089,7 +3107,7 @@ func TestConverseResponseStopSequenceRoundTrip(t *testing.T) {
 	})
 
 	t.Run("BedrockUpstream_JSONDecodedProviderExtraFields", func(t *testing.T) {
-		bifrostResp, err := converseStopSequenceResponse("stop_sequence", json.RawMessage(`{"stop_sequence":"three"}`)).ToBifrostResponsesResponse(ctx)
+		bifrostResp, err := converseStopSequenceResponse("stop_sequence", json.RawMessage(`{"stop_sequence":"three"}`)).ToBifrostResponsesResponse(ctx, "")
 		require.NoError(t, err)
 		raw, err := json.Marshal(bifrostResp)
 		require.NoError(t, err)
@@ -3103,7 +3121,7 @@ func TestConverseResponseStopSequenceRoundTrip(t *testing.T) {
 	})
 
 	t.Run("BedrockUpstream_EndTurnKeepsProviderExtraFieldsNil", func(t *testing.T) {
-		bifrostResp, err := converseStopSequenceResponse("end_turn", nil).ToBifrostResponsesResponse(ctx)
+		bifrostResp, err := converseStopSequenceResponse("end_turn", nil).ToBifrostResponsesResponse(ctx, "")
 		require.NoError(t, err)
 		assert.Nil(t, bifrostResp.ProviderExtraFields, "a round-trippable stop reason adds nothing to the response")
 
@@ -3137,7 +3155,7 @@ func BenchmarkConverseResponseRoundTripEndTurn(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		bifrostResp, err := upstream.ToBifrostResponsesResponse(ctx)
+		bifrostResp, err := upstream.ToBifrostResponsesResponse(ctx, "")
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -5027,6 +5045,36 @@ func BenchmarkConverseReasoningEffort(b *testing.B) {
 	}
 }
 
+// TestToBedrockResponsesRequest_PerMessageEffortRunsTheReplyAtThatLevel is the /anthropic ->
+// Bedrock Converse regression: Pi pins the top level to "low" for caching and puts the active
+// level in a trailing effort-only system message. Converse has no per-message form, so the
+// level in effect has to reach additionalModelRequestFields.output_config.effort.
+func TestToBedrockResponsesRequest_PerMessageEffortRunsTheReplyAtThatLevel(t *testing.T) {
+	for _, tc := range []struct{ model, want string }{
+		{"global.anthropic.claude-opus-5-5", "xhigh"},
+		// Opus 4.6 has no xhigh: the level snaps onto its ladder (ties round up) instead of a 400.
+		{"global.anthropic.claude-opus-4-6-v1", "max"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			body := `{"model":"` + tc.model + `","max_tokens":16384,"thinking":{"type":"adaptive"},"output_config":{"effort":"low"},` +
+				`"messages":[{"role":"user","content":"Review this diff for subtle concurrency bugs."},{"role":"system","content":[],"output_config":{"effort":"xhigh"}}]}`
+			var in anthropic.AnthropicMessageRequest
+			require.NoError(t, json.Unmarshal([]byte(body), &in))
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := in.ToBifrostResponsesRequest(ctx)
+			req.Provider = schemas.Bedrock
+
+			out, err := bedrock.ToBedrockResponsesRequest(ctx, req)
+			require.NoError(t, err)
+			fields, err := json.Marshal(out.AdditionalModelRequestFields)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, gjson.GetBytes(fields, "output_config.effort").String(), "additionalModelRequestFields: %s", fields)
+			assert.Len(t, out.Messages, 1, "the effort-only system message must not reach Converse")
+			assert.Equal(t, "low", *req.Params.Reasoning.Effort, "caller's request was modified")
+		})
+	}
+}
+
 // TestReasoningSignatureEchoedOnlyWhenNonEmpty verifies that an empty reasoning
 // signature is dropped before sending to Bedrock (MiniMax emits ""), while a real
 // signature is preserved. Runs on a Nova id: on Claude an unsigned block is not
@@ -5913,7 +5961,7 @@ func TestBedrockStopReasonMappingResponsesPath(t *testing.T) {
 				},
 			}
 
-			bifrostResp, err := response.ToBifrostResponsesResponse(ctx)
+			bifrostResp, err := response.ToBifrostResponsesResponse(ctx, "")
 			require.NoError(t, err)
 			require.NotNil(t, bifrostResp)
 			require.NotNil(t, bifrostResp.StopReason, "StopReason should be set")
@@ -6385,7 +6433,7 @@ func TestDocumentFormatResponsesPathRoundTrip(t *testing.T) {
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
 			// Inbound: Bedrock -> Bifrost responses messages
-			bifrostMessages := bedrock.ConvertBedrockMessagesToBifrostMessages(ctx, bedrockMessages, nil, false)
+			bifrostMessages := bedrock.ConvertBedrockMessagesToBifrostMessages(ctx, "", bedrockMessages, nil, false)
 			require.NotEmpty(t, bifrostMessages, "expected at least one Bifrost message")
 
 			// Outbound: Bifrost responses messages -> Bedrock
@@ -7199,7 +7247,7 @@ func TestBedrockToBifrostResponsesResponse_RestoresAliasedToolName(t *testing.T)
 		},
 	}
 
-	converted, err := response.ToBifrostResponsesResponse(ctx)
+	converted, err := response.ToBifrostResponsesResponse(ctx, "")
 	require.NoError(t, err)
 	require.Len(t, converted.Output, 1)
 	require.NotNil(t, converted.Output[0].ResponsesToolMessage)
@@ -7344,7 +7392,7 @@ func TestBedrockToBifrostResponsesResponse_StructuredOutput_FinishReasonStop(t *
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyStructuredOutputToolName, soToolName)
 
-	result, err := response.ToBifrostResponsesResponse(ctx)
+	result, err := response.ToBifrostResponsesResponse(ctx, "")
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.NotNil(t, result.StopReason)
@@ -7386,7 +7434,7 @@ func TestBedrockToBifrostResponsesResponse_StructuredOutput_MixedWithRealTools(t
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyStructuredOutputToolName, soToolName)
 
-	result, err := response.ToBifrostResponsesResponse(ctx)
+	result, err := response.ToBifrostResponsesResponse(ctx, "")
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.NotNil(t, result.StopReason)
@@ -10278,6 +10326,39 @@ func TestBedrockNativeStructuredOutput_ClaudePrefill(t *testing.T) {
 				assertNativeStructuredOutput(t, ctx, out)
 			} else {
 				assertSyntheticStructuredOutput(t, out)
+			}
+		})
+	}
+}
+
+func TestGPTConverseReasoningWithStructuredOutputAndToolChoiceNone(t *testing.T) {
+	const model = "global.openai.gpt-6.2-sol"
+	params := &schemas.ChatParameters{
+		Tools: []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{
+			Name: "get_weather", Parameters: &schemas.ToolFunctionParameters{Type: "object"},
+		}}},
+		Reasoning:  &schemas.ChatReasoning{Effort: schemas.Ptr("medium")},
+		ToolChoice: &schemas.ChatToolChoice{ChatToolChoiceStr: schemas.Ptr("none")},
+	}
+	req := nativeSOChatRequest(model, greetingSchema, params)
+	for _, api := range []string{"chat", "responses"} {
+		t.Run(api, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			var out *bedrock.BedrockConverseRequest
+			var err error
+			if api == "chat" {
+				out, err = bedrock.ToBedrockChatCompletionRequest(ctx, req)
+			} else {
+				out, err = bedrock.ToBedrockResponsesRequest(ctx, req.ToResponsesRequest())
+			}
+			require.NoError(t, err)
+			assertSyntheticStructuredOutput(t, out)
+			require.NotNil(t, out.ToolConfig.ToolChoice)
+			require.NotNil(t, out.ToolConfig.ToolChoice.Tool)
+			require.Equal(t, "bf_so_greeting", out.ToolConfig.ToolChoice.Tool.Name)
+			if out.AdditionalModelRequestFields != nil {
+				_, found := out.AdditionalModelRequestFields.Get("tool_choice")
+				require.False(t, found)
 			}
 		})
 	}
