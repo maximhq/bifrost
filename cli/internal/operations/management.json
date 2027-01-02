@@ -797,7 +797,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       }
     },
     "/api/governance/business-units/{business_unit_id}/access-profile": {
@@ -807,7 +808,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       },
       "post": {
         "operationId": "managementPostGovernanceBusinessUnitsBusinessUnitIdAccessProfile",
@@ -815,7 +817,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       },
       "delete": {
         "operationId": "managementDeleteGovernanceBusinessUnitsBusinessUnitIdAccessProfile",
@@ -823,7 +826,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       }
     },
     "/api/governance/business-units/{business_unit_id}/access-profile/budgets/{budget_id}/override": {
@@ -833,7 +837,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       },
       "delete": {
         "operationId": "managementDeleteGovernanceBusinessUnitsBusinessUnitIdAccessProfileBudgetsBudgetIdOverride",
@@ -841,7 +846,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       }
     },
     "/api/governance/business-units/{business_unit_id}/access-profile/migrate": {
@@ -852,7 +858,8 @@
           "Access Profiles"
         ],
         "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
-        "x-cli-destructive": true
+        "x-cli-destructive": true,
+        "deprecated": true
       }
     },
     "/api/governance/business-units/{business_unit_id}/access-profile/virtual-keys/{vk_id}": {
@@ -862,7 +869,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       }
     },
     "/api/governance/customers/access-profiles": {
@@ -872,7 +880,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       }
     },
     "/api/governance/customers/{customer_id}/access-profile": {
@@ -882,7 +891,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       },
       "post": {
         "operationId": "managementPostGovernanceCustomersCustomerIdAccessProfile",
@@ -890,7 +900,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       },
       "delete": {
         "operationId": "managementDeleteGovernanceCustomersCustomerIdAccessProfile",
@@ -898,7 +909,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       }
     },
     "/api/governance/customers/{customer_id}/access-profile/budgets/{budget_id}/override": {
@@ -908,7 +920,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       },
       "delete": {
         "operationId": "managementDeleteGovernanceCustomersCustomerIdAccessProfileBudgetsBudgetIdOverride",
@@ -916,7 +929,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       }
     },
     "/api/governance/customers/{customer_id}/access-profile/migrate": {
@@ -927,7 +941,8 @@
           "Access Profiles"
         ],
         "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
-        "x-cli-destructive": true
+        "x-cli-destructive": true,
+        "deprecated": true
       }
     },
     "/api/governance/customers/{customer_id}/access-profile/virtual-keys/{vk_id}": {
@@ -937,47 +952,83 @@
         "tags": [
           "Access Profiles"
         ],
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
+      }
+    },
+    "/api/governance/entities/{entity_type}/{entity_id}/access-profile": {
+      "get": {
+        "operationId": "managementGetGovernanceEntitiesEntityTypeEntityIdAccessProfile",
+        "summary": "GET /api/governance/entities/{entity_type}/{entity_id}/access-profile (Enterprise management)",
+        "tags": [
+          "Access Profiles"
+        ],
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+      },
+      "post": {
+        "operationId": "managementPostGovernanceEntitiesEntityTypeEntityIdAccessProfile",
+        "summary": "POST /api/governance/entities/{entity_type}/{entity_id}/access-profile (Enterprise management)",
+        "tags": [
+          "Access Profiles"
+        ],
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+      },
+      "delete": {
+        "operationId": "managementDeleteGovernanceEntitiesEntityTypeEntityIdAccessProfile",
+        "summary": "DELETE /api/governance/entities/{entity_type}/{entity_id}/access-profile (Enterprise management)",
+        "tags": [
+          "Access Profiles"
+        ],
         "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
       }
     },
-    "/api/governance/org-chart/children": {
-      "get": {
-        "operationId": "managementGetGovernanceOrgChartChildren",
-        "summary": "GET /api/governance/org-chart/children (Enterprise management)",
+    "/api/governance/entities/{entity_type}/{entity_id}/access-profile/budgets/{budget_id}/override": {
+      "put": {
+        "operationId": "managementPutGovernanceEntitiesEntityTypeEntityIdAccessProfileBudgetsBudgetIdOverride",
+        "summary": "PUT /api/governance/entities/{entity_type}/{entity_id}/access-profile/budgets/{budget_id}/override (Enterprise management)",
         "tags": [
-          "Governance"
+          "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/orgchart.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+      },
+      "delete": {
+        "operationId": "managementDeleteGovernanceEntitiesEntityTypeEntityIdAccessProfileBudgetsBudgetIdOverride",
+        "summary": "DELETE /api/governance/entities/{entity_type}/{entity_id}/access-profile/budgets/{budget_id}/override (Enterprise management)",
+        "tags": [
+          "Access Profiles"
+        ],
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
       }
     },
-    "/api/governance/org-chart/cycles": {
-      "get": {
-        "operationId": "managementGetGovernanceOrgChartCycles",
-        "summary": "GET /api/governance/org-chart/cycles (Enterprise management)",
+    "/api/governance/entities/{entity_type}/{entity_id}/access-profile/migrate": {
+      "post": {
+        "operationId": "managementPostGovernanceEntitiesEntityTypeEntityIdAccessProfileMigrate",
+        "summary": "POST /api/governance/entities/{entity_type}/{entity_id}/access-profile/migrate (Enterprise management)",
         "tags": [
-          "Governance"
+          "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/orgchart.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "x-cli-destructive": true
       }
     },
-    "/api/governance/org-chart/search": {
-      "get": {
-        "operationId": "managementGetGovernanceOrgChartSearch",
-        "summary": "GET /api/governance/org-chart/search (Enterprise management)",
+    "/api/governance/entities/{entity_type}/{entity_id}/access-profile/virtual-keys/{vk_id}": {
+      "post": {
+        "operationId": "managementPostGovernanceEntitiesEntityTypeEntityIdAccessProfileVirtualKeysVkId",
+        "summary": "POST /api/governance/entities/{entity_type}/{entity_id}/access-profile/virtual-keys/{vk_id} (Enterprise management)",
         "tags": [
-          "Governance"
+          "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/orgchart.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
       }
     },
-    "/api/governance/org-chart/summary": {
+    "/api/governance/entity-access-profiles/{entity_type}": {
       "get": {
-        "operationId": "managementGetGovernanceOrgChartSummary",
-        "summary": "GET /api/governance/org-chart/summary (Enterprise management)",
+        "operationId": "managementGetGovernanceEntityAccessProfilesEntityType",
+        "summary": "GET /api/governance/entity-access-profiles/{entity_type} (Enterprise management)",
         "tags": [
-          "Governance"
+          "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/orgchart.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
       }
     },
     "/api/governance/teams/access-profiles": {
@@ -987,7 +1038,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       }
     },
     "/api/governance/teams/{team_id}/access-profile": {
@@ -997,7 +1049,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       },
       "post": {
         "operationId": "managementPostGovernanceTeamsTeamIdAccessProfile",
@@ -1005,7 +1058,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       },
       "delete": {
         "operationId": "managementDeleteGovernanceTeamsTeamIdAccessProfile",
@@ -1013,7 +1067,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       }
     },
     "/api/governance/teams/{team_id}/access-profile/budgets/{budget_id}/override": {
@@ -1023,7 +1078,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       },
       "delete": {
         "operationId": "managementDeleteGovernanceTeamsTeamIdAccessProfileBudgetsBudgetIdOverride",
@@ -1031,7 +1087,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       }
     },
     "/api/governance/teams/{team_id}/access-profile/migrate": {
@@ -1042,7 +1099,8 @@
           "Access Profiles"
         ],
         "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
-        "x-cli-destructive": true
+        "x-cli-destructive": true,
+        "deprecated": true
       }
     },
     "/api/governance/teams/{team_id}/access-profile/virtual-keys/{vk_id}": {
@@ -1052,7 +1110,8 @@
         "tags": [
           "Access Profiles"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/entityaccessprofiles.go",
+        "deprecated": true
       }
     },
     "/api/governance/users/me": {
@@ -1121,7 +1180,8 @@
         "tags": [
           "Governance"
         ],
-        "x-source": "Enterprise:transports/bifrost-http/handlers/users.go"
+        "x-source": "Enterprise:transports/bifrost-http/handlers/users.go",
+        "deprecated": true
       }
     },
     "/api/governance/users/{user_id}/entity-access-profiles": {
