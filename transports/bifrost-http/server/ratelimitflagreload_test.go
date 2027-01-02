@@ -15,18 +15,18 @@ import (
 	"gorm.io/gorm"
 )
 
-// failReadsAfterTeamWrite is a config store that arms read failures once a team update has
-// written its row, so every read after the write, which is the reload's, fails as configured
-// while the update's own reads and writes go through.
-type failReadsAfterTeamWrite struct {
+// failReadsAfterRateLimitWrite is a config store that arms read failures once an update has
+// written a rate limit, its last write, so every read after it, which is the reload's, fails as
+// configured while the update's own reads and writes go through.
+type failReadsAfterRateLimitWrite struct {
 	configstore.ConfigStore
 	reads *readFailures
 	arm   int32 // reads to fail once armed; below zero, every read
 }
 
-// UpdateTeam writes the team, then arms the read failures.
-func (s *failReadsAfterTeamWrite) UpdateTeam(ctx context.Context, team *configstoreTables.TableTeam, tx ...*gorm.DB) error {
-	if err := s.ConfigStore.UpdateTeam(ctx, team, tx...); err != nil {
+// UpdateRateLimit writes the rate limit, then arms the read failures.
+func (s *failReadsAfterRateLimitWrite) UpdateRateLimit(ctx context.Context, rateLimit *configstoreTables.TableRateLimit, tx ...*gorm.DB) error {
+	if err := s.ConfigStore.UpdateRateLimit(ctx, rateLimit, tx...); err != nil {
 		return err
 	}
 	s.reads.left.Store(s.arm)
@@ -48,14 +48,14 @@ func serveGovernanceRoute(t *testing.T, r *router.Router, method, path, body str
 	return ctx.Response.StatusCode(), append([]byte(nil), ctx.Response.Body()...)
 }
 
-// TestTeamRateLimitFlagUpdateWhoseReloadFailsKeepsTheLiveRecord drives the team update route
-// against the server's own reload: the governance handler's manager is the server, so the update's
-// re-read is ReloadTeam reading the config store and refreshing the live store. Reads fail once
+// TestRecordRateLimitFlagUpdateWhoseReloadFailsKeepsTheLiveRecord drives a team record's update
+// route against the server's own reload: the governance handler's manager is the server, so the
+// update's re-read is ReloadEntity reading the config store and refreshing the live store. Reads fail once
 // the update has written. When they fail past the retries, the route answers saved_not_applied,
 // the database holds the update, and the live record governance charges against keeps the previous
 // cached read flag and caps, whether the update set the flag or omitted it. A read that fails once
 // is retried and the update is applied.
-func TestTeamRateLimitFlagUpdateWhoseReloadFailsKeepsTheLiveRecord(t *testing.T) {
+func TestRecordRateLimitFlagUpdateWhoseReloadFailsKeepsTheLiveRecord(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		created        string
@@ -94,28 +94,30 @@ func TestTeamRateLimitFlagUpdateWhoseReloadFailsKeepsTheLiveRecord(t *testing.T)
 			ctx := context.Background()
 			reads := &readFailures{}
 			reads.install(t, server.Config.ConfigStore.DB())
-			store := &failReadsAfterTeamWrite{ConfigStore: server.Config.ConfigStore, reads: reads, arm: tc.failures}
+			store := &failReadsAfterRateLimitWrite{ConfigStore: server.Config.ConfigStore, reads: reads, arm: tc.failures}
 			server.Config.ConfigStore = store
-			h, err := handlers.NewGovernanceHandler(server, store, server.Config.LiveStore, nil, nil, nil, nil)
+			h, err := handlers.NewGovernanceHandler(server, store, server.Config.LiveStore, nil, nil, nil)
 			require.NoError(t, err)
 			r := router.New()
 			h.RegisterRoutes(r)
 
-			status, body := serveGovernanceRoute(t, r, fasthttp.MethodPost, "/api/governance/teams", `{"name":"platform","rate_limit":`+tc.created+`}`)
-			require.Equal(t, fasthttp.StatusOK, status, "%s", body)
+			status, body := serveGovernanceRoute(t, r, fasthttp.MethodPost, "/api/governance/entities/team", `{"name":"platform","rate_limit":`+tc.created+`}`)
+			require.Equal(t, fasthttp.StatusCreated, status, "%s", body)
 			var created struct {
-				Team struct {
-					ID          string  `json:"id"`
-					RateLimitID *string `json:"rate_limit_id"`
-				} `json:"team"`
+				Entity struct {
+					ID        string `json:"id"`
+					RateLimit *struct {
+						ID string `json:"id"`
+					} `json:"rate_limit"`
+				} `json:"entity"`
 			}
 			require.NoError(t, json.Unmarshal(body, &created))
-			require.NotNil(t, created.Team.RateLimitID, "%s", body)
-			rateLimitID := *created.Team.RateLimitID
+			require.NotNil(t, created.Entity.RateLimit, "%s", body)
+			rateLimitID := created.Entity.RateLimit.ID
 			before, ok := server.Config.LiveStore.Collections.RateLimits.Get(rateLimitID)
 			require.True(t, ok, "the created limit is live")
 
-			status, body = serveGovernanceRoute(t, r, fasthttp.MethodPut, "/api/governance/teams/"+created.Team.ID, `{"rate_limit":`+tc.update+`}`)
+			status, body = serveGovernanceRoute(t, r, fasthttp.MethodPut, "/api/governance/entities/team/"+created.Entity.ID, `{"rate_limit":`+tc.update+`}`)
 			reads.left.Store(0)
 			require.Equal(t, tc.wantStatus, status, "%s", body)
 			if tc.wantStatus != fasthttp.StatusOK {

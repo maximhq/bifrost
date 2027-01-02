@@ -26,6 +26,11 @@ func (pricingOverrideTestGovernanceManager) GetGovernanceData(ctx context.Contex
 	return nil
 }
 
+// EntitiesInMemory reports no memory: the fake holds no records.
+func (pricingOverrideTestGovernanceManager) EntitiesInMemory(context.Context, string) ([]configstoreTables.TableEntity, []configstoreTables.TableEntityLink, bool) {
+	return nil, nil, false
+}
+
 // OverlayLiveUsage changes nothing: the fake has no governance store.
 func (pricingOverrideTestGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
 	return false
@@ -44,26 +49,6 @@ func (pricingOverrideTestGovernanceManager) ReloadVirtualKey(context.Context, st
 
 // RemoveVirtualKey does nothing.
 func (pricingOverrideTestGovernanceManager) RemoveVirtualKey(context.Context, string) error {
-	return nil
-}
-
-// ReloadTeam reloads nothing.
-func (pricingOverrideTestGovernanceManager) ReloadTeam(context.Context, string, ...livestore.RefreshOption) error {
-	return nil
-}
-
-// RemoveTeam does nothing.
-func (pricingOverrideTestGovernanceManager) RemoveTeam(context.Context, string) error {
-	return nil
-}
-
-// ReloadCustomer reloads nothing.
-func (pricingOverrideTestGovernanceManager) ReloadCustomer(context.Context, string, ...livestore.RefreshOption) error {
-	return nil
-}
-
-// RemoveCustomer does nothing.
-func (pricingOverrideTestGovernanceManager) RemoveCustomer(context.Context, string) error {
 	return nil
 }
 
@@ -218,4 +203,24 @@ func TestUpdatePricingOverride_CacheCreationAbove12hrFields(t *testing.T) {
 
 func (pricingOverrideTestGovernanceManager) ModelConfigIndexKey(model string, provider *string) string {
 	return governance.CanonicalModelConfigName(model, provider)
+}
+
+// ReloadEntity is a no-op: these tests write no entity records.
+func (m pricingOverrideTestGovernanceManager) ReloadEntity(context.Context, string, string, ...livestore.RefreshOption) error {
+	return nil
+}
+
+// ReloadEntityGraph is a no-op: these tests change no entity graph.
+func (m pricingOverrideTestGovernanceManager) ReloadEntityGraph(context.Context, ...livestore.RefreshOption) error {
+	return nil
+}
+
+// RemoveEntityLink is a no-op: these tests delete no entity links.
+func (m pricingOverrideTestGovernanceManager) RemoveEntityLink(context.Context, string, string, string) error {
+	return nil
+}
+
+// RemoveEntity is a no-op: these tests delete no entity records.
+func (m pricingOverrideTestGovernanceManager) RemoveEntity(context.Context, string, string) error {
+	return nil
 }
