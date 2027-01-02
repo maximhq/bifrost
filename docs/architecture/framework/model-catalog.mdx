@@ -56,6 +56,44 @@ The Model Catalog maintains a pool of available models for each provider, popula
 - **Provider Discovery**: Finding all providers that support a specific model with intelligent cross-provider resolution (OpenRouter, Vertex, Groq, Bedrock)
 - **Model Validation**: Checking if a model is allowed for a provider based on allowed models lists (supports provider-prefixed entries)
 
+#### Capability scores on list models
+
+The model catalog can add independent capability scores from [Artificial Analysis](https://artificialanalysis.ai) to every model returned by `GET /v1/models` and `GET /v1/models/{model}`. The feature is off by default. Turn it on by setting an Artificial Analysis API key in the framework settings: in config.json, through the config API, or under **Model Settings** in the UI. A key saved through the API or UI applies without a restart.
+
+```json
+{
+  "framework": {
+    "pricing": {
+      "artificial_analysis_api_key": "env.ARTIFICIAL_ANALYSIS_API_KEY",
+      "capability_scores_sync_interval": 21600
+    }
+  }
+}
+```
+
+Scored models then carry a `benchmarks` object:
+
+```json
+{
+  "id": "openai/gpt-4o",
+  "benchmarks": {
+    "intelligence": 41.2,
+    "coding": 33.0,
+    "agentic": 28.4,
+    "source": "artificialanalysis.ai"
+  }
+}
+```
+
+- Scores are on the publisher's own scale and always name their `source`; compare them only with scores from the same source.
+- The indices are per model, so every provider serving a model reports the same values. Output speed is not reported: the publisher measures it on one provider endpoint, and it would be wrong for the other providers serving the model.
+- An index the publisher has not measured is omitted, never reported as `0`. Models without a score row have no `benchmarks` field.
+- The catalog's sync worker fetches the scores when the gateway starts, then every `capability_scores_sync_interval` seconds (default 6 hours, minimum 1 hour, maximum 365 days). The fetch runs in the background, so a list-models request never waits on it; a list call made before the first fetch lands has no scores yet. A failed fetch, or one returning fewer than 64 models (a partial walk included), keeps the stored scores. A partial walk of at least 64 models (a later page failed, or the page bound cut it short) updates the models it read, leaves the others as they are, and is retried after an hour. Stored scores are not kept forever: a model's score expires four intervals after the last fetch that returned it (24 hours at the default interval), after which the model is listed without `benchmarks` until a fetch returns it again.
+- One fetch reads every page of the score catalog, a handful of requests, and each gateway node fetches on its own. On the Free tier (100 requests per 24 hours, shared by all keys of the user or organization), keep the interval long enough for the number of nodes you run.
+- If the key's tier does not cover the full endpoint, the catalog falls back to the free endpoint, which serves the same indices.
+- The key goes only to `artificialanalysis.ai`: a redirect to another host is refused. A literal key is encrypted at rest when encryption is on, and the config API returns it redacted.
+- Without the key, no request is sent to Artificial Analysis and the field is absent. Removing the key drops the stored scores.
+
 ### **4. Intelligent Cache Cost Handling**
 
 It integrates with semantic caching to provide accurate cost calculations:

@@ -78,6 +78,16 @@ type Config struct {
 	// default spec. Like LiveModelsSyncInterval, nothing in this package acts on
 	// it; the HTTP server reads it.
 	OpenAPIURL *string `json:"openapi_url,omitempty"`
+
+	// ArtificialAnalysisAPIKey turns on the Artificial Analysis capability scores
+	// on /v1/models: while it is set the sync worker fetches the scores every
+	// CapabilityScoresSyncInterval. Nil or empty sends nothing to Artificial
+	// Analysis and lists no scores.
+	ArtificialAnalysisAPIKey *schemas.SecretVar `json:"artificial_analysis_api_key,omitempty"`
+	// CapabilityScoresSyncInterval is how often the scores are refreshed, in
+	// seconds. Nil uses DefaultCapabilityScoresSyncInterval; the minimum is
+	// MinimumCapabilityScoresSyncIntervalSec.
+	CapabilityScoresSyncInterval *int64 `json:"capability_scores_sync_interval,omitempty"` // seconds
 }
 
 // Type re-exports so external callers can continue importing the legacy

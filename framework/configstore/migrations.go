@@ -651,6 +651,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_batch_jobs_target_model_column"}, run: migrationAddBatchJobsTargetModelColumn},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 	{IDs: []string{safeguardThresholdsMigrationID}, run: migrateSafeguardThresholdColumns},
+	{IDs: []string{"add_framework_config_capability_scores_columns"}, run: migrationAddFrameworkConfigCapabilityScoresColumns},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -19664,4 +19665,42 @@ func safeguardThresholdColumnsMigration(logger schemas.Logger) *migrator.Migrati
 			return dropColumnIfExists(tx, logger, &tables.TableClientConfig{}, "safeguards_classifier_threshold")
 		},
 	}
+}
+
+// migrationAddFrameworkConfigCapabilityScoresColumns adds the Artificial Analysis
+// API key, the capability scores sync interval and the encryption status to
+// framework_configs. Existing rows have no key, so the scores stay off.
+func migrationAddFrameworkConfigCapabilityScoresColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_framework_config_capability_scores_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	fields := []string{"ArtificialAnalysisAPIKey", "CapabilityScoresSyncInterval", "EncryptionStatus"}
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, field := range fields {
+				if err := addColumnIfNotExists(tx, logger, &tables.TableFrameworkConfig{}, field); err != nil {
+					return fmt.Errorf("add %s column to framework_configs: %w", field, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			for _, field := range fields {
+				if err := dropColumnIfExists(tx, logger, &tables.TableFrameworkConfig{}, field); err != nil {
+					return fmt.Errorf("drop %s column from framework_configs: %w", field, err)
+				}
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
 }

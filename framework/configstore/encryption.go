@@ -184,6 +184,13 @@ func (s *RDBConfigStore) EncryptPlaintextRows(ctx context.Context) error {
 	}
 	totalEncrypted += count
 
+	// framework_configs (Artificial Analysis API key)
+	count, err = s.encryptPlaintextFrameworkConfig(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to encrypt framework config: %w", err)
+	}
+	totalEncrypted += count
+
 	if totalEncrypted > 0 && s.logger != nil {
 		s.logger.Info(fmt.Sprintf("encrypted %d plaintext rows across all tables", totalEncrypted))
 	}
@@ -547,4 +554,20 @@ func (s *RDBConfigStore) encryptPlaintextRelays(ctx context.Context) (int, error
 		}
 	}
 	return count, nil
+}
+
+// encryptPlaintextFrameworkConfig re-saves a framework_configs row that holds an
+// Artificial Analysis API key with plaintext encryption status. The
+// TableFrameworkConfig.BeforeSave hook encrypts the key.
+func (s *RDBConfigStore) encryptPlaintextFrameworkConfig(ctx context.Context) (int, error) {
+	where := "(encryption_status = ? OR encryption_status IS NULL OR encryption_status = '') AND artificial_analysis_api_key IS NOT NULL AND artificial_analysis_api_key != ''"
+	var ids []uint
+	if err := s.DB().WithContext(ctx).
+		Model(&tables.TableFrameworkConfig{}).
+		Where(where, encryptionStatusPlainText).
+		Pluck("id", &ids).Error; err != nil {
+		return 0, err
+	}
+	return encryptClaimedRows(ctx, s, ids, where+" AND id = ?",
+		func(r *tables.TableFrameworkConfig) string { return r.EncryptionStatus })
 }
