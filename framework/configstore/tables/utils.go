@@ -140,6 +140,25 @@ func RollingResetDue(anchor, lastReset, target time.Time, duration time.Duration
 	return target.After(anchor) || anchor.Sub(lastReset) >= duration
 }
 
+// rollingWindowEnded reports whether a window last reset at lastReset has already run out at now on its
+// rolling schedule, judged as the reset path judges it: a duration that is "never", unparseable or
+// non-positive has no end. anchor falls back to lastReset when it is unset, as the reset path's does, and
+// also when it is later than now, as on a row written by a node whose clock runs ahead: RollingWindowStart
+// returns such an anchor itself, which would read a window still open since lastReset as ended.
+func rollingWindowEnded(duration string, anchor, lastReset, now time.Time) bool {
+	if IsNeverResetDuration(duration) {
+		return false
+	}
+	d, err := ParseDuration(duration)
+	if err != nil || d <= 0 {
+		return false
+	}
+	if anchor.IsZero() || anchor.After(now) {
+		anchor = lastReset
+	}
+	return RollingResetDue(anchor, lastReset, RollingWindowStart(anchor, d, now), d)
+}
+
 // CountCalendarPeriods returns how many calendar-period boundaries the interval
 // (from, to] crosses for the given duration suffix. It counts exactly the
 // boundaries GetCalendarPeriodStart would produce, so "d" counts UTC days, "w"

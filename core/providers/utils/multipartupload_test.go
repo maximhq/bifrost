@@ -73,6 +73,48 @@ func TestNewMultipartFileUploadUnknownSize(t *testing.T) {
 	}
 }
 
+// TestNewMultipartFileUploadWithType asserts the file part carries the given Content-Type, the
+// body still has its declared length and parses back to the same file, and a type with CR or LF,
+// which would inject a part header, is refused.
+func TestNewMultipartFileUploadWithType(t *testing.T) {
+	file := []byte("%PDF-1.7 sample")
+	upload, err := NewMultipartFileUploadWithType(nil, "file", "report.pdf", "application/pdf", schemas.NewBytesBodySource(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(upload.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := upload.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(body) != upload.Size {
+		t.Fatalf("body is %d bytes, Size says %d", len(body), upload.Size)
+	}
+	_, params, err := mime.ParseMediaType(upload.ContentType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, err := multipart.NewReader(bytes.NewReader(body), params["boundary"]).NextPart()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if part.FormName() != "file" || part.FileName() != "report.pdf" {
+		t.Errorf("file part is %s/%s, want file/report.pdf", part.FormName(), part.FileName())
+	}
+	if ct := part.Header.Get("Content-Type"); ct != "application/pdf" {
+		t.Errorf("file part Content-Type = %q, want application/pdf", ct)
+	}
+	if got, _ := io.ReadAll(part); !bytes.Equal(got, file) {
+		t.Errorf("file part = %q, want %q", got, file)
+	}
+
+	if _, err := NewMultipartFileUploadWithType(nil, "file", "f", "text/plain\r\nX-Injected: 1", schemas.NewBytesBodySource(file)); err == nil {
+		t.Fatal("want an error for a content type with CR or LF")
+	}
+}
+
 type unknownSizeSource struct{}
 
 func (unknownSizeSource) Size() int64 { return -1 }

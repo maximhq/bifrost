@@ -29,6 +29,7 @@ Write models as `provider/model` to pick the provider explicitly. Switching prov
 | [Perplexity](/providers/supported-providers/perplexity#3-decisions) | `perplexity/pplx-decider-v1.1-27b`, `perplexity/pplx-decider-v1-27b` | `/v1/decisions` | Yes |
 | [Baseten](/providers/supported-providers/baseten#6-decisions) | `baseten/decision-models/baseten-joey-2b-latest`, `baseten/decision-models/baseten-elephant-9b-latest`, `baseten/decision-models/baseten-mammoth-27b-latest` | `/v1/decisions` | Yes, inline |
 | [Gemini](/providers/supported-providers/gemini#12-decisions) | `gemini/gemini-decision-1` | `/v1/decisions` | Yes, plus audio, video, and PDF [files](#files) |
+| [Vertex](/providers/supported-providers/vertex#decisions) | `vertex/gemini-decision-2` | `/v1/decisions` | Yes, plus audio, video, and PDF [files](#files), including `gs://` URIs |
 | [Fireworks](/providers/supported-providers/fireworks#5-decisions-rune) | `fireworks/accounts/fireworks/models/rune` | `/v1/decisions` | No |
 | [Ollama](/providers/supported-providers/ollama#6-decisions) | `ollama/nimble`, `ollama/clef-flash`, `ollama/tev1:0.8b` | `/v1/decisions` | Yes, base64 only |
 | [Azure](/providers/supported-providers/azure#10-decisions) | `azure/Microsoft-Decision-1` (a key alias maps it to your deployment) | `/v1/decisions` | No |
@@ -164,7 +165,7 @@ Send a PDF, an audio clip, or a video as an `input_file` part. Its `mime_type` i
 | Field | Holds |
 |-------|-------|
 | `data` | The file, base64-encoded (plain base64, not a data URL) |
-| `url` | An HTTPS URL, or a Gemini Files API URI, the model fetches it from |
+| `url` | An HTTPS URL, a Gemini Files API URI (Gemini), or a `gs://` Cloud Storage URI (Vertex), the model fetches it from |
 | `name` | The name of a file part in a multipart request, as for [images by reference](#images-by-reference) above. Use it for large files, which then travel as raw bytes instead of base64 |
 
 ```json
@@ -181,9 +182,9 @@ Send a PDF, an audio clip, or a video as an `input_file` part. Its `mime_type` i
 ]
 ```
 
-- For Gemini, `detail` sets video or PDF resolution (`low`, `medium`, `high`, or `auto`). Leave it out for audio.
+- For Gemini and Vertex, `detail` sets video or PDF resolution (`low`, `medium`, `high`, or `auto`). Leave it out for audio.
 - Images are always sent as `input_image`. An `input_file` with an `image/*` type is rejected with `400`.
-- Only [Gemini](/providers/supported-providers/gemini#12-decisions) reads files. Every other provider rejects a file with a `400`, so a [fallback](#fallbacks) can serve the request.
+- Only [Gemini](/providers/supported-providers/gemini#12-decisions) and [Vertex](/providers/supported-providers/vertex#decisions) read files. Every other provider rejects a file with a `400`, so a [fallback](#fallbacks) can serve the request.
 
 ```bash
 curl http://localhost:8080/v1/decisions \
@@ -217,9 +218,9 @@ Put `processing` on the `input_file` inside `input[].content[]`. It works with i
 }
 ```
 
-Page numbers start at 1 and include both endpoints. Omit `processing` to keep Gemini's defaults. An options object defaults to `type: "static"`. For audio or video, use `"processing": {"start_offset": "1.5s", "end_offset": "4s"}`. Video also accepts `fps` and `content_layers` inside `processing`. See [Gemini Decisions](/providers/supported-providers/gemini#12-decisions) for the complete mapping.
+Page numbers start at 1 and include both endpoints. Vertex takes the same `processing` options. Omit `processing` to keep Gemini's defaults. An options object defaults to `type: "static"`. For audio or video, use `"processing": {"start_offset": "1.5s", "end_offset": "4s"}`. Video also accepts `fps` and `content_layers` inside `processing`. See [Gemini Decisions](/providers/supported-providers/gemini#12-decisions) for the complete mapping.
 
-**Structured data**: an object, sent to System One models (TypeSafe, Clef, Perplexity, Baseten, Ollama, Azure, Databricks, vLLM, SGLang, Laya, Nimble) as is, and to OpenAI and Gemini as JSON text.
+**Structured data**: an object, sent to System One models (TypeSafe, Clef, Perplexity, Baseten, Ollama, Azure, Databricks, vLLM, SGLang, Laya, Nimble) as is, and to OpenAI, Gemini, and Vertex as JSON text.
 
 ```json
 "input": { "ticket_id": 4812, "message": "I was double charged.", "plan": "pro" }
@@ -313,7 +314,7 @@ Bifrost rejects these with a `400` before calling any provider:
 - A `choice` question with no `choices`
 - Two questions with the same `name`
 
-The number of score levels is checked by each provider (TypeSafe, Azure and Databricks accept 2-10, Perplexity and Baseten 1-10, Gemini 2-255).
+The number of score levels is checked by each provider (TypeSafe, Azure and Databricks accept 2-10, Perplexity and Baseten 1-10, Gemini and Vertex 2-255).
 
 An input part one model cannot read fails only that attempt, so a fallback can still serve it. If every attempt fails, you get the first attempt's error.
 

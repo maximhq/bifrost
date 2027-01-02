@@ -45,6 +45,7 @@ import (
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/mcpdiscovery"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/framework/warp"
 	"github.com/prometheus/client_golang/prometheus"
@@ -3178,6 +3179,58 @@ func TestApplyBasePath(t *testing.T) {
 
 	s = &BifrostHTTPServer{BasePath: "no-slash", Config: &lib.Config{}}
 	assert.Error(t, s.ApplyBasePath())
+}
+
+// TestReloadFrameworkConfigRunsOneAtATime checks that a framework settings reload holds its lock from
+// the re-read of the stored row until the catalog has applied the settings, and releases it
+// afterwards, so a reload that read an older row cannot apply it after a newer one.
+func TestReloadFrameworkConfigRunsOneAtATime(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	file := filepath.Join(t.TempDir(), "empty.json")
+	require.NoError(t, os.WriteFile(file, []byte("{}"), 0o600))
+
+	cfg := libtest.Config(t, nil, nil)
+	require.NoError(t, cfg.ConfigStore.UpdateFrameworkConfig(ctx, &configstoreTables.TableFrameworkConfig{
+		PricingURL:             new("file://" + file),
+		ModelParametersURL:     new("file://" + file),
+		LiveModelsSyncInterval: new(int64(0)),
+	}))
+	ds, err := datasheet.New(nil, cfg.LiveStore, noopTestLogger{}, datasheet.Config{})
+	require.NoError(t, err)
+	catalog, err := modelcatalog.NewTestCatalogWithDatasheet(ds)
+	require.NoError(t, err)
+	cfg.ModelCatalog = catalog
+	server := &BifrostHTTPServer{Config: cfg}
+
+	var read, applied atomic.Bool
+	db := cfg.ConfigStore.DB()
+	const callback = "test:framework_settings_read_holds_the_reload_lock"
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table != "framework_configs" {
+			return
+		}
+		read.Store(true)
+		if server.syncConfigMu.TryLock() {
+			server.syncConfigMu.Unlock()
+			t.Error("the lock is held while the reload re-reads the stored settings")
+		}
+	}))
+	t.Cleanup(func() { _ = db.Callback().Query().Remove(callback) })
+	catalog.SetAfterSyncHook(func(context.Context) {
+		applied.Store(true)
+		assert.False(t, server.syncConfigMu.TryLock(), "the lock is held while the catalog applies the settings")
+	})
+
+	require.NoError(t, server.ReloadFrameworkConfig(ctx))
+	require.True(t, read.Load(), "the reload re-reads the stored settings")
+	require.True(t, applied.Load(), "the catalog applies the settings before the reload returns")
+	require.Equal(t, "file://"+file, *cfg.FrameworkSettings().Pricing.PricingURL)
+	require.True(t, server.syncConfigMu.TryLock(), "the lock is released afterwards")
+	server.syncConfigMu.Unlock()
 }
 
 // clientConfigOnlyStore serves a fixed client config to ReloadClientConfig.

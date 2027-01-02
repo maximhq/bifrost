@@ -1633,7 +1633,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		// keeps it; every other provider strips it fail-closed via Diagnostics=false.
 		const body = `{"model":"claude-opus-4-7","diagnostics":{"previous_message_id":null}}`
 		// Anthropic keeps it.
-		result, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Anthropic, "claude-opus-4-7")
+		result, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Anthropic, "claude-opus-4-7", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1642,7 +1642,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		}
 		// Azure, Bedrock, Vertex strip it.
 		for _, provider := range []schemas.ModelProvider{schemas.Azure, schemas.Bedrock, schemas.Vertex} {
-			result, err := StripUnsupportedFieldsFromRawBody([]byte(body), provider, "claude-opus-4-7")
+			result, err := StripUnsupportedFieldsFromRawBody([]byte(body), provider, "claude-opus-4-7", false)
 			if err != nil {
 				t.Fatalf("unexpected error for %s: %v", provider, err)
 			}
@@ -1657,7 +1657,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		// supported providers retain it for Sonnet 5 / Opus 4.7+ / Fable only.
 		const body = `{"model":"claude-opus-4-8","safeguards":{"check":"auto_mode"}}`
 		const haikuBody = `{"model":"claude-haiku-4-5","safeguards":{"check":"auto_mode"}}`
-		result, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Anthropic, "claude-opus-4-8")
+		result, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Anthropic, "claude-opus-4-8", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1665,7 +1665,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			t.Errorf("expected safeguards to be kept for Anthropic, got: %s", string(result))
 		}
 		// Anthropic direct is model-gated too: haiku is outside the auto-mode set.
-		result, err = StripUnsupportedFieldsFromRawBody([]byte(haikuBody), schemas.Anthropic, "claude-haiku-4-5")
+		result, err = StripUnsupportedFieldsFromRawBody([]byte(haikuBody), schemas.Anthropic, "claude-haiku-4-5", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1675,7 +1675,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		// Cloud surfaces retain safeguards on supported models with the required beta.
 		for _, provider := range []schemas.ModelProvider{schemas.Azure, schemas.Bedrock, schemas.BedrockMantle, schemas.Vertex} {
 			for _, b := range []string{body, haikuBody} {
-				result, err := StripUnsupportedFieldsFromRawBody([]byte(b), provider, "")
+				result, err := StripUnsupportedFieldsFromRawBody([]byte(b), provider, "", false)
 				if err != nil {
 					t.Fatalf("unexpected error for %s: %v", provider, err)
 				}
@@ -1700,7 +1700,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			"cache_control":{"type":"ephemeral","ttl":"5m","scope":"user"},
 			"output_config":{"task_budget":{"type":"tokens","total":20000}}
 		}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1720,7 +1720,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		// clear_tool_uses/clear_thinking (ContextEditing:true) edits. Re-enabled
 		// 2026-05-01 (see core/providers/anthropic/types.go:153-168).
 		input := []byte(`{"model":"claude-sonnet-4-6","context_management":{"edits":[{"type":"` + string(ContextManagementEditTypeCompact) + `"},{"type":"` + string(ContextManagementEditTypeClearToolUses) + `"}]}}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Vertex, "claude-sonnet-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Vertex, "claude-sonnet-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1732,7 +1732,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 	t.Run("anthropic_keeps_context_management_per_edit_type", func(t *testing.T) {
 		// Anthropic supports context_management; compact edits are kept, clear edits are also kept.
 		input := []byte(`{"model":"claude-sonnet-4-6","context_management":{"edits":[{"type":"` + string(ContextManagementEditTypeCompact) + `"},{"type":"` + string(ContextManagementEditTypeClearToolUses) + `"}]}}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1750,7 +1750,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			"mcp_servers":[{"type":"url","url":"u","name":"n"}],
 			"tools":[{"name":"t1","strict":true,"input_examples":[{"input":{"a":1}}],"cache_control":{"type":"ephemeral","scope":"user"}}]
 		}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Vertex, "claude-sonnet-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Vertex, "claude-sonnet-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1764,6 +1764,31 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		}
 	})
 
+	t.Run("vertex_keeps_strict_on_a_key_opted_in_to_structured_outputs", func(t *testing.T) {
+		// Vertex serves strict tool use under the structured_outputs partner feature, for Claude 4.5+.
+		input := []byte(`{"tools":[{"name":"t1","strict":true,"input_examples":[{"input":{"a":1}}]}]}`)
+		for model, want := range map[string]bool{"claude-sonnet-4-6": true, "claude-haiku-5-5": true, "claude-opus-4-1": false} {
+			result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Vertex, model, true)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := providerUtils.JSONFieldExists(result, "tools.0.strict"); got != want {
+				t.Errorf("%s: tools.0.strict kept = %v, want %v; got %s", model, got, want, string(result))
+			}
+			if providerUtils.JSONFieldExists(result, "tools.0.input_examples") {
+				t.Errorf("%s: the opt-in must not keep other unsupported tool fields; got %s", model, string(result))
+			}
+		}
+		// The opt-in exists only on Vertex keys; Mantle never serves strict.
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.BedrockMantle, "claude-opus-4-8", false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if providerUtils.JSONFieldExists(result, "tools.0.strict") {
+			t.Errorf("expected strict stripped on Bedrock Mantle, got %s", string(result))
+		}
+	})
+
 	t.Run("bedrock_mantle_strips_strict_keeps_input_examples", func(t *testing.T) {
 		// Mantle's native Anthropic surface rejects the structured-outputs beta:
 		// tools[].strict 400s with "tools.0.custom.strict: Extra inputs are not
@@ -1772,7 +1797,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			"model":"claude-opus-4-8",
 			"tools":[{"name":"t1","strict":false,"input_examples":[{"input":{"a":1}}]}]
 		}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.BedrockMantle, "claude-opus-4-8")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.BedrockMantle, "claude-opus-4-8", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1793,7 +1818,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			"model":"claude-opus-4-6",
 			"tools":[{"name":"t1","input_examples":[{"input":{"a":1}}],"defer_loading":true,"allowed_callers":["direct"]}]
 		}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1811,7 +1836,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		// Model gate: fast-mode is Opus 4.6 only per docs. Even on Anthropic
 		// direct where FastMode=true, targeting a different model must strip.
 		input := []byte(`{"model":"claude-sonnet-4-6","speed":"fast"}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1823,7 +1848,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 	t.Run("anthropic_direct_is_noop", func(t *testing.T) {
 		// Anthropic supports everything — body should survive untouched.
 		input := []byte(`{"model":"claude-opus-4-6","speed":"fast","mcp_servers":[{"type":"url","url":"u","name":"n"}],"container":{"id":"c"},"tools":[{"name":"t","defer_loading":true,"input_examples":[{"input":{"a":1}}]}]}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-opus-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-opus-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1842,7 +1867,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			"system":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","scope":"user"}}],
 			"messages":[{"role":"user","content":[{"type":"text","text":"q","cache_control":{"type":"ephemeral","scope":"global"}}]}]
 		}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1855,7 +1880,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 
 	t.Run("unknown_provider_is_safe_noop", func(t *testing.T) {
 		input := []byte(`{"model":"claude-opus-4-6","speed":"fast"}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.ModelProvider("custom"), "claude-opus-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.ModelProvider("custom"), "claude-opus-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1868,7 +1893,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		// Skills=false provider (Bedrock), ContainerBasic=true.
 		// skills:[] is a caller oversight — strip the empty key, preserve container.
 		input := []byte(`{"model":"claude-opus-4-6","container":{"id":"c-1","skills":[]}}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1883,7 +1908,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 	t.Run("container_nonempty_skills_drops_whole_container", func(t *testing.T) {
 		// Non-empty skills signals caller intent; provider doesn't support — drop container.
 		input := []byte(`{"model":"claude-opus-4-6","container":{"id":"c-1","skills":[{"skill_id":"s","type":"anthropic"}]}}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Bedrock, "claude-opus-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1896,7 +1921,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 		// On Anthropic direct (Skills=true), the empty skills array must be preserved
 		// as-is — our strip logic only fires when !features.Skills.
 		input := []byte(`{"model":"claude-opus-4-6","container":{"id":"c-1","skills":[]}}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-opus-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-opus-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1917,7 +1942,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 				{"type":"advisor_20260301","name":"advisor","model":"anthropic/claude-opus-4-7"}
 			]
 		}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1937,7 +1962,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			"model":"claude-sonnet-4-6",
 			"tools":[{"type":"advisor_20260301","name":"advisor","model":"claude-opus-4-7"}]
 		}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1954,7 +1979,7 @@ func TestStripUnsupportedFieldsFromRawBody(t *testing.T) {
 			"model":"claude-sonnet-4-6",
 			"tools":[{"type":"advisor_20260301","name":"advisor","model":"some-namespace/custom-model"}]
 		}`)
-		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6")
+		result, err := StripUnsupportedFieldsFromRawBody(input, schemas.Anthropic, "claude-sonnet-4-6", false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1976,7 +2001,7 @@ func TestStripUnsupportedAnthropicFields_DiagnosticsGating(t *testing.T) {
 			Model:       "claude-opus-4-7",
 			Diagnostics: &AnthropicDiagnostics{PreviousMessageID: nil},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-7")
+		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-7", false)
 		if req.Diagnostics == nil {
 			t.Error("expected diagnostics preserved for Anthropic")
 		}
@@ -1988,7 +2013,7 @@ func TestStripUnsupportedAnthropicFields_DiagnosticsGating(t *testing.T) {
 				Model:       "claude-opus-4-7",
 				Diagnostics: &AnthropicDiagnostics{PreviousMessageID: nil},
 			}
-			stripUnsupportedAnthropicFields(req, provider, "claude-opus-4-7")
+			stripUnsupportedAnthropicFields(req, provider, "claude-opus-4-7", false)
 			if req.Diagnostics != nil {
 				t.Errorf("expected diagnostics stripped for %s", provider)
 			}
@@ -2010,7 +2035,7 @@ func TestStripUnsupportedAnthropicFields_ContainerSkillsGating(t *testing.T) {
 				},
 			},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Bedrock, "claude-opus-4-6")
+		stripUnsupportedAnthropicFields(req, schemas.Bedrock, "claude-opus-4-6", false)
 		if req.Container == nil {
 			t.Fatalf("expected container preserved (bare form valid with empty skills), got nil")
 		}
@@ -2029,7 +2054,7 @@ func TestStripUnsupportedAnthropicFields_ContainerSkillsGating(t *testing.T) {
 				},
 			},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Bedrock, "claude-opus-4-6")
+		stripUnsupportedAnthropicFields(req, schemas.Bedrock, "claude-opus-4-6", false)
 		if req.Container != nil {
 			t.Errorf("expected whole container dropped for non-empty skills on Skills=false, got %v", req.Container)
 		}
@@ -2045,7 +2070,7 @@ func TestStripUnsupportedAnthropicFields_ContainerSkillsGating(t *testing.T) {
 				},
 			},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-6")
+		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-6", false)
 		if req.Container == nil || req.Container.ContainerObject == nil {
 			t.Fatalf("expected container preserved on Skills=true provider, got %v", req.Container)
 		}
@@ -2068,7 +2093,7 @@ func TestStripUnsupportedAnthropicFields_ToolSearchGating(t *testing.T) {
 				{Name: "search", DeferLoading: schemas.Ptr(true)},
 			},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Vertex, "claude-sonnet-4-5")
+		stripUnsupportedAnthropicFields(req, schemas.Vertex, "claude-sonnet-4-5", false)
 		if req.Tools[0].DeferLoading == nil || !*req.Tools[0].DeferLoading {
 			t.Errorf("expected defer_loading to survive for Vertex (ToolSearch=true), got %v", req.Tools[0].DeferLoading)
 		}
@@ -2083,7 +2108,7 @@ func TestStripUnsupportedAnthropicFields_ToolSearchGating(t *testing.T) {
 				{Name: "search", DeferLoading: schemas.Ptr(true)},
 			},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Bedrock, "claude-sonnet-4-5")
+		stripUnsupportedAnthropicFields(req, schemas.Bedrock, "claude-sonnet-4-5", false)
 		if req.Tools[0].DeferLoading == nil || !*req.Tools[0].DeferLoading {
 			t.Errorf("expected defer_loading to survive for Bedrock (ToolSearch=true via InvokeModel routing), got %v", req.Tools[0].DeferLoading)
 		}
@@ -2095,7 +2120,7 @@ func TestStripUnsupportedAnthropicFields_ToolSearchGating(t *testing.T) {
 			Model: "claude-opus-5.5",
 			Tools: []AnthropicTool{{Name: "search", DeferLoading: schemas.Ptr(true)}},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.GithubCopilot, "claude-opus-5.5")
+		stripUnsupportedAnthropicFields(req, schemas.GithubCopilot, "claude-opus-5.5", false)
 		if req.Tools[0].DeferLoading == nil || !*req.Tools[0].DeferLoading {
 			t.Errorf("expected defer_loading to survive for GitHub Copilot, got %v", req.Tools[0].DeferLoading)
 		}
@@ -2147,7 +2172,7 @@ func TestStripUnsupportedAnthropicFields_StrictGating(t *testing.T) {
 				Model: "claude-opus-4-8",
 				Tools: []AnthropicTool{{Name: "t1", Strict: schemas.Ptr(strict)}},
 			}
-			stripUnsupportedAnthropicFields(req, schemas.BedrockMantle, "claude-opus-4-8")
+			stripUnsupportedAnthropicFields(req, schemas.BedrockMantle, "claude-opus-4-8", false)
 			if req.Tools[0].Strict != nil {
 				t.Errorf("expected strict cleared for Bedrock Mantle, got %v", *req.Tools[0].Strict)
 			}
@@ -2162,7 +2187,7 @@ func TestStripUnsupportedAnthropicFields_StrictGating(t *testing.T) {
 			Model: "claude-opus-4-8",
 			Tools: []AnthropicTool{{Name: "t1", Strict: schemas.Ptr(true)}},
 		}
-		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-8")
+		stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-8", false)
 		if req.Tools[0].Strict == nil || !*req.Tools[0].Strict {
 			t.Errorf("expected strict preserved on StructuredOutputs=true provider, got %v", req.Tools[0].Strict)
 		}
@@ -3390,7 +3415,7 @@ func TestStripUnsupportedAnthropicFields_EffortGating(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stripUnsupportedAnthropicFields(tt.req, schemas.Anthropic, tt.model)
+			stripUnsupportedAnthropicFields(tt.req, schemas.Anthropic, tt.model, false)
 			if tt.wantOCNil {
 				if tt.req.OutputConfig != nil {
 					t.Fatalf("expected OutputConfig nil, got %+v", tt.req.OutputConfig)
@@ -3470,7 +3495,7 @@ func TestStripUnsupportedFieldsFromRawBody_EffortGating(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, err := StripUnsupportedFieldsFromRawBody([]byte(tt.body), schemas.Anthropic, tt.model)
+			out, err := StripUnsupportedFieldsFromRawBody([]byte(tt.body), schemas.Anthropic, tt.model, false)
 			if err != nil {
 				t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
 			}
@@ -3507,7 +3532,7 @@ func TestStripUnsupportedFields_EffortLevelClamp(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.model+"/"+tt.effort+"/raw", func(t *testing.T) {
 			body := []byte(`{"model":"` + tt.model + `","output_config":{"effort":"` + tt.effort + `"}}`)
-			out, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, tt.model)
+			out, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, tt.model, false)
 			if err != nil {
 				t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
 			}
@@ -3517,7 +3542,7 @@ func TestStripUnsupportedFields_EffortLevelClamp(t *testing.T) {
 		})
 		t.Run(tt.model+"/"+tt.effort+"/typed", func(t *testing.T) {
 			req := &AnthropicMessageRequest{Model: tt.model, OutputConfig: &AnthropicOutputConfig{Effort: new(tt.effort)}}
-			stripUnsupportedAnthropicFields(req, schemas.Anthropic, tt.model)
+			stripUnsupportedAnthropicFields(req, schemas.Anthropic, tt.model, false)
 			if req.OutputConfig == nil || req.OutputConfig.Effort == nil || *req.OutputConfig.Effort != tt.want {
 				t.Errorf("OutputConfig = %+v, want effort %q", req.OutputConfig, tt.want)
 			}
@@ -3528,7 +3553,7 @@ func TestStripUnsupportedFields_EffortLevelClamp(t *testing.T) {
 		model := "claude-opus-4-5-ladder-override"
 		setOverride(t, model, schemas.ModelCapabilities{ReasoningEffortLevels: []string{"low", "medium", "high", "xhigh"}})
 		body := []byte(`{"model":"` + model + `","output_config":{"effort":"xhigh"}}`)
-		out, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model)
+		out, err := StripUnsupportedFieldsFromRawBody(body, schemas.Anthropic, model, false)
 		if err != nil {
 			t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
 		}
@@ -3654,7 +3679,7 @@ func TestStripUnsupportedFieldsFromRawBody_PerMessageOutputConfig(t *testing.T) 
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, err := StripUnsupportedFieldsFromRawBody([]byte(tt.body), tt.provider, tt.model)
+			out, err := StripUnsupportedFieldsFromRawBody([]byte(tt.body), tt.provider, tt.model, false)
 			if err != nil {
 				t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
 			}
@@ -3681,7 +3706,7 @@ func TestStripUnsupportedFieldsFromRawBody_PerMessageOutputConfig(t *testing.T) 
 	t.Run("hoist creates output_config and keeps its other fields", func(t *testing.T) {
 		body := `{"model":"claude-fable-5","max_tokens":64,"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}},"messages":[` +
 			`{"role":"user","content":"hi"},{"role":"system","content":[],"output_config":{"effort":"max"}}]}`
-		out, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Anthropic, "claude-fable-5")
+		out, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Anthropic, "claude-fable-5", false)
 		if err != nil {
 			t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
 		}
@@ -3689,7 +3714,7 @@ func TestStripUnsupportedFieldsFromRawBody_PerMessageOutputConfig(t *testing.T) 
 			t.Errorf("output_config = %s", got)
 		}
 		noTop := `{"model":"claude-fable-5","max_tokens":64,"messages":[{"role":"user","content":"hi"},{"role":"system","content":[],"output_config":{"effort":"medium"}}]}`
-		out, err = StripUnsupportedFieldsFromRawBody([]byte(noTop), schemas.Anthropic, "claude-fable-5")
+		out, err = StripUnsupportedFieldsFromRawBody([]byte(noTop), schemas.Anthropic, "claude-fable-5", false)
 		if err != nil {
 			t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
 		}
@@ -3720,7 +3745,7 @@ func TestStripUnsupportedFieldsFromRawBody_NoPerMessageWorkWithoutCandidates(t *
 	}
 	strip := func(body []byte) func() {
 		return func() {
-			if _, err := StripUnsupportedFieldsFromRawBody(body, schemas.Vertex, "claude-opus-5-5"); err != nil {
+			if _, err := StripUnsupportedFieldsFromRawBody(body, schemas.Vertex, "claude-opus-5-5", false); err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 		}
@@ -3844,7 +3869,7 @@ func TestStripUnsupportedFieldsFromRawBody_ToolChangeBlocks(t *testing.T) {
 	} {
 		for _, tt := range tests {
 			t.Run(string(p.provider)+"/"+tt.name, func(t *testing.T) {
-				out, err := StripUnsupportedFieldsFromRawBody([]byte(tt.body), p.provider, "claude-opus-5-5")
+				out, err := StripUnsupportedFieldsFromRawBody([]byte(tt.body), p.provider, "claude-opus-5-5", false)
 				if err != nil {
 					t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
 				}
@@ -3892,7 +3917,7 @@ func BenchmarkStripUnsupportedFieldsFromRawBody_ToolChangeBlocks(b *testing.B) {
 		b.Run(bc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := StripUnsupportedFieldsFromRawBody(bc.body, schemas.DeepSeek, "claude-opus-5-5"); err != nil {
+				if _, err := StripUnsupportedFieldsFromRawBody(bc.body, schemas.DeepSeek, "claude-opus-5-5", false); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -3932,7 +3957,7 @@ func TestStripUnsupportedFieldsFromRawBody_ScopeTokenWithoutCacheControlScope(t 
 	body := `{"model":"claude-opus-5-5","max_tokens":64,"messages":[` +
 		`{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"auth","input":{"scope":"repo"}}]},` +
 		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok","cache_control":{"type":"ephemeral"}}]}]}`
-	out, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Vertex, "claude-opus-5-5")
+	out, err := StripUnsupportedFieldsFromRawBody([]byte(body), schemas.Vertex, "claude-opus-5-5", false)
 	if err != nil {
 		t.Fatalf("StripUnsupportedFieldsFromRawBody: %v", err)
 	}
@@ -4934,7 +4959,7 @@ func TestStripUnsupportedFieldsFromRawBody_AllocationScaling(t *testing.T) {
 		return b.Bytes()
 	}, func(body []byte) {
 		// Bedrock gates PromptCachingScope off, which is what makes the strip run.
-		if _, err := StripUnsupportedFieldsFromRawBody(body, schemas.Bedrock, "claude-sonnet-4-5"); err != nil {
+		if _, err := StripUnsupportedFieldsFromRawBody(body, schemas.Bedrock, "claude-sonnet-4-5", false); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
@@ -5576,7 +5601,7 @@ func TestSafeguardsBetaGatesAndOverrides(t *testing.T) {
 				if present {
 					req.Safeguards = json.RawMessage(`{}`)
 				}
-				stripUnsupportedAnthropicFields(req, provider, model)
+				stripUnsupportedAnthropicFields(req, provider, model, false)
 				if err := AddMissingBetaHeadersToContext(ctx, req, provider); err != nil {
 					t.Fatal(err)
 				}
@@ -5819,7 +5844,7 @@ func TestStripUnsupportedAnthropicFieldsSafeguards(t *testing.T) {
 	}
 
 	req := mk("claude-opus-4-8")
-	stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-8")
+	stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-opus-4-8", false)
 	out, err := sonic.Marshal(req)
 	if err != nil {
 		t.Fatalf("marshal request: %v", err)
@@ -5831,7 +5856,7 @@ func TestStripUnsupportedAnthropicFieldsSafeguards(t *testing.T) {
 	// Anthropic direct is still model-gated: Haiku is outside the auto-mode model
 	// set, so the field is stripped rather than sent to a model that refuses it.
 	req = mk("claude-haiku-4-5")
-	stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-haiku-4-5")
+	stripUnsupportedAnthropicFields(req, schemas.Anthropic, "claude-haiku-4-5", false)
 	out, err = sonic.Marshal(req)
 	if err != nil {
 		t.Fatalf("marshal request: %v", err)
@@ -5843,7 +5868,7 @@ func TestStripUnsupportedAnthropicFieldsSafeguards(t *testing.T) {
 	for _, provider := range []schemas.ModelProvider{schemas.Azure, schemas.Bedrock, schemas.BedrockMantle, schemas.Vertex} {
 		for _, model := range []string{"claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5"} {
 			req := mk(model)
-			stripUnsupportedAnthropicFields(req, provider, model)
+			stripUnsupportedAnthropicFields(req, provider, model, false)
 			out, err := sonic.Marshal(req)
 			if err != nil {
 				t.Fatalf("marshal request for %s/%s: %v", provider, model, err)

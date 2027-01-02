@@ -1188,6 +1188,21 @@ func (h *CompletionHandler) textCompletion(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, resp.WithPreservedUsage())
 }
 
+// sendChatPreparationError adds the error type only when a message is missing its role.
+func sendChatPreparationError(ctx *fasthttp.RequestCtx, err error) {
+	if !IsBadRequestError(err) {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	SendBifrostError(ctx, &schemas.BifrostError{
+		StatusCode: schemas.Ptr(fasthttp.StatusBadRequest),
+		Error: &schemas.ErrorField{
+			Type:    schemas.Ptr("invalid_request_error"),
+			Message: err.Error(),
+		},
+	})
+}
+
 // prepareChatCompletionRequest prepares a BifrostChatRequest from a ChatRequest
 func prepareChatCompletionRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (*ChatRequest, *schemas.BifrostChatRequest, error) {
 	req, base, err := prepareRequest[ChatRequest](ctx, config, chatParamsKnownFields)
@@ -1196,6 +1211,11 @@ func prepareChatCompletionRequest(ctx *fasthttp.RequestCtx, config *lib.Config) 
 	}
 	if len(req.Messages) == 0 {
 		return nil, nil, fmt.Errorf("messages is required for chat completion")
+	}
+	for i := range req.Messages {
+		if req.Messages[i].Role == "" {
+			return nil, nil, &badRequestError{err: fmt.Errorf("messages[%d].role is required", i)}
+		}
 	}
 	if req.ChatParameters == nil {
 		req.ChatParameters = &schemas.ChatParameters{}
@@ -1233,7 +1253,7 @@ func (h *CompletionHandler) chatCompletion(ctx *fasthttp.RequestCtx) {
 		pt.EndSpan(ph, schemas.SpanStatusOk, "")
 	}
 	if err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		sendChatPreparationError(ctx, err)
 		return
 	}
 

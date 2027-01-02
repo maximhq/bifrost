@@ -5,6 +5,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/plugins/governance"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 )
 
 // realtimeAuthRefusalMessage is what an anonymous realtime caller is told. It names the two
@@ -105,15 +106,16 @@ func refuseUnresolvedRealtimeCredential(
 // operator's provider key and open an upstream session (a WebSocket dial or an SDP exchange) that
 // every turn then refuses.
 //
-// It reads governance's own answer (governance.RecordedAccessReaches) and refuses with the status,
+// It reads governance's own answer (governance.RecordedAccessReaches, with config's live store and
+// model catalog) and refuses with the status,
 // type and wording governance refuses the turn with, so admission and turns cannot disagree. It
 // settles no limits. Unlike the two questions above it does not follow EnforceAuthOnInference: a
 // presented key that restricts models restricts them on an open deployment too, and a caller with
 // no recorded access is never narrowed here.
 //
 // Returns nil when the connection may proceed.
-func refuseUngrantedRealtimeModel(bifrostCtx *schemas.BifrostContext, provider schemas.ModelProvider, model string) *schemas.BifrostError {
-	providerAllowed, modelAllowed := governance.RecordedAccessReaches(bifrostCtx, provider, model)
+func refuseUngrantedRealtimeModel(bifrostCtx *schemas.BifrostContext, config *lib.Config, provider schemas.ModelProvider, model string) *schemas.BifrostError {
+	providerAllowed, modelAllowed := governance.RecordedAccessReaches(bifrostCtx, config.LiveStore, config.ModelCatalog, provider, model, schemas.RealtimeRequest)
 	if !providerAllowed {
 		return newRealtimeWireBifrostError(403, string(schemas.ErrorTypePolicyProviderBlocked), fmt.Sprintf("Provider '%s' is not allowed", provider))
 	}

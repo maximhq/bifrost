@@ -180,6 +180,20 @@ func resolveBedrockARN(ctx *schemas.BifrostContext, key schemas.Key) string {
 	return ""
 }
 
+// resolveBedrockBatchModelID returns the modelId for CreateModelInvocationJob.
+// It joins the configured ARN prefix as getModelPathAndRegion does, because the
+// batch API rejects a bare inference profile ID as an invalid model identifier,
+// but sends a model that is already an ARN as is.
+func resolveBedrockBatchModelID(ctx *schemas.BifrostContext, key schemas.Key, model *string) *string {
+	arn := resolveBedrockARN(ctx, key)
+	if arn == "" || strings.HasPrefix(*model, "arn:") {
+		return model
+	}
+	_, bareModel := parseBedrockRegionAndModel(*model)
+	modelID := arn + "/" + bareModel
+	return &modelID
+}
+
 var (
 	invalidCharRegex = regexp.MustCompile(`[^a-zA-Z0-9\s\-\(\)\[\]]`)
 	multiSpaceRegex  = regexp.MustCompile(`\s{2,}`)
@@ -980,8 +994,7 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 				(bifrostReq.Params.Reasoning.Effort != nil && *bifrostReq.Params.Reasoning.Effort != "none"))
 		// Fable 5.1+ rejects a forced tool_choice outright, so the synthetic tool
 		// is left unpinned there too and reached under Converse's default "auto".
-		if !caps.SyntheticSOToolChoiceOmitted(schemas.IsLlamaModelFamily(ctx, bifrostReq.Model)) && !thinkingEnabled &&
-			caps.SupportsForcedToolChoice(schemas.DefaultSupportsForcedToolChoice(caps.Model())) {
+		if shouldPinStructuredOutput(ctx, caps, bifrostReq.Model, thinkingEnabled, chatChoiceNone(bifrostReq.Params.ToolChoice)) {
 			bedrockReq.ToolConfig.ToolChoice = &BedrockToolChoice{
 				Tool: &BedrockToolChoiceTool{
 					Name: responseFormatTool.ToolSpec.Name,
@@ -2409,6 +2422,27 @@ func convertMessage(ctx context.Context, model string, msg schemas.ChatMessage, 
 	if msg.ChatAssistantMessage != nil && len(msg.ChatAssistantMessage.ReasoningDetails) > 0 {
 		shape := converseReasoningShape(model)
 		for _, detail := range msg.ChatAssistantMessage.ReasoningDetails {
+			// A labelled Claude token says which block it is. Redacted thinking goes back as
+			// the redactedContent block it arrived as, whatever the model's shape (#10177).
+			// A signature (a Bedrock stream's, bridged from Responses) signs an empty
+			// reasoningText for Claude; any other model gets the bare token, as before.
+			if detail.Type == schemas.BifrostReasoningDetailsTypeEncrypted && detail.Data != nil {
+				if kind, payload, ok := schemas.ClaudeReasoningToken(*detail.Data); ok {
+					if kind == schemas.ReasoningTokenKindRedacted {
+						contentBlocks = append(contentBlocks, BedrockContentBlock{
+							ReasoningContent: &BedrockReasoningContent{RedactedContent: new(providerUtils.ConverseRedactedContentFromClaudeData(payload))},
+						})
+						continue
+					}
+					if shape == schemas.BedrockReasoningShapeText && converseKeepsReasoningSignature(ctx, model, converseRequiresSignedReasoning(ctx, model)) {
+						contentBlocks = append(contentBlocks, BedrockContentBlock{
+							ReasoningContent: &BedrockReasoningContent{ReasoningText: &BedrockReasoningContentText{Text: new(""), Signature: new(payload)}},
+						})
+						continue
+					}
+					detail.Data = new(payload)
+				}
+			}
 			if shape == schemas.BedrockReasoningShapeRedacted {
 				// The encrypted blob replays as redactedContent. A model that also
 				// verifies signatures (Grok) answers with signed reasoningText too, which
@@ -2419,7 +2453,7 @@ func convertMessage(ctx context.Context, model string, msg schemas.ChatMessage, 
 					})
 					continue
 				}
-				if !converseRequiresSignedReasoning(model) {
+				if !converseRequiresSignedReasoning(ctx, model) {
 					continue
 				}
 			}
@@ -2429,7 +2463,7 @@ func convertMessage(ctx context.Context, model string, msg schemas.ChatMessage, 
 				// (#6624), so the block cannot be replayed at all; the turn's
 				// text and tool calls still go through. Nova keeps receiving
 				// unsigned blocks with the field omitted, as before.
-				if reasoningSignatureForBedrock(detail.Signature) == nil && converseRequiresSignedReasoning(model) {
+				if reasoningSignatureForBedrock(detail.Signature) == nil && converseRequiresSignedReasoning(ctx, model) {
 					continue
 				}
 				// Text must never reach Bedrock as nil. It is
@@ -2885,9 +2919,7 @@ func chatNativeOutputConfig(ctx *schemas.BifrostContext, caps schemas.ModelCaps,
 		return nil
 	}
 	// Converse has no "none" choice: only the pinned bf_so_* tool keeps the model off the caller's tools.
-	if tc := params.ToolChoice; len(params.Tools) > 0 && tc != nil &&
-		((tc.ChatToolChoiceStr != nil && *tc.ChatToolChoiceStr == string(schemas.ChatToolChoiceTypeNone)) ||
-			(tc.ChatToolChoiceStruct != nil && tc.ChatToolChoiceStruct.Type == schemas.ChatToolChoiceTypeNone)) {
+	if len(params.Tools) > 0 && chatChoiceNone(params.ToolChoice) {
 		return nil
 	}
 	rf, ok := schemas.ParseChatResponseFormat(params.ResponseFormat)
@@ -2912,9 +2944,7 @@ func responsesNativeOutputConfig(ctx *schemas.BifrostContext, caps schemas.Model
 		return nil
 	}
 	// Converse has no "none" choice: only the pinned bf_so_* tool keeps the model off the caller's tools.
-	if tc := params.ToolChoice; len(tools) > 0 && tc != nil &&
-		((tc.ResponsesToolChoiceStr != nil && *tc.ResponsesToolChoiceStr == string(schemas.ResponsesToolChoiceTypeNone)) ||
-			(tc.ResponsesToolChoiceStruct != nil && tc.ResponsesToolChoiceStruct.Type == schemas.ResponsesToolChoiceTypeNone)) {
+	if len(tools) > 0 && responsesChoiceNone(params.ToolChoice) {
 		return nil
 	}
 	if _, acceptAll, err := textConfig.Format.JSONSchema.CompositeSchema(); err != nil || acceptAll {
@@ -2988,6 +3018,14 @@ func setNativeStructuredOutputStrict(ctx *schemas.BifrostContext, model string, 
 	format.Set("strict", true)
 	text.Set("format", format)
 	req.AdditionalModelRequestFields.Set("text", text)
+}
+
+// GPT accepts a pin even with reasoning enabled. When caller tools are
+// disabled, only the synthetic tool may run to produce the requested schema.
+func shouldPinStructuredOutput(ctx *schemas.BifrostContext, caps schemas.ModelCaps, model string, thinking, none bool) bool {
+	return (!thinking || (none && schemas.IsOpenAIModelFamily(ctx, model))) &&
+		!caps.SyntheticSOToolChoiceOmitted(schemas.IsLlamaModelFamily(ctx, model)) &&
+		caps.SupportsForcedToolChoice(schemas.DefaultSupportsForcedToolChoice(caps.Model()))
 }
 
 // supportsNativeStructuredOutput reports whether the model takes outputConfig.textFormat.
@@ -3729,6 +3767,62 @@ func converseReasoningShape(model string) schemas.BedrockReasoningShape {
 	return schemas.ResolveModelCaps(schemas.Bedrock, model).BedrockReasoningShape(fallback)
 }
 
+// converseLabelsReasoningTokens reports whether model's Converse reasoning tokens are
+// Claude's, which Bifrost labels (schemas.ReasoningTokenLabelPrefix) wherever it
+// carries them in a field with no block type. The reasoningText models are the ones that
+// return Claude's signature and redacted thinking; the redactedContent models (OpenAI, xAI)
+// mint their own tokens, which stay as they are.
+func converseLabelsReasoningTokens(model string) bool {
+	return model != "" && converseReasoningShape(model) == schemas.BedrockReasoningShapeText
+}
+
+// converseRedactedThinkingItemBlob returns the redactedContent blob of a reasoning item
+// that carries labelled Claude redacted thinking.
+func converseRedactedThinkingItemBlob(item *schemas.ResponsesMessage) (string, bool) {
+	if item == nil || item.Type == nil || *item.Type != schemas.ResponsesMessageTypeReasoning ||
+		item.ResponsesReasoning == nil || item.ResponsesReasoning.EncryptedContent == nil {
+		return "", false
+	}
+	kind, payload, ok := schemas.ClaudeReasoningToken(*item.ResponsesReasoning.EncryptedContent)
+	if !ok || kind != schemas.ReasoningTokenKindRedacted {
+		return "", false
+	}
+	return providerUtils.ConverseRedactedContentFromClaudeData(payload), true
+}
+
+// converseRedactedThinkingToken returns how a redactedContent blob from model is carried:
+// Claude's labelled as the redacted_thinking data it encodes, every other blob as it is.
+func converseRedactedThinkingToken(model string, blob string) string {
+	if converseLabelsReasoningTokens(model) {
+		if data, ok := providerUtils.ClaudeRedactedDataFromConverse(blob); ok {
+			return schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindRedacted, data)
+		}
+	}
+	return blob
+}
+
+// converseSignatureToken returns how a reasoningText signature from model is carried in
+// a field with no block type: Claude's labelled, every other signature as it is.
+func converseSignatureToken(model string, signature string) string {
+	if converseLabelsReasoningTokens(model) {
+		return schemas.LabelClaudeReasoningToken(schemas.ReasoningTokenKindSignature, signature)
+	}
+	return signature
+}
+
+// converseWireToken returns a carried token as Converse takes it: labelled Claude redacted
+// thinking as its redactedContent blob (redacted is true), a labelled signature as the bare
+// signature, and any other value as the token it carries.
+func converseWireToken(value string) (token string, redacted bool) {
+	if kind, payload, ok := schemas.ClaudeReasoningToken(value); ok {
+		if kind == schemas.ReasoningTokenKindRedacted {
+			return providerUtils.ConverseRedactedContentFromClaudeData(payload), true
+		}
+		return payload, false
+	}
+	return schemas.ReasoningTokenPayload(value), false
+}
+
 // converseRequiresSignedReasoning reports whether the model verifies reasoning
 // signatures on Converse, in which case a reasoningText block with no signature
 // must be dropped from the replay rather than sent (#6624). Claude does. Grok
@@ -3738,10 +3832,48 @@ func converseReasoningShape(model string) schemas.BedrockReasoningShape {
 // DeepSeek accept an unsigned block with the field omitted, and Bedrock's OpenAI
 // models accept unsigned text.
 //
-// Same resolution as converseReasoningShape: the datasheet row wins when it
-// says anything, the model family answers otherwise.
-func converseRequiresSignedReasoning(model string) bool {
-	return schemas.ResolveModelCaps(schemas.Bedrock, model).BedrockRequiresSignedReasoning(schemas.IsAnthropicModel(model) || schemas.IsGrokModel(model))
+// The datasheet row wins when it says anything, the model family answers otherwise. The
+// family resolves through the request's alias (schemas.ResolveFamily) when one matched, so
+// Claude behind an inference profile ARN counts as Claude when its alias names the family
+// or the model; without an alias the name alone decides, as it always has.
+func converseRequiresSignedReasoning(ctx context.Context, model string) bool {
+	claude := schemas.IsAnthropicModel(model)
+	if !claude {
+		if bifrostCtx, ok := ctx.(*schemas.BifrostContext); ok && schemas.GetResolvedAlias(bifrostCtx) != nil {
+			claude = schemas.ResolveFamily(bifrostCtx, model) == schemas.ModelFamilyAnthropic
+		}
+	}
+	return schemas.ResolveModelCaps(schemas.Bedrock, model).BedrockRequiresSignedReasoning(claude || schemas.IsGrokModel(model))
+}
+
+// converseKeepsReasoningSignature reports whether a replayed reasoning signature goes back
+// to model, given whether model verifies signatures (converseRequiresSignedReasoning): when
+// it does, and when model is opaque and nothing says what it is. On Converse only Claude
+// and Grok return signed reasoning, so a signature in an opaque model's history is theirs,
+// replayed to what is most often Claude behind an inference profile. A model that turns it
+// down answers 400, and the fail-soft retry replays the turn without it.
+func converseKeepsReasoningSignature(ctx context.Context, model string, requireSigned bool) bool {
+	if requireSigned {
+		return true
+	}
+	if !converseModelIsOpaque(model) {
+		return false
+	}
+	bifrostCtx, _ := ctx.(*schemas.BifrostContext)
+	return schemas.ResolveFamily(bifrostCtx, model) == ""
+}
+
+// converseModelIsOpaque reports whether model names no model: an application inference
+// profile, by ARN or by its bare resource id, or the ARN of a provisioned, custom, imported
+// or routed model. Only an alias can say what such a model is.
+func converseModelIsOpaque(model string) bool {
+	switch bedrockARNResourceType(model) {
+	case bedrockApplicationInferenceProfileResource, "provisioned-model", "custom-model", "custom-model-deployment", "imported-model", "prompt-router", "default-prompt-router":
+		return true
+	case "":
+		return isAIPResourceID(model)
+	}
+	return false
 }
 
 // converseAcceptsStopSequences reports whether Converse accepts inferenceConfig.stopSequences for model
@@ -4033,6 +4165,113 @@ func hasServerToolDefinitions(bedrockReq *BedrockConverseRequest) bool {
 		return len(tools) > 0
 	}
 	return true
+}
+
+// Apply controls after rebuilding toolConfig from history. Keep Chat choices
+// in their original form until GPT needs the Responses wire representation.
+func applyConverseToolControls(ctx *schemas.BifrostContext, req *BedrockConverseRequest, historyOnly bool, chat *schemas.ChatParameters, responses *schemas.ResponsesParameters) {
+	var parallel *bool
+	var chatChoice *schemas.ChatToolChoice
+	var choice *schemas.ResponsesToolChoice
+	if chat != nil {
+		parallel, chatChoice = chat.ParallelToolCalls, chat.ToolChoice
+	}
+	if responses != nil {
+		parallel, choice = responses.ParallelToolCalls, responses.ToolChoice
+	}
+	serial := parallel != nil && !*parallel
+	if !serial && (req.ToolConfig == nil || (!historyOnly && choice == nil && chatChoice == nil)) {
+		return
+	}
+	switch schemas.ResolveFamily(ctx, req.ModelID) {
+	case schemas.ModelFamilyAnthropic:
+		if !serial {
+			return
+		}
+		if !chatChoiceNone(chatChoice) && !responsesChoiceNone(choice) {
+			applyBedrockParallelToolUse(req)
+		}
+	case schemas.ModelFamilyOpenAI:
+		if req.ToolConfig == nil {
+			return
+		}
+		if chatChoice != nil {
+			choice = chatChoice.ToResponsesToolChoice()
+		}
+		applyGPTToolControls(ctx, req, historyOnly, choice, serial)
+	}
+}
+
+func chatChoiceNone(choice *schemas.ChatToolChoice) bool {
+	return choice != nil && ((choice.ChatToolChoiceStr != nil && *choice.ChatToolChoiceStr == "none") ||
+		(choice.ChatToolChoiceStruct != nil && choice.ChatToolChoiceStruct.Type == schemas.ChatToolChoiceTypeNone))
+}
+
+func responsesChoiceNone(choice *schemas.ResponsesToolChoice) bool {
+	return choice != nil && ((choice.ResponsesToolChoiceStr != nil && *choice.ResponsesToolChoiceStr == "none") ||
+		(choice.ResponsesToolChoiceStruct != nil && choice.ResponsesToolChoiceStruct.Type == schemas.ResponsesToolChoiceTypeNone))
+}
+
+// Converse requires toolConfig to replay tool results. GPT accepts the
+// Responses controls through additionalModelRequestFields, so historical
+// definitions can stay on the wire without authorizing another call.
+func applyGPTToolControls(ctx *schemas.BifrostContext, req *BedrockConverseRequest, historyOnly bool, choice *schemas.ResponsesToolChoice, serial bool) {
+	var override any
+	if historyOnly {
+		override = "none"
+	} else if choice != nil && req.ToolConfig.ToolChoice == nil {
+		c := choice.ResponsesToolChoiceStruct
+		switch {
+		case responsesChoiceNone(choice):
+			override = "none"
+		case c != nil && c.Type == schemas.ResponsesToolChoiceTypeAllowedTools:
+			// gpt-oss rejects the Responses allowed_tools object on Converse.
+			// Leave tool selection at its default and keep independent controls.
+			if strings.Contains(schemas.ResolveCanonicalModel(ctx, req.ModelID), "gpt-oss") {
+				break
+			}
+			// Only functions (including rewritten custom tools) survive on GPT
+			// Converse. Match their wire names after filtering and aliasing.
+			available := make(map[string]struct{}, len(req.ToolConfig.Tools))
+			for _, tool := range req.ToolConfig.Tools {
+				if tool.ToolSpec != nil {
+					available[tool.ToolSpec.Name] = struct{}{}
+				}
+			}
+			allowed := *c
+			allowed.Tools = make([]schemas.ResponsesToolChoiceAllowedToolDef, 0, len(c.Tools))
+			for _, t := range c.Tools {
+				if t.Type != string(schemas.ResponsesToolTypeFunction) || t.Name == nil {
+					continue
+				}
+				name := bedrockAliasToolName(ctx, *t.Name)
+				if _, ok := available[name]; ok {
+					if name != *t.Name {
+						t.Name = schemas.Ptr(name)
+					}
+					allowed.Tools = append(allowed.Tools, t)
+				}
+			}
+			if len(allowed.Tools) == 0 {
+				// Defaulting to auto would authorize tools outside the allowlist.
+				override = "none"
+			} else {
+				override = &allowed
+			}
+		}
+	}
+	if override == nil && !serial {
+		return
+	}
+	if req.AdditionalModelRequestFields == nil {
+		req.AdditionalModelRequestFields = schemas.NewOrderedMap()
+	}
+	if override != nil {
+		req.AdditionalModelRequestFields.Set("tool_choice", override)
+	}
+	if serial {
+		req.AdditionalModelRequestFields.Set("parallel_tool_calls", false)
+	}
 }
 
 // applyBedrockParallelToolUse carries parallel_tool_calls=false to Claude, which Converse can

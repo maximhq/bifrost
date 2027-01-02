@@ -43,9 +43,8 @@ type TableRateLimit struct {
 
 	// Deprecated: set calendar_aligned on the parent access profile / VK / team
 	// instead. Kept for backward compatibility with older config.json files;
-	// the OSS applyV1Compat path and the enterprise access-profile reconciler
-	// promote any true value here to the owner's top-level CalendarAligned at
-	// load time.
+	// loading config.json promotes any true value here to the owner's top-level
+	// CalendarAligned.
 	CalendarAlignedInput *bool `gorm:"-" json:"calendar_aligned,omitempty"`
 
 	// Derived from the owning entity. See TableBudget.IsCalendarAligned.
@@ -135,4 +134,15 @@ func (rl *TableRateLimit) AdoptCalendarAlignment(now time.Time) bool {
 	tokenMoved := adopt(rl.TokenResetDuration, &rl.TokenLastReset)
 	requestMoved := adopt(rl.RequestResetDuration, &rl.RequestLastReset)
 	return tokenMoved || requestMoved
+}
+
+// RollingWindowsEnded is TableBudget.RollingWindowEnded for each counter, which carry their own durations
+// and LastReset values. A counter without a duration has no window to end.
+func (rl *TableRateLimit) RollingWindowsEnded(now time.Time) (token, request bool) {
+	if rl == nil {
+		return false, false
+	}
+	token = rl.TokenResetDuration != nil && rollingWindowEnded(*rl.TokenResetDuration, rl.CreatedAt, rl.TokenLastReset, now)
+	request = rl.RequestResetDuration != nil && rollingWindowEnded(*rl.RequestResetDuration, rl.CreatedAt, rl.RequestLastReset, now)
+	return token, request
 }

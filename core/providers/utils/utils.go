@@ -4176,6 +4176,8 @@ func ProcessAndSendResponse(
 // the common pattern of running post hooks, handling errors, and sending responses with
 // proper context cancellation handling.
 // It also completes the deferred LLM span when the final chunk is sent (StreamEndIndicator is true).
+// An error that names no stored run is handed the one its stream started, if any, so an error the
+// provider sends as an event reports it as every other terminal error does.
 func ProcessAndSendBifrostError(
 	ctx *schemas.BifrostContext,
 	postHookRunner schemas.PostHookRunner,
@@ -4184,6 +4186,9 @@ func ProcessAndSendBifrostError(
 	logger schemas.Logger,
 	postHookSpanFinalizer func(context.Context),
 ) {
+	if bifrostErr != nil && bifrostErr.ExtraFields.ProviderJob == nil {
+		attachStoredRunFromContext(ctx, bifrostErr)
+	}
 	// Run post hooks first so span reflects post-processed data
 	processedResponse, processedError := postHookRunner(ctx, nil, bifrostErr)
 
