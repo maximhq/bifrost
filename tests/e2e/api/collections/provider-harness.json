@@ -17715,6 +17715,14 @@
                       "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
                       "  pm.expect(rr.context_management, 'context_management was dropped before the provider: ' + wire.slice(0, 400)).to.be.an('object');",
                       "  pm.expect(rr.context_management.edits[0].type, 'the clear-tool-uses edit was altered on the wire: ' + JSON.stringify(rr.context_management).slice(0, 300)).to.eql('clear_tool_uses_20250919');",
+                      "});",
+                      "",
+                      "// #10460: the parsed API-key route read the minimum as clear_at_last and dropped it.",
+                      "pm.test('clear_tool_uses_20250919: clear_at_least reaches the provider unchanged', function () {",
+                      "  pm.expect(rr, 'raw_request missing or unparseable: ' + txt.slice(0, 300)).to.be.an('object');",
+                      "  var edit = ((rr.context_management || {}).edits || [])[0] || {};",
+                      "  pm.expect(edit.clear_at_least, 'clear_at_least was dropped before the provider: ' + JSON.stringify(edit).slice(0, 300)).to.eql({ type: 'input_tokens', value: 5000 });",
+                      "  pm.expect(edit, 'the misspelled clear_at_last key must not reach the provider').to.not.have.property('clear_at_last');",
                       "});"
                     ]
                   }
@@ -17742,7 +17750,7 @@
                 ],
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"model\": \"claude-haiku-4-5\",\n  \"max_tokens\": 256,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"context_management\": {\n    \"edits\": [\n      {\n        \"type\": \"clear_tool_uses_20250919\"\n      }\n    ]\n  }\n}"
+                  "raw": "{\n  \"model\": \"claude-haiku-4-5\",\n  \"max_tokens\": 256,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"context_management\": {\n    \"edits\": [\n      {\n        \"type\": \"clear_tool_uses_20250919\",\n        \"clear_at_least\": {\n          \"type\": \"input_tokens\",\n          \"value\": 5000\n        }\n      }\n    ]\n  }\n}"
                 },
                 "url": {
                   "raw": "{{baseUrl}}/anthropic/v1/messages",
