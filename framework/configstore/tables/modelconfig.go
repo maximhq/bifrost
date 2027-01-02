@@ -73,7 +73,6 @@ type SourceRef struct {
 	SourceName string `gorm:"-" json:"source_name,omitempty"`
 }
 
-
 // IsValidModelConfigScope reports whether scope is a recognized model config scope.
 func IsValidModelConfigScope(scope string) bool {
 	validModelConfigScopesMu.RLock()
@@ -136,7 +135,7 @@ func (TableModelConfig) TableName() string {
 }
 
 // AfterFind propagates calendar_aligned down to owned budgets so the reset path reads
-// the stamped value off each budget. Mirrors TableTeam/TableVirtualKey. The governance
+// the stamped value off each budget. Mirrors TableEntity/TableVirtualKey. The governance
 // store's Update*InMemory paths re-stamp on every model-config update.
 func (mc *TableModelConfig) AfterFind(tx *gorm.DB) error {
 	StampCalendarAlignment(mc.CalendarAligned, mc.Budgets, nil)

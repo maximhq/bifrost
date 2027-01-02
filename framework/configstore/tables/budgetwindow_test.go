@@ -644,6 +644,15 @@ func TestAdoptCalendarAlignmentPreservesTheOpenWindow(t *testing.T) {
 			"and the budget must no longer read as due, which is the whole point")
 	})
 
+	t.Run("an anchor later than now does not read as an expired window", func(t *testing.T) {
+		budget := newBudget("1M", time.Date(2026, time.January, 10, 9, 0, 0, 0, time.UTC))
+		budget.CreatedAt = now.Add(time.Hour)
+
+		assert.True(t, budget.AdoptCalendarAlignment(now), "a creation time ahead of this clock is not a window that ran out")
+		assert.True(t, budget.LastReset.Equal(monthStart))
+		assert.Equal(t, 42.0, budget.CurrentUsage)
+	})
+
 	t.Run("a window opened after the boundary is left alone", func(t *testing.T) {
 		lastReset := time.Date(2026, time.February, 3, 9, 0, 0, 0, time.UTC)
 		budget := newBudget("1M", lastReset)
@@ -718,6 +727,8 @@ func TestAdoptCalendarAlignmentOnRateLimits(t *testing.T) {
 
 	t.Run("each counter adopts its own boundary", func(t *testing.T) {
 		rl := newRateLimit("1M", "1d")
+		// Inside its rolling day, so the daily counter is not already overdue.
+		rl.RequestLastReset = time.Date(2026, time.February, 4, 18, 0, 0, 0, time.UTC)
 
 		assert.True(t, rl.AdoptCalendarAlignment(now), "both counters moved")
 		assert.True(t, rl.TokenLastReset.Equal(monthStart), "the monthly counter adopts the month boundary")

@@ -102,15 +102,11 @@ type TableBudget struct {
 	// with no error anywhere to show for it.
 	ResetConfig *BudgetResetConfig `gorm:"-" json:"reset_config,omitempty"`
 
-	// Owner FKs: a budget belongs to at most one Team, VK, ProviderConfig, ModelConfig, Customer or
-	// Business Unit. The business unit column is an index only: the config loader may write a budget
-	// before the unit it names exists, so no database constraint ties the two.
-	TeamID           *string `gorm:"type:varchar(255);index" json:"team_id,omitempty"`
+	// Owner FKs for owners that are not entity records: a key, a provider config or a model config.
+	// A budget held by a record of an entity type names it by the owner pair alone.
 	VirtualKeyID     *string `gorm:"type:varchar(255);index" json:"virtual_key_id,omitempty"`
 	ProviderConfigID *uint   `gorm:"index" json:"provider_config_id,omitempty"`
 	ModelConfigID    *string `gorm:"type:varchar(255);index" json:"model_config_id,omitempty"`
-	CustomerID       *string `gorm:"type:varchar(255);index" json:"customer_id,omitempty"`
-	BusinessUnitID   *string `gorm:"type:varchar(255);index" json:"business_unit_id,omitempty"`
 
 	// Deprecated: set calendar_aligned on the parent access profile / VK / team
 	// instead. Kept for backward compatibility with older config.json files;
@@ -123,6 +119,11 @@ type TableBudget struct {
 	// Create/Update *InMemory methods on write. Never persisted; consumed by
 	// the reset path to decide rolling vs. calendar-aligned window.
 	IsCalendarAligned bool `gorm:"-" json:"-"`
+
+	// OwnerType and OwnerID name the one record that owns this row: an entity type slug and the
+	// record's id, or another holder kind such as a virtual key. One pair cannot name two owners.
+	OwnerType *string `gorm:"type:varchar(32);index:idx_budgets_owner,priority:1" json:"owner_type,omitempty"`
+	OwnerID   *string `gorm:"type:varchar(255);index:idx_budgets_owner,priority:2" json:"owner_id,omitempty"`
 
 	// Config hash is used to detect the changes synced from config.json file
 	// Every time we sync the config.json file, we will update the config hash
@@ -536,11 +537,9 @@ func (b *TableBudget) validateOverride() error {
 
 // BeforeSave hook for Budget to validate reset duration format and max limit
 func (b *TableBudget) BeforeSave(tx *gorm.DB) error {
-	// A budget belongs to at most one owner type
+	// A budget belongs to at most one owner: a key, provider config or model config column, or a
+	// record named by the owner pair.
 	owners := 0
-	if b.TeamID != nil {
-		owners++
-	}
 	if b.VirtualKeyID != nil {
 		owners++
 	}
@@ -550,14 +549,17 @@ func (b *TableBudget) BeforeSave(tx *gorm.DB) error {
 	if b.ModelConfigID != nil {
 		owners++
 	}
-	if b.CustomerID != nil {
-		owners++
-	}
-	if b.BusinessUnitID != nil {
-		owners++
-	}
 	if owners > 1 {
-		return fmt.Errorf("budget cannot have more than one owner (team/virtual key/provider config/model config/customer/business unit)")
+		return fmt.Errorf("budget cannot have more than one owner (virtual key/provider config/model config)")
+	}
+	var providerConfigID *string
+	if b.ProviderConfigID != nil {
+		providerConfigID = new(fmt.Sprint(*b.ProviderConfigID))
+	}
+	if ownerType, ownerID := ownerFromColumns(
+		ownerColumn(LimitOwnerVirtualKey, b.VirtualKeyID), ownerColumn(LimitOwnerProviderConfig, providerConfigID), ownerColumn(LimitOwnerModelConfig, b.ModelConfigID),
+	); ownerType != nil {
+		b.OwnerType, b.OwnerID = ownerType, ownerID
 	}
 	// Validate that ResetDuration is in correct format (e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Q", "1Y")
 	if d, err := ParseDuration(b.ResetDuration); err != nil {

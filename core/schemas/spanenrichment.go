@@ -52,6 +52,8 @@ func SpanEnrichmentFromContext(ctx context.Context) *SpanEnrichment {
 	e.CustomerNames = strs(BifrostContextKeyGovernanceCustomerNames)
 	e.BusinessUnitIDs = strs(BifrostContextKeyGovernanceBusinessUnitIDs)
 	e.BusinessUnitNames = strs(BifrostContextKeyGovernanceBusinessUnitNames)
+	e.Entities = ContextEntityRefs(ctx)
+	e.EntityIDs = EntityRefKeys(e.Entities)
 
 	if fallbackIndex, ok := ctx.Value(BifrostContextKeyFallbackIndex).(int); ok {
 		e.FallbackIndex = &fallbackIndex
@@ -103,6 +105,11 @@ func (e *SpanEnrichment) ApplyToSpan(span *Span) {
 	setSpanStrs(span, AttrBifrostCustomerNames, e.CustomerNames)
 	setSpanStrs(span, AttrBifrostBusinessUnitIDs, e.BusinessUnitIDs)
 	setSpanStrs(span, AttrBifrostBusinessUnitNames, e.BusinessUnitNames)
+	if len(e.Entities) > 0 {
+		SetEntityAttrs(e.Entities, span.SetAttribute)
+	} else {
+		setSpanStrs(span, AttrBifrostEntityIDs, e.EntityIDs)
+	}
 
 	if e.FallbackIndex != nil {
 		span.SetAttribute(AttrBifrostFallbackIndex, *e.FallbackIndex)
@@ -147,4 +154,10 @@ func setSpanStrs(span *Span, key string, value []string) {
 	if len(value) > 0 {
 		span.SetAttribute(key, value)
 	}
+}
+
+// EntityKey is how one organization record is named across types: "<entity_type>:<id>". Ids are only
+// unique within a type, so the type travels with every id.
+func EntityKey(entityType, id string) string {
+	return entityType + ":" + id
 }
