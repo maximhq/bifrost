@@ -2,6 +2,9 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -123,4 +126,73 @@ func TestSSEStreamDropped_CheckerReconnects(t *testing.T) {
 	assert.Contains(t, after.ToolMap, config.Name+"-reconnected",
 		"rediscovery must run over the replacement connection, and only a tool registered after the drop can show that")
 	assert.Contains(t, after.ToolMap, config.Name+"-echo", "without losing what the client already had")
+}
+
+// TestSSEListFailureSendsOneListPerProbeAttempt: the health check of a live SSE connection goes
+// through the same checkLiveConnection path as a sticky HTTP one, so a failing tools/list is sent
+// once per probe attempt (ProbeRetryConfig owns the retries), the client is marked unstable at
+// stage list_tools, and the next check after the fault clears marks it healthy with its failure
+// record cleared.
+func TestSSEListFailureSendsOneListPerProbeAttempt(t *testing.T) {
+	var lists atomic.Int32
+	var listFail atomic.Bool
+	hooks := &server.Hooks{}
+	// The hook gets the raw JSON-RPC message before it is dispatched; an error it returns is the answer.
+	hooks.AddOnRequestInitialization(func(_ context.Context, _ any, message any) error {
+		raw, _ := message.(json.RawMessage)
+		var req struct {
+			Method string `json:"method"`
+		}
+		if json.Unmarshal(raw, &req) != nil || req.Method != string(mcpgo.MethodToolsList) {
+			return nil
+		}
+		lists.Add(1)
+		if listFail.Load() {
+			return errors.New("tools/list failed (injected)")
+		}
+		return nil
+	})
+	s := server.NewMCPServer("test-sse-list-once", "1.0.0", server.WithToolCapabilities(false), server.WithHooks(hooks))
+	s.AddTool(mcpgo.NewTool("echo", mcpgo.WithDescription("Echo tool")),
+		func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			return mcpgo.NewToolResultText("ok"), nil
+		})
+	ts := servertest.NewTestServer(s)
+	t.Cleanup(ts.Close)
+
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	config := &schemas.MCPClientConfig{
+		ID:               "client-sse-list-once",
+		Name:             "sselistonce",
+		AuthType:         schemas.MCPAuthTypeNone,
+		ConnectionType:   schemas.MCPConnectionTypeSSE,
+		ConnectionString: schemas.NewSecretVar(ts.URL + "/sse"),
+		ToolsToExecute:   []string{"*"},
+	}
+	accountOf(m).set(config)
+	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+	// Registered after ts.Close so it runs before it: a live SSE stream keeps Close blocked.
+	t.Cleanup(func() {
+		_ = m.RemoveClient(config.ID)
+		ts.CloseClientConnections()
+		_ = m.Cleanup()
+	})
+
+	state, ok := snapshotClientState(m, config.ID)
+	require.True(t, ok)
+	require.Equal(t, schemas.MCPConnectionStateHealthy, state.State)
+	require.NotNil(t, state.Conn)
+	checker := NewClientConnectionChecker(m, config.ID, time.Minute, false, &MockLogger{})
+	before := lists.Load()
+
+	listFail.Store(true)
+	require.False(t, checker.checkLiveConnection(state.Conn, config.Name, state.ConnGeneration))
+	failed := requireFailureStage(t, m, config.ID, schemas.MCPConnectionFailureStageListTools)
+	assert.Contains(t, failed.LastFailure.Message, "tools/list failed (injected)")
+	assert.Equal(t, before+int32(ProbeRetryConfig.MaxRetries)+1, lists.Load(), "one tools/list per probe attempt")
+	assert.Contains(t, failed.ToolMap, config.Name+"-echo", "the known tools are kept")
+
+	listFail.Store(false)
+	require.True(t, checker.checkLiveConnection(state.Conn, config.Name, state.ConnGeneration))
+	requireRecovered(t, m, config.ID)
 }
