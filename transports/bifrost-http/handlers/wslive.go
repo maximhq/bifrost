@@ -259,7 +259,7 @@ func (h *WSLiveHandler) dial(ctx *schemas.BifrostContext, provider schemas.LiveP
 	if stored, ok := h.config.LiveStore.Collections.Providers.Get(string(providerKey)); ok {
 		proxyConfig = stored.Config.ProxyConfig
 	}
-	upstream, err := h.pool.Get(bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: wsURL}, mapToHTTPHeader(headers), proxyConfig)
+	upstream, err := h.pool.Get(ctx, bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: wsURL}, mapToHTTPHeader(headers), proxyConfig)
 	if err != nil {
 		// Only the status reaches the client; the URL and body stay in the server log.
 		logger.Warn("live %s dial failed: %v", kind, err)

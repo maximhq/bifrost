@@ -211,7 +211,7 @@ func TestNativeWSUpstreamProducesLLMCallSpan(t *testing.T) {
 	// provider + key) instead of dialing through the pool.
 	// The URL the OpenAI provider builds for its configured base URL, so the pinned upstream matches.
 	upstreamURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http") + "/v1/responses"
-	upConn, err := bfws.DialUpstream(upstreamURL, nil, schemas.OpenAI, "test-key-1", nil)
+	upConn, err := bfws.DialUpstream(context.Background(), upstreamURL, nil, schemas.OpenAI, "test-key-1", nil)
 	require.NoError(t, err)
 
 	clientURL := "ws" + strings.TrimPrefix(clientSrv.URL, "http")
@@ -319,7 +319,7 @@ func TestNativeWSUpstreamFailedResponseProducesErroredLLMCallSpan(t *testing.T) 
 
 	// The URL the OpenAI provider builds for its configured base URL, so the pinned upstream matches.
 	upstreamURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http") + "/v1/responses"
-	upConn, err := bfws.DialUpstream(upstreamURL, nil, schemas.OpenAI, "test-key-1", nil)
+	upConn, err := bfws.DialUpstream(context.Background(), upstreamURL, nil, schemas.OpenAI, "test-key-1", nil)
 	require.NoError(t, err)
 
 	clientURL := "ws" + strings.TrimPrefix(clientSrv.URL, "http")
@@ -428,7 +428,7 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 
 	// The URL the OpenAI provider builds for its configured base URL, so the pinned upstream matches.
 	upstreamURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http") + "/v1/responses"
-	upConn, err := bfws.DialUpstream(upstreamURL, nil, schemas.OpenAI, "test-key-1", nil)
+	upConn, err := bfws.DialUpstream(context.Background(), upstreamURL, nil, schemas.OpenAI, "test-key-1", nil)
 	require.NoError(t, err)
 
 	clientURL := "ws" + strings.TrimPrefix(clientSrv.URL, "http")

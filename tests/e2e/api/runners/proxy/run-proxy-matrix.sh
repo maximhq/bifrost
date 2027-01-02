@@ -11,6 +11,10 @@ set -euo pipefail
 #   global-http  global-https  global-socks5         PUT /api/proxy-config, Inference + API on
 #   provider-http  provider-https  provider-socks5   proxy_config on every provider
 #   env-http  env-https  env-socks5                  proxy_config type environment + HTTPS_PROXY
+#   pool-http  pool-socks5                           proxy_config type pool on every provider, two
+#                                                    exits on the cell's proxy (no https cell:
+#                                                    pools refuse https:// exits on net/http, which
+#                                                    Bedrock uses)
 #
 # Each cell boots a fresh gateway (harness-gateway.sh), runs the provider harness on
 # proxy-smoke-manifest.json (one upstream-reaching row per provider), and then requires
@@ -59,7 +63,7 @@ WORK_DIR="$REPO_ROOT/$WORK_DIR_REL"
 APP_DIR_REL="$WORK_DIR_REL/app"
 APP_DIR="$REPO_ROOT/$APP_DIR_REL"
 MANIFEST="tests/e2e/api/collections/proxy-smoke-manifest.json"
-ALL_CELLS="global-http global-https global-socks5 provider-http provider-https provider-socks5 env-http env-https env-socks5"
+ALL_CELLS="global-http global-https global-socks5 provider-http provider-https provider-socks5 env-http env-https env-socks5 pool-http pool-socks5"
 PROXY_CELLS="${PROXY_CELLS:-$ALL_CELLS}"
 RERUN_ATTEMPTS="${RERUN_ATTEMPTS:-1}"
 EGRESS_GROUP="bifrost-egress"
@@ -198,6 +202,15 @@ seed_cell() {
         "$config" > "$config.tmp"
       gateway_env="$gateway_env HTTPS_PROXY=$INFRA_PROXY HTTP_PROXY=$INFRA_PROXY"
       ;;
+    pool)
+      # Two exits on the cell's proxy: every request, whichever exit it takes, must reach the
+      # cell's proxy log, never the infra proxy or a direct dial.
+      jq --arg type "$([ "$kind" = socks5 ] && echo socks5 || echo http)" \
+        --arg url "$(cell_proxy_url "$kind")" --arg user "$PROXY_USER" --arg pass "$PROXY_PASS" \
+        '.providers |= map_values(.proxy_config = {type: "pool", strategy: "round_robin", exits: [range(2) | {type: $type, url: $url, username: $user, password: $pass}]})' \
+        "$config" > "$config.tmp"
+      gateway_env="$gateway_env HTTPS_PROXY=$INFRA_PROXY HTTP_PROXY=$INFRA_PROXY"
+      ;;
     env)
       jq --arg ca "$ca" \
         '.providers |= map_values(.proxy_config = ({type: "environment"} + (if $ca != "" then {ca_cert_pem: $ca} else {} end)))' \
@@ -212,7 +225,8 @@ seed_cell() {
   # RELAY_UPSTREAM_IP so no proxy exempts them as loopback.
   local relay_proxy='del(.proxy_config)'
   case "$mode" in
-    provider)
+    # Relays refuse pool proxies, so pool cells give them the cell's proxy directly.
+    provider | pool)
       relay_proxy='.proxy_config = ({type: $type, url: $url, username: $user, password: $pass} + (if $ca != "" then {ca_cert_pem: $ca} else {} end))'
       ;;
     env)

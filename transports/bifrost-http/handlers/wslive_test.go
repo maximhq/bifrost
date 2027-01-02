@@ -39,7 +39,7 @@ func dialLiveTestUpstream(t testing.TB) (*bfws.UpstreamConn, *ws.Conn) {
 	srv := &fasthttp.Server{Handler: r.Handler, KeepHijackedConns: true}
 	go func() { _ = srv.Serve(ln) }()
 
-	upstream, err := bfws.DialUpstream("ws://"+ln.Addr().String()+"/v1/live/sessions", nil, schemas.OpenAI, "key-1", nil)
+	upstream, err := bfws.DialUpstream(context.Background(), "ws://"+ln.Addr().String()+"/v1/live/sessions", nil, schemas.OpenAI, "key-1", nil)
 	require.NoError(t, err)
 	var openai *ws.Conn
 	select {

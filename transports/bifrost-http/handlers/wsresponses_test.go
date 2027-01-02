@@ -672,7 +672,7 @@ func TestEndSessionReleasesThePinnedPoolConnection(t *testing.T) {
 		require.NoError(t, err)
 		session, err := h.sessions.Create(clientConn)
 		require.NoError(t, err)
-		upstream, err := pool.Get(key, nil, nil)
+		upstream, err := pool.Get(context.Background(), key, nil, nil)
 		require.NoError(t, err, "session %d could not borrow: the previous session's connection was never released", i)
 		session.SetUpstream(upstream)
 		h.endSession(clientConn)
@@ -939,7 +939,7 @@ func TestResponsesWSDropsAPinnedConnectionToAnotherEndpoint(t *testing.T) {
 		}
 	}))
 	defer staleSrv.Close()
-	stale, err := h.pool.Get(bfws.PoolKey{Provider: schemas.OpenAI, KeyID: pinned.KeyID(), Endpoint: "ws" + strings.TrimPrefix(staleSrv.URL, "http")}, nil, nil)
+	stale, err := h.pool.Get(context.Background(), bfws.PoolKey{Provider: schemas.OpenAI, KeyID: pinned.KeyID(), Endpoint: "ws" + strings.TrimPrefix(staleSrv.URL, "http")}, nil, nil)
 	require.NoError(t, err)
 	h.pool.Discard(pinned)
 	session.SetUpstream(stale)

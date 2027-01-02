@@ -541,6 +541,7 @@
 		"proxyAlert": "Gilt für HTTP-Anfragen und WebSocket-basierte Realtime-/Responses-Verbindungen. WebRTC-basierte Realtime-Sitzungen nutzen einen separaten Medienpfad, der von diesem Proxy nicht abgedeckt wird.",
 		"proxyCaHelp": "PEM-kodiertes CA-Zertifikat, dem für TLS-Verbindungen über SSL-intercepting Proxys vertraut werden soll. Du kannst auch <code> env.YOUR_PROXY_CA_CERT_VAR</code> verwenden.",
 		"proxyEnvironment": "Umgebung",
+		"proxyPool": "Pool",
 		"concurrency": "Gleichzeitigkeit",
 		"bufferSize": "Puffergröße",
 		"rateLimitingConfiguration": "Rate-Limiting-Konfiguration",

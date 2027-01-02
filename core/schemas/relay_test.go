@@ -28,6 +28,7 @@ func TestRelayConfigValidate(t *testing.T) {
 		{"sigv4 service charset", &RelayConfig{Auth: RelayAuthConfig{Type: RelayAuthAWSSigV4, AWS: &RelayAWSAuthConfig{Service: "Text Ract"}}}, "[a-z0-9-]+"},
 		{"sigv4 ok", &RelayConfig{Auth: RelayAuthConfig{Type: RelayAuthAWSSigV4, AWS: &RelayAWSAuthConfig{Service: "textract"}}}, ""},
 		{"negative fee", &RelayConfig{Usage: &RelayUsageConfig{CostPerRequest: Ptr(-1.0)}}, "usage.cost_per_request"},
+		{"pool proxy refused", &RelayConfig{ProxyConfig: &ProxyConfig{Type: PoolProxy, Exits: []PoolExit{{Type: NoProxy}}}}, "relays do not support pool proxies"},
 		{"route method", &RelayConfig{Routes: []RelayRouteConfig{{Method: "FETCH", Path: "/x"}}}, "routes[0]: unsupported method"},
 		{"route path must be rooted", &RelayConfig{Routes: []RelayRouteConfig{{Method: "GET", Path: "x"}}}, "must start with /"},
 		{"route glob syntax", &RelayConfig{Routes: []RelayRouteConfig{{Method: "GET", Path: "/[x"}}}, "routes[0]"},
