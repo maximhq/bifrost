@@ -2,14 +2,17 @@ package handlers
 
 import (
 	"bytes"
+	"errors"
 	"io/fs"
 	"mime"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/fasthttp/router"
@@ -45,11 +48,15 @@ type UIHandler struct {
 	uiDevClient *fasthttp.HostClient
 	// uiDevAddr is the host:port uiDevClient dials.
 	uiDevAddr string
+	// devTunnelIdleTimeout closes a tunnelled dev WebSocket that carries nothing either way for this long.
+	devTunnelIdleTimeout time.Duration
 	// shellRewriter rewrites the pre-hydration shell. nil disables the rewrite
 	// entirely, which is the OSS path.
 	shellRewriter ShellRewriter
 	// basePathShells maps embedded HTML paths to their base-path-adjusted copy; nil without a base path.
 	basePathShells map[string][]byte
+	// precompressed maps an embedded asset path to the stored compressed copies the build wrote for it.
+	precompressed map[string]precompressedSet
 }
 
 // NewUIHandler creates a new UIHandler instance. shellRewriter may be nil, in
@@ -65,12 +72,14 @@ func NewUIHandler(uiContent fs.FS, shellRewriter ShellRewriter, basePath string)
 		uiContent:      uiContent,
 		shellRewriter:  shellRewriter,
 		basePathShells: buildBasePathShells(uiContent, basePath),
+		precompressed:  findPrecompressed(uiContent),
 	}
 	// Only wire the dev-server proxy client when running in dev mode. Timeouts
 	// guard against the local Vite server hanging dashboard requests if it is
 	// unresponsive, falling back to the embedded UI instead.
 	if IsDevMode() {
 		h.uiDevAddr = uiDevServerAddr()
+		h.devTunnelIdleTimeout = devTunnelIdleTimeout
 		h.uiDevClient = &fasthttp.HostClient{
 			Addr:         h.uiDevAddr,
 			ReadTimeout:  5 * time.Second,
@@ -147,6 +156,12 @@ func (h *UIHandler) serveDashboard(ctx *fasthttp.RequestCtx) {
 	// Check if this is a static asset request (has file extension)
 	hasExtension := strings.Contains(filepath.Base(cleanPath), ".")
 
+	// Send the build's stored compressed copy when the browser accepts it. Checked before the
+	// plain read so a hit reads one file, not two.
+	if hasExtension && h.servePrecompressed(ctx, cleanPath) {
+		return
+	}
+
 	// Try to read the file from embedded filesystem
 	data, err := fs.ReadFile(h.uiContent, cleanPath)
 	if err != nil {
@@ -198,7 +213,14 @@ func (h *UIHandler) serveDashboard(ctx *fasthttp.RequestCtx) {
 		data = h.shellRewriter(ctx, data)
 	}
 
-	// Set content type based on file extension
+	setStaticHeaders(ctx, cleanPath)
+
+	// Send the file content
+	ctx.SetBody(data)
+}
+
+// setStaticHeaders sets the content type and cache policy for an embedded file at cleanPath.
+func setStaticHeaders(ctx *fasthttp.RequestCtx, cleanPath string) {
 	ext := filepath.Ext(cleanPath)
 	contentType := mime.TypeByExtension(ext)
 	if contentType == "" {
@@ -206,7 +228,6 @@ func (h *UIHandler) serveDashboard(ctx *fasthttp.RequestCtx) {
 	}
 	ctx.SetContentType(contentType)
 
-	// Set cache headers for static assets
 	if strings.HasPrefix(cleanPath, "ui/assets/") {
 		ctx.Response.Header.Set("Cache-Control", "public, max-age=31536000, immutable")
 	} else if ext == ".html" {
@@ -214,9 +235,170 @@ func (h *UIHandler) serveDashboard(ctx *fasthttp.RequestCtx) {
 	} else {
 		ctx.Response.Header.Set("Cache-Control", "public, max-age=3600")
 	}
+	if ext != ".html" {
+		// The same URL answers with a compressed or a plain body depending on Accept-Encoding.
+		addVary(&ctx.Response.Header, fasthttp.HeaderAcceptEncoding)
+	}
+}
 
-	// Send the file content
+// addVary adds token to the response's Vary header, keeping the values set before it
+// (the CORS middleware's Origin) so a shared cache keys on every one of them.
+func addVary(header *fasthttp.ResponseHeader, token string) {
+	existing := header.Peek(fasthttp.HeaderVary)
+	if len(existing) == 0 {
+		header.Set(fasthttp.HeaderVary, token)
+		return
+	}
+	for _, part := range bytes.Split(existing, []byte(",")) {
+		if strings.EqualFold(strings.TrimSpace(string(part)), token) {
+			return
+		}
+	}
+	header.Set(fasthttp.HeaderVary, string(existing)+", "+token)
+}
+
+// precompressedSet is a bit set of precompressedEncodings indexes.
+type precompressedSet uint8
+
+// precompressedEncodings lists the stored copies the UI build writes next to a text asset
+// (ui/vitePrecompress.ts), in order of preference.
+var precompressedEncodings = [...]struct {
+	token  string
+	suffix string
+}{
+	{"br", ".br"},
+	{"gzip", ".gz"},
+}
+
+// findPrecompressed lists, once at startup, which embedded files have stored compressed copies,
+// so a request for a file without one costs a map lookup rather than failed reads.
+func findPrecompressed(uiContent fs.FS) map[string]precompressedSet {
+	found := map[string]precompressedSet{}
+	_ = fs.WalkDir(uiContent, "ui", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		for i, enc := range precompressedEncodings {
+			if original, ok := strings.CutSuffix(p, enc.suffix); ok && !strings.HasSuffix(original, ".html") {
+				found[original] |= 1 << i
+			}
+		}
+		return nil
+	})
+	if len(found) == 0 {
+		return nil
+	}
+	return found
+}
+
+// servePrecompressed sends the stored Brotli or gzip copy of cleanPath when the request
+// accepts that encoding and the build wrote one, and reports whether it did. HTML is never
+// served this way: the shell is rewritten per request, so a stored copy would be stale.
+// The embedded files are compressed once at build time, so this adds no compression work
+// per request.
+func (h *UIHandler) servePrecompressed(ctx *fasthttp.RequestCtx, cleanPath string) bool {
+	available := h.precompressed[cleanPath]
+	if available == 0 {
+		return false
+	}
+	acceptEncoding := ctx.Request.Header.Peek(fasthttp.HeaderAcceptEncoding)
+	if len(acceptEncoding) == 0 {
+		return false
+	}
+	// Serve the stored copy the client weights highest (RFC 9110 12.5.3); on equal weights the
+	// order of precompressedEncodings decides, so Brotli wins a tie.
+	best, bestQ := -1, 0
+	for i, enc := range precompressedEncodings {
+		if available&(1<<i) == 0 {
+			continue
+		}
+		if q := encodingQuality(acceptEncoding, enc.token); q > bestQ {
+			best, bestQ = i, q
+		}
+	}
+	if best < 0 {
+		return false
+	}
+	enc := precompressedEncodings[best]
+	data, err := fs.ReadFile(h.uiContent, cleanPath+enc.suffix)
+	if err != nil {
+		return false
+	}
+	setStaticHeaders(ctx, cleanPath)
+	ctx.Response.Header.Set(fasthttp.HeaderContentEncoding, enc.token)
 	ctx.SetBody(data)
+	return true
+}
+
+// acceptsEncoding reports whether an Accept-Encoding header value accepts token with a q-value
+// above zero.
+func acceptsEncoding(header []byte, token string) bool {
+	return encodingQuality(header, token) > 0
+}
+
+// encodingQuality returns the q-value an Accept-Encoding header value gives token, in
+// thousandths (0 to 1000): its own entry's, else the "*" entry's, else 0. Names compare
+// case-insensitively. It scans the header in place, without allocating.
+func encodingQuality(header []byte, token string) int {
+	wildcard := 0
+	for len(header) > 0 {
+		var part []byte
+		if i := bytes.IndexByte(header, ','); i >= 0 {
+			part, header = header[:i], header[i+1:]
+		} else {
+			part, header = header, nil
+		}
+		name, params, _ := bytes.Cut(part, []byte{';'})
+		name = bytes.TrimSpace(name)
+		switch {
+		case len(name) == len(token) && strings.EqualFold(string(name), token):
+			return quality(params)
+		case len(name) == 1 && name[0] == '*':
+			wildcard = quality(params)
+		}
+	}
+	return wildcard
+}
+
+// quality returns the q parameter of an Accept-Encoding entry in thousandths, 1000 when the
+// entry has none (RFC 9110 12.4.2: "0" to "1" with up to three decimals). A malformed value
+// counts as 0.
+func quality(params []byte) int {
+	for len(params) > 0 {
+		var p []byte
+		if i := bytes.IndexByte(params, ';'); i >= 0 {
+			p, params = params[:i], params[i+1:]
+		} else {
+			p, params = params, nil
+		}
+		key, value, found := bytes.Cut(bytes.TrimSpace(p), []byte{'='})
+		if !found || len(key) != 1 || (key[0] != 'q' && key[0] != 'Q') {
+			continue
+		}
+		value = bytes.TrimSpace(value)
+		if len(value) == 0 || (value[0] != '0' && value[0] != '1') {
+			return 0
+		}
+		q := int(value[0]-'0') * 1000
+		if len(value) > 1 {
+			if value[1] != '.' || len(value) > 5 {
+				return 0
+			}
+			scale := 100
+			for _, c := range value[2:] {
+				if c < '0' || c > '9' {
+					return 0
+				}
+				q += int(c-'0') * scale
+				scale /= 10
+			}
+		}
+		if q > 1000 {
+			return 0
+		}
+		return q
+	}
+	return 1000
 }
 
 // rootAbsoluteRef matches a src/href attribute pointing at a root-absolute path,
@@ -283,6 +465,14 @@ func (h *UIHandler) serveDevDashboard(ctx *fasthttp.RequestCtx) bool {
 	if !ctx.RemoteIP().IsLoopback() {
 		return false
 	}
+	if isWebSocketUpgrade(ctx) {
+		if !isViteWebSocket(ctx) {
+			ctx.Error("only the dev server's hot-reload WebSocket is proxied", fasthttp.StatusBadRequest)
+			return true
+		}
+		h.tunnelDevWebSocket(ctx)
+		return true
+	}
 
 	var req fasthttp.Request
 	var resp fasthttp.Response
@@ -299,4 +489,150 @@ func (h *UIHandler) serveDevDashboard(ctx *fasthttp.RequestCtx) bool {
 
 	resp.CopyTo(&ctx.Response)
 	return true
+}
+
+// devTunnelIdleTimeout is how long a tunnelled dev WebSocket may carry nothing
+// in either direction before it is closed. The Vite client sends a ping every
+// 30 seconds that the server does not answer, so the limit covers the whole
+// tunnel rather than each direction.
+const devTunnelIdleTimeout = 2 * time.Minute
+
+// viteWebSocketProtocols are the subprotocols the Vite client opens: the
+// hot-reload socket, and the ping it sends to see whether the server is back.
+var viteWebSocketProtocols = []string{"vite-hmr", "vite-ping"}
+
+// isWebSocketUpgrade reports whether the request asks to switch its connection
+// to the WebSocket protocol.
+func isWebSocketUpgrade(ctx *fasthttp.RequestCtx) bool {
+	return ctx.Request.Header.ConnectionUpgrade() &&
+		strings.EqualFold(string(ctx.Request.Header.Peek(fasthttp.HeaderUpgrade)), "websocket")
+}
+
+// isViteWebSocket reports whether the upgrade offers one of the Vite client's
+// subprotocols, the only WebSockets the dev proxy tunnels.
+func isViteWebSocket(ctx *fasthttp.RequestCtx) bool {
+	for _, offered := range strings.Split(string(ctx.Request.Header.Peek("Sec-WebSocket-Protocol")), ",") {
+		for _, protocol := range viteWebSocketProtocols {
+			if strings.TrimSpace(offered) == protocol {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// tunnelDevWebSocket hands a Vite WebSocket upgrade to the dev server on a
+// connection of its own and copies bytes both ways until either side closes or
+// nothing crosses the tunnel for devTunnelIdleTimeout.
+// It never goes through uiDevClient: that client reads the 101 as a finished
+// response and returns the upgraded connection to its pool, so the next page
+// request would be written into the socket and the caller's frames would be
+// read as HTTP requests.
+func (h *UIHandler) tunnelDevWebSocket(ctx *fasthttp.RequestCtx) {
+	upstream, err := net.DialTimeout("tcp", h.uiDevAddr, 5*time.Second)
+	if err != nil {
+		ctx.Error("dashboard dev server unreachable", fasthttp.StatusBadGateway)
+		return
+	}
+	var req fasthttp.Request
+	ctx.Request.CopyTo(&req)
+	// WriteTo takes the Host from the parsed URI, so both have to name the dev server.
+	req.URI().SetHost(h.uiDevAddr)
+	req.Header.SetHost(h.uiDevAddr)
+	if err = upstream.SetWriteDeadline(time.Now().Add(5 * time.Second)); err == nil {
+		_, err = req.WriteTo(upstream)
+	}
+	if err == nil {
+		err = upstream.SetWriteDeadline(time.Time{})
+	}
+	if err != nil {
+		upstream.Close()
+		ctx.Error("dashboard dev server unreachable", fasthttp.StatusBadGateway)
+		return
+	}
+
+	// The dev server writes the 101 itself, through the tunnel.
+	ctx.HijackSetNoResponse(true)
+	ctx.Hijack(func(client net.Conn) {
+		_ = client.SetDeadline(time.Time{})
+		t := newDevTunnel(h.devTunnelIdleTimeout)
+		done := make(chan struct{})
+		go func() {
+			t.copy(upstream, client)
+			t.stop(client, upstream)
+			close(done)
+		}()
+		t.copy(client, upstream)
+		t.stop(client, upstream)
+		<-done
+		upstream.Close()
+	})
+}
+
+// devTunnel copies a hijacked dev WebSocket both ways and closes it once
+// nothing has crossed it in either direction for idle.
+type devTunnel struct {
+	idle     time.Duration
+	last     atomic.Int64 // unix nanoseconds of the last byte read in either direction
+	stopping atomic.Bool
+}
+
+// newDevTunnel returns a tunnel whose inactivity clock starts now. An idle of
+// zero or less never times out.
+func newDevTunnel(idle time.Duration) *devTunnel {
+	t := &devTunnel{idle: idle}
+	t.last.Store(time.Now().UnixNano())
+	return t
+}
+
+// copy copies src to dst until either fails, the tunnel is stopping, or
+// nothing crossed the tunnel for idle. A read deadline that passes while the
+// other direction was active is extended rather than ending the copy.
+func (t *devTunnel) copy(dst, src net.Conn) {
+	buf := make([]byte, 32*1024)
+	for {
+		if t.idle > 0 {
+			deadline := time.Unix(0, t.last.Load()).Add(t.idle)
+			if err := src.SetReadDeadline(deadline); err != nil {
+				return
+			}
+		}
+		// stop sets its past deadline after raising stopping, so checking here
+		// catches a stop whose deadline this iteration just overwrote.
+		if t.stopping.Load() {
+			return
+		}
+		n, err := src.Read(buf)
+		if n > 0 {
+			now := time.Now()
+			t.last.Store(now.UnixNano())
+			if t.idle > 0 {
+				if werr := dst.SetWriteDeadline(now.Add(t.idle)); werr != nil || t.stopping.Load() {
+					return
+				}
+			}
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if err == nil {
+			continue
+		}
+		var netErr net.Error
+		if t.stopping.Load() || !errors.As(err, &netErr) || !netErr.Timeout() || t.idle <= 0 {
+			return
+		}
+		if time.Since(time.Unix(0, t.last.Load())) >= t.idle {
+			return
+		}
+	}
+}
+
+// stop ends both copies: a past deadline unblocks reads and writes on the
+// hijacked client connection, whose Close does nothing while the server owns it.
+func (t *devTunnel) stop(client, upstream net.Conn) {
+	t.stopping.Store(true)
+	past := time.Unix(1, 0)
+	_ = client.SetDeadline(past)
+	_ = upstream.SetDeadline(past)
 }

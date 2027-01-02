@@ -113,13 +113,13 @@ func TestGenerateMCPClientHash_ClientCredentials(t *testing.T) {
 // TestGenerateMCPClientHash_AWSSigV4: a declared or edited aws_sigv4 block drifts
 // the hash, so a config.json edit reconciles.
 func TestGenerateMCPClientHash_AWSSigV4(t *testing.T) {
-	hash := func(cfg *schemas.MCPAWSSigV4Config) string {
+	hash := func(cfg *schemas.AWSSigV4Config) string {
 		h, err := GenerateMCPClientHash(tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "aws_sigv4", AWSSigV4: cfg})
 		require.NoError(t, err)
 		return h
 	}
-	sigv4 := func(region, role string) *schemas.MCPAWSSigV4Config {
-		cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region)}
+	sigv4 := func(region, role string) *schemas.AWSSigV4Config {
+		cfg := &schemas.AWSSigV4Config{Region: schemas.NewSecretVar(region)}
 		if role != "" {
 			cfg.RoleARN = schemas.NewSecretVar(role)
 		}
@@ -658,6 +658,22 @@ func TestGenerateMCPClientHash_PerUserDiscovery(t *testing.T) {
 
 	assert.Equal(t, unsetHash, offHash, "an omitted per_user_discovery must hash like false")
 	assert.NotEqual(t, offHash, onHash, "flipping per_user_discovery must drift the hash")
+}
+
+// TestGenerateMCPClientHash_LastUserCredential: an inherited last_user_credential
+// leaves the hash as it was, and each override drifts it.
+func TestGenerateMCPClientHash_LastUserCredential(t *testing.T) {
+	hash := func(mode schemas.MCPLastUserCredential) string {
+		h, err := GenerateMCPClientHash(tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "per_user_oauth", LastUserCredential: mode})
+		require.NoError(t, err)
+		return h
+	}
+	base, err := GenerateMCPClientHash(tables.TableMCPClient{Name: "client", ConnectionType: "http", AuthType: "per_user_oauth"})
+	require.NoError(t, err)
+	assert.Equal(t, base, hash(schemas.MCPLastUserCredentialInherit), "inherit must not change an existing hash")
+	assert.NotEqual(t, base, hash(schemas.MCPLastUserCredentialEnabled))
+	assert.NotEqual(t, base, hash(schemas.MCPLastUserCredentialDisabled))
+	assert.NotEqual(t, hash(schemas.MCPLastUserCredentialEnabled), hash(schemas.MCPLastUserCredentialDisabled))
 }
 
 // TestGenerateMCPClientHash_CodeMode: is_code_mode_client false and an inherited server_type_on_slug leave

@@ -5,7 +5,6 @@
 package typesafe
 
 import (
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -25,7 +24,6 @@ type TypesafeProvider struct {
 	networkConfig        schemas.NetworkConfig         // Network configuration including extra headers
 	sendBackRawRequest   bool                          // Whether to include raw request in BifrostResponse
 	sendBackRawResponse  bool                          // Whether to include raw response in BifrostResponse
-	defaultBaseURL       bool                          // No base_url override: the built-in jev catalog applies alongside the live listing
 	customProviderConfig *schemas.CustomProviderConfig // Custom provider config
 }
 
@@ -50,8 +48,7 @@ func NewTypesafeProvider(config *schemas.ProviderConfig, logger schemas.Logger) 
 	client = providerUtils.ConfigureTLS(client, config.NetworkConfig, logger)
 	streamingClient := providerUtils.BuildStreamingClient(client)
 
-	defaultBaseURL := config.NetworkConfig.BaseURL == ""
-	if defaultBaseURL {
+	if config.NetworkConfig.BaseURL == "" {
 		config.NetworkConfig.BaseURL = typesafeDefaultBaseURL
 	}
 	config.NetworkConfig.BaseURL = strings.TrimRight(config.NetworkConfig.BaseURL, "/")
@@ -63,7 +60,6 @@ func NewTypesafeProvider(config *schemas.ProviderConfig, logger schemas.Logger) 
 		networkConfig:        config.NetworkConfig,
 		sendBackRawRequest:   config.SendBackRawRequest,
 		sendBackRawResponse:  config.SendBackRawResponse,
-		defaultBaseURL:       defaultBaseURL,
 		customProviderConfig: config.CustomProviderConfig,
 	}, nil
 }
@@ -84,12 +80,9 @@ func (provider *TypesafeProvider) buildRequestURL(ctx *schemas.BifrostContext, d
 	return provider.networkConfig.BaseURL + path
 }
 
-// ListModels serves the endpoint's native GET /v1/models catalog. Against
-// api.typesafe.ai the live listing carries the aliases only, so the pinned
-// versioned entries are merged in (versioned IDs are accepted whether or not
-// listed) and the pinned catalog stands in when the call fails. A custom
-// base_url is a different endpoint: its catalog is served as-is and a failure
-// is reported rather than answered with jev models it may not serve.
+// ListModels serves the endpoint's native GET /v1/models catalog as-is and
+// reports a failed call. api.typesafe.ai lists only its Jev aliases; versioned
+// IDs are still accepted, and the model catalog adds them from the datasheet.
 func (provider *TypesafeProvider) ListModels(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
 	if err := providerUtils.CheckOperationAllowed(schemas.Typesafe, provider.customProviderConfig, schemas.ListModelsRequest); err != nil {
 		return nil, err
@@ -133,14 +126,7 @@ func (provider *TypesafeProvider) listModelsByKey(ctx *schemas.BifrostContext, k
 
 	catalog, bifrostErr := provider.fetchNativeCatalog(ctx, key)
 	if bifrostErr != nil {
-		if !provider.defaultBaseURL {
-			return nil, bifrostErr
-		}
-		provider.logger.Warn(fmt.Sprintf("typesafe: live model listing failed, serving the pinned jev catalog: %s", bifrostErr.Error.Message))
-		catalog = nil
-	}
-	if provider.defaultBaseURL {
-		catalog = mergePinnedCatalog(catalog)
+		return nil, bifrostErr
 	}
 
 	included := make(map[string]bool)
@@ -204,23 +190,6 @@ func (provider *TypesafeProvider) fetchNativeCatalog(ctx *schemas.BifrostContext
 		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseUnmarshal, err)
 	}
 	return listing.Models, nil
-}
-
-// mergePinnedCatalog appends the pinned versioned jev entries the live
-// listing omits, keyed by name so live metadata wins.
-func mergePinnedCatalog(live []TypesafeNativeModel) []TypesafeNativeModel {
-	seen := make(map[string]bool, len(live))
-	merged := append([]TypesafeNativeModel(nil), live...)
-	for _, model := range live {
-		seen[model.Name] = true
-	}
-	for _, model := range typesafeModels {
-		if seen[model.ID] {
-			continue
-		}
-		merged = append(merged, TypesafeNativeModel{Name: model.ID, Description: model.Description, ReleaseDate: model.ReleaseDate})
-	}
-	return merged
 }
 
 // Decision performs a synchronous evaluation against POST /v1/systemone.
