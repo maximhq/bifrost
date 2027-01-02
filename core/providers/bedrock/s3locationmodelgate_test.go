@@ -292,6 +292,29 @@ func TestS3ToolResultImageRefusalIsNotSwallowed(t *testing.T) {
 	assert.Equal(t, 400, *bifrostErr.StatusCode)
 }
 
+// An image the caller's own message names by a URL that cannot be fetched fails the request
+// as a 400, on both surfaces. The loopback refusal of the SSRF-safe fetcher is the
+// network-free way to make the fetch fail.
+func TestUnfetchableContentImageIsABadRequest(t *testing.T) {
+	t.Parallel()
+	const imageURL = "http://127.0.0.1/shot.png"
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	_, chatErr := bedrock.ToBedrockChatCompletionRequest(ctx, chatRequestWithS3Image(anthropicModel, imageURL))
+	_, responsesErr := bedrock.ToBedrockResponsesRequest(ctx, responsesRequestWithContentImage(anthropicModel, imageURL))
+	for surface, err := range map[string]error{"chat": chatErr, "responses": responsesErr} {
+		require.Error(t, err, surface)
+		bifrostErr, ok := providerUtils.AsBifrostBadRequestError(err)
+		require.True(t, ok, "%s: no retry fetches this URL, so it must not be a 500: %v", surface, err)
+		assert.Contains(t, bifrostErr.Error.Message, imageURL, surface)
+	}
+
+	// Inside a tool result the same image is still left out instead (see
+	// TestUnresolvableToolResultImageIsStillDropped).
+	_, err := bedrock.ToBedrockResponsesRequest(ctx, responsesRequestWithToolResultImage(anthropicModel, imageURL))
+	require.NoError(t, err)
+}
+
 // The other half: refusing every failure at this site would delete the tolerance the drop
 // existed for. A remote image Bifrost cannot resolve is not the caller's mistake and not
 // something a retry of the same request fixes on their end, so the tool result still goes

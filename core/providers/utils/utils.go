@@ -3661,7 +3661,7 @@ func InvalidParamErrorf(code, param, format string, args ...any) error {
 }
 
 // AsBifrostBadRequestError converts a converter error into a 400 when it (or anything it
-// wraps) was built by InvalidRequestErrorf. The BifrostError carries the converter's own
+// wraps) was built by InvalidRequestErrorf, or is a failed FetchAndEncodeURL. The BifrostError carries the converter's own
 // message rather than the wrapped chain, because the outer "failed to convert messages:"
 // prefixes describe Bifrost's call stack, not the caller's mistake.
 func AsBifrostBadRequestError(err error) (*schemas.BifrostError, bool) {
@@ -3676,14 +3676,20 @@ func AsBifrostBadRequestError(err error) (*schemas.BifrostError, bool) {
 		}
 		return bifrostErr, true
 	}
+	var fetchErr *resourceFetchError
+	if errors.As(err, &fetchErr) {
+		bifrostErr := NewBifrostBadRequestError(fetchErr.Error())
+		bifrostErr.Error.Error = err // the whole chain, for the request log
+		return bifrostErr, true
+	}
 	return nil, false
 }
 
 // IsInvalidRequestError reports whether err, or anything it wraps, was built by
-// InvalidRequestErrorf. It answers the same question as AsBifrostBadRequestError without
-// building a BifrostError, for converters that are still deep in the conversion path and
-// want to keep returning a plain error up their own call chain. Use it to tell a caller
-// mistake apart from a transient fault at a site that otherwise tolerates failure.
+// InvalidRequestErrorf. It builds no BifrostError, for converters that are still deep in the
+// conversion path and want to keep returning a plain error up their own call chain. Use it to
+// tell a caller mistake apart from a transient fault at a site that otherwise tolerates
+// failure: unlike AsBifrostBadRequestError, it does not report a failed FetchAndEncodeURL.
 func IsInvalidRequestError(err error) bool {
 	var invalid *invalidRequestError
 	return errors.As(err, &invalid)
