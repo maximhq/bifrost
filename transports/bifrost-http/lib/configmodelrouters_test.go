@@ -354,7 +354,7 @@ func TestModelRouterConfigConditionalRouters(t *testing.T) {
 
 	bootFromJSON(t, store, `{"model_routers":[`+
 		`{"id":"fast lane/eu","name":"Fast lane","mode":"conditional",`+
-		`"targets":[{"provider":"openai","model":"gpt-4o-mini","weight":0.75,"ttft_timeout_ms":1500},{"weight":0.25,"fallbacks":["anthropic/claude-sonnet"]}],`+
+		`"targets":[{"provider":"openai","model":"gpt-4o-mini","weight":0.75,"ttft_timeout_ms":1500,"skip_fallback_on_caller_fault":true},{"weight":0.25,"fallbacks":[{"provider":"anthropic","model":"claude-sonnet","skip_fallback_on_caller_fault":true}]}],`+
 		`"routing":{"enabled":true,"scope":"global","cel_expression":"model == \"gpt-4o\"","priority":0,"chain":true}},`+
 		routerJSON("support", "Support", `"targets":[{"tier":"SIMPLE","model":"gpt-4o-mini","weight":1,"ttft_timeout_ms":900}],`+
 			`"routing":{"enabled":true,"scope":"global","priority":1,"empty_target":"next_router"}`, "s", "m", "c")+","+
@@ -369,9 +369,12 @@ func TestModelRouterConfigConditionalRouters(t *testing.T) {
 	assert.Equal(t, "gpt-4o-mini", *fast.Targets[0].Model)
 	require.NotNil(t, fast.Targets[0].TTFTTimeoutMs)
 	assert.Equal(t, 1500, *fast.Targets[0].TTFTTimeoutMs)
+	assert.True(t, fast.Targets[0].SkipFallbackOnCallerFault)
 	assert.Nil(t, fast.Targets[1].Provider, "the second target keeps the request's provider and model")
 	assert.Nil(t, fast.Targets[1].Model)
+	assert.False(t, fast.Targets[1].SkipFallbackOnCallerFault)
 	require.Len(t, fast.Targets[1].ParsedFallbacks, 1)
+	assert.True(t, fast.Targets[1].ParsedFallbacks[0].SkipFallbackOnCallerFault)
 	require.NotNil(t, fast.Routing)
 	assert.True(t, fast.Routing.Chain)
 	assert.Empty(t, fast.Routing.EmptyTarget)
@@ -519,12 +522,14 @@ func TestModelRouterConfigSchema(t *testing.T) {
 		// A conditional router needs no classifier settings, its targets name no tier, and each
 		// target carries its own fallbacks.
 		`{"id":"fast-lane","name":"Fast lane","mode":"conditional",` +
-		`"targets":[{"provider":"openai","model":"gpt-4o-mini","weight":0.5,"fallbacks":["anthropic/claude-sonnet",{"provider":"openai","model":"gpt-4o","provider_key_name":"OpenAI"}]},{"weight":0.5}],` +
+		`"targets":[{"provider":"openai","model":"gpt-4o-mini","weight":0.5,"skip_fallback_on_caller_fault":true,"fallbacks":["anthropic/claude-sonnet",{"provider":"openai","model":"gpt-4o","provider_key_name":"OpenAI","skip_fallback_on_caller_fault":true}]},{"weight":0.5}],` +
 		`"routing":{"enabled":true,"scope":"global","priority":4,"chain":true}}` +
 		`]}`
 	require.NoError(t, ValidateConfigSchema([]byte(valid), schema))
 
 	invalid := map[string]string{
+		"non-boolean target skip_fallback_on_caller_fault":   `{"model_routers":[` + routerJSON("support", "Support", `"targets":[{"tier":"SIMPLE","model":"m","weight":1,"skip_fallback_on_caller_fault":"yes"}]`, "s", "m", "c") + `]}`,
+		"non-boolean fallback skip_fallback_on_caller_fault": `{"model_routers":[{"id":"fast-lane","name":"Fast lane","mode":"conditional","targets":[{"model":"m","weight":1,"fallbacks":[{"provider":"openai","model":"gpt-4o","skip_fallback_on_caller_fault":"yes"}]}]}]}`,
 		"list under governance":                   `{"governance":{"model_routers":[` + routerJSON("support", "Support", "", "s", "m", "c") + `]}}`,
 		"whitespace-only id":                      `{"model_routers":[` + routerJSON("  ", "Support", "", "s", "m", "c") + `]}`,
 		"id longer than 255 characters":           `{"model_routers":[` + routerJSON(strings.Repeat("a", 256), "Support", "", "s", "m", "c") + `]}`,

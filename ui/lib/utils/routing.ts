@@ -15,6 +15,7 @@ export function normalizeFallback(fallback: RoutingFallbackWire): RoutingFallbac
 			provider: fallback.provider ?? "",
 			model: fallback.model ?? "",
 			key_id: fallback.key_id ?? "",
+			...(fallback.skip_fallback_on_caller_fault ? { skip_fallback_on_caller_fault: true } : {}),
 		};
 	}
 	const separator = fallback.indexOf("/");
@@ -25,16 +26,23 @@ export function normalizeFallback(fallback: RoutingFallbackWire): RoutingFallbac
 }
 
 /**
- * Renders a fallback back onto the wire, as the bare string unless it pins a key. Sending the object
- * form for an unpinned fallback would change the saved configuration's hash on every save. The trailing
- * slash is required when the model is empty: a bare "anthropic" parses to an empty provider.
+ * Renders a fallback back onto the wire, as the bare string unless object-only fields (a pinned
+ * key or skip_fallback_on_caller_fault) are set. Sending the object form for a plain fallback
+ * would change the saved configuration's hash on every save. The trailing slash is required when
+ * the model is empty: a bare "anthropic" parses to an empty provider.
  */
 export function denormalizeFallback(fallback: Partial<RoutingFallbackFormData>): RoutingFallbackWire {
 	const provider = (fallback.provider ?? "").trim();
 	const model = (fallback.model ?? "").trim();
 	const keyId = (fallback.key_id ?? "").trim();
-	if (keyId) {
-		return model ? { provider, model, key_id: keyId } : { provider, key_id: keyId };
+	const skipCallerFault = Boolean(fallback.skip_fallback_on_caller_fault);
+	if (keyId || skipCallerFault) {
+		return {
+			provider,
+			...(model ? { model } : {}),
+			...(keyId ? { key_id: keyId } : {}),
+			...(skipCallerFault ? { skip_fallback_on_caller_fault: true } : {}),
+		};
 	}
 	return `${provider}/${model}`;
 }

@@ -352,11 +352,21 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 	req.SetModel(resolved[0].Model)
 	// A demoted primary keeps its pin as a fallback pin, which the fallback loop re-applies
 	// after clearing the previous attempt's context; a promoted fallback brings its own.
-	// The session only reorders the chain the hooks produced, so a chain Bifrost inferred stays inferred.
+	// The session only reorders the chain the hooks produced, so a chain Bifrost inferred stays inferred
+	// and each fallback keeps its own SkipFallbackOnCallerFault across reordering (a demoted primary
+	// starts with false).
 	inferred := len(fallbacks) > 0 && fallbacks[0].Inferred
-	next := make([]schemas.Fallback, 0, len(resolved)-1)
-	for _, route := range resolved[1:] {
-		next = append(next, schemas.Fallback{Provider: route.Provider, Model: route.Model, KeyID: route.KeyID, Inferred: inferred})
+	next := make([]schemas.Fallback, len(resolved)-1)
+	for i, route := range resolved[1:] {
+		next[i] = schemas.Fallback{
+			Provider: route.Provider,
+			Model:    route.Model,
+			KeyID:    route.KeyID,
+			Inferred: inferred,
+		}
+	}
+	if slices.ContainsFunc(fallbacks, func(fb schemas.Fallback) bool { return fb.SkipFallbackOnCallerFault }) {
+		preserveFallbackSkipFlags(chain, resolved, fallbacks, next)
 	}
 	req.SetFallbacks(next)
 	if resolved[0].KeyID == primaryKeyPin {
@@ -373,6 +383,33 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 		moved += fmt.Sprintf("; the key pinned for %s applies if %s is tried as a fallback", provider, provider)
 	}
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, moved)
+}
+
+// preserveFallbackSkipFlags copies each original fallback's SkipFallbackOnCallerFault
+// onto its reordered position in next, excluding a demoted primary (which keeps false)
+// and any fallback promoted to resolved[0].
+func preserveFallbackSkipFlags(chain, resolved []schemas.Route, fallbacks, next []schemas.Fallback) {
+	fbRoutes := chain[1:]
+	primaryDemoted := resolved[0] != chain[0]
+	used := make([]bool, len(fallbacks))
+	if primaryDemoted {
+		if j := slices.Index(fbRoutes, resolved[0]); j >= 0 {
+			used[j] = true
+		}
+	}
+	for i, route := range resolved[1:] {
+		if primaryDemoted && route == chain[0] {
+			primaryDemoted = false
+			continue
+		}
+		for j, fbRoute := range fbRoutes {
+			if !used[j] && fbRoute == route {
+				next[i].SkipFallbackOnCallerFault = fallbacks[j].SkipFallbackOnCallerFault
+				used[j] = true
+				break
+			}
+		}
+	}
 }
 
 // routingKeyPinFromContext returns the key a matched model router's target pinned for the primary attempt,

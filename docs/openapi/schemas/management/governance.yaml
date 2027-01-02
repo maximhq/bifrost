@@ -1906,7 +1906,7 @@ TableKey:
 # Model router fallback schema
 
 RoutingFallback:
-  description: A fallback in a model router's chain. Either the "provider/model" string ("provider/" keeps the model the request reached the routers with), or an object that additionally pins a provider key. The provider must be a known one.
+  description: A fallback in a model router's chain. Either the "provider/model" string ("provider/" keeps the model the request reached the routers with), or an object that additionally pins a provider key or sets skip_fallback_on_caller_fault. The provider must be a known one.
   oneOf:
     - type: string
       minLength: 1
@@ -1924,6 +1924,10 @@ RoutingFallback:
         key_id:
           type: [string, 'null']
           description: UUID of the API key to pin for this fallback (omit for load-balanced key selection). A fallback whose pinned key is missing from the provider's pool is skipped.
+        skip_fallback_on_caller_fault:
+          type: boolean
+          default: false
+          description: When true, skip this fallback if the previous attempt failed with a caller fault (such as invalid parameters, context-length exceeded, or content_filter). Authentication, rate-limit, and model-access errors remain eligible for fallback.
       additionalProperties: false
 
 # Model Configs
@@ -4588,6 +4592,10 @@ ModelRouterTarget:
       minimum: 0
       maximum: 300000
       description: Time-to-first-token (TTFT) deadline in milliseconds for streaming requests sent to this target. An attempt with no first token in time is cut off and the next fallback runs; the last attempt is never cut off. 0 or omitted disables it, and 0 is returned as omitted.
+    skip_fallback_on_caller_fault:
+      type: boolean
+      default: false
+      description: When true, caller-fault failures (such as invalid parameters, context-length exceeded, or content_filter) do not try fallbacks for requests routed to this target. Authentication, rate-limit, and model-access errors remain eligible for fallback.
     fallbacks:
       type: array
       description: The fallback chain used when this target is chosen. A non-empty list replaces the request's chain; omit it or send [] to keep the request's own.

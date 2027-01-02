@@ -2177,6 +2177,7 @@ bifrost:
   #         # provider_key_name: "anthropic-main"  # Optional key pin by name, resolved to its key_id at load; requires provider
   #         # key_id: "<key-id>"         # Or pin by ID; never together with provider_key_name
   #         # ttft_timeout_ms: 5000      # Streaming first-token deadline (1-300000 ms); takes effect only when the request has fallbacks
+  #         # skip_fallback_on_caller_fault: true  # Skip fallbacks on caller faults (invalid params, context-length, content_filter); auth, rate-limit, and model-access errors still fall back
   #         # fallbacks: ["openai/gpt-4o"]  # Replaces the request's fallback chain when this target is chosen
   #     routing:                         # Optional; omit to keep the dashboard's. A new router without it is global, after the other global routers, and on only if conditional
   #       enabled: true                  # Left out: on for a conditional router, off for a classifier router
@@ -2194,7 +2195,7 @@ bifrost:
   #         fallbacks: ["anthropic/claude-sonnet-4-5"]
   #       - provider: "openai"
   #         weight: 0.2
-  #         fallbacks: [{ provider: "anthropic", model: "claude-sonnet-4-5", provider_key_name: "anthropic-eu" }]  # an object form pins a key
+  #         fallbacks: [{ provider: "anthropic", model: "claude-sonnet-4-5", provider_key_name: "anthropic-eu", skip_fallback_on_caller_fault: true }]  # an object form pins a key or sets per-fallback caller-fault skipping
   #     routing:                         # enabled left out: a conditional router's routing is on
   #       cel_expression: "model.startsWith('gpt-')"
   #       scope: "team"

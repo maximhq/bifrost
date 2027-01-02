@@ -91,3 +91,24 @@ test("every generated script parses", () => {
     assert.doesNotThrow(() => new Function(script.source), `${script.name} (${script.listen})`);
   }
 });
+
+test("restricted keyModels narrows both key payload and catalog wait", () => {
+  const folder = scenarios.find((f) => f.id === "fallback-skip-caller-fault");
+  assert.ok(folder, "fallback-skip-caller-fault scenario exists");
+  const nokeyAdd = requestsOf(folder).find((r) => r.name.startsWith("add key k1 to provider nokey "));
+  assert.ok(nokeyAdd, "nokey k1 add request exists");
+  assert.deepEqual(JSON.parse(nokeyAdd.body).models, ["upstream-ok~fallback-skip-caller-fault-other"]);
+  const nokeyWait = folder.item.find((i) => i.name.startsWith("wait: the catalog lists provider nokey's models "));
+  assert.ok(nokeyWait, "nokey catalog wait exists");
+  const waitScript = nokeyWait.event.find((e) => e.listen === "test").script.exec.join("\n");
+  assert.match(waitScript, /upstream-ok~fallback-skip-caller-fault-other/);
+  assert.doesNotMatch(waitScript, /upstream-ok~fallback-skip-caller-fault-unsupported/);
+});
+
+test("classifier-tier-skip-caller-fault covers both chat and Responses endpoints", () => {
+  const folder = scenarios.find((f) => f.id === "classifier-tier-skip-caller-fault");
+  assert.ok(folder, "classifier-tier-skip-caller-fault scenario exists");
+  const paths = requestsOf(folder).filter((r) => r.path.startsWith("v1/")).map((r) => r.path);
+  assert.ok(paths.includes("v1/chat/completions"), "covers /v1/chat/completions");
+  assert.ok(paths.includes("v1/responses"), "covers /v1/responses");
+});

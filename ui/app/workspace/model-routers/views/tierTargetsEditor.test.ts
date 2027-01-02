@@ -199,6 +199,24 @@ describe("a saved router's targets through the form", () => {
 		expect(wireBody(toTierTargetForms(saved))).toEqual({ targets: saved });
 	});
 
+	test("preserves target-level and per-fallback skip_fallback_on_caller_fault across round trips", () => {
+		const flagged: ModelRouterTarget[] = [
+			{
+				tier: "COMPLEX",
+				provider: "anthropic",
+				model: "claude-opus",
+				weight: 1,
+				skip_fallback_on_caller_fault: true,
+				fallbacks: [
+					{ provider: "openai", model: "gpt-4o", skip_fallback_on_caller_fault: true },
+					{ provider: "azure", key_id: "key-2", skip_fallback_on_caller_fault: true },
+					"vertex/gemini-2.5-pro",
+				],
+			},
+		];
+		expect(wireBody(toTierTargetForms(flagged))).toEqual({ targets: flagged });
+	});
+
 	test("read the same whether the gateway sent no fallbacks or an empty list, so opening the tab leaves nothing to save", () => {
 		const withoutField: ModelRouterTarget[] = [{ tier: "MEDIUM", model: "gpt-4o", weight: 1 }];
 		const withEmptyList: ModelRouterTarget[] = [{ tier: "MEDIUM", model: "gpt-4o", weight: 1, fallbacks: [] }];

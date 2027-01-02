@@ -35,6 +35,19 @@ describe("routing fallback wire format", () => {
 		const form = normalizeFallback({ provider: "azure", key_id: "key-1" });
 		expect(denormalizeFallback({ ...form, key_id: "" })).toBe("azure/");
 	});
+
+	it("round-trips fallback objects carrying skip_fallback_on_caller_fault with or without a key pin", () => {
+		for (const wire of [
+			{ provider: "openai", model: "gpt-4o", skip_fallback_on_caller_fault: true },
+			{ provider: "azure", skip_fallback_on_caller_fault: true },
+			{ provider: "openai", model: "gpt-4o", key_id: "key-1", skip_fallback_on_caller_fault: true },
+		]) {
+			expect(denormalizeFallback(normalizeFallback(wire))).toEqual(wire);
+		}
+		expect(denormalizeFallback(normalizeFallback({ provider: "openai", model: "gpt-4o", skip_fallback_on_caller_fault: false }))).toBe(
+			"openai/gpt-4o",
+		);
+	});
 });
 
 describe("TTFT deadline input", () => {

@@ -235,3 +235,48 @@ func TestRoutingFallback_MalformedEntries(t *testing.T) {
 		}
 	})
 }
+
+// TestRoutingFallback_SkipFallbackOnCallerFaultRoundTrip verifies that
+// skip_fallback_on_caller_fault:true survives JSON marshaling without being stripped to a legacy
+// string, while skip_fallback_on_caller_fault:false (default) preserves legacy string output.
+func TestRoutingFallback_SkipFallbackOnCallerFaultRoundTrip(t *testing.T) {
+	input := `["openai/gpt-4o",{"provider":"azure","model":"gpt-4o","skip_fallback_on_caller_fault":true}]`
+	var decoded []RoutingFallback
+	if err := sonic.Unmarshal([]byte(input), &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(decoded) != 2 {
+		t.Fatalf("got %d entries, want 2", len(decoded))
+	}
+	if decoded[0].NeedsObjectForm() || decoded[0].SkipFallbackOnCallerFault {
+		t.Fatalf("entry 0 must stay plain string form: %+v", decoded[0])
+	}
+	if !decoded[1].NeedsObjectForm() || !decoded[1].SkipFallbackOnCallerFault {
+		t.Fatalf("entry 1 lost skip_fallback_on_caller_fault: %+v", decoded[1])
+	}
+	if got := decoded[1].Resolved(); !got.SkipFallbackOnCallerFault || got.Provider != "azure" || got.Model != "gpt-4o" {
+		t.Fatalf("Resolved() = %+v, want azure/gpt-4o with SkipFallbackOnCallerFault=true", got)
+	}
+	out, err := sonic.Marshal(decoded)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(out) != input {
+		t.Fatalf("round-trip changed bytes: got %s, want %s", out, input)
+	}
+
+	var explicitFalse RoutingFallback
+	if err := sonic.Unmarshal([]byte(`{"provider":"openai","model":"gpt-4o","skip_fallback_on_caller_fault":false}`), &explicitFalse); err != nil {
+		t.Fatalf("unmarshal explicit false: %v", err)
+	}
+	if explicitFalse.NeedsObjectForm() {
+		t.Fatal("skip_fallback_on_caller_fault:false without key pin should marshal as legacy string")
+	}
+	falseOut, err := sonic.Marshal(explicitFalse)
+	if err != nil {
+		t.Fatalf("marshal explicit false: %v", err)
+	}
+	if string(falseOut) != `"openai/gpt-4o"` {
+		t.Fatalf("got %s, want %q", falseOut, "openai/gpt-4o")
+	}
+}
