@@ -232,6 +232,56 @@ func TestClustererAssignCountsWithoutFormingClusters(t *testing.T) {
 	}
 }
 
+// Counting the rest of a window into the clusters gives the same clusters in
+// whatever order the requests arrive: a centre does not move while requests
+// are counted into it, so an early request cannot pull it towards or away
+// from a later one.
+func TestClustererAssignDoesNotDependOnOrder(t *testing.T) {
+	spread := func(name string, i, n int, rng *rand.Rand) []Request {
+		out := make([]Request, n)
+		for j := range out {
+			// Spread across six dimensions, so many requests sit near the join
+			// threshold, where a centre that moved would take or leave them.
+			v := anchor(i)
+			for d := 2; d < 8; d++ {
+				v[d] = float32(rng.NormFloat64()) * 0.35
+			}
+			out[j] = Request{ID: fmt.Sprintf("%s-%d", name, j), Count: 1, Vector: normalize(v)}
+		}
+		return out
+	}
+	rng := rand.New(rand.NewSource(9))
+	sample := append(spread("a", 0, 15, rng), spread("b", 1, 15, rng)...)
+	rest := append(spread("more-a", 0, 150, rng), spread("more-b", 1, 150, rng)...)
+	count := func(rest []Request) []*Cluster {
+		c := NewClusterer(ClusterOptions{MinRequests: 6, Seed: 1}, nil, 0.4)
+		c.Add(sample)
+		for start := 0; start < len(rest); start += 5 {
+			c.Assign(rest[start:min(start+5, len(rest))])
+		}
+		return c.Clusters()
+	}
+	describe := func(clusters []*Cluster) []string {
+		var out []string
+		for _, cl := range clusters {
+			ids := make([]string, len(cl.Members))
+			for i, m := range cl.Members {
+				ids[i] = m.ID
+			}
+			out = append(out, fmt.Sprintf("weight %d size %d members %v", cl.Weight, cl.Size, ids))
+		}
+		return out
+	}
+	reversed := make([]Request, len(rest))
+	for i, r := range rest {
+		reversed[len(rest)-1-i] = r
+	}
+	forward, backward := describe(count(rest)), describe(count(reversed))
+	if fmt.Sprint(forward) != fmt.Sprint(backward) {
+		t.Fatalf("counting in reverse changed the clusters:\nforward  %v\nbackward %v", forward, backward)
+	}
+}
+
 // A cluster holding two request types that k-means put together comes apart
 // when both halves are big enough and their centres are further apart than
 // the join threshold; one type, or a half too small to suggest for, stays.
@@ -292,5 +342,34 @@ func TestClustererRescuesFragmentsOfSmallTypes(t *testing.T) {
 	off := NewClusterer(ClusterOptions{MinRequests: 6, RescueSimilarity: -1}, nil, 0.4)
 	if got := off.rescueSmall(append([]*Cluster{big}, frags...)); len(got) != 4 {
 		t.Errorf("a negative RescueSimilarity disables rescue, got %d", len(got))
+	}
+}
+
+// A request the router logged a tier for counts under that tier, at full
+// similarity, whatever live phrase sits nearest: a decision-model router's
+// requests went where its decision model sent them.
+func TestClustererCountsRoutedTiers(t *testing.T) {
+	rng := rand.New(rand.NewSource(40))
+	reqs := typeRequests("refund", 0, 10, rng)
+	for i := range reqs {
+		reqs[i].RoutedTier = "COMPLEX"
+		if i < 3 {
+			reqs[i].RoutedTier = "MEDIUM"
+		}
+	}
+	live := []Phrase{{Tier: "SIMPLE", Text: "where is my refund", Vector: anchor(0)}}
+	c := NewClusterer(ClusterOptions{MinRequests: 1}, live, 0.4)
+	c.Add(reqs)
+	clusters := c.Clusters()
+	if len(clusters) != 1 {
+		t.Fatalf("expected one cluster, got %d", len(clusters))
+	}
+	if got := clusters[0].CurrentRouting(); got["COMPLEX"] != 7 || got["MEDIUM"] != 3 || got["SIMPLE"] != 0 {
+		t.Fatalf("routing %v, want the logged tiers", got)
+	}
+	for _, m := range clusters[0].Members {
+		if m.CurrentSim != 1 || m.CurrentTier != m.RoutedTier {
+			t.Errorf("member %s routed %s at %.2f, want its logged tier %s at 1", m.ID, m.CurrentTier, m.CurrentSim, m.RoutedTier)
+		}
 	}
 }

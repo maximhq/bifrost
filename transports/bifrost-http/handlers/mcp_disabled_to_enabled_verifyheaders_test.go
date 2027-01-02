@@ -29,7 +29,7 @@ type fakeMCPManagerVerifyOnly struct {
 }
 
 func (m *fakeMCPManagerVerifyOnly) RemoveMCPClient(_ context.Context, _ string) error { return nil }
-func (m *fakeMCPManagerVerifyOnly) UpdateMCPClientCredentials(_ context.Context, _ string, _ ...livestore.RefreshOption) error {
+func (m *fakeMCPManagerVerifyOnly) ReloadMCPClientCredentials(_ context.Context, _ string, _ ...livestore.RefreshOption) error {
 	return nil
 }
 

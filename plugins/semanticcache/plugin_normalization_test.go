@@ -3,6 +3,7 @@ package semanticcache
 import (
 	"testing"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -344,4 +345,130 @@ func PtrFloat64(f float64) *float64 {
 
 func PtrInt(i int) *int {
 	return &i
+}
+
+// responsesInputHash returns the direct-cache request hash of a Responses request with the given input.
+func responsesInputHash(t *testing.T, input ...schemas.ResponsesMessage) string {
+	t.Helper()
+	plugin := &Plugin{config: &Config{}}
+	hash, err := plugin.generateRequestHash(&schemas.BifrostRequest{
+		RequestType: schemas.ResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4o-mini",
+			Input:    input,
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("generateRequestHash: %v", err)
+	}
+	return hash
+}
+
+// TestResponsesRequestHashIgnoresItemIDs verifies that the item IDs inbound converters
+// mint per request for assistant history do not change the request hash, while a
+// different call_id or content still does.
+func TestResponsesRequestHashIgnoresItemIDs(t *testing.T) {
+	t.Parallel()
+
+	history := func(msgID, fcID, callID, text string) []schemas.ResponsesMessage {
+		return []schemas.ResponsesMessage{
+			{Role: bifrost.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: bifrost.Ptr("go")}},
+			{
+				ID:   bifrost.Ptr(msgID),
+				Type: bifrost.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role: bifrost.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+					{Type: schemas.ResponsesOutputMessageContentTypeText, Text: bifrost.Ptr(text)},
+				}},
+			},
+			{
+				ID:   bifrost.Ptr(fcID),
+				Type: bifrost.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID:    bifrost.Ptr(callID),
+					Name:      bifrost.Ptr("run_query"),
+					Arguments: bifrost.Ptr(`{"q":"x"}`),
+				},
+			},
+		}
+	}
+
+	base := responsesInputHash(t, history("msg_1", "fc_1", "toolu_1", "hi")...)
+	if got := responsesInputHash(t, history("msg_2", "fc_2", "toolu_1", "hi")...); got != base {
+		t.Errorf("hash changed with only item IDs differing: %s vs %s", base, got)
+	}
+	if got := responsesInputHash(t, history("msg_1", "fc_1", "toolu_2", "hi")...); got == base {
+		t.Error("hash must change when call_id differs")
+	}
+	if got := responsesInputHash(t, history("msg_1", "fc_1", "toolu_1", "bye")...); got == base {
+		t.Error("hash must change when content differs")
+	}
+}
+
+// TestResponsesRequestHashItemIdentity verifies, per item shape, that the ID is hashed
+// only when the item carries nothing else to tell it apart.
+func TestResponsesRequestHashItemIdentity(t *testing.T) {
+	t.Parallel()
+
+	byID := func(id string, itemType *schemas.ResponsesMessageType) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{ID: bifrost.Ptr(id), Type: itemType}
+	}
+	text := func(id, content string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{ID: bifrost.Ptr(id), Content: &schemas.ResponsesMessageContent{ContentStr: bifrost.Ptr(content)}}
+	}
+	reasoning := func(id string, encrypted *string, summary ...schemas.ResponsesReasoningSummary) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			ID:                 bifrost.Ptr(id),
+			Type:               bifrost.Ptr(schemas.ResponsesMessageTypeReasoning),
+			Content:            &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{}},
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: summary, EncryptedContent: encrypted},
+		}
+	}
+	summary := func(content string) schemas.ResponsesReasoningSummary {
+		return schemas.ResponsesReasoningSummary{Type: schemas.ResponsesReasoningContentBlockTypeSummaryText, Text: content}
+	}
+	code := func(id, source string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			ID:   bifrost.Ptr(id),
+			Type: bifrost.Ptr(schemas.ResponsesMessageTypeCodeInterpreterCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				ResponsesCodeInterpreterToolCall: &schemas.ResponsesCodeInterpreterToolCall{Code: bifrost.Ptr(source)},
+			},
+		}
+	}
+	recovered := func(id string) schemas.ResponsesMessage {
+		msg := text(id, "x")
+		msg.RecoveredID = true
+		return msg
+	}
+	reference := bifrost.Ptr(schemas.ResponsesMessageTypeItemReference)
+	image := bifrost.Ptr(schemas.ResponsesMessageTypeImageGenerationCall)
+
+	tests := []struct {
+		name     string
+		a, b     schemas.ResponsesMessage
+		wantSame bool
+	}{
+		{"item_reference with another ID", byID("id_1", reference), byID("id_2", reference), false},
+		{"untyped reference with another ID", byID("id_1", nil), byID("id_2", nil), false},
+		{"image_generation_call with another ID", byID("id_1", image), byID("id_2", image), false},
+		{"empty reasoning with another ID", reasoning("id_1", nil), reasoning("id_2", nil), false},
+		{"text with another ID", text("id_1", "x"), text("id_2", "x"), true},
+		{"text with other content", text("id_1", "x"), text("id_1", "y"), false},
+		{"recovered ID with the same content", recovered("id_1"), recovered("id_2"), false},
+		{"encrypted reasoning with another ID", reasoning("id_1", bifrost.Ptr("x")), reasoning("id_2", bifrost.Ptr("x")), true},
+		{"encrypted reasoning with other content", reasoning("id_1", bifrost.Ptr("x")), reasoning("id_1", bifrost.Ptr("y")), false},
+		{"reasoning summary with another ID", reasoning("id_1", nil, summary("x")), reasoning("id_2", nil, summary("x")), false},
+		{"reasoning summary with other content", reasoning("id_1", nil, summary("x")), reasoning("id_1", nil, summary("y")), false},
+		{"code_interpreter_call with another ID", code("id_1", "x"), code("id_2", "x"), true},
+		{"code_interpreter_call with other code", code("id_1", "x"), code("id_1", "y"), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if same := responsesInputHash(t, tc.a) == responsesInputHash(t, tc.b); same != tc.wantSame {
+				t.Errorf("same hash = %v, want %v", same, tc.wantSame)
+			}
+		})
+	}
 }

@@ -436,3 +436,23 @@ func TestAccountServesAgentRegistrationsFromTheLiveStore(t *testing.T) {
 	_, err = account.GetConfigForAgent("gone")
 	require.ErrorIs(t, err, ErrNotFound)
 }
+
+// TestGetConfigForProvider_ABuildLeavesTheProviderRecordAsRead checks that the custom provider
+// config GetConfigForProvider hands out is a copy: a provider built from it writes its own name
+// into it, and the record the live store holds stays as it was read.
+func TestGetConfigForProvider_ABuildLeavesTheProviderRecordAsRead(t *testing.T) {
+	const provider = schemas.ModelProvider("acme-openai")
+	store := withProviders(t, &Config{}, map[schemas.ModelProvider]configstore.ProviderConfig{
+		provider: {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI}},
+	}, nil)
+
+	config, err := NewBaseAccount(store).GetConfigForProvider(provider)
+	require.NoError(t, err)
+	require.NotNil(t, config.CustomProviderConfig)
+	config.CustomProviderConfig.CustomProviderKey = string(provider)
+
+	held, ok := store.LiveStore.Collections.Providers.Get(string(provider))
+	require.True(t, ok)
+	require.NotNil(t, held.Config.CustomProviderConfig)
+	require.Empty(t, held.Config.CustomProviderConfig.CustomProviderKey, "the build changed the record memory holds")
+}
