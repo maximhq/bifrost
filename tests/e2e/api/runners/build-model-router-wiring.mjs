@@ -242,7 +242,7 @@ function expandScenario(sc) {
     return name;
   };
   // What the scenario created, in creation order, for the generated teardown.
-  const created = { providers: [], keys: [], routers: [], vks: [], teams: [], customers: [], directKeys: false };
+  const created = { providers: [], keys: [], routers: [], prices: [], vks: [], teams: [], customers: [], directKeys: false };
   const cleanupTarget = `cleanup: start [${sid}]`;
   let awaitedCatalog = false;
   let lastRequestVar = `reqid_${sid}`;
@@ -488,10 +488,20 @@ function expandScenario(sc) {
         capture(`create team ${step.ref}`, "POST", ["api", "governance", "teams"], body, `scopeid_${sid}_${step.ref}`, "((j.team || j).id)");
         break;
       }
+      case "price": {
+        created.prices.push(step.ref);
+        capture(`price model ${step.model}`, "POST", ["api", "governance", "pricing-overrides"], {
+          name: nameSeg(sid, step.ref), scope_kind: "virtual_key", virtual_key_id: `{{scopeid_${sid}_${step.vkRef}}}`,
+          match_type: "exact", pattern: step.model, request_types: ["chat_completion"], patch: { input_cost_per_token: 0.001, output_cost_per_token: 0.002 },
+        }, `price_${sid}_${step.ref}`, "j.pricing_override.id");
+        break;
+      }
       case "vk": {
         created.vks.push(step.ref);
         const body = {
           name: nameSeg(sid, step.ref),
+          budgets: step.budgets,
+          rate_limit: step.rateLimit,
           provider_configs: step.providers.map((pc) => ({
             provider: nameSeg(sid, pc.ref),
             weight: pc.weight ?? 1,
@@ -604,8 +614,10 @@ function expandScenario(sc) {
         const varName = step.as || `reqid_${sid}`;
         lastRequestVar = varName;
         const name = uniq(step.label);
+        const pre = requestIdPrerequest(varName);
+        if (step.waitMs) pre.push(`setTimeout(function () {}, ${step.waitMs});`);
         items.push(item(nextId("send"), name, sendRequest({ ...step, as: varName }),
-          events(requestIdPrerequest(varName), singleTest(name, sendAssertLines(step), cleanupTarget))));
+          events(pre, singleTest(name, sendAssertLines(step), cleanupTarget))));
         break;
       }
       case "distribution": {
@@ -885,6 +897,7 @@ function expandScenario(sc) {
       ])));
   }
   for (const ref of [...created.routers].reverse()) del(`cleanup: delete router ${ref}`, ["api", "routing", "model-routers", nameSeg(sid, ref)]);
+  for (const ref of [...created.prices].reverse()) del(`cleanup: delete price ${ref}`, ["api", "governance", "pricing-overrides", `{{price_${sid}_${ref}}}`]);
   for (const ref of [...created.vks].reverse()) del(`cleanup: delete virtual key ${ref}`, ["api", "governance", "virtual-keys", `{{scopeid_${sid}_${ref}}}`]);
   for (const ref of [...created.teams].reverse()) del(`cleanup: delete team ${ref}`, ["api", "governance", "teams", `{{scopeid_${sid}_${ref}}}`]);
   for (const ref of [...created.customers].reverse()) del(`cleanup: delete customer ${ref}`, ["api", "governance", "customers", `{{scopeid_${sid}_${ref}}}`]);
@@ -1380,6 +1393,31 @@ const SCENARIOS = [
         { type: "cleanup" },
       ];
     }),
+
+  // Each fixture response charges the key for one request, 11 tokens and $0.012.
+  // Wait past the short window after charging it. The route must be the same
+  // whether the periodic sweep has already cleared that counter or not.
+  ...["active", "budget", "tokens", "requests"].map((expired) =>
+    scenario(`vk-usage-${expired}`, `Virtual key usage in router CEL: ${expired === "active" ? "all windows active" : expired + " expired"}`,
+      "Only active usage should reach the router. A second request switches providers when all three percentages match.",
+      (h) => {
+        const model = h.m("ok", "usage");
+        const duration = (counter) => expired === counter ? "1s" : "1h";
+        const usage = (field, counter) => `${field} ${expired === counter ? "==" : ">"} 0.0`;
+        return [
+          { type: "provider", ref: "a" },
+          { type: "provider", ref: "b" },
+          { type: "vk", ref: "vk", providers: [{ ref: "a" }, { ref: "b" }],
+            budgets: [{ max_limit: 1, reset_duration: duration("budget") }],
+            rateLimit: { token_max_limit: 100, token_reset_duration: duration("tokens"), request_max_limit: 10, request_reset_duration: duration("requests") } },
+          { type: "price", ref: "price", vkRef: "vk", model },
+          { type: "router", ref: "r", scope: "virtual_key", scopeRef: "vk", priority: 10,
+            cel: h.and(usage("budget_used", "budget"), usage("tokens_used", "tokens"), usage("request", "requests")), targets: [h.target("b", model)] },
+          { type: "send", vkRef: "vk", model: h.route("a", model), expect: { provider: "a", model }, label: "charge the unused key on provider a" },
+          { type: "send", vkRef: "vk", model: h.route("a", model), waitMs: 1200, expect: { provider: "b", model }, label: "only active counters influence the route" },
+          { type: "cleanup" },
+        ];
+      })),
 
   scenario("vk-router-over-governance", "A router's target beats the virtual key's weights and leaves governance no fallbacks to attach",
     "A virtual key balances across three providers and would attach the others as fallbacks. A router's target serves every request instead, and governance records that it skipped load balancing. When that target fails, no virtual key fallback is attached: the target's own error comes back.",
