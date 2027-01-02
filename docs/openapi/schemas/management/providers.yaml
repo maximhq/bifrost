@@ -1124,7 +1124,7 @@ DecisionProbeError:
   properties:
     status_code:
       type: integer
-      description: Status code of the failed probe, not of this HTTP response (which is 200). The provider's HTTP status when the provider answered with an error; otherwise a status Bifrost assigns, 504 when the probe's deadline (the provider's request timeout) passed while it waited for queue space or for the provider, 502 when the provider could not be reached, or 502 when the answer was unusable (a refusal or a missing or out-of-range probability)
+      description: Status code of the failed probe, not of this HTTP response (which is 200). The provider's HTTP status when the provider answered with an error; otherwise a status Bifrost assigns, 504 when the probe's deadline (the provider's request timeout) passed while it waited for queue space or for the provider, 502 when the provider could not be reached, 502 when the answer was unusable (a refusal or a missing or out-of-range probability), or 400 when no key can serve the probe and the provider was not called
     type:
       type: string
       description: Error type reported by the provider or Bifrost
