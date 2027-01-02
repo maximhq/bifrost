@@ -871,7 +871,7 @@ type Fallback struct {
 	Provider                  ModelProvider `json:"provider"`
 	Model                     string        `json:"model"`
 	KeyID                     string        `json:"key_id,omitempty"`                        // pins a provider key for this attempt; empty means normal key selection
-	SkipFallbackOnCallerFault bool          `json:"skip_fallback_on_caller_fault,omitempty"` // when true, caller-fault failures (4xx request errors / content_filter) do not try fallbacks
+	SkipFallbackOnCallerFault bool          `json:"skip_fallback_on_caller_fault,omitempty"` // when true, skip this fallback if the previous attempt failed with a caller fault (4xx request errors / content_filter)
 	Inferred                  bool          `json:"-"`                                       // added by Bifrost, not named by the caller or a routing config
 }
 
