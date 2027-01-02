@@ -3894,11 +3894,16 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 				if existingClientConfig.ConfigHash != fileHash {
 					if legacy, err := configstore.MCPClientHashMatchesLegacy(fileClientRow, existingClientConfig.ConfigHash, existingClientConfig.IsCodeModeClient); err == nil && legacy {
 						// Same file client, hashed by an older build: keep the stored edits and move the stored
-						// hash to the current form so this runs once. That build never stored the file's prices,
-						// so when the file prices a tool the stored row does not, the stored row with those
-						// prices added (a stored price wins) and the new hash is one update, like a file edit.
+						// hash to the current form so this runs once. A build that did not hash prices never
+						// stored the file's, so when the file prices a tool the stored row does not, the stored
+						// row with those prices added (a stored price wins) and the new hash is one update, like
+						// a file edit. A build that hashed prices stored them, so a missing one was deleted.
 						logger.Debug("MCP client %q carries a hash from an older build, keeping DB config", newClientConfig.Name)
-						if row, filled := mcpClientRowWithFilePrices(existingClientConfig, newClientConfig.ToolPricing, fileHash); filled {
+						filePrices := newClientConfig.ToolPricing
+						if pricedHash, err := configstore.MCPClientLegacyHash(fileClientRow); err == nil && pricedHash == existingClientConfig.ConfigHash {
+							filePrices = nil
+						}
+						if row, filled := mcpClientRowWithFilePrices(existingClientConfig, filePrices, fileHash); filled {
 							clientConfigsToUpdate = append(clientConfigsToUpdate, row)
 						} else {
 							clientHashUpgrades[existingClientConfig.ID] = [2]string{existingClientConfig.ConfigHash, fileHash}
@@ -3930,6 +3935,12 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 						perUserDiscoveryChanged[existingClientConfig.ID] = newClientConfig
 					}
 					applyMCPClientPinnedStateToRow(&fileClientRow, newClientConfig)
+					// The conversion leaves tls_config out, and UpdateMCPClientConfig writes the column, so an edit of
+					// any other field would clear the block the file declares, or a CA set through the UI or API.
+					if newClientConfig.TLSConfig == nil {
+						newClientConfig.TLSConfig = mcpTLSConfigKeptOnFileUpdate(newClientConfig.Name, existingClientConfig.TLSConfig)
+					}
+					fileClientRow.TLSConfig = newClientConfig.TLSConfig
 					fileClientRow.ClientID = existingClientConfig.ID
 					if incompleteRotation {
 						// Keep the prior stored hash so this file version is
@@ -3990,6 +4001,23 @@ func upgradeMCPClientConfigHashes(ctx context.Context, store configstore.ConfigS
 			logger.Warn("failed to upgrade config hash of MCP client %s: %v", id, err)
 		}
 	}
+}
+
+// mcpTLSConfigKeptOnFileUpdate returns the part of a stored tls_config that survives a config.json update
+// of a client whose entry has no tls_config: the CA it trusts. insecure_skip_verify is never carried over,
+// so an update cannot leave certificate checks off for a file that no longer asks for it; that is also what
+// an update did before the CA was kept, when the whole block was cleared.
+func mcpTLSConfigKeptOnFileUpdate(clientName string, stored *schemas.MCPTLSConfig) *schemas.MCPTLSConfig {
+	if stored == nil {
+		return nil
+	}
+	if stored.InsecureSkipVerify {
+		logger.Warn("MCP client %q: config.json has no tls_config, so the stored insecure_skip_verify is turned off and certificates are verified again", clientName)
+	}
+	if stored.CACertPEM == nil {
+		return nil
+	}
+	return &schemas.MCPTLSConfig{CACertPEM: stored.CACertPEM}
 }
 
 // mcpClientRowWithFilePrices returns the row to write when filePrices prices a tool stored does not: stored's
@@ -4233,6 +4261,7 @@ func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreT
 		ToolSyncInterval:       int(clientConfig.ToolSyncInterval / time.Second),
 		MaxProtocolVersion:     clientConfig.MaxProtocolVersion,
 		ToolExecutionTimeout:   int(math.Ceil(clientConfig.ToolExecutionTimeout.Seconds())),
+		MaxInstructionsLength:  clientConfig.MaxInstructionsLength,
 		ToolPricing:            clientConfig.ToolPricing,
 		AllowByDefault:         clientConfig.AllowByDefault,
 		Disabled:               clientConfig.Disabled,
