@@ -58,6 +58,7 @@ var derivedDimSources = []struct {
 	want     any
 }{
 	{schemas.AttrBifrostApp, schemas.BifrostContextKeyUserAgent, "claude-code/1.0", "Claude Code"},
+	{schemas.AttrBifrostEntityIDs, schemas.BifrostContextKeyGovernanceEntities, []schemas.EntityRef{{Type: "region", ID: "emea"}, {Type: "region", ID: "emea"}}, []string{"region:emea"}},
 }
 
 // TestDerivedContextSpanAttributesEmit pins the derivation, not just the wiring.
@@ -249,5 +250,30 @@ func TestPromptSpanAttributesEmit(t *testing.T) {
 		if _, ok := none.Attributes[attr]; ok {
 			t.Errorf("%s emitted for a request with no prompt", attr)
 		}
+	}
+}
+
+// An LLM span carries one entity attribute pair per type the request has records of, next to the
+// entity_ids list.
+func TestContextSpanAttributesNameRecordsByType(t *testing.T) {
+	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyGovernanceEntities, []schemas.EntityRef{
+		{Type: "department", ID: "d-1", Name: "Sales"},
+	})
+	ctx = context.WithValue(ctx, schemas.BifrostContextKeyGovernanceCustomerID, "c-1")
+	ctx = context.WithValue(ctx, schemas.BifrostContextKeyGovernanceCustomerName, "Acme")
+	span := &schemas.Span{}
+	applyContextSpanAttributes(span, ctx)
+
+	if got := span.Attributes[schemas.EntityAttrKey("department")]; !reflect.DeepEqual(got, []string{"Sales"}) {
+		t.Errorf("entity.department = %v", got)
+	}
+	if got := span.Attributes[schemas.EntityIDAttrKey("department")]; !reflect.DeepEqual(got, []string{"d-1"}) {
+		t.Errorf("entity.department.id = %v", got)
+	}
+	if got := span.Attributes[schemas.EntityAttrKey("customer")]; !reflect.DeepEqual(got, []string{"Acme"}) {
+		t.Errorf("entity.customer = %v, want the name the customer keys carry", got)
+	}
+	if got := span.Enrichment.Entities; len(got) != 2 {
+		t.Errorf("typed Entities = %v, want both records", got)
 	}
 }

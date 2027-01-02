@@ -1,8 +1,11 @@
 package rules
 
 import (
+	"cmp"
 	"fmt"
+	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -19,7 +22,7 @@ const DefaultChainMaxDepth = 10
 
 // ScopeLevel represents a level in the scope precedence hierarchy
 type ScopeLevel struct {
-	ScopeName string // "virtual_key", "team", "customer", or "global"
+	ScopeName string // "virtual_key", "user", an entity type such as "team" or "customer", or "global"
 	ScopeID   string // empty string for global scope
 }
 
@@ -41,6 +44,13 @@ type GovernanceScope struct {
 	CustomerID     string
 	CustomerName   string
 	CustomerIDs    []string // every customer the request is attributed to; CustomerID is the primary one
+	// Entities is every organization record the request belongs to, of any type, as
+	// "<entity_type>:<id>"; EntityNames is the same records as "<entity_type>:<name>".
+	Entities    []string
+	EntityNames []string
+	// EntityTypeDepth reports how far an entity type sits from people, so the closest record's routers are
+	// tried first. Without it, team is 1 and customer 2.
+	EntityTypeDepth func(entityType string) (int, bool)
 }
 
 // EvaluationContext holds all data a model router condition is evaluated on.
@@ -67,16 +77,19 @@ type GovernanceStore interface {
 	GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, budgetBaselines map[string]float64, tokenBaselines map[string]int64, requestBaselines map[string]int64) *governance.BudgetAndRateLimitStatus
 }
 
-// buildScopeChain orders the scopes a request matches rules at, most specific first:
-// VirtualKey > User > Team > Customer > Global. First match within an iteration wins.
+// buildScopeChain orders the scopes a request matches routers at, most specific first: VirtualKey > User >
+// organization records > Global.
+//
+// Each record is its own level, ordered by how far its type sits from people, then by type, then by
+// arrival.
 //
 // A request attributed to several teams matches at each of them: the primary team (TeamID) first, then
-// the rest of TeamIDs in order, so a rule for any of the request's teams is eligible and the winner
+// the rest of TeamIDs in order, so a router for any of the request's teams is eligible and the winner
 // is deterministic. Customers are walked the same way: CustomerID first, then the rest of CustomerIDs.
 //
 // A scope is present when the request has an identifier for it, and every identifier arrives the same
 // way: the user level is independent of the others, so a session-authenticated request carrying no
-// credential still matches user-scoped rules.
+// credential still matches user-scoped routers.
 func buildScopeChain(scope GovernanceScope) []ScopeLevel {
 	var chain []ScopeLevel
 	appendScope := func(name, id string) {
@@ -88,23 +101,71 @@ func buildScopeChain(scope GovernanceScope) []ScopeLevel {
 
 	appendScope("virtual_key", scope.VirtualKeyID)
 	appendScope("user", scope.UserID)
-	appendScope("team", scope.TeamID)
-	for _, id := range scope.TeamIDs {
-		if id == scope.TeamID {
-			continue
-		}
-		appendScope("team", id)
-	}
-	appendScope("customer", scope.CustomerID)
-	for _, id := range scope.CustomerIDs {
-		if id == scope.CustomerID {
-			continue
-		}
-		appendScope("customer", id)
-	}
+
+	chain = append(chain, recordLevels(scope)...)
 
 	// Global level (lowest precedence), and the only one every request matches at.
 	return append(chain, ScopeLevel{ScopeName: "global", ScopeID: ""})
+}
+
+// recordLevels lists one level per record the request belongs to, ordered by type depth, then type slug,
+// then arrival.
+func recordLevels(scope GovernanceScope) []ScopeLevel {
+	type recordLevel struct {
+		level ScopeLevel
+		depth int
+	}
+	const unknownDepth = math.MaxInt
+	depthOf := func(entityType string) int {
+		if scope.EntityTypeDepth != nil {
+			if depth, ok := scope.EntityTypeDepth(entityType); ok {
+				return depth
+			}
+		}
+		switch entityType {
+		case "team":
+			return 1
+		case "customer":
+			return 2
+		}
+		return unknownDepth
+	}
+	var records []recordLevel
+	add := func(entityType, id string) {
+		if entityType == "" || id == "" {
+			return
+		}
+		level := ScopeLevel{ScopeName: entityType, ScopeID: id}
+		if slices.ContainsFunc(records, func(r recordLevel) bool { return r.level == level }) {
+			return
+		}
+		records = append(records, recordLevel{level, depthOf(entityType)})
+	}
+	add("team", scope.TeamID)
+	add("customer", scope.CustomerID)
+	// The rest of the request's teams and customers follow their primary one; the entity list below
+	// names them too, and add keeps each record once.
+	for _, id := range scope.TeamIDs {
+		add("team", id)
+	}
+	for _, id := range scope.CustomerIDs {
+		add("customer", id)
+	}
+	for _, key := range scope.Entities {
+		entityType, id, ok := strings.Cut(key, ":")
+		if !ok {
+			continue
+		}
+		add(entityType, id)
+	}
+	slices.SortStableFunc(records, func(a, b recordLevel) int {
+		return cmp.Or(cmp.Compare(a.depth, b.depth), cmp.Compare(a.level.ScopeName, b.level.ScopeName))
+	})
+	levels := make([]ScopeLevel, len(records))
+	for i, r := range records {
+		levels[i] = r.level
+	}
+	return levels
 }
 
 // evaluateCELExpression evaluates a compiled CEL program with given variables. A
@@ -176,6 +237,9 @@ func extractRoutingVariables(ctx *EvaluationContext) (map[string]interface{}, er
 	variables["team_name"] = ctx.Scope.TeamName
 	variables["customer_id"] = ctx.Scope.CustomerID
 	variables["customer_name"] = ctx.Scope.CustomerName
+	// Never nil: a rule testing membership on a request with no records must see an empty list.
+	variables["entities"] = nonNilStrings(ctx.Scope.Entities)
+	variables["entity_names"] = nonNilStrings(ctx.Scope.EntityNames)
 
 	// Populate budget and rate limit variables for current provider/model combination
 	if ctx.BudgetAndRateLimitStatus != nil {
@@ -195,6 +259,14 @@ func extractRoutingVariables(ctx *EvaluationContext) (map[string]interface{}, er
 	variables["complexity_tier"] = ""
 
 	return variables, nil
+}
+
+// nonNilStrings returns values, or an empty list when it is nil.
+func nonNilStrings(values []string) []string {
+	if values == nil {
+		return []string{}
+	}
+	return values
 }
 
 // scopeChainToStrings converts a scope chain to a string representation for logging
@@ -298,6 +370,9 @@ func createCELEnvironment() (*cel.Env, error) {
 		cel.Variable("team_name", cel.StringType),
 		cel.Variable("customer_id", cel.StringType),
 		cel.Variable("customer_name", cel.StringType),
+		// Every record the request belongs to, of any type: "region:emea" in entities.
+		cel.Variable("entities", cel.ListType(cel.StringType)),
+		cel.Variable("entity_names", cel.ListType(cel.StringType)),
 
 		// Rate limit & budget status (real-time capacity metrics as percentages)
 		cel.Variable("tokens_used", cel.DoubleType),
