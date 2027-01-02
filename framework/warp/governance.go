@@ -293,14 +293,9 @@ func describeVirtualKey(vk *tables.TableVirtualKey) map[string]any {
 	if vk.ExpiresAt != nil {
 		out["expires_at"] = *vk.ExpiresAt
 	}
-	if vk.TeamID != nil {
-		out["team_id"] = *vk.TeamID
-	}
-	if vk.CustomerID != nil {
-		out["customer_id"] = *vk.CustomerID
-	}
-	if vk.BusinessUnitID != nil {
-		out["business_unit_id"] = *vk.BusinessUnitID
+	if vk.OwnerType != nil && vk.OwnerID != nil {
+		out["owner_type"] = *vk.OwnerType
+		out["owner_id"] = *vk.OwnerID
 	}
 	if vk.DisableContentLogging != nil {
 		out["disable_content_logging"] = *vk.DisableContentLogging

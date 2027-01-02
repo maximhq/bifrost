@@ -1712,7 +1712,7 @@ func TestWarpSystemPromptNamesExistingTrendFields(t *testing.T) {
 func TestWarpSystemPromptRoutesBreakdownsToTheirTools(t *testing.T) {
 	content := systemInstructions(&schemas.WarpConfig{}, true)
 	require.Contains(t, content, "Per-model spend, usage or performance: query_model_performance")
-	require.Contains(t, content, "Per user, team, customer, business unit, project, virtual key or app: query_usage_by")
+	require.Contains(t, content, "Per user, project, virtual key, app or record of any entity type (team, customer, business unit, or a type this deployment defines, ranked with dimension entity:<type>): query_usage_by")
 	require.Contains(t, content, "Per provider: query_metrics with group_by provider")
 	require.Contains(t, content, "Before saying a traffic question cannot be answered")
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/logstore"
 )
 
@@ -71,7 +72,7 @@ var logsPageParams = map[string]struct{}{
 	"min_tokens": {}, "max_tokens": {},
 	"start_time": {}, "end_time": {}, "limit": {}, "offset": {}, "sort_by": {}, "order": {}, "polling": {},
 	"period": {}, "missing_cost_only": {}, "safeguard_classifier_only": {}, "cache_hit_types": {}, "metadata_filters": {}, "selected_log": {},
-	"grouped": {}, "agent_names": {}, "agent_correlation_id": {},
+	"grouped": {}, "agent_names": {}, "agent_correlation_id": {}, "entity": {},
 }
 
 // markdownLink matches an inline link, allowing one level of brackets in its
@@ -345,6 +346,8 @@ func logsViewLink(filters *logstore.SearchFilters) string {
 		{"user_agents", filters.UserAgents},
 		{"cache_hit_types", filters.CacheHitTypes},
 		{"agent_names", filters.AgentNames},
+		// The page calls the record filter entity; values are "<entity_type>:<id>".
+		{"entity", filters.EntityIDs},
 	}
 	for _, list := range lists {
 		if len(list.values) > 0 {
@@ -523,7 +526,12 @@ func narrowToDimension(filters *logstore.SearchFilters, dimension logstore.Ranki
 	case logstore.RankingDimensionToolCallName:
 		narrowed.ToolCallNames = value
 	default:
-		return nil, false
+		// Entity filters are ANDed, so only one record of a type can narrow a link.
+		entityType, ok := logstore.EntityTypeOfRankingDimension(dimension)
+		if !ok || len(ids) != 1 {
+			return nil, false
+		}
+		narrowed.EntityIDs = append(slices.Clone(filters.EntityIDs), schemas.EntityKey(entityType, ids[0]))
 	}
 	return &narrowed, true
 }
