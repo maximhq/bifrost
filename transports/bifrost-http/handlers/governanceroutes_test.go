@@ -48,7 +48,7 @@ func TestGovernanceRouteOverridesRegisterExtensions(t *testing.T) {
 }
 
 // TestGovernanceRouteOverridesDefaultToOSS verifies OSS serves every record through the entity routes
-// and no longer registers the retired team and customer routes.
+// and keeps the deprecated team and customer routes beside them.
 func TestGovernanceRouteOverridesDefaultToOSS(t *testing.T) {
 	r := router.New()
 	h := &GovernanceHandler{}
@@ -69,9 +69,38 @@ func TestGovernanceRouteOverridesDefaultToOSS(t *testing.T) {
 			t.Fatalf("%s %s registrations = %d, want 1", route.method, route.path, got)
 		}
 	}
-	for _, path := range []string{"/api/governance/teams", "/api/governance/customers"} {
-		if got := countRegisteredRoute(r, fasthttp.MethodGet, path); got != 0 {
-			t.Fatalf("retired route %s registrations = %d, want 0", path, got)
+	for base, item := range map[string]string{"/api/governance/teams": "/{team_id}", "/api/governance/customers": "/{customer_id}"} {
+		for _, route := range [][2]string{{fasthttp.MethodGet, base}, {fasthttp.MethodPost, base}, {fasthttp.MethodGet, base + item},
+			{fasthttp.MethodPut, base + item}, {fasthttp.MethodDelete, base + item}} {
+			if got := countRegisteredRoute(r, route[0], route[1]); got != 1 {
+				t.Fatalf("%s %s registrations = %d, want 1", route[0], route[1], got)
+			}
 		}
+	}
+}
+
+// TestGovernanceRouteOverridesReplaceTeamReads verifies an edition's team reads take the place of the
+// shared ones, and that its record routes are handed the shared writes.
+func TestGovernanceRouteOverridesReplaceTeamReads(t *testing.T) {
+	r := router.New()
+	h := &GovernanceHandler{}
+	var served []string
+	var records RecordWriter
+	h.RegisterRoutesWithOverrides(r, GovernanceRouteOverrides{
+		ListTeams:        func(*fasthttp.RequestCtx) { served = append(served, "list") },
+		GetTeam:          func(*fasthttp.RequestCtx) { served = append(served, "get") },
+		RecordExtensions: func(_ *router.Router, w RecordWriter, _ ...schemas.BifrostHTTPMiddleware) { records = w },
+	})
+	for _, uri := range []string{"/api/governance/teams", "/api/governance/teams/t"} {
+		ctx := newTestRequestCtx("")
+		ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+		ctx.Request.SetRequestURI(uri)
+		r.Handler(ctx)
+	}
+	if len(served) != 2 || served[0] != "list" || served[1] != "get" {
+		t.Fatalf("served = %v, want the edition's list and get", served)
+	}
+	if records != h {
+		t.Fatal("the edition was not handed the shared record writes")
 	}
 }

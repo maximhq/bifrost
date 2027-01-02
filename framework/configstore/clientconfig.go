@@ -2093,8 +2093,8 @@ func GenerateRateLimitHash(rl tables.TableRateLimit) (string, error) {
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-// generateRetiredCustomerHash hashes a row of the retired customer table the way config.json sync did
-// before customers became entity records, for the migrations that rehash those rows.
+// generateRetiredCustomerHash hashes a row the way config.json sync did when customers had their own
+// table, for the migrations and to spot changed rows.
 func generateRetiredCustomerHash(c retiredCustomerConfig) (string, error) {
 	hash := sha256.New()
 
@@ -2217,9 +2217,39 @@ func generateRetiredTeamHash(t retiredTeamConfig) (string, error) {
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-// GenerateEntityHash hashes everything a config.json record declares, so the merge can tell a changed
-// declaration from an unchanged one. Budgets and parents are hashed in a fixed order, so reordering
-// them in the file is not a change; usage and timestamps are not hashed.
+// RetiredEntityHashes returns the hashes config.json sync stored a team or customer under before entity
+// records, nil for other types.
+func RetiredEntityHashes(e EntityConfig, listedBudgetIDs []string) ([]string, error) {
+	hash := func(budgets []tables.TableBudget) (string, error) {
+		if e.Type == tables.EntityTypeCustomer {
+			return generateRetiredCustomerHash(retiredCustomerConfig{ID: e.ID, Name: e.Name, Budgets: budgets, AccessProfile: e.AccessProfile})
+		}
+		team := retiredTeamConfig{ID: e.ID, Name: e.Name, Budgets: budgets, Profile: e.Profile, ParsedProfile: e.ParsedProfile, Config: e.Config, ParsedConfig: e.ParsedConfig,
+			Claims: e.Claims, ParsedClaims: e.ParsedClaims, AccessProfile: e.AccessProfile, DisableContentLogging: e.DisableContentLogging}
+		for _, p := range e.Parents {
+			if p.Type == tables.EntityTypeCustomer && p.Primary {
+				team.CustomerID = new(p.ID)
+			}
+		}
+		return generateRetiredTeamHash(team)
+	}
+	if e.Type != tables.EntityTypeTeam && e.Type != tables.EntityTypeCustomer {
+		return nil, nil
+	}
+	declared, err := hash(e.Budgets)
+	if err != nil {
+		return nil, err
+	}
+	all := slices.Clone(e.Budgets)
+	for _, id := range listedBudgetIDs {
+		all = append(all, tables.TableBudget{ID: id})
+	}
+	withListed, err := hash(all)
+	return []string{declared, withListed}, err
+}
+
+// GenerateEntityHash hashes everything a config.json record declares, in a fixed order, so the merge can
+// spot a changed declaration.
 func GenerateEntityHash(e EntityConfig) (string, error) {
 	hash := sha256.New()
 	writeHashField(hash, "type", e.Type)

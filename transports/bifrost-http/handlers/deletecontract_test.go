@@ -386,7 +386,7 @@ func deleteContractRoutes() []deleteContractRoute {
 			},
 		},
 		{
-			name: "entity link", noun: "Link deleted", event: "team.unlinked",
+			name: "entity link", noun: "Link deleted", event: "team.customer_detached",
 			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
 				seedRecord(t, ctx, store, configstoreTables.EntityTypeCustomer, "cust-link", "Linked customer")
 				seedRecord(t, ctx, store, configstoreTables.EntityTypeTeam, "team-link", "Linked team")

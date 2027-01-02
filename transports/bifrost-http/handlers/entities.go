@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -68,6 +69,11 @@ func (h *GovernanceHandler) getEntityTypes(ctx *fasthttp.RequestCtx) {
 // entityPathType returns the entity type named in the path, answering 404 when no such type exists.
 func (h *GovernanceHandler) entityPathType(ctx *fasthttp.RequestCtx) (*configstoreTables.TableEntityType, bool) {
 	entityType, _ := ctx.UserValue("entity_type").(string)
+	return h.entityTypeNamed(ctx, entityType)
+}
+
+// entityTypeNamed returns an entity type by slug, answering 404 when no such type exists.
+func (h *GovernanceHandler) entityTypeNamed(ctx *fasthttp.RequestCtx, entityType string) (*configstoreTables.TableEntityType, bool) {
 	t, err := h.configStore.GetEntityType(ctx, entityType)
 	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
@@ -185,7 +191,7 @@ func (h *GovernanceHandler) listEntities(ctx *fasthttp.RequestCtx) {
 		records, total, err = fetch(offset, limit)
 	} else if records, total, err = LoadAllPages(fetch); err == nil {
 		// A sort reads every page first, so the order holds across pages.
-		h.sortEntities(ctx, t.Slug, records, sortBy, desc)
+		h.SortRecords(ctx, t.Slug, records, sortBy, desc)
 		records = PageOf(records, offset, limit)
 	}
 	if err != nil {
@@ -256,7 +262,7 @@ func (h *GovernanceHandler) listEntitiesInMemory(ctx *fasthttp.RequestCtx, entit
 	}
 	total := len(records)
 	if sortBy != "" {
-		h.sortEntities(ctx, entityType, records, sortBy, desc)
+		h.SortRecords(ctx, entityType, records, sortBy, desc)
 	}
 	out, err := h.withLinkedParents(ctx, PageOf(records, offset, limit), links)
 	if err != nil {
@@ -301,6 +307,16 @@ type EntityRequest struct {
 	// DisableContentLogging sets the record's content logging: omitted leaves it, null inherits, true or
 	// false decide. Only types that hold people have it.
 	DisableContentLogging schemas.OptionalJSON[bool] `json:"disable_content_logging,omitempty"`
+	// PrimaryParent moves the record's primary link of one parent type in the same write. Only the
+	// routes that predate links set it; the record routes link through their own route.
+	PrimaryParent *EntityPrimaryParent `json:"-"`
+}
+
+// EntityPrimaryParent names the record a write makes another one's primary parent of Type. An empty ID
+// removes the primary link of that type and leaves the others.
+type EntityPrimaryParent struct {
+	Type string
+	ID   string
 }
 
 // checkContentLogging refuses a content-logging decision on a record of a type that holds other records:
@@ -336,6 +352,82 @@ func (req *EntityRequest) setsOwnLimits() bool {
 	return req.RateLimit != nil && (req.RateLimit.TokenMaxLimit != nil || req.RateLimit.RequestMaxLimit != nil)
 }
 
+// RecordAnswers is how one family of routes answers for records of a type: the messages and shapes
+// differ between the record routes and the deprecated per-kind ones, the write does not.
+type RecordAnswers struct {
+	// Label starts the "saved, not loaded" answers, as in "Team created".
+	Label string
+	// NotFound and Exists are the 404 and 409 texts; each Failed text answers a 500.
+	NotFound     string
+	Exists       string
+	ReadFailed   string
+	CreateFailed string
+	UpdateFailed string
+	DeleteFailed string
+	// Governed refuses limits on a record an access profile governs, and GovernedUnknown answers when
+	// that could not be checked.
+	Governed        func(profile string) string
+	GovernedUnknown string
+	// UpdatedEvent names an update's audit event; empty takes <type>.updated.
+	UpdatedEvent string
+	// ParentType is the type whose primary parent Snapshot shows and a write may move, or empty.
+	ParentType string
+	// Snapshot is the record as the audit log stores it, with the primary parent the write left it.
+	Snapshot func(record *configstoreTables.TableEntity, primaryParentID string) any
+	// CreatedStatus is a create's status code.
+	CreatedStatus int
+	// Created, Updated and Deleted build a successful write's body.
+	Created func(ctx *fasthttp.RequestCtx, record *configstoreTables.TableEntity) (any, error)
+	Updated func(ctx *fasthttp.RequestCtx, record *configstoreTables.TableEntity) (any, error)
+	Deleted any
+}
+
+// recordAnswers is how the record routes answer.
+func recordAnswers(t *configstoreTables.TableEntityType) RecordAnswers {
+	body := func(verb string) func(*fasthttp.RequestCtx, *configstoreTables.TableEntity) (any, error) {
+		return func(_ *fasthttp.RequestCtx, record *configstoreTables.TableEntity) (any, error) {
+			return map[string]any{"message": t.Name + " " + verb, "entity": record}, nil
+		}
+	}
+	return RecordAnswers{
+		Label: t.Name, NotFound: "not found", Exists: "A record with this ID already exists", ReadFailed: "failed to read records",
+		CreateFailed: "Failed to create record", UpdateFailed: "Failed to update record", DeleteFailed: "failed to read records",
+		Governed: func(profile string) string {
+			return fmt.Sprintf("this %s is governed by access profile %q, so it cannot have budgets or a rate limit of its own - edit the access profile instead", strings.ToLower(t.Name), profile)
+		},
+		GovernedUnknown: "unable to verify whether an access profile governs this record, please retry",
+		Snapshot:        func(record *configstoreTables.TableEntity, _ string) any { return *record },
+		CreatedStatus:   fasthttp.StatusCreated,
+		Created:         body("created"), Updated: body("updated"), Deleted: map[string]any{"message": t.Name + " deleted"},
+	}
+}
+
+// sendStoreError answers a failed read or delete of a record: 404 for a missing row, else a 500 that
+// keeps the database's error text out of the answer.
+func (a RecordAnswers) sendStoreError(ctx *fasthttp.RequestCtx, err error, failed string) {
+	if errors.Is(err, configstore.ErrNotFound) {
+		SendError(ctx, fasthttp.StatusNotFound, a.NotFound)
+		return
+	}
+	logger.Error("entity store error: %v", err)
+	SendError(ctx, fasthttp.StatusInternalServerError, failed)
+}
+
+// sendWriteError answers a failed create or update.
+func (a RecordAnswers) sendWriteError(ctx *fasthttp.RequestCtx, err error, failed string) {
+	var badReqErr *badRequestError
+	if errors.As(err, &badReqErr) {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	if errors.Is(err, configstore.ErrAlreadyExists) {
+		SendError(ctx, fasthttp.StatusConflict, a.Exists)
+		return
+	}
+	logger.Error("%s: %v", failed, err)
+	SendError(ctx, fasthttp.StatusInternalServerError, failed)
+}
+
 // createEntity creates a record, with the budgets and rate limit it funds itself with when given.
 func (h *GovernanceHandler) createEntity(ctx *fasthttp.RequestCtx) {
 	t, ok := h.entityPathType(ctx)
@@ -351,6 +443,12 @@ func (h *GovernanceHandler) createEntity(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
+	h.CreateRecord(ctx, t, &req, recordAnswers(t))
+}
+
+// CreateRecord writes a new record with its limits and primary parent, brings it into memory and
+// answers. The caller has checked the request.
+func (h *GovernanceHandler) CreateRecord(ctx *fasthttp.RequestCtx, t *configstoreTables.TableEntityType, req *EntityRequest, answers RecordAnswers) {
 	now := time.Now()
 	record := &configstoreTables.TableEntity{EntityType: t.Slug, ID: req.ID, Name: strings.TrimSpace(*req.Name), SourceID: req.SourceID, CreatedAt: now, UpdatedAt: now}
 	if record.ID == "" {
@@ -363,6 +461,7 @@ func (h *GovernanceHandler) createEntity(ctx *fasthttp.RequestCtx) {
 	if userID, _ := ctx.UserValue(schemas.BifrostContextKeyUserID).(string); userID != "" {
 		record.CreatedByUserID = &userID
 	}
+	parentID := ""
 	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
 		if err := h.configStore.CreateEntity(ctx, record, tx); err != nil {
 			if errors.Is(err, configstore.ErrUnknownEntityType) {
@@ -370,15 +469,19 @@ func (h *GovernanceHandler) createEntity(ctx *fasthttp.RequestCtx) {
 			}
 			return err
 		}
-		return h.applyEntityLimits(ctx, tx, record, &req, &budgetUsageReset{})
+		var err error
+		if parentID, err = h.applyPrimaryParent(ctx, tx, record, req.PrimaryParent, ""); err != nil {
+			return err
+		}
+		return h.applyEntityLimits(ctx, tx, record, req, &budgetUsageReset{})
 	}); err != nil {
-		h.sendEntityWriteError(ctx, err, "create")
+		answers.sendWriteError(ctx, err, answers.CreateFailed)
 		return
 	}
-	rec := lib.RecordAuditChange(ctx, t.Slug+".created", t.Slug, record.ID, record.Name, nil, lib.AuditSnapshot(*record))
+	rec := lib.RecordAuditChange(ctx, t.Slug+".created", t.Slug, record.ID, record.Name, nil, lib.AuditSnapshot(answers.Snapshot(record, parentID)))
 	if err := h.manager.ReloadEntity(ctx, t.Slug, record.ID); err != nil {
 		logger.Error("failed to reload %s %s: %v", t.Slug, record.ID, err)
-		SendReloadFailure(ctx, t.Name+" created")
+		SendReloadFailure(ctx, answers.Label+" created")
 		return
 	}
 	// The row the response shows, read back with the retries a reload gives its re-read.
@@ -387,12 +490,18 @@ func (h *GovernanceHandler) createEntity(ctx *fasthttp.RequestCtx) {
 	})
 	if err != nil {
 		logger.Error("failed to read back created %s %s: %v", t.Slug, record.ID, err)
-		sendReadBackFailure(ctx, err, t.Name+" created", func(error) { SendError(ctx, fasthttp.StatusNotFound, t.Name+" not found") })
+		sendReadBackFailure(ctx, err, answers.Label+" created", func(error) { SendError(ctx, fasthttp.StatusNotFound, answers.NotFound) })
 		return
 	}
 	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{saved.Budgets}, []*configstoreTables.TableRateLimit{saved.RateLimit})
-	rec.SetAfter(lib.AuditSnapshot(*saved))
-	SendJSONWithStatus(ctx, map[string]any{"message": t.Name + " created", "entity": saved}, fasthttp.StatusCreated)
+	rec.SetAfter(lib.AuditSnapshot(answers.Snapshot(saved, parentID)))
+	body, err := answers.Created(ctx, saved)
+	if err != nil {
+		logger.Error("failed to shape created %s %s: %v", t.Slug, record.ID, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, answers.ReadFailed)
+		return
+	}
+	SendJSONWithStatus(ctx, body, answers.CreatedStatus)
 }
 
 // updateEntity changes a record's name, calendar alignment, budgets or rate limit.
@@ -418,26 +527,37 @@ func (h *GovernanceHandler) updateEntity(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
+	h.UpdateRecord(ctx, t, id, &req, recordAnswers(t))
+}
+
+// UpdateRecord changes a record, its limits and its primary parent, brings it into memory and
+// answers. The caller has checked the request.
+func (h *GovernanceHandler) UpdateRecord(ctx *fasthttp.RequestCtx, t *configstoreTables.TableEntityType, id string, req *EntityRequest, answers RecordAnswers) {
 	// A record governed by an access profile cannot also carry budgets and a rate limit of its own:
 	// they would be a second cap on the same keys.
 	if req.setsOwnLimits() {
 		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, nil, t.Slug, id)
 		if err != nil {
 			logger.Error("failed to check whether %s %s is governed: %v", t.Slug, id, err)
-			SendError(ctx, fasthttp.StatusServiceUnavailable, "unable to verify whether an access profile governs this record, please retry")
+			SendError(ctx, fasthttp.StatusServiceUnavailable, answers.GovernedUnknown)
 			return
 		}
 		if governedBy != "" {
-			SendError(ctx, fasthttp.StatusConflict, fmt.Sprintf("this %s is governed by access profile %q, so it cannot have budgets or a rate limit of its own - edit the access profile instead", strings.ToLower(t.Name), governedBy))
+			SendError(ctx, fasthttp.StatusConflict, answers.Governed(governedBy))
 			return
 		}
 	}
 	record, err := h.configStore.GetEntity(ctx, t.Slug, id)
 	if err != nil {
-		sendEntityStoreError(ctx, err)
+		answers.sendStoreError(ctx, err, answers.ReadFailed)
 		return
 	}
-	before := lib.AuditSnapshot(*record)
+	parentID, err := h.primaryParentID(ctx, record, answers.ParentType)
+	if err != nil {
+		answers.sendStoreError(ctx, err, answers.ReadFailed)
+		return
+	}
+	before := lib.AuditSnapshot(answers.Snapshot(record, parentID))
 	usageReset := &budgetUsageReset{requested: req.ResetBudgetUsage != nil && *req.ResetBudgetUsage}
 	alignmentSwitchedOn := false
 	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
@@ -456,15 +576,19 @@ func (h *GovernanceHandler) updateEntity(ctx *fasthttp.RequestCtx) {
 		if err := h.configStore.UpdateEntity(ctx, record, tx); err != nil {
 			return err
 		}
-		return h.applyEntityLimits(ctx, tx, record, &req, usageReset)
+		var err error
+		if parentID, err = h.applyPrimaryParent(ctx, tx, record, req.PrimaryParent, parentID); err != nil {
+			return err
+		}
+		return h.applyEntityLimits(ctx, tx, record, req, usageReset)
 	}); err != nil {
-		h.sendEntityWriteError(ctx, err, "update")
+		answers.sendWriteError(ctx, err, answers.UpdateFailed)
 		return
 	}
-	rec := lib.RecordAuditChange(ctx, t.Slug+".updated", t.Slug, id, record.Name, before, lib.AuditSnapshot(*record))
+	rec := lib.RecordAuditChange(ctx, cmp.Or(answers.UpdatedEvent, t.Slug+".updated"), t.Slug, id, record.Name, before, lib.AuditSnapshot(answers.Snapshot(record, parentID)))
 	if err := h.manager.ReloadEntity(ctx, t.Slug, id); err != nil {
 		logger.Error("failed to reload %s %s: %v", t.Slug, id, err)
-		SendReloadFailure(ctx, t.Name+" updated")
+		SendReloadFailure(ctx, answers.Label+" updated")
 		return
 	}
 	owner := BudgetUsageResetOwner{Kind: t.Slug, ID: id}
@@ -472,7 +596,7 @@ func (h *GovernanceHandler) updateEntity(ctx *fasthttp.RequestCtx) {
 	if len(usageReset.budgetIDs) > 0 {
 		if err := h.manager.ResetBudgetUsageInMemory(ctx, owner, usageReset.budgetIDs); err != nil {
 			logger.Error("failed to reset in-memory budget usage for %s %s: %v", t.Slug, id, err)
-			SendReloadFailure(ctx, t.Name+" updated")
+			SendReloadFailure(ctx, answers.Label+" updated")
 			return
 		}
 	}
@@ -481,18 +605,79 @@ func (h *GovernanceHandler) updateEntity(ctx *fasthttp.RequestCtx) {
 	})
 	if err != nil {
 		logger.Error("failed to read back updated %s %s: %v", t.Slug, id, err)
-		sendReadBackFailure(ctx, err, t.Name+" updated", func(error) { SendError(ctx, fasthttp.StatusNotFound, t.Name+" not found") })
+		sendReadBackFailure(ctx, err, answers.Label+" updated", func(error) { SendError(ctx, fasthttp.StatusNotFound, answers.NotFound) })
 		return
 	}
 	if err := h.adoptCalendarAlignment(ctx, alignmentSwitchedOn, owner, saved.Budgets, saved.RateLimitID()); err != nil {
 		logger.Error("failed to adopt calendar alignment for %s %s: %v", t.Slug, id, err)
-		SendReloadFailure(ctx, t.Name+" updated")
+		SendReloadFailure(ctx, answers.Label+" updated")
 		return
 	}
 	// After the reload and its follow-ups, so the response shows the usage they left.
 	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{saved.Budgets}, []*configstoreTables.TableRateLimit{saved.RateLimit})
-	rec.SetAfter(lib.AuditSnapshot(*saved))
-	SendJSON(ctx, map[string]any{"message": t.Name + " updated", "entity": saved})
+	rec.SetAfter(lib.AuditSnapshot(answers.Snapshot(saved, parentID)))
+	body, err := answers.Updated(ctx, saved)
+	if err != nil {
+		logger.Error("failed to shape updated %s %s: %v", t.Slug, id, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, answers.ReadFailed)
+		return
+	}
+	SendJSON(ctx, body)
+}
+
+// primaryParentID returns the ID of the record's primary parent of a type, or "".
+func (h *GovernanceHandler) primaryParentID(ctx context.Context, record *configstoreTables.TableEntity, parentType string, tx ...*gorm.DB) (string, error) {
+	if parentType == "" {
+		return "", nil
+	}
+	links, err := h.configStore.GetEntityLinks(ctx, configstore.EntityLinksQueryParams{ChildType: record.EntityType, ChildID: record.ID, ParentType: parentType}, tx...)
+	if err != nil {
+		return "", err
+	}
+	if i := slices.IndexFunc(links, func(l configstoreTables.TableEntityLink) bool { return l.IsPrimary }); i >= 0 {
+		return links[i].ParentID, nil
+	}
+	return "", nil
+}
+
+// applyPrimaryParent moves the record's primary link of parent's type and returns the primary parent it
+// ends with. The old link is deleted, or it would keep being charged.
+func (h *GovernanceHandler) applyPrimaryParent(ctx *fasthttp.RequestCtx, tx *gorm.DB, record *configstoreTables.TableEntity, parent *EntityPrimaryParent, current string) (string, error) {
+	if parent == nil {
+		return current, nil
+	}
+	current, err := h.primaryParentID(ctx, record, parent.Type, tx)
+	if err != nil || current == parent.ID {
+		return current, err
+	}
+	if parent.ID != "" {
+		// Read through the caller's scope, so a record it cannot see is not a parent it can name.
+		if _, err := h.configStore.GetEntity(ctx, parent.Type, parent.ID, tx); err != nil {
+			if errors.Is(err, configstore.ErrNotFound) {
+				return current, &badRequestError{err: fmt.Errorf("%s %s not found", strings.ReplaceAll(parent.Type, "_", " "), parent.ID)}
+			}
+			return current, err
+		}
+	}
+	if current != "" {
+		if err := h.configStore.DeleteEntityLink(ctx, record.EntityType, record.ID, parent.Type, current, tx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
+			return current, err
+		}
+	}
+	if parent.ID == "" {
+		return "", nil
+	}
+	link := &configstoreTables.TableEntityLink{ChildType: record.EntityType, ChildID: record.ID, ParentType: parent.Type, ParentID: parent.ID, IsPrimary: true, CreatedAt: time.Now()}
+	if userID, _ := ctx.UserValue(schemas.BifrostContextKeyUserID).(string); userID != "" {
+		link.CreatedByUserID = &userID
+	}
+	if err := h.configStore.UpsertEntityLink(ctx, link, tx); err != nil {
+		if errors.Is(err, configstore.ErrInvalidEntityLink) {
+			return current, &badRequestError{err: err}
+		}
+		return current, err
+	}
+	return parent.ID, nil
 }
 
 // applyEntityLimits writes the budgets and rate limit a request gives a record, owned by the record.
@@ -513,10 +698,10 @@ func (h *GovernanceHandler) applyEntityLimits(ctx *fasthttp.RequestCtx, tx *gorm
 	}
 	ownerType, ownerID := record.EntityType, record.ID
 	if effectiveBudgets != nil {
-		// A new team budget starts at zero, as teams always have; every other type starts a new budget
-		// with its shorter window's spend, as customers always have.
+		// A new team or business unit budget starts at zero, as theirs always have; every other type
+		// starts a new budget with its shorter window's spend, as customers always have.
 		newBudgetUsage := NewBudgetInheritsShorterWindow
-		if ownerType == configstoreTables.EntityTypeTeam {
+		if ownerType == configstoreTables.EntityTypeTeam || ownerType == schemas.EntityTypeBusinessUnit {
 			newBudgetUsage = NewBudgetStartsAtZero
 		}
 		reconciled, err := ReconcileOwnedBudgets(ctx, h.configStore, tx, record.Budgets, *effectiveBudgets, record.CalendarAligned, func(b *configstoreTables.TableBudget) {
@@ -576,21 +761,6 @@ func (h *GovernanceHandler) applyEntityLimits(ctx *fasthttp.RequestCtx, tx *gorm
 	return nil
 }
 
-// sendEntityWriteError answers a failed create or update.
-func (h *GovernanceHandler) sendEntityWriteError(ctx *fasthttp.RequestCtx, err error, verb string) {
-	var badReqErr *badRequestError
-	if errors.As(err, &badReqErr) {
-		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-		return
-	}
-	if errors.Is(err, configstore.ErrAlreadyExists) {
-		SendError(ctx, fasthttp.StatusConflict, "A record with this ID already exists")
-		return
-	}
-	logger.Error("failed to %s entity record: %v", verb, err)
-	SendError(ctx, fasthttp.StatusInternalServerError, "Failed to "+verb+" record")
-}
-
 // deleteEntity deletes a record and everything that refers to it.
 func (h *GovernanceHandler) deleteEntity(ctx *fasthttp.RequestCtx) {
 	t, ok := h.entityPathType(ctx)
@@ -601,22 +771,32 @@ func (h *GovernanceHandler) deleteEntity(ctx *fasthttp.RequestCtx) {
 	if !ok {
 		return
 	}
+	h.DeleteRecord(ctx, t, id, recordAnswers(t))
+}
+
+// DeleteRecord deletes a record and everything that refers to it, drops it from memory and answers.
+func (h *GovernanceHandler) DeleteRecord(ctx *fasthttp.RequestCtx, t *configstoreTables.TableEntityType, id string, answers RecordAnswers) {
 	record, err := h.configStore.GetEntity(ctx, t.Slug, id)
 	if err != nil {
-		sendEntityStoreError(ctx, err)
+		answers.sendStoreError(ctx, err, answers.ReadFailed)
+		return
+	}
+	parentID, err := h.primaryParentID(ctx, record, answers.ParentType)
+	if err != nil {
+		answers.sendStoreError(ctx, err, answers.ReadFailed)
 		return
 	}
 	if err := h.configStore.DeleteEntity(ctx, t.Slug, id); err != nil {
-		sendEntityStoreError(ctx, err)
+		answers.sendStoreError(ctx, err, answers.DeleteFailed)
 		return
 	}
-	lib.RecordAuditChange(ctx, t.Slug+".deleted", t.Slug, id, record.Name, lib.AuditSnapshot(*record), nil)
+	lib.RecordAuditChange(ctx, t.Slug+".deleted", t.Slug, id, record.Name, lib.AuditSnapshot(answers.Snapshot(record, parentID)), nil)
 	if err := h.manager.RemoveEntity(ctx, t.Slug, id); err != nil {
 		logger.Error("failed to remove %s %s from memory: %v", t.Slug, id, err)
-		SendReloadFailure(ctx, t.Name+" deleted")
+		SendReloadFailure(ctx, answers.Label+" deleted")
 		return
 	}
-	SendJSON(ctx, map[string]any{"message": t.Name + " deleted"})
+	SendJSON(ctx, answers.Deleted)
 }
 
 // getEntityLinks returns the records a record is linked into and the records linked into it.
@@ -705,15 +885,12 @@ func (h *GovernanceHandler) putEntityLink(ctx *fasthttp.RequestCtx) {
 		sendEntityStoreError(ctx, err)
 		return
 	}
-	if _, err := h.configStore.GetEntity(ctx, req.ParentType, req.ParentID); err != nil {
+	parent, err := h.configStore.GetEntity(ctx, req.ParentType, req.ParentID)
+	if err != nil {
 		sendEntityStoreError(ctx, err)
 		return
 	}
-	link := &configstoreTables.TableEntityLink{ChildType: t.Slug, ChildID: id, ParentType: req.ParentType, ParentID: req.ParentID, IsPrimary: req.IsPrimary, CreatedAt: time.Now()}
-	if userID, _ := ctx.UserValue(schemas.BifrostContextKeyUserID).(string); userID != "" {
-		link.CreatedByUserID = &userID
-	}
-	if err := h.configStore.UpsertEntityLink(ctx, link); err != nil {
+	if err := LinkRecord(ctx, h.configStore, t.Slug, id, parent, req.IsPrimary); err != nil {
 		if errors.Is(err, configstore.ErrInvalidEntityLink) {
 			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 			return
@@ -722,7 +899,8 @@ func (h *GovernanceHandler) putEntityLink(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to save link")
 		return
 	}
-	lib.RecordAuditChange(ctx, t.Slug+".linked", t.Slug, id, id, nil, map[string]any{"parent_type": req.ParentType, "parent_id": req.ParentID})
+	event, change := LinkAuditEvent(t.Slug, parent, true)
+	lib.RecordAuditChange(ctx, event, t.Slug, id, id, nil, change)
 	// The child's refresh re-reads its links, which rebuilds the organization graph.
 	if err := h.manager.ReloadEntity(ctx, t.Slug, id); err != nil {
 		logger.Error("link of %s %s saved but failed to reload: %v", t.Slug, id, err)
@@ -730,6 +908,49 @@ func (h *GovernanceHandler) putEntityLink(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	SendJSON(ctx, map[string]any{"message": "linked"})
+}
+
+// LinkRecord saves a link. The caller has read both records through its scope; it records
+// LinkAuditEvent and reloads the child afterwards.
+func LinkRecord(ctx *fasthttp.RequestCtx, store configstore.ConfigStore, childType, childID string, parent *configstoreTables.TableEntity, primary bool) error {
+	link := &configstoreTables.TableEntityLink{ChildType: childType, ChildID: childID, ParentType: parent.EntityType, ParentID: parent.ID, IsPrimary: primary, CreatedAt: time.Now()}
+	if userID, _ := ctx.UserValue(schemas.BifrostContextKeyUserID).(string); userID != "" {
+		link.CreatedByUserID = &userID
+	}
+	return store.UpsertEntityLink(ctx, link)
+}
+
+// UnlinkRecord deletes a link and returns its ID. The caller records LinkAuditEvent and drops the link
+// from memory. A missing link is configstore.ErrNotFound.
+func UnlinkRecord(ctx *fasthttp.RequestCtx, store configstore.ConfigStore, childType, childID string, parent *configstoreTables.TableEntity) (string, error) {
+	links, err := store.GetEntityLinks(ctx, configstore.EntityLinksQueryParams{ChildType: childType, ChildID: childID, ParentType: parent.EntityType, ParentID: parent.ID})
+	if err != nil {
+		return "", err
+	}
+	if len(links) == 0 {
+		return "", configstore.ErrNotFound
+	}
+	if err := store.DeleteEntityLink(ctx, childType, childID, parent.EntityType, parent.ID); err != nil {
+		return "", err
+	}
+	return registry.NumericID(links[0].ID), nil
+}
+
+// LinkAuditEvent names a link change and describes the parent. Teams and business units under a customer
+// keep their older event names.
+func LinkAuditEvent(childType string, parent *configstoreTables.TableEntity, linked bool) (string, map[string]any) {
+	if parent.EntityType == schemas.EntityTypeCustomer && (childType == schemas.EntityTypeTeam || childType == schemas.EntityTypeBusinessUnit) {
+		change := map[string]any{"customer_id": parent.ID, "customer_name": parent.Name}
+		if linked {
+			return childType + ".customer_attached", change
+		}
+		return childType + ".customer_detached", change
+	}
+	change := map[string]any{"parent_type": parent.EntityType, "parent_id": parent.ID}
+	if linked {
+		return childType + ".linked", change
+	}
+	return childType + ".unlinked", change
 }
 
 // deleteEntityLink removes one link.
@@ -752,26 +973,19 @@ func (h *GovernanceHandler) deleteEntityLink(ctx *fasthttp.RequestCtx) {
 		sendEntityStoreError(ctx, err)
 		return
 	}
-	if _, err := h.configStore.GetEntity(ctx, parentType, parentID); err != nil {
-		sendEntityStoreError(ctx, err)
-		return
-	}
-	links, err := h.configStore.GetEntityLinks(ctx, configstore.EntityLinksQueryParams{ChildType: t.Slug, ChildID: id, ParentType: parentType, ParentID: parentID})
+	parent, err := h.configStore.GetEntity(ctx, parentType, parentID)
 	if err != nil {
-		logger.Error("failed to read link of %s %s: %v", t.Slug, id, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "failed to load links")
-		return
-	}
-	if len(links) == 0 {
-		SendError(ctx, fasthttp.StatusNotFound, "not found")
-		return
-	}
-	if err := h.configStore.DeleteEntityLink(ctx, t.Slug, id, parentType, parentID); err != nil {
 		sendEntityStoreError(ctx, err)
 		return
 	}
-	lib.RecordAuditChange(ctx, t.Slug+".unlinked", t.Slug, id, id, map[string]any{"parent_type": parentType, "parent_id": parentID}, nil)
-	if err := h.manager.RemoveEntityLink(ctx, registry.NumericID(links[0].ID), t.Slug, id); err != nil {
+	linkID, err := UnlinkRecord(ctx, h.configStore, t.Slug, id, parent)
+	if err != nil {
+		sendEntityStoreError(ctx, err)
+		return
+	}
+	event, change := LinkAuditEvent(t.Slug, parent, false)
+	lib.RecordAuditChange(ctx, event, t.Slug, id, id, change, nil)
+	if err := h.manager.RemoveEntityLink(ctx, linkID, t.Slug, id); err != nil {
 		logger.Error("unlink of %s %s saved but failed to reload: %v", t.Slug, id, err)
 		SendReloadFailure(ctx, "Link deleted")
 		return
@@ -793,10 +1007,15 @@ func sendEntityStoreError(ctx *fasthttp.RequestCtx, err error) {
 // pathEntityID reads a record id from the path, decoding it: ids may hold spaces, slashes or other
 // characters a client escapes. Malformed escaping answers 400 and reports false.
 func pathEntityID(ctx *fasthttp.RequestCtx, param string) (string, bool) {
+	return PathRecordID(ctx, param, "invalid "+param)
+}
+
+// PathRecordID is pathEntityID with the caller's own text for malformed escaping.
+func PathRecordID(ctx *fasthttp.RequestCtx, param, invalid string) (string, bool) {
 	raw, _ := ctx.UserValue(param).(string)
 	id, err := url.PathUnescape(raw)
 	if err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, "invalid "+param)
+		SendError(ctx, fasthttp.StatusBadRequest, invalid)
 		return "", false
 	}
 	return id, true

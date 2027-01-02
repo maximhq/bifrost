@@ -130,7 +130,7 @@ func rotatedKeyWithRelations(rotated, read *configstoreTables.TableVirtualKey) *
 	out.IsAccessProfileManaged, out.AssignedUser, out.AssigneeResolved = read.IsAccessProfileManaged, read.AssignedUser, read.AssigneeResolved
 	if read.Owner != nil && out.OwnerType != nil && out.OwnerID != nil && read.OwnerType != nil && read.OwnerID != nil &&
 		*read.OwnerType == *out.OwnerType && *read.OwnerID == *out.OwnerID {
-		out.Owner, out.BusinessUnit = read.Owner, read.BusinessUnit
+		out.Owner, out.Team, out.Customer, out.BusinessUnit = read.Owner, read.Team, read.Customer, read.BusinessUnit
 	}
 	if read.RateLimit != nil && out.RateLimitID != nil && read.RateLimit.ID == *out.RateLimitID {
 		out.RateLimit = read.RateLimit
