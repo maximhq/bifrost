@@ -2621,8 +2621,21 @@ func (gs *LocalGovernanceStore) GetCustomerName(ctx context.Context, customerID 
 // perpetually due (issue #4851 class).
 // The usage sync reads a budget's window start from LastReset, so keep it equal to the window start.
 func (gs *LocalGovernanceStore) budgetResetTarget(budget *configstoreTables.TableBudget, now time.Time) *time.Time {
-	if budget == nil || budget.ResetDuration == "" || configstoreTables.IsNeverResetDuration(budget.ResetDuration) {
+	target, due := gs.budgetResetDue(budget, now, true)
+	if !due {
 		return nil
+	}
+	return &target
+}
+
+// budgetResetDue is budgetResetTarget returning the target by value, mirroring
+// rateLimitResetDue so request-path callers can ask whether a window has closed
+// without a heap allocation for the pointer. logInvalid reports an invalid or
+// non-positive duration; request-path callers pass false so a misconfigured
+// budget is not logged on every check.
+func (gs *LocalGovernanceStore) budgetResetDue(budget *configstoreTables.TableBudget, now time.Time, logInvalid bool) (time.Time, bool) {
+	if budget == nil || budget.ResetDuration == "" || configstoreTables.IsNeverResetDuration(budget.ResetDuration) {
+		return time.Time{}, false
 	}
 	// Sub-day durations have no calendar boundary; see rateLimitResetTarget.
 	// WindowStart applies the same guard, so validation here exists purely to
@@ -2630,12 +2643,16 @@ func (gs *LocalGovernanceStore) budgetResetTarget(budget *configstoreTables.Tabl
 	if !budget.IsCalendarAligned || !configstoreTables.IsCalendarAlignableDuration(budget.ResetDuration) {
 		duration, err := configstoreTables.ParseDuration(budget.ResetDuration)
 		if err != nil {
-			gs.logger.Error("invalid budget reset duration %s: %v", budget.ResetDuration, err)
-			return nil
+			if logInvalid {
+				gs.logger.Error("invalid budget reset duration %s: %v", budget.ResetDuration, err)
+			}
+			return time.Time{}, false
 		}
 		if duration <= 0 {
-			gs.logger.Error("non-positive budget reset duration %s: budget will not auto-reset", budget.ResetDuration)
-			return nil
+			if logInvalid {
+				gs.logger.Error("non-positive budget reset duration %s: budget will not auto-reset", budget.ResetDuration)
+			}
+			return time.Time{}, false
 		}
 		// WindowStart anchors a rolling window at CreatedAt, or LastReset when it is unset.
 		anchor := budget.CreatedAt
@@ -2644,15 +2661,15 @@ func (gs *LocalGovernanceStore) budgetResetTarget(budget *configstoreTables.Tabl
 		}
 		target := budget.WindowStart(now)
 		if configstoreTables.RollingResetDue(anchor, budget.LastReset, target, duration) {
-			return &target
+			return target, true
 		}
-		return nil
+		return time.Time{}, false
 	}
 	target := budget.WindowStart(now)
 	if target.After(budget.LastReset) {
-		return &target
+		return target, true
 	}
-	return nil
+	return time.Time{}, false
 }
 
 // resetExpiredBudgetFromSnapshot applies the local side effects for an expired budget snapshot.
@@ -3838,7 +3855,9 @@ func (gs *LocalGovernanceStore) GatherLimits(ctx *schemas.BifrostContext, access
 
 // GetBudgetAndRateLimitStatus implements GovernanceStore. It gathers what the request would answer to
 // for the pair, from the store and the access on its grant, and reports the fullest budget and rate
-// limit among them. A request with no access still answers to the deployment's own limits.
+// limit among them. Expired-but-unswept windows are skipped using the same reset predicates as
+// CheckBudgets and CheckRateLimits so routing sees the same active utilization enforcement does.
+// A request with no access still answers to the deployment's own limits.
 func (gs *LocalGovernanceStore) GetBudgetAndRateLimitStatus(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, budgetBaselines map[string]float64, tokenBaselines map[string]int64, requestBaselines map[string]int64) *BudgetAndRateLimitStatus {
 	requestType, _ := ctx.Value(schemas.BifrostContextKeyHTTPRequestType).(schemas.RequestType)
 	access := ctx.Grant().Access()
@@ -3847,6 +3866,7 @@ func (gs *LocalGovernanceStore) GetBudgetAndRateLimitStatus(ctx *schemas.Bifrost
 	}
 	budgets, rateLimits, _ := gs.GatherLimits(ctx, access, provider, model)
 	status := &BudgetAndRateLimitStatus{}
+	now := time.Now()
 
 	for _, limit := range budgets {
 		settings, st, ok := gs.budgetAt(limit.ID)
@@ -3854,6 +3874,9 @@ func (gs *LocalGovernanceStore) GetBudgetAndRateLimitStatus(ctx *schemas.Bifrost
 			continue
 		}
 		budget := budgetView(settings, st)
+		if _, expired := gs.budgetResetDue(&budget, now, false); expired {
+			continue
+		}
 		maxLimit := budget.EffectiveMaxLimit()
 		if maxLimit <= 0 {
 			continue
@@ -3870,15 +3893,19 @@ func (gs *LocalGovernanceStore) GetBudgetAndRateLimitStatus(ctx *schemas.Bifrost
 		}
 		rateLimit := rateLimitView(settings, st)
 		if rateLimit.TokenMaxLimit != nil && *rateLimit.TokenMaxLimit > 0 {
-			used := float64(rateLimit.TokenCurrentUsage+tokenBaselines[rateLimit.ID]) / float64(*rateLimit.TokenMaxLimit) * 100
-			if used > status.RateLimitTokenPercentUsed {
-				status.RateLimitTokenPercentUsed = used
+			if _, expired := gs.rateLimitResetDue(rateLimit.TokenResetDuration, rateLimit.IsCalendarAligned, rateLimit.CreatedAt, rateLimit.TokenLastReset, now, false); !expired {
+				used := float64(rateLimit.TokenCurrentUsage+tokenBaselines[rateLimit.ID]) / float64(*rateLimit.TokenMaxLimit) * 100
+				if used > status.RateLimitTokenPercentUsed {
+					status.RateLimitTokenPercentUsed = used
+				}
 			}
 		}
 		if rateLimit.RequestMaxLimit != nil && *rateLimit.RequestMaxLimit > 0 {
-			used := float64(rateLimit.RequestCurrentUsage+requestBaselines[rateLimit.ID]) / float64(*rateLimit.RequestMaxLimit) * 100
-			if used > status.RateLimitRequestPercentUsed {
-				status.RateLimitRequestPercentUsed = used
+			if _, expired := gs.rateLimitResetDue(rateLimit.RequestResetDuration, rateLimit.IsCalendarAligned, rateLimit.CreatedAt, rateLimit.RequestLastReset, now, false); !expired {
+				used := float64(rateLimit.RequestCurrentUsage+requestBaselines[rateLimit.ID]) / float64(*rateLimit.RequestMaxLimit) * 100
+				if used > status.RateLimitRequestPercentUsed {
+					status.RateLimitRequestPercentUsed = used
+				}
 			}
 		}
 	}
