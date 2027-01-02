@@ -223257,7 +223257,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -223349,7 +223349,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -223442,7 +223442,7 @@
                   "  var paths = [];",
                   "  (state.routers || []).forEach(function (id) { paths.push('/api/routing/model-routers/' + id); });",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -223536,7 +223536,7 @@
                   "  var paths = [];",
                   "  (state.routers || []).forEach(function (id) { paths.push('/api/routing/model-routers/' + id); });",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -223628,7 +223628,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -223722,7 +223722,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -223816,7 +223816,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -223912,7 +223912,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -224013,7 +224013,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -224106,7 +224106,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -224198,7 +224198,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -224290,7 +224290,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -224390,7 +224390,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -224434,8 +224434,8 @@
                   "  (function sweep() {",
                   "    if (stale.length) { return call('DELETE', '/api/providers/' + encodeURIComponent(stale.shift().name), null, function () { sweep(); }); }",
                   "    seq([",
-                  "  function (next) { call('POST', '/api/governance/teams', { name: PREFIX + 'team-' + run, budgets: [{ max_limit: 0.0000001, reset_duration: '1h' }] }, function (res, j) { if (!expectOk('setup: created the team with a budget of a fraction of a cent', res)) { return next(false); } state.team = ((j || {}).team || {}).id; next(); }); },",
-                  "  function (next) { virtualKey({ team_id: state.team, provider_configs: [{ provider: 'openai', allowed_models: ['*'], key_ids: ['*'], weight: 1 }] }, next); }",
+                  "  function (next) { call('POST', '/api/governance/entities/team', { name: PREFIX + 'team-' + run, budgets: [{ max_limit: 0.0000001, reset_duration: '1h' }] }, function (res, j) { if (!expectOk('setup: created the team with a budget of a fraction of a cent', res)) { return next(false); } state.team = ((j || {}).entity || {}).id; next(); }); },",
+                  "  function (next) { virtualKey({ owner: { type: 'team', id: state.team }, provider_configs: [{ provider: 'openai', allowed_models: ['*'], key_ids: ['*'], weight: 1 }] }, next); }",
                   "], function () {",
                   "      pm.collectionVariables.set('govr7' + 'State', JSON.stringify(state));",
                   "      pm.collectionVariables.set('govr7' + 'Run', run);",
@@ -224483,7 +224483,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -224584,7 +224584,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -224682,7 +224682,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -224871,7 +224871,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -224968,7 +224968,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -225130,7 +225130,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -225416,7 +225416,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -225700,7 +225700,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -225992,7 +225992,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -226273,7 +226273,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -226556,7 +226556,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -226824,7 +226824,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -227123,7 +227123,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -227403,7 +227403,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -227672,7 +227672,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -227955,7 +227955,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -228232,7 +228232,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -228513,7 +228513,7 @@
                   "  var paths = [];",
                   "  (state.routers || []).forEach(function (id) { paths.push('/api/routing/model-routers/' + id); });",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -228790,7 +228790,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -229098,7 +229098,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -229388,7 +229388,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -229675,7 +229675,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -229956,7 +229956,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -230233,7 +230233,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -230510,7 +230510,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -230832,7 +230832,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -231131,7 +231131,7 @@
                   "function cleanup(state) {",
                   "  var paths = [];",
                   "  if (state.vk) { paths.push('/api/governance/virtual-keys/' + state.vk.id); }",
-                  "  if (state.team) { paths.push('/api/governance/teams/' + state.team); }",
+                  "  if (state.team) { paths.push('/api/governance/entities/team/' + state.team); }",
                   "  (state.providers || []).forEach(function (p) { paths.push('/api/providers/' + encodeURIComponent(p)); });",
                   "  (function next() {",
                   "    if (!paths.length) { return; }",
@@ -363043,7 +363043,7 @@
     },
     {
       "name": "417. Governance lists sorted by budget limit on the management API (budget-limit-sort)",
-      "description": "GET /api/governance/virtual-keys and /api/governance/teams take sort_by=budget_limit: rows order by their largest budget limit (with any active override), then by the most spent, and a row without a budget goes last in either direction. The seed creates three keys and three teams under a run-scoped name: b with no budget, a with a $50 budget, c with a $10 budget, so the order is exact without any spend: a, c, b descending and c, a, b ascending. Red before the change: budget_limit is not an accepted sort_by, so the team list answers 400 and the key list ignores it and returns creation order (b, a, c). The folder only deletes what it created in this run. Management calls only, no provider traffic; attributed to the openai fork by name.",
+      "description": "GET /api/governance/virtual-keys and /api/governance/entities/team take sort_by=budget_limit: rows order by their largest budget limit (with any active override), then by the most spent, and a row without a budget goes last in either direction. The seed creates three keys and three teams under a run-scoped name: b with no budget, a with a $50 budget, c with a $10 budget, so the order is exact without any spend: a, c, b descending and c, a, b ascending. Red before the change: budget_limit is not an accepted sort_by, so the team list answers 400 and the key list ignores it and returns creation order (b, a, c). The folder only deletes what it created in this run. Management calls only, no provider traffic; attributed to the openai fork by name.",
       "item": [
         {
           "name": "openai budget-limit-sort seed: create virtual key b",
@@ -363177,9 +363177,9 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('budget-limit-sort seed team b: create succeeds', function () {",
-                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(201);",
                   "});",
-                  "var made = (pm.response.json() || {}).team || {};",
+                  "var made = (pm.response.json() || {}).entity || {};",
                   "if (made.id) { pm.collectionVariables.set('budgetLimitSort_team_b', made.id); } else { pm.collectionVariables.unset('budgetLimitSort_team_b'); }"
                 ]
               }
@@ -363193,7 +363193,7 @@
                 "value": "application/json"
               }
             ],
-            "url": "{{baseUrl}}/api/governance/teams",
+            "url": "{{baseUrl}}/api/governance/entities/team",
             "body": {
               "mode": "raw",
               "raw": "{\"name\":\"harness-budget-limit-sort-{{budgetLimitSortRun}} team b\"}",
@@ -363215,9 +363215,9 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('budget-limit-sort seed team a: create succeeds', function () {",
-                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(201);",
                   "});",
-                  "var made = (pm.response.json() || {}).team || {};",
+                  "var made = (pm.response.json() || {}).entity || {};",
                   "if (made.id) { pm.collectionVariables.set('budgetLimitSort_team_a', made.id); } else { pm.collectionVariables.unset('budgetLimitSort_team_a'); }"
                 ]
               }
@@ -363231,7 +363231,7 @@
                 "value": "application/json"
               }
             ],
-            "url": "{{baseUrl}}/api/governance/teams",
+            "url": "{{baseUrl}}/api/governance/entities/team",
             "body": {
               "mode": "raw",
               "raw": "{\"name\":\"harness-budget-limit-sort-{{budgetLimitSortRun}} team a\",\"budgets\":[{\"max_limit\":50,\"reset_duration\":\"1M\"}]}",
@@ -363253,9 +363253,9 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('budget-limit-sort seed team c: create succeeds', function () {",
-                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(201);",
                   "});",
-                  "var made = (pm.response.json() || {}).team || {};",
+                  "var made = (pm.response.json() || {}).entity || {};",
                   "if (made.id) { pm.collectionVariables.set('budgetLimitSort_team_c', made.id); } else { pm.collectionVariables.unset('budgetLimitSort_team_c'); }"
                 ]
               }
@@ -363269,7 +363269,7 @@
                 "value": "application/json"
               }
             ],
-            "url": "{{baseUrl}}/api/governance/teams",
+            "url": "{{baseUrl}}/api/governance/entities/team",
             "body": {
               "mode": "raw",
               "raw": "{\"name\":\"harness-budget-limit-sort-{{budgetLimitSortRun}} team c\",\"budgets\":[{\"max_limit\":10,\"reset_duration\":\"1M\"}]}",
@@ -363352,7 +363352,7 @@
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
                   "var j = pm.response.json() || {};",
-                  "var ids = (j.teams || []).map(function (r) { return r.id; });",
+                  "var ids = (j.entities || []).map(function (r) { return r.id; });",
                   "var want = [pm.collectionVariables.get('budgetLimitSort_team_a'), pm.collectionVariables.get('budgetLimitSort_team_c'), pm.collectionVariables.get('budgetLimitSort_team_b')];",
                   "pm.test('budget-limit-sort team desc: a, c, b, the row without a budget last', function () {",
                   "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
@@ -363365,7 +363365,7 @@
           "request": {
             "method": "GET",
             "header": [],
-            "url": "{{baseUrl}}/api/governance/teams?search=harness-budget-limit-sort-{{budgetLimitSortRun}}&sort_by=budget_limit&order=desc&limit=25"
+            "url": "{{baseUrl}}/api/governance/entities/team?search=harness-budget-limit-sort-{{budgetLimitSortRun}}&sort_by=budget_limit&order=desc&limit=25"
           },
           "response": []
         },
@@ -363381,7 +363381,7 @@
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
                   "var j = pm.response.json() || {};",
-                  "var ids = (j.teams || []).map(function (r) { return r.id; });",
+                  "var ids = (j.entities || []).map(function (r) { return r.id; });",
                   "var want = [pm.collectionVariables.get('budgetLimitSort_team_c'), pm.collectionVariables.get('budgetLimitSort_team_a'), pm.collectionVariables.get('budgetLimitSort_team_b')];",
                   "pm.test('budget-limit-sort team asc: c, a, b, the row without a budget last', function () {",
                   "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
@@ -363394,7 +363394,7 @@
           "request": {
             "method": "GET",
             "header": [],
-            "url": "{{baseUrl}}/api/governance/teams?search=harness-budget-limit-sort-{{budgetLimitSortRun}}&sort_by=budget_limit&order=asc&limit=25"
+            "url": "{{baseUrl}}/api/governance/entities/team?search=harness-budget-limit-sort-{{budgetLimitSortRun}}&sort_by=budget_limit&order=asc&limit=25"
           },
           "response": []
         },
@@ -363482,7 +363482,7 @@
           "request": {
             "method": "DELETE",
             "header": [],
-            "url": "{{baseUrl}}/api/governance/teams/{{budgetLimitSort_team_a}}"
+            "url": "{{baseUrl}}/api/governance/entities/team/{{budgetLimitSort_team_a}}"
           },
           "response": []
         },
@@ -363504,7 +363504,7 @@
           "request": {
             "method": "DELETE",
             "header": [],
-            "url": "{{baseUrl}}/api/governance/teams/{{budgetLimitSort_team_b}}"
+            "url": "{{baseUrl}}/api/governance/entities/team/{{budgetLimitSort_team_b}}"
           },
           "response": []
         },
@@ -363526,7 +363526,7 @@
           "request": {
             "method": "DELETE",
             "header": [],
-            "url": "{{baseUrl}}/api/governance/teams/{{budgetLimitSort_team_c}}"
+            "url": "{{baseUrl}}/api/governance/entities/team/{{budgetLimitSort_team_c}}"
           },
           "response": []
         }
@@ -363534,7 +363534,7 @@
     },
     {
       "name": "418. Governance lists sorted by token and request limit on the management API (rate-limit-max-sort)",
-      "description": "GET /api/governance/virtual-keys and /api/governance/teams take sort_by=rate_limit_token_limit and rate_limit_request_limit: rows order by their largest token or request max limit, then by the most used, and a row without that limit goes last in either direction. The seed creates three keys and three teams under a run-scoped name: b with no rate limit, a with 5000 tokens and 10 requests, c with 1000 tokens and 100 requests, so the two sorts run in opposite orders without any traffic, which pins that each reads its own limit rather than usage or the other dimension. Red before the change: neither value is an accepted sort_by, so the team list answers 400 and the key list ignores it and returns creation order (b, a, c). The folder only deletes what it created in this run. Management calls only, no provider traffic; attributed to the openai fork by name.",
+      "description": "GET /api/governance/virtual-keys and /api/governance/entities/team take sort_by=rate_limit_token_limit and rate_limit_request_limit: rows order by their largest token or request max limit, then by the most used, and a row without that limit goes last in either direction. The seed creates three keys and three teams under a run-scoped name: b with no rate limit, a with 5000 tokens and 10 requests, c with 1000 tokens and 100 requests, so the two sorts run in opposite orders without any traffic, which pins that each reads its own limit rather than usage or the other dimension. Red before the change: neither value is an accepted sort_by, so the team list answers 400 and the key list ignores it and returns creation order (b, a, c). The folder only deletes what it created in this run. Management calls only, no provider traffic; attributed to the openai fork by name.",
       "item": [
         {
           "name": "openai rate-limit-max-sort seed: create virtual key b",
@@ -363668,9 +363668,9 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('rate-limit-max-sort seed team b: create succeeds', function () {",
-                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(201);",
                   "});",
-                  "var made = (pm.response.json() || {}).team || {};",
+                  "var made = (pm.response.json() || {}).entity || {};",
                   "if (made.id) { pm.collectionVariables.set('rateLimitMaxSort_team_b', made.id); } else { pm.collectionVariables.unset('rateLimitMaxSort_team_b'); }"
                 ]
               }
@@ -363684,7 +363684,7 @@
                 "value": "application/json"
               }
             ],
-            "url": "{{baseUrl}}/api/governance/teams",
+            "url": "{{baseUrl}}/api/governance/entities/team",
             "body": {
               "mode": "raw",
               "raw": "{\"name\":\"harness-rate-limit-max-sort-{{rateLimitMaxSortRun}} team b\"}",
@@ -363706,9 +363706,9 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('rate-limit-max-sort seed team a: create succeeds', function () {",
-                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(201);",
                   "});",
-                  "var made = (pm.response.json() || {}).team || {};",
+                  "var made = (pm.response.json() || {}).entity || {};",
                   "if (made.id) { pm.collectionVariables.set('rateLimitMaxSort_team_a', made.id); } else { pm.collectionVariables.unset('rateLimitMaxSort_team_a'); }"
                 ]
               }
@@ -363722,7 +363722,7 @@
                 "value": "application/json"
               }
             ],
-            "url": "{{baseUrl}}/api/governance/teams",
+            "url": "{{baseUrl}}/api/governance/entities/team",
             "body": {
               "mode": "raw",
               "raw": "{\"name\":\"harness-rate-limit-max-sort-{{rateLimitMaxSortRun}} team a\",\"rate_limit\":{\"token_max_limit\":5000,\"token_reset_duration\":\"1h\",\"request_max_limit\":10,\"request_reset_duration\":\"1h\"}}",
@@ -363744,9 +363744,9 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('rate-limit-max-sort seed team c: create succeeds', function () {",
-                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(201);",
                   "});",
-                  "var made = (pm.response.json() || {}).team || {};",
+                  "var made = (pm.response.json() || {}).entity || {};",
                   "if (made.id) { pm.collectionVariables.set('rateLimitMaxSort_team_c', made.id); } else { pm.collectionVariables.unset('rateLimitMaxSort_team_c'); }"
                 ]
               }
@@ -363760,7 +363760,7 @@
                 "value": "application/json"
               }
             ],
-            "url": "{{baseUrl}}/api/governance/teams",
+            "url": "{{baseUrl}}/api/governance/entities/team",
             "body": {
               "mode": "raw",
               "raw": "{\"name\":\"harness-rate-limit-max-sort-{{rateLimitMaxSortRun}} team c\",\"rate_limit\":{\"token_max_limit\":1000,\"token_reset_duration\":\"1h\",\"request_max_limit\":100,\"request_reset_duration\":\"1h\"}}",
@@ -363901,7 +363901,7 @@
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
                   "var j = pm.response.json() || {};",
-                  "var ids = (j.teams || []).map(function (r) { return r.id; });",
+                  "var ids = (j.entities || []).map(function (r) { return r.id; });",
                   "var want = [pm.collectionVariables.get('rateLimitMaxSort_team_a'), pm.collectionVariables.get('rateLimitMaxSort_team_c'), pm.collectionVariables.get('rateLimitMaxSort_team_b')];",
                   "pm.test('rate-limit-max-sort team rate_limit_token_limit desc: a, c, b, the row without a rate limit last', function () {",
                   "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
@@ -363914,7 +363914,7 @@
           "request": {
             "method": "GET",
             "header": [],
-            "url": "{{baseUrl}}/api/governance/teams?search=harness-rate-limit-max-sort-{{rateLimitMaxSortRun}}&sort_by=rate_limit_token_limit&order=desc&limit=25"
+            "url": "{{baseUrl}}/api/governance/entities/team?search=harness-rate-limit-max-sort-{{rateLimitMaxSortRun}}&sort_by=rate_limit_token_limit&order=desc&limit=25"
           },
           "response": []
         },
@@ -363930,7 +363930,7 @@
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
                   "var j = pm.response.json() || {};",
-                  "var ids = (j.teams || []).map(function (r) { return r.id; });",
+                  "var ids = (j.entities || []).map(function (r) { return r.id; });",
                   "var want = [pm.collectionVariables.get('rateLimitMaxSort_team_c'), pm.collectionVariables.get('rateLimitMaxSort_team_a'), pm.collectionVariables.get('rateLimitMaxSort_team_b')];",
                   "pm.test('rate-limit-max-sort team rate_limit_token_limit asc: c, a, b, the row without a rate limit last', function () {",
                   "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
@@ -363943,7 +363943,7 @@
           "request": {
             "method": "GET",
             "header": [],
-            "url": "{{baseUrl}}/api/governance/teams?search=harness-rate-limit-max-sort-{{rateLimitMaxSortRun}}&sort_by=rate_limit_token_limit&order=asc&limit=25"
+            "url": "{{baseUrl}}/api/governance/entities/team?search=harness-rate-limit-max-sort-{{rateLimitMaxSortRun}}&sort_by=rate_limit_token_limit&order=asc&limit=25"
           },
           "response": []
         },
@@ -363959,7 +363959,7 @@
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
                   "var j = pm.response.json() || {};",
-                  "var ids = (j.teams || []).map(function (r) { return r.id; });",
+                  "var ids = (j.entities || []).map(function (r) { return r.id; });",
                   "var want = [pm.collectionVariables.get('rateLimitMaxSort_team_c'), pm.collectionVariables.get('rateLimitMaxSort_team_a'), pm.collectionVariables.get('rateLimitMaxSort_team_b')];",
                   "pm.test('rate-limit-max-sort team rate_limit_request_limit desc: c, a, b, the row without a rate limit last', function () {",
                   "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
@@ -363972,7 +363972,7 @@
           "request": {
             "method": "GET",
             "header": [],
-            "url": "{{baseUrl}}/api/governance/teams?search=harness-rate-limit-max-sort-{{rateLimitMaxSortRun}}&sort_by=rate_limit_request_limit&order=desc&limit=25"
+            "url": "{{baseUrl}}/api/governance/entities/team?search=harness-rate-limit-max-sort-{{rateLimitMaxSortRun}}&sort_by=rate_limit_request_limit&order=desc&limit=25"
           },
           "response": []
         },
@@ -363988,7 +363988,7 @@
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
                   "var j = pm.response.json() || {};",
-                  "var ids = (j.teams || []).map(function (r) { return r.id; });",
+                  "var ids = (j.entities || []).map(function (r) { return r.id; });",
                   "var want = [pm.collectionVariables.get('rateLimitMaxSort_team_a'), pm.collectionVariables.get('rateLimitMaxSort_team_c'), pm.collectionVariables.get('rateLimitMaxSort_team_b')];",
                   "pm.test('rate-limit-max-sort team rate_limit_request_limit asc: a, c, b, the row without a rate limit last', function () {",
                   "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
@@ -364001,7 +364001,7 @@
           "request": {
             "method": "GET",
             "header": [],
-            "url": "{{baseUrl}}/api/governance/teams?search=harness-rate-limit-max-sort-{{rateLimitMaxSortRun}}&sort_by=rate_limit_request_limit&order=asc&limit=25"
+            "url": "{{baseUrl}}/api/governance/entities/team?search=harness-rate-limit-max-sort-{{rateLimitMaxSortRun}}&sort_by=rate_limit_request_limit&order=asc&limit=25"
           },
           "response": []
         },
@@ -364089,7 +364089,7 @@
           "request": {
             "method": "DELETE",
             "header": [],
-            "url": "{{baseUrl}}/api/governance/teams/{{rateLimitMaxSort_team_a}}"
+            "url": "{{baseUrl}}/api/governance/entities/team/{{rateLimitMaxSort_team_a}}"
           },
           "response": []
         },
@@ -364111,7 +364111,7 @@
           "request": {
             "method": "DELETE",
             "header": [],
-            "url": "{{baseUrl}}/api/governance/teams/{{rateLimitMaxSort_team_b}}"
+            "url": "{{baseUrl}}/api/governance/entities/team/{{rateLimitMaxSort_team_b}}"
           },
           "response": []
         },
@@ -364133,7 +364133,7 @@
           "request": {
             "method": "DELETE",
             "header": [],
-            "url": "{{baseUrl}}/api/governance/teams/{{rateLimitMaxSort_team_c}}"
+            "url": "{{baseUrl}}/api/governance/entities/team/{{rateLimitMaxSort_team_c}}"
           },
           "response": []
         }
