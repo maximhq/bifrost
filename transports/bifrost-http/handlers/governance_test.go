@@ -2682,11 +2682,11 @@ func TestGetVirtualKeyQuota_UpstreamHealthReadsLiveUsage(t *testing.T) {
 		t.Fatalf("expected status 200, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
 	}
 	var resp struct {
-		UpstreamHealth  []schemas.UpstreamHealth                       `json:"upstream_health"`
-		RateLimit       *configstoreTables.TableRateLimit              `json:"rate_limit"`
-		RateLimits      []configstoreTables.TableRateLimit             `json:"rate_limits"`
+		UpstreamHealth  []schemas.UpstreamHealth                          `json:"upstream_health"`
+		RateLimit       *configstoreTables.TableRateLimit                 `json:"rate_limit"`
+		RateLimits      []configstoreTables.TableRateLimit                `json:"rate_limits"`
 		ProviderConfigs []configstoreTables.TableVirtualKeyProviderConfig `json:"provider_configs"`
-		ModelConfigs    []quotaModelUsage                              `json:"model_configs"`
+		ModelConfigs    []quotaModelUsage                                 `json:"model_configs"`
 	}
 	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
 		t.Fatalf("failed to parse response: %v", err)
