@@ -9,6 +9,8 @@
 # the environment file's base_url, and skips the vLLM fixture scenario.
 #
 # Usage: run-newman-model-catalog-wiring-tests.sh [--binary <bifrost-http> [--port <port>]]
+# SILENT_UPSTREAM_URL overrides the loopback upstream the runner otherwise serves for the
+# list-models-timeout scenario (one that accepts connections and never answers).
 
 set -e
 set -o pipefail
@@ -113,6 +115,7 @@ mkdir -p "$REPORT_DIR"
 
 VLLM_FIXTURE_LOG=""
 VLLM_FIXTURE_PID=""
+SILENT_UPSTREAM_PID=""
 source "$SCRIPT_DIR/../lib/clean-bifrost.sh"
 # shellcheck disable=SC2317 # Invoked by the EXIT trap.
 cleanup() {
@@ -123,6 +126,10 @@ cleanup() {
     fi
     if [ -n "$VLLM_FIXTURE_LOG" ]; then
         rm -f "$VLLM_FIXTURE_LOG"
+    fi
+    if [ -n "$SILENT_UPSTREAM_PID" ]; then
+        kill "$SILENT_UPSTREAM_PID" 2>/dev/null || true
+        wait "$SILENT_UPSTREAM_PID" 2>/dev/null || true
     fi
 }
 trap 'cleanup' EXIT
@@ -163,6 +170,26 @@ if [ "$ci_normalized" = "1" ] || [ "$ci_normalized" = "true" ]; then
     cmd+=(--reporter-cli-no-failures false)
 fi
 
+# The list-models-timeout scenario needs an upstream that accepts and never answers. Serve
+# one on loopback (Bifrost must share this host's loopback, as with --binary or a local
+# server), unless SILENT_UPSTREAM_URL already names one.
+if [ -z "${SILENT_UPSTREAM_URL:-}" ]; then
+    SILENT_UPSTREAM_OUT="$(mktemp)"
+    node "$API_DIR/runners/lib/silent-upstream.mjs" > "$SILENT_UPSTREAM_OUT" &
+    SILENT_UPSTREAM_PID=$!
+    for _ in $(seq 1 50); do
+        SILENT_UPSTREAM_URL="$(head -n 1 "$SILENT_UPSTREAM_OUT")"
+        [ -n "$SILENT_UPSTREAM_URL" ] && break
+        sleep 0.1
+    done
+    rm -f "$SILENT_UPSTREAM_OUT"
+    if [ -z "$SILENT_UPSTREAM_URL" ]; then
+        echo -e "${RED}Error: the silent upstream fixture did not start${NC}"
+        exit 1
+    fi
+fi
+cmd+=(--env-var "silent_upstream_url=$SILENT_UPSTREAM_URL")
+
 VLLM_FIXTURE_URL=""
 if [ -n "$BIFROST_BINARY" ]; then
     # The singleton vLLM provider can be managed safely in this clean gateway.
@@ -181,6 +208,9 @@ if [ -n "$BIFROST_BINARY" ]; then
     fi
     boot_clean_bifrost "$BIFROST_BINARY" "$PORT" || exit 1
     BIFROST_BASE_URL="http://localhost:$PORT"
+    # Only a server booted clean holds no other providers that could delay the
+    # aggregate listing, so the list-models-timeout upper bound applies only here.
+    cmd+=(--env-var "clean_server=true")
 fi
 cmd+=(--env-var "vllm_fixture_url=$VLLM_FIXTURE_URL")
 if [ -n "${BIFROST_BASE_URL:-}" ]; then

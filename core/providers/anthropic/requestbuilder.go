@@ -49,6 +49,8 @@ type AnthropicRequestBuildConfig struct {
 	// on Responses-API paths (the chat API doesn't carry ResponsesTool types).
 	ValidateTools bool
 
+	NativeStructuredOutput bool // send response formats as output_config.format where the provider otherwise gets the bf_so_* tool, and keep tool strict
+
 	// BetaHeaderOverrides / ProviderExtraHeaders feed into the body-side
 	// anthropic_beta injection when the provider's defaults set
 	// InjectBetaHeadersIntoBody = true (Bedrock InvokeModel only). Both come from the
@@ -150,7 +152,11 @@ var AnthropicProviderRequestDefaultsMap = map[schemas.ModelProvider]AnthropicPro
 		// the native-Anthropic surface at parity.
 		InlineURLSources: true,
 	},
-	schemas.DeepSeek: {},
+	// Databricks Anthropic Messages API: the plain Anthropic body, model in body. Claude there has
+	// no URL fetcher either; a URL document answers "URL content sources are not yet supported
+	// for this model" (verified live).
+	schemas.Databricks: {InlineURLSources: true},
+	schemas.DeepSeek:   {},
 	// Vertex publisher endpoint: model + region in URL, anthropic_version
 	// required, cache_control.scope stripped at marshal time, tool versions
 	// remapped. Betas go in the anthropic-beta header only: Vertex ignores the
@@ -323,7 +329,7 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 			}
 		}
 
-		jsonBody, err = StripUnsupportedFieldsFromRawBody(jsonBody, cfg.Provider, capModel)
+		jsonBody, err = StripUnsupportedFieldsFromRawBody(jsonBody, cfg.Provider, capModel, cfg.NativeStructuredOutput)
 		if err != nil {
 			return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
 		}
@@ -386,7 +392,7 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 		}
 
 		ct, ch := providerUtils.StartPhaseSpan(ctx, "convertor")
-		reqBody, convErr := ToAnthropicResponsesRequest(ctx, request)
+		reqBody, convErr := toAnthropicResponsesRequest(ctx, request, cfg.NativeStructuredOutput)
 		if convErr != nil {
 			if ct != nil {
 				ct.EndSpan(ch, schemas.SpanStatusError, convErr.Error())
@@ -433,7 +439,7 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 		// model-capability predicates match on canonical Anthropic model names,
 		// so a Bifrost alias would otherwise match none of them and skip every
 		// model-level strip. The raw path above already uses capModel.
-		stripUnsupportedAnthropicFields(reqBody, cfg.Provider, capModel)
+		stripUnsupportedAnthropicFields(reqBody, cfg.Provider, capModel, cfg.NativeStructuredOutput)
 		applyDefaultEagerInputStreaming(reqBody, cfg.Provider, capModel)
 
 		// stripUnsupportedAnthropicFields above rewrites thinking for the whole
@@ -453,6 +459,7 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 		// body and the headers describing it decided from the same bytes on
 		// both paths.
 		restoreNativeAnthropicRequestSurface(ctx, reqBody, request.Params, cfg.Provider, capModel)
+		hoistPerMessageEffort(reqBody, request.Input, schemas.ResolveBaseProvider(ctx, request.Provider), capModel)
 		if !cfg.IsCountTokens {
 			applyDropBlockRetry(ctx, reqBody, cfg.Provider)
 		}
@@ -702,7 +709,7 @@ func BuildAnthropicChatRequestBody(ctx *schemas.BifrostContext, request *schemas
 			}
 		}
 
-		jsonBody, err = StripUnsupportedFieldsFromRawBody(jsonBody, cfg.Provider, capModel)
+		jsonBody, err = StripUnsupportedFieldsFromRawBody(jsonBody, cfg.Provider, capModel, cfg.NativeStructuredOutput)
 		if err != nil {
 			return nil, newErr(schemas.ErrProviderRequestMarshal, err, jsonBody)
 		}
@@ -747,7 +754,7 @@ func BuildAnthropicChatRequestBody(ctx *schemas.BifrostContext, request *schemas
 		}
 	} else {
 		ct, ch := providerUtils.StartPhaseSpan(ctx, "convertor")
-		reqBody, convErr := ToAnthropicChatRequest(ctx, request)
+		reqBody, convErr := toAnthropicChatRequest(ctx, request, cfg.NativeStructuredOutput, false)
 		if convErr != nil {
 			if ct != nil {
 				ct.EndSpan(ch, schemas.SpanStatusError, convErr.Error())
@@ -793,7 +800,7 @@ func BuildAnthropicChatRequestBody(ctx *schemas.BifrostContext, request *schemas
 		// behaviour when the two diverge. Gate on capModel for the same reason
 		// as the responses builder: the model predicates match canonical
 		// Anthropic model names, not Bifrost aliases.
-		stripUnsupportedAnthropicFields(reqBody, cfg.Provider, capModel)
+		stripUnsupportedAnthropicFields(reqBody, cfg.Provider, capModel, cfg.NativeStructuredOutput)
 		applyDefaultEagerInputStreaming(reqBody, cfg.Provider, capModel)
 		if !cfg.IsCountTokens {
 			applyDropBlockRetry(ctx, reqBody, cfg.Provider)

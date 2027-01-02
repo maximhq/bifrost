@@ -65,7 +65,7 @@ func (r *perUserOAuthResolver) ConnectionHeaders(ctx *schemas.BifrostContext, co
 		// before the upstream authorize URL — which carries the single-use state — is
 		// ever revealed, and the callback binds the token to the flow's recorded
 		// identity. So initiating the flow here grants nothing on its own.
-		flowInitiation, sessionID, flowErr := r.provider.InitiateUserOAuthFlow(ctx, *config.OauthConfigID, config.ID, redirectURI, mode, "")
+		flowInitiation, sessionID, flowErr := r.provider.InitiateUserOAuthFlow(ctx, *config.OauthConfigID, config.ID, redirectURI, mode, "", "")
 		if flowErr != nil {
 			return nil, fmt.Errorf("failed to initiate per-user OAuth flow for %s: %w", config.Name, flowErr)
 		}
@@ -110,17 +110,51 @@ func (r *perUserOAuthResolver) ForceRefresh(ctx *schemas.BifrostContext, config 
 // AdminConnectionHeaders resolves the retained admin bootstrap token (see
 // GetAdminAccessToken's doc comment) for periodic tool-discovery refresh.
 func (r *perUserOAuthResolver) AdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig) (http.Header, error) {
+	headers, _, err := r.adminHeaders(ctx, config, 0)
+	return headers, err
+}
+
+// adminHeaders resolves the admin token's headers. last_user_credential: a dead or absent admin
+// credential is stood in for by a recent caller's sign-in (standIn true), passing over the first
+// skip usable ones. The provider applies the global setting.
+func (r *perUserOAuthResolver) adminHeaders(ctx context.Context, config *schemas.MCPClientConfig, skip int) (headers http.Header, standIn bool, err error) {
 	if r.provider == nil {
-		return nil, fmt.Errorf("per-user OAuth requires an OAuth2Provider but none is configured")
+		return nil, false, fmt.Errorf("per-user OAuth requires an OAuth2Provider but none is configured")
 	}
 	if config.OauthConfigID == nil || *config.OauthConfigID == "" {
-		return nil, fmt.Errorf("per-user OAuth client %q has no linked oauth config", config.Name)
+		return nil, false, fmt.Errorf("per-user OAuth client %q has no linked oauth config", config.Name)
 	}
 	accessToken, err := r.provider.GetAdminAccessToken(ctx, config.ID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get admin access token for MCP server %s: %w", config.Name, err)
+	if err != nil && config.LastUserCredential != schemas.MCPLastUserCredentialDisabled && (errors.Is(err, schemas.ErrOAuth2TokenExpired) || errors.Is(err, schemas.ErrOAuth2TokenNotFound)) {
+		if userToken, userErr := r.provider.GetLastUserAccessToken(ctx, config.ID, config.LastUserCredential, skip); userErr == nil {
+			accessToken, err, standIn = userToken, nil, true
+		} else if ctxErr := ctx.Err(); ctxErr != nil {
+			// The caller stopped waiting: that, not the dead admin credential, is why there is no token.
+			return nil, false, ctxErr
+		}
 	}
-	headers := http.Header{}
-	headers.Set("Authorization", "Bearer "+accessToken)
-	return headers, nil
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to get admin access token for MCP server %s: %w", config.Name, err)
+	}
+	return bearerHeader(accessToken), standIn, nil
+}
+
+// TryAdminConnectionHeaders hands try the admin credential's headers. While try reports a stand-in
+// sign-in rejected by the MCP server, it gets the sign-in before it, until the provider has none left.
+func (r *perUserOAuthResolver) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (rejected bool, err error)) error {
+	var rejection error
+	for skip := 0; ; skip++ {
+		headers, standIn, err := r.adminHeaders(ctx, config, skip)
+		if err != nil {
+			if rejection != nil && ctx.Err() == nil {
+				return rejection
+			}
+			return err
+		}
+		rejected, tryErr := try(headers)
+		if tryErr == nil || !rejected || !standIn || ctx.Err() != nil {
+			return tryErr
+		}
+		rejection = tryErr
+	}
 }

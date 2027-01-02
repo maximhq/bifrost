@@ -10,6 +10,8 @@ function RouteComponent() {
 	return <MCPRegistryOAuthCallbackPage />;
 }
 
+// publicShell: the browser arriving here may have no dashboard session, so no chrome and no protected fetch.
 export const Route = createFileRoute("/workspace/mcp-registry/oauth-callback")({
+	staticData: { publicShell: true },
 	component: RouteComponent,
 });

@@ -11,6 +11,6 @@ for var in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY AWS_ACCESS_KEY_ID AWS_SECRET_AC
     exit 1
   fi
 done
-pip install --disable-pip-version-check --require-hashes \
+pip install --disable-pip-version-check --no-deps --require-hashes \
   -r "$(dirname "${BASH_SOURCE[0]}")/../requirements/awscli.txt"
 aws --version

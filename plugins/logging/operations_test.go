@@ -1465,6 +1465,21 @@ func TestApplyInternalCallCostsRoutingOwnershipAndBudgetFlag(t *testing.T) {
 // the case where stream accumulation already captured token usage on a failed
 // request but no cost was computed: cost must still be backfilled, and the
 // already-parsed token counters must be left untouched (not double-applied).
+// A failed request's billed usage carries the processing region; the row records
+// it so repricing applies the same regional uplift.
+func TestApplyErrorBillingFromBilledUsage_RecordsInferenceGeo(t *testing.T) {
+	plugin := &LoggerPlugin{}
+	entry := &logstore.Log{Provider: string(schemas.OpenAI), Model: "gpt-4o"}
+	billed := &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15, InferenceGeo: new(schemas.InferenceGeoUS)}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest, schemas.RoutingInfo{})
+
+	if entry.InferenceGeo == nil || *entry.InferenceGeo != schemas.InferenceGeoUS {
+		t.Fatalf("expected inference_geo us on the log entry, got %v", entry.InferenceGeo)
+	}
+}
+
 func TestApplyErrorBillingFromBilledUsage_ComputesCostWhenTokensAlreadyParsed(t *testing.T) {
 	store := newTestStore(t)
 	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), newTestPricingManager(t), nil)
@@ -1488,7 +1503,7 @@ func TestApplyErrorBillingFromBilledUsage_ComputesCostWhenTokensAlreadyParsed(t 
 	billed := entry.TokenUsageParsed
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest, schemas.RoutingInfo{})
 
 	if entry.Cost == nil {
 		t.Fatal("expected cost to be computed even though token usage was already parsed")
@@ -1546,7 +1561,7 @@ func TestApplyErrorBillingFromBilledUsage_PricesEstimatedUsage(t *testing.T) {
 	}
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest, schemas.RoutingInfo{})
 
 	// gpt-4o testdata rates: input 2.5e-6/token, output 1e-5/token.
 	wantIn, wantOut := float64(promptTokens)*2.5e-6, float64(completionTokens)*1e-5
@@ -1629,13 +1644,45 @@ func TestApplyErrorBillingFromBilledUsage_FillsTokensAndCostWhenUnparsed(t *test
 	}
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest, schemas.RoutingInfo{})
 
 	if entry.TokenUsageParsed == nil || entry.TotalTokens != promptTokens+completionTokens {
 		t.Fatalf("expected tokens backfilled, got %+v", entry.TokenUsageParsed)
 	}
 	if entry.Cost == nil {
 		t.Fatal("expected cost computed on the unparsed path")
+	}
+}
+
+func TestApplyErrorBillingFromBilledUsage_ResolvesAliasViaRoutingInfo(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), newTestPricingManager(t), nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	const promptTokens, completionTokens = 100, 50
+	entry := &logstore.Log{Provider: string(schemas.OpenAI), Model: "gpt-4o-unpriced-deploy"}
+	billed := &schemas.BifrostLLMUsage{
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		TotalTokens:      promptTokens + completionTokens,
+	}
+	routingInfo := schemas.RoutingInfo{
+		Provider:         schemas.OpenAI,
+		Model:            "gpt-4o",
+		ResolvedKeyAlias: &schemas.ResolvedKeyAlias{ModelID: "gpt-4o-unpriced-deploy"},
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	plugin.applyErrorBillingFromBilledUsage(ctx, entry, billed, schemas.ChatCompletionStreamRequest, routingInfo)
+
+	if entry.Cost == nil {
+		t.Fatal("expected cost computed via RoutingInfo alias fallback")
+	}
+	want := float64(promptTokens)*2.5e-6 + float64(completionTokens)*1e-5
+	if diff := *entry.Cost - want; diff < -1e-9 || diff > 1e-9 {
+		t.Fatalf("cost %v does not match datasheet-computed %v", *entry.Cost, want)
 	}
 }
 
@@ -2400,6 +2447,10 @@ func (signInCredStore) ForceRefresh(*schemas.BifrostContext, *schemas.MCPClientC
 
 func (signInCredStore) AdminConnectionHeaders(context.Context, *schemas.MCPClientConfig) (http.Header, error) {
 	return http.Header{}, nil
+}
+func (signInCredStore) TryAdminConnectionHeaders(_ context.Context, _ *schemas.MCPClientConfig, try func(http.Header) (bool, error)) error {
+	_, err := try(http.Header{})
+	return err
 }
 
 // noCallerDiscoveries keeps no caller's discovery, so every caller is offered the connect tool.
@@ -4906,6 +4957,129 @@ func TestRecordBatchJobLifecycle_CreatePersistsModel(t *testing.T) {
 	}
 }
 
+func TestRecordBatchJobLifecycle_AliasedCreatePersistsRequestedModel(t *testing.T) {
+	bs := newFakeBatchStore()
+	plugin := &LoggerPlugin{
+		ctx:        context.Background(),
+		store:      newTestStore(t),
+		batchStore: bs,
+		logger:     testLogger{},
+	}
+
+	requested := "my-model"
+	entry := &logstore.Log{
+		ID:       "req-create-aliased-batch",
+		Provider: string(schemas.Bedrock),
+		Model:    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+		Alias:    &requested,
+	}
+	plugin.recordBatchJobLifecycle(entry, &schemas.BifrostResponse{
+		BatchCreateResponse: &schemas.BifrostBatchCreateResponse{
+			ID:     "arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/job123",
+			Status: schemas.BatchStatusValidating,
+		},
+	})
+
+	job, err := bs.GetProviderJob(context.Background(), cstables.ProviderJobID(cstables.ProviderJobKindBatch, "bedrock", "arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/job123"))
+	if err != nil {
+		t.Fatalf("GetProviderJob() error = %v", err)
+	}
+	if job.Model != requested {
+		t.Fatalf("expected model %s, got %s", requested, job.Model)
+	}
+	if job.TargetModel == nil || *job.TargetModel != entry.Model {
+		t.Fatalf("expected target model %s, got %v", entry.Model, job.TargetModel)
+	}
+}
+
+// A batch created through a key alias is recorded under the alias. Gemini result
+// rows carry no model, so settlement must price and attribute the batch under the
+// target recorded at creation, whether the results request names no model or goes
+// through the alias after it was repointed.
+func TestAccountBatchResults_KeyAliasJobSettlesUnderTarget(t *testing.T) {
+	requested := "fast"
+	for name, tc := range map[string]struct {
+		model string
+		alias *string
+	}{
+		"results request names no model":                           {},
+		"results request through the alias after it was repointed": {model: "gemini-2.5-pro", alias: &requested},
+	} {
+		t.Run(name, func(t *testing.T) {
+			abs, err := filepath.Abs("../../framework/jobaccounting/testdata/pricing.json")
+			if err != nil {
+				t.Fatalf("resolve testdata path: %v", err)
+			}
+			ds := datasheetForTest(t, nil, testLogger{}, datasheet.Config{URL: "file://" + abs})
+			if err := ds.LoadFromURLIntoMemory(context.Background()); err != nil {
+				t.Fatalf("load pricing datasheet: %v", err)
+			}
+			bs := newFakeBatchStore()
+			plugin := &LoggerPlugin{
+				ctx:            context.Background(),
+				store:          newTestStore(t),
+				batchStore:     bs,
+				logger:         testLogger{},
+				pricingManager: catalogWithDatasheetForTest(t, ds),
+			}
+
+			plugin.recordBatchJobLifecycle(&logstore.Log{
+				ID:       "req-create-aliased-batch",
+				Provider: string(schemas.Gemini),
+				Model:    "gemini-2.5-flash",
+				Alias:    &requested,
+			}, &schemas.BifrostResponse{
+				BatchCreateResponse: &schemas.BifrostBatchCreateResponse{
+					ID:     "batches/aliased",
+					Status: schemas.BatchStatusValidating,
+				},
+			})
+
+			results := &logstore.Log{ID: "req-aliased-batch-results", Provider: string(schemas.Gemini), Model: tc.model, Alias: tc.alias}
+			plugin.accountBatchResults(results, &schemas.BifrostResponse{
+				BatchResultsResponse: &schemas.BifrostBatchResultsResponse{
+					BatchID:  "batches/aliased",
+					Endpoint: schemas.BatchEndpointChatCompletions,
+					Results: []schemas.BatchResultItem{{
+						CustomID: "custom-1",
+						Response: &schemas.BatchResultResponse{
+							StatusCode: 200,
+							Body: map[string]interface{}{
+								"usage": map[string]interface{}{
+									"prompt_tokens":     300,
+									"completion_tokens": 150,
+									"total_tokens":      450,
+								},
+							},
+						},
+					}},
+				},
+			}, nil)
+
+			job, err := bs.GetProviderJob(context.Background(), cstables.ProviderJobID(cstables.ProviderJobKindBatch, "gemini", "batches/aliased"))
+			if err != nil {
+				t.Fatalf("GetProviderJob() error = %v", err)
+			}
+			if job.Model != requested {
+				t.Fatalf("expected job model %s, got %s", requested, job.Model)
+			}
+			if job.AccountingStatus != cstables.ProviderJobAccountingStatusAccounted {
+				t.Fatalf("expected accounting_status %s, got %s", cstables.ProviderJobAccountingStatusAccounted, job.AccountingStatus)
+			}
+			if results.BatchDebugParsed == nil || results.BatchDebugParsed.Accounting == nil || results.BatchDebugParsed.Accounting.Cost == nil {
+				t.Fatalf("expected the results row to show the settled price, got %#v", results.BatchDebugParsed)
+			}
+			accounting := results.BatchDebugParsed.Accounting
+			if want, got := 300*1.5e-07+150*1.25e-06, *accounting.Cost; math.Abs(want-got) > 1e-12 {
+				t.Fatalf("expected cost %v at gemini-2.5-flash batch rates, got %v", want, got)
+			}
+			if _, ok := accounting.ModelBreakdowns["gemini-2.5-flash"]; !ok || len(accounting.ModelBreakdowns) != 1 {
+				t.Fatalf("expected one breakdown under gemini-2.5-flash, got %#v", accounting.ModelBreakdowns)
+			}
+		})
+	}
+}
+
 func TestAccountBatchResults_NonResultsResponseIsNoop(t *testing.T) {
 	store := newTestStore(t)
 	bs := newFakeBatchStore()
@@ -6660,6 +6834,68 @@ func TestRelayLogMetadataAndMatchedHeaders(t *testing.T) {
 	require.Nil(t, bare.RequestHeadersParsed, "and with no matcher, no header")
 }
 
+// MCP and relay rows never come from a call the transport left out of limits, so a
+// usage_not_charged value a caller sends as a logging header, or a virtual key carries in its
+// metadata, is dropped from them as it is from LLM rows: on the pending entry an early write or
+// the UI sees, and on the row the post hook queues.
+func TestMCPAndRelayRowsDropForgedUsageNotCharged(t *testing.T) {
+	forged := map[string]string{"x-bf-lh-usage_not_charged": "true", "x-bf-lh-team": "core"}
+
+	t.Run("mcp", func(t *testing.T) {
+		store := newTestStore(t)
+		plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
+		require.NoError(t, err)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-mcp-unc")
+		ctx.SetValue(schemas.BifrostContextKeyMCPLogID, "mcp-unc")
+		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, forged)
+		toolName := "docs-search"
+		_, _, err = plugin.PreMCPHook(ctx, &schemas.BifrostMCPRequest{
+			RequestType: schemas.MCPRequestTypeChatToolCall,
+			ChatAssistantMessageToolCall: &schemas.ChatAssistantMessageToolCall{
+				Function: schemas.ChatAssistantMessageToolCallFunction{Name: &toolName, Arguments: `{}`},
+			},
+		})
+		require.NoError(t, err)
+		pendingValue, ok := plugin.pendingMCPLogsToInject.Load("mcp-unc")
+		require.True(t, ok)
+		require.NotContains(t, pendingValue.(*logstore.MCPToolLog).MetadataParsed, logstore.MetadataUsageNotCharged, "the pending entry drops the header value")
+
+		ctx.SetValue(virtualKeyMetadataContextKey, map[string]string{"usage_not_charged": "true"})
+		result := `{}`
+		_, _, err = plugin.PostMCPHook(ctx, &schemas.BifrostMCPResponse{
+			ChatMessage: &schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: &result}},
+			ExtraFields: schemas.BifrostMCPResponseExtraFields{MCPRequestType: schemas.MCPRequestTypeChatToolCall, ClientName: "docs", ToolName: "search"},
+		}, nil)
+		require.NoError(t, err)
+		require.NoError(t, plugin.Cleanup())
+		row, err := store.FindMCPToolLog(context.Background(), "mcp-unc")
+		require.NoError(t, err)
+		require.Equal(t, "core", row.MetadataParsed["team"], "other labels stay")
+		require.NotContains(t, row.MetadataParsed, logstore.MetadataUsageNotCharged, "the stored row drops the header and virtual key values")
+	})
+
+	t.Run("relay", func(t *testing.T) {
+		plugin := policyTestPlugin(t, nil, nil, true)
+		plugin.writeQueue = make(chan *writeQueueEntry, 1)
+		ctx := policyCtx(false, nil)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-relay-unc")
+		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, forged)
+		_, _, err := plugin.PreRelayHook(ctx, &schemas.BifrostRelayRequest{RelayName: "tavily", Method: "POST", Path: "/search"})
+		require.NoError(t, err)
+		pendingValue, ok := plugin.pendingEndpointLogs.Load("req-relay-unc")
+		require.True(t, ok)
+		require.NotContains(t, pendingValue.(*pendingRelayLog).entry.MetadataParsed, logstore.MetadataUsageNotCharged, "the pending entry an idle sweep writes drops the header value")
+
+		ctx.SetValue(virtualKeyMetadataContextKey, map[string]string{"usage_not_charged": "true"})
+		_, _, err = plugin.PostRelayHook(ctx, &schemas.BifrostRelayResponse{RelayName: "tavily", StatusCode: 200}, nil)
+		require.NoError(t, err)
+		entry := (<-plugin.writeQueue).endpointLog
+		require.Equal(t, "core", entry.MetadataParsed["team"], "other labels stay")
+		require.NotContains(t, entry.MetadataParsed, logstore.MetadataUsageNotCharged, "the queued row drops the header and virtual key values")
+	})
+}
+
 func TestRelayLogRefusalRecordsLatency(t *testing.T) {
 	plugin := policyTestPlugin(t, nil, nil, true)
 	plugin.writeQueue = make(chan *writeQueueEntry, 2)
@@ -7983,4 +8219,52 @@ func (a oneMCPClientAccount) GetConfiguredAgents() ([]string, error) {
 // GetConfigForAgent serves no agent registration.
 func (a oneMCPClientAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
 	return nil, nil
+}
+
+func BenchmarkBatchJobFromEntry(b *testing.B) {
+	alias := "fast"
+	entries := map[string]*logstore.Log{
+		"no_alias": {ID: "req-1", Provider: string(schemas.Gemini), Model: "gemini-2.5-flash"},
+		"alias":    {ID: "req-1", Provider: string(schemas.Gemini), Model: "gemini-2.5-flash", Alias: &alias},
+	}
+	for name, entry := range entries {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				batchJobFromEntry(entry, "batches/1", string(schemas.BatchEndpointChatCompletions), string(schemas.BatchStatusValidating))
+			}
+		})
+	}
+}
+
+// BenchmarkApplyServedTierToEntry measures the per-request step that copies the served tier onto a
+// log entry, including the processing region fallback: a response with no region, one served from a
+// configured regional endpoint, and one whose provider reported its own region.
+func BenchmarkApplyServedTierToEntry(b *testing.B) {
+	reported := "global"
+	cases := []struct {
+		name   string
+		region schemas.ProcessingRegion
+		geo    *string
+	}{
+		{"no region", schemas.ProcessingRegionNone, nil},
+		{"configured region", schemas.ProcessingRegionUS, nil},
+		{"provider reported region", schemas.ProcessingRegionUS, &reported},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			result := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+				InferenceGeo: tc.geo,
+				ExtraFields:  schemas.BifrostResponseExtraFields{RoutingInfo: schemas.RoutingInfo{Provider: schemas.OpenAI, ProcessingRegion: tc.region}},
+			}}
+			usage := &schemas.BifrostLLMUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}
+			entry := &logstore.Log{}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				entry.InferenceGeo = nil
+				applyServedTierToEntry(entry, result, usage)
+			}
+		})
+	}
 }

@@ -4179,3 +4179,56 @@ func TestOpenRouterReasoningDetails_HoistedToolImages(t *testing.T) {
 		require.True(t, assistantFound, "expected at least one assistant message in the output")
 	})
 }
+
+// TestToOpenAIChatRequest_AlchemyCompatibility verifies that Alchemy preserves prompt_cache_key,
+// developer role, and reasoning_effort levels none..max, strips unsupported OpenAI/Anthropic fields,
+// and never emits both max_tokens and max_completion_tokens.
+func TestToOpenAIChatRequest_AlchemyCompatibility(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	for _, effort := range []string{
+		schemas.ReasoningEffortNone,
+		schemas.ReasoningEffortMinimal,
+		schemas.ReasoningEffortLow,
+		schemas.ReasoningEffortMedium,
+		schemas.ReasoningEffortHigh,
+		schemas.ReasoningEffortXHigh,
+		schemas.ReasoningEffortMax,
+	} {
+		t.Run("effort_"+effort, func(t *testing.T) {
+			req := &schemas.BifrostChatRequest{
+				Provider: schemas.Alchemy,
+				Model:    "zai-org/GLM-5.3",
+				Input: []schemas.ChatMessage{
+					{Role: schemas.ChatMessageRoleDeveloper, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Be concise.")}},
+					{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}},
+				},
+				Params: &schemas.ChatParameters{
+					MaxCompletionTokens: schemas.Ptr(512),
+					PromptCacheKey:      schemas.Ptr("conv_1"),
+					Reasoning:           &schemas.ChatReasoning{Effort: schemas.Ptr(effort)},
+					Store:               schemas.Ptr(true),
+					ServiceTier:         schemas.Ptr(schemas.BifrostServiceTier("default")),
+					Verbosity:           schemas.Ptr("low"),
+					Metadata:            &map[string]any{"k": "v"},
+					ExtraParams:         map[string]any{"max_tokens": 128, "chat_template_kwargs": map[string]any{"thinking": true}},
+				},
+			}
+			got := ToOpenAIChatRequest(ctx, req)
+			require.NotNil(t, got)
+			require.Equal(t, schemas.ChatMessageRoleDeveloper, got.Messages[0].Role, "developer role must be kept for Alchemy")
+			require.Equal(t, schemas.Ptr("conv_1"), got.PromptCacheKey, "prompt_cache_key must be preserved for Alchemy")
+			require.NotNil(t, got.Reasoning)
+			require.Equal(t, schemas.Ptr(effort), got.Reasoning.Effort, "effort %q must not be clamped for Alchemy", effort)
+			require.Equal(t, schemas.Ptr(512), got.MaxCompletionTokens)
+			require.Nil(t, got.MaxTokens)
+			_, hasExtraMaxTokens := got.ExtraParams["max_tokens"]
+			require.False(t, hasExtraMaxTokens, "duplicate max_tokens in extra_params must be dropped when max_completion_tokens is set")
+			require.Contains(t, got.ExtraParams, "chat_template_kwargs")
+			require.Nil(t, got.Store)
+			require.Nil(t, got.ServiceTier)
+			require.Nil(t, got.Verbosity)
+			require.Nil(t, got.Metadata)
+		})
+	}
+}

@@ -333,12 +333,13 @@ func createBedrockCountTokensRouteConfig(pathPrefix string, handlerStore lib.Han
 		},
 		RequestConverter: func(ctx *schemas.BifrostContext, req interface{}) (*schemas.BifrostRequest, error) {
 			if countTokensReq, ok := req.(*bedrock.BedrockCountTokensRequest); ok {
-				if countTokensReq.Input.Converse == nil {
-					return nil, errors.New("input.converse is required for count-tokens")
-				}
-				bifrostReq, err := countTokensReq.Input.Converse.ToBifrostResponsesRequest(ctx)
+				bifrostReq, err := countTokensReq.ToBifrostResponsesRequest(ctx)
 				if err != nil {
 					return nil, fmt.Errorf("failed to convert bedrock count tokens request: %w", err)
+				}
+				if countTokensReq.Input.InvokeModel != nil {
+					// Counted with the upstream API the InvokeModel route would send it through.
+					ctx.SetValue(bedrock.BedrockContextKeyAnthropicInvokeIngress, true)
 				}
 				return &schemas.BifrostRequest{
 					CountTokensRequest: bifrostReq,
@@ -1213,6 +1214,7 @@ func bedrockPreCallback(_ lib.HandlerStore) func(ctx *fasthttp.RequestCtx, bifro
 		case *bedrock.BedrockTextCompletionRequest:
 			r.ModelID = fullModelID
 		case *bedrock.BedrockCountTokensRequest:
+			r.ModelID = fullModelID
 			if r.Input.Converse != nil {
 				r.Input.Converse.ModelID = fullModelID
 			}
