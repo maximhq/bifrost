@@ -7,6 +7,8 @@ import { DimensionRankingsTab } from "../dimensionRankingsTab";
 
 export interface DimensionRankingsTabViewHandle {
 	getData: () => Partial<DashboardData>;
+	/** The rankings alone, for tabs that have no field of their own in the dashboard data. */
+	getRankings: () => DimensionRankingsResponse | null;
 	loadData: () => Promise<void>;
 }
 
@@ -16,7 +18,8 @@ interface DimensionRankingsTabViewProps {
 	dimension: RankingDimension;
 	dimensionLabel: string;
 	testIdPrefix: string;
-	dataKey: keyof DashboardData;
+	/** The dashboard data field these rankings fill; entity type tabs are collected by type instead. */
+	dataKey?: keyof DashboardData;
 	/** While a PDF export is rendering, show the uncapped export snapshot instead of the capped view. */
 	pdfMode?: boolean;
 }
@@ -48,7 +51,8 @@ export const DimensionRankingsTabView = forwardRef<DimensionRankingsTabViewHandl
 		useImperativeHandle(
 			ref,
 			() => ({
-				getData: () => ({ [dataKey]: exportData ?? data ?? null }),
+				getData: () => (dataKey ? { [dataKey]: exportData ?? data ?? null } : {}),
+				getRankings: () => exportData ?? data ?? null,
 				loadData,
 			}),
 			[data, exportData, dataKey, loadData],

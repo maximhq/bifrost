@@ -1,3 +1,4 @@
+import { EntityRecordsFilter } from "@/components/filters/entityRecordsFilter";
 import { FilterSidebarTrigger } from "@/components/filters/filterSidebarTrigger";
 import {
 	CheckboxFilterItem,
@@ -293,6 +294,7 @@ export function RelayFilterSidebar({ filters, onFiltersChange }: RelayFilterSide
 						testIdPrefix="relay-business-units-filter"
 						allowCustom
 					/>
+					<EntityRecordsFilter filters={filters} onFiltersChange={onFiltersChange} testIdPrefix="relay-entity-filter" />
 					<EntityFilter
 						filters={filters}
 						onFiltersChange={onFiltersChange}

@@ -13,7 +13,7 @@ import {
 import { buildCSV, downloadCSV } from "@/lib/utils/csv";
 import { Download, FileSpreadsheet, FileText, Loader2 } from "lucide-react";
 import { useCallback, useState } from "react";
-import { type DashboardData, type DashboardTab, type ExportTab, getCSVSections, getExportTabLabel } from "../utils/exportUtils";
+import { type DashboardData, type DashboardTab, type ExportTab, getCSVSections } from "../utils/exportUtils";
 import { useTranslation } from "react-i18next";
 import { withBasePath } from "@/lib/utils/basePath";
 import { toast } from "sonner";
@@ -22,6 +22,7 @@ interface ExportPopoverProps {
 	getData: () => DashboardData;
 	/** The tab currently open, offered as the "this tab only" export scope. */
 	activeTab: DashboardTab;
+	activeTabLabel: string;
 	/** Enters export mode, loads the scoped tabs' uncapped data and waits for it to render. */
 	onPreloadData: (scope: ExportTab) => Promise<void>;
 	onPdfExport: (scope: ExportTab) => Promise<{ element: HTMLElement; label: string }[]>;
@@ -32,7 +33,15 @@ interface ExportPopoverProps {
 }
 
 /** Dashboard export menu: CSV or PDF, for the active tab or every tab. */
-export function ExportPopover({ getData, activeTab, onPreloadData, onPdfExport, onExportStart, onExportDone }: ExportPopoverProps) {
+export function ExportPopover({
+	getData,
+	activeTab,
+	activeTabLabel,
+	onPreloadData,
+	onPdfExport,
+	onExportStart,
+	onExportDone,
+}: ExportPopoverProps) {
 	const { t } = useTranslation("observability");
 	const [exporting, setExporting] = useState(false);
 
@@ -93,8 +102,6 @@ export function ExportPopover({ getData, activeTab, onPreloadData, onPdfExport, 
 		},
 		[onPdfExport, onExportStart, onExportDone, fileName, t],
 	);
-
-	const activeTabLabel = getExportTabLabel(activeTab);
 
 	return (
 		<DropdownMenu>
