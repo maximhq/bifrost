@@ -17,6 +17,7 @@ import (
 	"github.com/bytedance/sonic"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/openai"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -151,10 +152,14 @@ func hydrateOpenAIRequestFromLargePayloadMetadata(ctx *fasthttp.RequestCtx, bifr
 }
 
 // openAILargePayloadPreHook populates model + stream from LargePayloadMetadata
-// when body parsing is skipped under large payload mode.
+// when body parsing is skipped under large payload mode. An Azure SDK's direct key is
+// marked as Azure's, so a bare model goes to Azure when the catalog lists it there or nowhere.
 func openAILargePayloadPreHook(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req interface{}) error {
 	hydrateOpenAIRequestFromLargePayloadMetadata(ctx, bifrostCtx, req)
 	schemas.ExtractAndSetUserAgentFromHeaders(extractHeadersFromRequest(ctx), bifrostCtx)
+	if _, direct := bifrostCtx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key); direct && IsAzureSDKRequest(ctx) {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyIsAzureUserAgent, true)
+	}
 	return nil
 }
 
@@ -316,9 +321,10 @@ func forwardAzureDeploymentChatFields(ctx *fasthttp.RequestCtx, bifrostCtx *sche
 // openAIRawPassthrough reports whether the raw upstream bytes are already the
 // caller's OpenAI wire format. A converted request (chat served through Responses,
 // text through chat, Responses through chat) carries the other API's raw bytes, so
-// the Bifrost response is serialized instead.
+// the Bifrost response is serialized instead. Restored custom tools also
+// change the event shape and may suppress wrapper-only frames.
 func openAIRawPassthrough(extra *schemas.BifrostResponseExtraFields) bool {
-	return extra.Provider == schemas.OpenAI && extra.RawResponse != nil && extra.ConvertedRequestType == ""
+	return extra.Provider == schemas.OpenAI && extra.RawResponse != nil && extra.ConvertedRequestType == "" && !extra.CustomToolsRestored
 }
 
 // openAIResponsesWireConverter maps a Bifrost responses payload to the OpenAI wire JSON shape.
@@ -356,6 +362,34 @@ func openAIChatStreamWireConverter(_ *schemas.BifrostContext, resp *schemas.Bifr
 		return "", raw, nil
 	}
 	return "", openAIWireCostResponse(resp), nil
+}
+
+// openAIChatMessagesShortCircuit rejects missing roles before provider conversion or streaming.
+func openAIChatMessagesShortCircuit(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req interface{}) (bool, error) {
+	chatReq, ok := req.(*openai.OpenAIChatRequest)
+	if !ok {
+		return false, nil
+	}
+	// Large-payload passthrough has routing metadata but no parsed message body.
+	if isLargePayload, _ := bifrostCtx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool); isLargePayload {
+		return false, nil
+	}
+	for i := range chatReq.Messages {
+		if chatReq.Messages[i].Role != "" {
+			continue
+		}
+		bifrostErr := newBifrostErrorWithCode(nil, fmt.Sprintf("messages[%d].role is required", i), fasthttp.StatusBadRequest)
+		bifrostErr.Error.Type = schemas.Ptr("invalid_request_error")
+		payload, err := providerUtils.MarshalSorted(bifrostErr)
+		if err != nil {
+			return true, err
+		}
+		ctx.SetStatusCode(fasthttp.StatusBadRequest)
+		ctx.SetContentType("application/json")
+		ctx.SetBody(lib.StripExtraFieldsIfInHeaders(ctx, payload))
+		return true, nil
+	}
+	return false, nil
 }
 
 // CreateOpenAIRouteConfigs creates route configurations for OpenAI endpoints.
@@ -592,7 +626,8 @@ func CreateOpenAIRouteConfigs(pathPrefix string, handlerStore lib.HandlerStore) 
 		ErrorConverter: func(ctx *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
 			return err
 		},
-		PreCallback: AzureEndpointPreHook(handlerStore),
+		PreCallback:  AzureEndpointPreHook(handlerStore),
+		ShortCircuit: openAIChatMessagesShortCircuit,
 	})
 
 	// Chat completions endpoint
@@ -601,10 +636,11 @@ func CreateOpenAIRouteConfigs(pathPrefix string, handlerStore lib.HandlerStore) 
 		"/chat/completions",
 	} {
 		routes = append(routes, RouteConfig{
-			Type:        RouteConfigTypeOpenAI,
-			Path:        pathPrefix + path,
-			Method:      "POST",
-			PreCallback: openAILargePayloadPreHook,
+			Type:         RouteConfigTypeOpenAI,
+			Path:         pathPrefix + path,
+			Method:       "POST",
+			PreCallback:  openAILargePayloadPreHook,
+			ShortCircuit: openAIChatMessagesShortCircuit,
 			GetHTTPRequestType: func(ctx *fasthttp.RequestCtx) schemas.RequestType {
 				return schemas.ChatCompletionRequest
 			},

@@ -606,7 +606,7 @@ func upstreamPoolShared(ctx *schemas.BifrostContext, baseProvider schemas.ModelP
 	if location, _ := ctx.Value(schemas.BifrostContextKeyInteractionsLocation).(string); baseProvider == schemas.Vertex && location != "" {
 		return false
 	}
-	if skip, _ := ctx.Value(schemas.BifrostContextKeySkipKeySelection).(bool); skip && isKeySkippingAllowed(baseProvider, requestType) {
+	if skip, _ := ctx.Value(schemas.BifrostContextKeySkipKeySelection).(bool); skip && IsKeySkippingAllowed(baseProvider, requestType) {
 		return false
 	}
 	if !keyed {

@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 import type { ThroughputHistogramResponse } from "@/lib/types/logs";
 import { memo, useMemo } from "react";
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { formatFullTimestamp, formatTimestamp, formatTokensPerSecond, THROUGHPUT_COLOR } from "../../utils/chartUtils";
+import { formatBucketRange, formatFullTimestamp, formatTimestamp, formatTokensPerSecond, THROUGHPUT_COLOR } from "../../utils/chartUtils";
 import { barShape } from "./barShape";
 import { ChartErrorBoundary } from "./chartErrorBoundary";
 import type { ChartType } from "./chartTypeToggle";
@@ -26,7 +26,7 @@ function CustomTooltip({ active, payload }: any) {
 
 	return (
 		<div className="rounded-sm border border-zinc-200 bg-white px-3 py-2 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
-			<div className="mb-1 text-xs text-zinc-500">{formatFullTimestamp(data.timestamp)}</div>
+			<div className="mb-1 text-xs text-zinc-500">{data.rangeLabel ?? formatFullTimestamp(data.timestamp)}</div>
 			<div className="space-y-1 text-sm">
 				<div className="flex items-center justify-between gap-4">
 					<span className="flex items-center gap-1.5">
@@ -49,7 +49,7 @@ function CustomTooltip({ active, payload }: any) {
 }
 
 function ThroughputChartImpl({ data, chartType, startTime, endTime }: ThroughputChartProps) {
-	useLocale();
+	const locale = useLocale();
 	const chartData = useMemo(() => {
 		if (!data?.buckets || !data.bucket_size_seconds) {
 			return [];
@@ -59,8 +59,9 @@ function ThroughputChartImpl({ data, chartType, startTime, endTime }: Throughput
 			...bucket,
 			index,
 			formattedTime: formatTimestamp(bucket.timestamp, data.bucket_size_seconds),
+			rangeLabel: formatBucketRange(data.buckets, index, data.bucket_size_seconds, { windowStart: startTime, windowEnd: endTime, locale }),
 		}));
-	}, [data]);
+	}, [data, startTime, endTime, locale]);
 
 	if (!data?.buckets || chartData.length === 0) {
 		return <NoChartData />;

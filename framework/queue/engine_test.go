@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -528,6 +529,15 @@ func (f *faultStore) Release(ctx context.Context, cs []*Claimed) error {
 		return err
 	}
 	return f.Store.Release(ctx, cs)
+}
+
+// EnsureGroup counts the call, returns an injected fault when one is queued,
+// and otherwise creates the group on the wrapped store.
+func (f *faultStore) EnsureGroup(ctx context.Context, topic, group string, start StartFrom) error {
+	if err := f.fault("EnsureGroup"); err != nil {
+		return err
+	}
+	return f.Store.EnsureGroup(ctx, topic, group, start)
 }
 
 var (
@@ -1549,4 +1559,63 @@ func BenchmarkMemoryQueue(b *testing.B) {
 		compact:  func(b *testing.B, s Store) { runtime.GC() },
 		backlogs: []int{10_000, 100_000},
 	})
+}
+
+// clickHouseServerErr returns the typed exception the ClickHouse driver
+// produces for a server-side error with the given code, wrapped as a store
+// wraps it.
+func clickHouseServerErr(code int32) error {
+	return fmt.Errorf("append: %w", &clickhouse.Exception{Code: code, Name: "TEST", Message: "server error"})
+}
+
+// TestEngineRetriesClickHouseServerErrors pins that Publish (Append) and
+// Subscribe (EnsureGroup) retry the ClickHouse exception codes that describe
+// the server rather than the request (query timeout, too many simultaneous
+// queries, no free connection, socket timeout, network error, read-only
+// table): one injected failure is followed by a successful retry.
+func TestEngineRetriesClickHouseServerErrors(t *testing.T) {
+	for _, code := range []int32{159, 202, 203, 209, 210, 242} {
+		t.Run(strconv.Itoa(int(code)), func(t *testing.T) {
+			f := newFaultStore(newMemoryStore())
+			q := engineQueues(t, []Store{f})[0]
+			topic := uniqueTopic(t)
+
+			f.inject("Append", 1, clickHouseServerErr(code))
+			assert.NoError(t, q.Publish(context.Background(), &Message{Topic: topic}), "publish retries code %d", code)
+			assert.Equal(t, 2, f.count("Append"), "one failed Append and one retry for code %d", code)
+
+			f.inject("EnsureGroup", 1, clickHouseServerErr(code))
+			sub, err := q.Subscribe(context.Background(), topic, "g", func(context.Context, *Delivery) error { return nil }, fastOpts()...)
+			assert.NoError(t, err, "subscribe retries code %d", code)
+			if sub != nil {
+				t.Cleanup(func() { _ = sub.Close(context.Background()) })
+			}
+			assert.Equal(t, 2, f.count("EnsureGroup"), "one failed EnsureGroup and one retry for code %d", code)
+		})
+	}
+}
+
+// TestEngineDoesNotRetryOtherClickHouseErrors guards that a ClickHouse code
+// outside the transient list (a data error, an unknown insert status) is
+// returned at once from Publish and Subscribe without a retry.
+func TestEngineDoesNotRetryOtherClickHouseErrors(t *testing.T) {
+	for _, code := range []int32{6, 27, 53, 319} {
+		t.Run(strconv.Itoa(int(code)), func(t *testing.T) {
+			f := newFaultStore(newMemoryStore())
+			q := engineQueues(t, []Store{f})[0]
+			topic := uniqueTopic(t)
+
+			f.inject("Append", 1, clickHouseServerErr(code))
+			assert.Error(t, q.Publish(context.Background(), &Message{Topic: topic}))
+			assert.Equal(t, 1, f.count("Append"), "code %d must not be retried", code)
+
+			f.inject("EnsureGroup", 1, clickHouseServerErr(code))
+			sub, err := q.Subscribe(context.Background(), topic, "g", func(context.Context, *Delivery) error { return nil }, fastOpts()...)
+			assert.Error(t, err)
+			if sub != nil {
+				t.Cleanup(func() { _ = sub.Close(context.Background()) })
+			}
+			assert.Equal(t, 1, f.count("EnsureGroup"), "code %d must not be retried", code)
+		})
+	}
 }

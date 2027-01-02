@@ -3,7 +3,7 @@
 // test runner configured).
 import assert from "node:assert";
 import { readFileSync } from "node:fs";
-import { scwLib, scwLibSource, scwNamespaceSuffix } from "./semantic-cache-wiring.mjs";
+import { expiredCacheKeys, scwLib, scwLibSource, scwNamespaceSuffix, verifyRedisExpiry } from "./semantic-cache-wiring.mjs";
 
 let passed = 0;
 function test(name, fn) {
@@ -11,6 +11,58 @@ function test(name, fn) {
   passed++;
   console.log(`  ok - ${name}`);
 }
+
+test("Redis storage checks require a native TTL that matches expires_at", () => {
+  const existsChecks = [];
+  const runRedis = (deadline, expiresAt = "1793000000", exists = "1", keys = "ScwDirectrun:id\n") => (...args) => {
+    if (args[0] === "--scan") {
+      assert.deepStrictEqual(args, ["--scan", "--pattern", "Scw*run*:*"]);
+      return keys;
+    }
+    if (args[0] === "PEXPIRETIME") return deadline;
+    if (args[0] === "HGET") return expiresAt;
+    if (args[0] === "EXISTS") {
+      existsChecks.push(args[1]);
+      return exists;
+    }
+    throw new Error("unexpected Redis command: " + args.join(" "));
+  };
+  assert.strictEqual(verifyRedisExpiry(runRedis("1793000000000"), "Scw*run*:*"), 1);
+  assert.throws(() => verifyRedisExpiry(runRedis("-2"), "Scw*run*:*"), /no retained cache entries verified/);
+  assert.throws(() => verifyRedisExpiry(runRedis("1793000000000", "", "0"), "Scw*run*:*"), /no retained cache entries verified/);
+  assert.throws(() => verifyRedisExpiry(runRedis("1793000000000", "1793000000", "1", ""), "Scw*run*:*"), /no retained cache entries verified/);
+  assert.throws(() => verifyRedisExpiry(runRedis("-1"), "Scw*run*:*"), /no native expiry/);
+  assert.throws(() => verifyRedisExpiry(runRedis("ERR unavailable"), "Scw*run*:*"), /no native expiry/);
+  assert.throws(() => verifyRedisExpiry(runRedis("1793000000000", "bad"), "Scw*run*:*"), /invalid expires_at/);
+  assert.throws(() => verifyRedisExpiry(runRedis("1793000002000"), "Scw*run*:*"), /differs from expires_at/);
+  assert.throws(() => verifyRedisExpiry(runRedis("1792999998000"), "Scw*run*:*"), /differs from expires_at/);
+  assert.throws(() => verifyRedisExpiry(runRedis("9223372036854774000", "9223372036854776"), "Scw*run*:*"), /differs from expires_at/);
+  // Every command takes 1.5s; only relative reads such as PTTL notice.
+  const slowRedis = (deadlineMs) => {
+    let now = 1792999700000;
+    const run = runRedis(String(deadlineMs));
+    return (...args) => {
+      now += 1500;
+      if (args[0] === "PTTL") return String(deadlineMs - now);
+      if (args[0] === "TIME") return Math.floor(now / 1000) + "\n" + (now % 1000) * 1000;
+      return run(...args);
+    };
+  };
+  assert.strictEqual(verifyRedisExpiry(slowRedis(1793000000000), "Scw*run*:*"), 1);
+  assert.throws(() => verifyRedisExpiry(slowRedis(1793000002000), "Scw*run*:*"), /differs from expires_at/);
+  existsChecks.length = 0;
+  assert.strictEqual(verifyRedisExpiry(runRedis("1793000000000", "1793000000", "0"), "Scw*run*:*", ["ScwDirectrun:expired"]), 1);
+  assert.deepStrictEqual(existsChecks, ["ScwDirectrun:expired"]);
+  assert.throws(() => verifyRedisExpiry(runRedis("1793000000000"), "Scw*run*:*", ["ScwDirectrun:expired"]), /ScwDirectrun:expired remains after TTL without a matching cache lookup/);
+});
+
+test("expired cache keys are read from newman's wrapped console output", () => {
+  const wrapped = "  │ 'SCW_EXPIRED_CACHE_KEY=ScwDirectscw17978461224697redis\n  │ mxx35uxh7wms:0f8fad5b-d9cb-569f-a165-70867728950e'\n  └\n";
+  const key = "ScwDirectscw17978461224697redismxx35uxh7wms:0f8fad5b-d9cb-569f-a165-70867728950e";
+  assert.deepStrictEqual(expiredCacheKeys(wrapped), [key]);
+  assert.deepStrictEqual(expiredCacheKeys(`  │ 'SCW_EXPIRED_CACHE_KEY=${key}'\n`), [key]);
+  assert.deepStrictEqual(expiredCacheKeys("  │ 'something else'\n"), []);
+});
 
 // A Postman sandbox stand-in: one response, collection variables, and the recorded pm.test calls.
 function fakePm({ code = 200, body = "", headers = {}, requestName = "req", vars = {} } = {}) {
@@ -36,6 +88,24 @@ function fakePm({ code = 200, body = "", headers = {}, requestName = "req", vars
   };
   return { pm, store, tests, next: () => next };
 }
+
+test("H1 records an expired key without sending another matching cache request", () => {
+  const collection = JSON.parse(readFileSync(new URL("../../collections/bifrost-semantic-cache-wiring.postman_collection.json", import.meta.url), "utf8"));
+  const step = collection.item.find(folder => folder.name === "H: per-request headers").item.find(item => item.name === "H1 expiry without another cache lookup");
+  assert.strictEqual(step.request.method, "GET");
+  assert.deepStrictEqual(step.request.url.path, ["health"]);
+  const f = fakePm({ body: '{"status":"ok"}', vars: { ns: "run", cid_h1: "id-1", scw_lib: scwLibSource() } });
+  const logs = [];
+  const script = step.event.find(event => event.listen === "test").script.exec.join("\n");
+  new Function("pm", "console", script)(f.pm, { log: value => logs.push(value) });
+  assert.strictEqual(f.tests[0].ok, true, f.tests[0].error);
+  assert.deepStrictEqual(logs, ["SCW_EXPIRED_CACHE_KEY=ScwDirectrun:id-1"]);
+  const bad = fakePm({ code: 500, body: '{"status":"error"}', vars: { ns: "run", cid_h1: "id-1", scw_lib: scwLibSource() } });
+  const failedLogs = [];
+  new Function("pm", "console", script)(bad.pm, { log: value => failedLogs.push(value) });
+  assert.strictEqual(bad.tests[0].ok, false);
+  assert.deepStrictEqual(failedLogs, [], "failed HTTP steps must not record a passing expiry probe");
+});
 
 const JSON_CT = { "content-type": "application/json" };
 const SSE_CT = { "content-type": "text/event-stream" };
@@ -375,6 +445,91 @@ test("a stream replay that loses a tool call id, a finish_reason or usage fails"
   const same = fakePm({ body: toolStream("call_1", "tool_calls", usage), headers: { ...SSE_CT, ...cacheHeaders(DIRECT) }, vars: { st_t6: saved } });
   scwLib(same.pm).run({ name: "T6 B", stream: { compare: "t6" } });
   assert.strictEqual(same.tests[0].ok, true, same.tests[0].error);
+});
+
+const outputItem = (text) => ({ type: "message", role: "assistant", content: [{ type: "output_text", text }] });
+
+function responsesStream({ cd = DIRECT, deltas = ["One", ", two"], output, createdOutput, usage = { input_tokens: 9, output_tokens: 5 }, finalExtra } = {}) {
+  const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}`;
+  const frames = [event("response.created", { response: createdOutput === undefined ? { output: [] } : { output: createdOutput } })];
+  for (const d of deltas) frames.push(event("response.output_text.delta", { delta: d, extra_fields: {} }));
+  const response = { usage };
+  if (output !== undefined) response.output = output;
+  frames.push(event("response.completed", { response, extra_fields: finalExtra || { cache_debug: cd } }));
+  return frames.join("\n\n") + "\n\n";
+}
+
+function replayOf(original, replayBody, spec = { stream: { compare: "r1" } }) {
+  const first = fakePm({ body: original, headers: { ...SSE_CT, ...cacheHeaders(MISS) } });
+  scwLib(first.pm).run({ name: "R1 A", stream: { save: "r1" } });
+  const second = fakePm({ body: replayBody, headers: { ...SSE_CT, ...cacheHeaders(DIRECT) }, vars: { st_r1: first.store.get("st_r1") } });
+  scwLib(second.pm).run({ name: "R1 B", ...spec });
+  return second.tests[0];
+}
+
+test("a Responses stream replay must keep the terminal output", () => {
+  const out = [outputItem("One, two")];
+  const original = responsesStream({ cd: MISS, output: out });
+  const rows = [
+    ["an identical replay", responsesStream({ output: out }), true],
+    ["a lost terminal output", responsesStream({}), false],
+    ["another output text", responsesStream({ output: [outputItem("One, three")] }), false],
+    ["an extra output item", responsesStream({ output: [...out, outputItem("extra")] }), false],
+    ["different cache_debug and latency only", responsesStream({ output: out, finalExtra: { cache_debug: { ...DIRECT, cache_hit_latency: 99 }, latency: 7 } }), true],
+  ];
+  for (const [what, body, ok] of rows) {
+    const t = replayOf(original, body);
+    assert.strictEqual(t.ok, ok, `${what}: ${t.error}`);
+  }
+  assert.strictEqual(replayOf(responsesStream({ cd: MISS, output: out }), responsesStream({})).error.includes("output"), true);
+});
+
+test("a Responses stream replay must keep the order of the output items", () => {
+  const [a, b] = [outputItem("a"), outputItem("b")];
+  const original = responsesStream({ cd: MISS, output: [a, b] });
+  assert.strictEqual(replayOf(original, responsesStream({ output: [a, b] })).ok, true);
+  assert.strictEqual(replayOf(original, responsesStream({ output: [b, a] })).ok, false);
+});
+
+test("a Responses stream that never sent an output still compares", () => {
+  const out = [outputItem("One, two")];
+  const none = (t) => assert.strictEqual(t.ok, true, t.error);
+  none(replayOf(responsesStream({ cd: MISS }), responsesStream({})));
+  assert.strictEqual(replayOf(responsesStream({ cd: MISS }), responsesStream({ output: out })).ok, false);
+  none(replayOf(responsesStream({ cd: MISS, createdOutput: [] }), responsesStream({ createdOutput: [] })));
+});
+
+test("a Responses stream output of any shape compares without throwing", () => {
+  const hostile = JSON.parse('[{"__proto__":{"x":1},"constructor":{"y":2},"content":[{"text":"a"}]}]');
+  const shapes = [{ a: 1 }, "text", null, 7, [], hostile, Array.from({ length: 2000 }, (_, i) => outputItem(String(i)))];
+  for (const output of shapes) {
+    const t = replayOf(responsesStream({ cd: MISS, output }), responsesStream({ output }));
+    assert.strictEqual(t.ok, true, `${JSON.stringify(output).slice(0, 40)}: ${t.error}`);
+  }
+});
+
+test("the D27 direct stream replay is compared with the original stream", () => {
+  const collection = JSON.parse(readFileSync(new URL("../../collections/bifrost-semantic-cache-wiring.postman_collection.json", import.meta.url), "utf8"));
+  const specs = {};
+  const walk = (items) => {
+    for (const it of items) {
+      if (it.item) walk(it.item);
+      else if (it.name.startsWith("D27")) {
+        const source = it.event.find((e) => e.listen === "test").script.exec.join("\n");
+        specs[it.name] = JSON.parse(source.slice(source.indexOf("scw.run(") + 8, source.lastIndexOf(");")));
+      }
+    }
+  };
+  walk(collection.item);
+  const write = specs["D27 OpenAI SDK route stream write"];
+  const hit = specs["D27 the same stream hits"];
+  const miss = specs["D27 the stream with n changed misses"];
+  assert.strictEqual(write.stream.save, "d27s");
+  assert.strictEqual(hit.stream.compare, "d27s");
+  assert.strictEqual(hit.stream.done && hit.stream.finalOnly, true);
+  assert.strictEqual(write.stream.done && write.stream.finalOnly, true);
+  assert.strictEqual(miss.stream.compare, undefined);
+  assert.strictEqual(miss.stream.save, undefined);
 });
 
 test("noBodyCacheDebug rejects a body that carries cache_debug", () => {

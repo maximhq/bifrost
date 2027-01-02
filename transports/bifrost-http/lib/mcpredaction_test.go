@@ -114,7 +114,7 @@ func TestRedactMCPClientConfig_AWSSigV4(t *testing.T) {
 	c := &Config{}
 	config := &schemas.MCPClientConfig{
 		ID: "sigv4-1", Name: "gateway", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeAWSSigV4,
-		AWSSigV4: &schemas.MCPAWSSigV4Config{
+		AWSSigV4: &schemas.AWSSigV4Config{
 			Region: schemas.NewSecretVar("us-gov-west-1"), RoleARN: schemas.NewSecretVar("arn:aws-us-gov:iam::123456789012:role/gateway"),
 			ExternalID: schemas.NewSecretVar("env.SIGV4_REDACT_EXTERNAL_ID"), SessionName: schemas.NewSecretVar("env.SIGV4_REDACT_SESSION"),
 		},

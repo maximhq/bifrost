@@ -472,10 +472,13 @@ func isConditionalRouter(router *configstore.ModelRouter) bool {
 // fired once however many routers it became. It is "" for a router made
 // without a rule.
 func routerRuleFireKey(router *configstore.ModelRouter) string {
-	if router.Meta != nil && len(router.Meta.RoutingRuleIDs) > 0 {
+	if router.Meta == nil {
+		return ""
+	}
+	if len(router.Meta.RoutingRuleIDs) > 0 {
 		return "rule:" + router.Meta.RoutingRuleIDs[0]
 	}
-	return ""
+	return router.Meta.ChainGroup
 }
 
 // routerOwnFireKey is what a chained router is remembered by once it has fired

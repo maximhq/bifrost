@@ -116,6 +116,57 @@ export function buildSparkPoints(series: SeriesPoint[]): SparkPoint[] {
  * margin so the pointer maths and the drawn path agree on where a point sits.
  */
 export const SPARK_INSET = 2;
+/** Sparkline viewport dimensions matching the 56x16 footer slot. */
+export const SPARK_WIDTH = 56;
+export const SPARK_HEIGHT = 16;
+/** Vertical padding keeping the 1.5px stroke and 2px active dot off the box edges. */
+export const SPARK_VERTICAL_INSET = 3;
+
+export interface SparkCoord {
+	x: number;
+	y: number;
+}
+
+export interface SparkGeometry {
+	coords: SparkCoord[];
+	polylinePoints: string;
+}
+
+/**
+ * Projects sparkline values onto SVG coordinates and a `<polyline points>` string.
+ * Uses the same horizontal inset as `sparkIndexAt` so the active dot and hover
+ * hit-testing cannot drift apart. A flat series is centred vertically instead of
+ * pinning every point to the top edge.
+ */
+export function buildSparkGeometry(
+	values: number[],
+	width = SPARK_WIDTH,
+	height = SPARK_HEIGHT,
+	insetX = SPARK_INSET,
+	insetY = SPARK_VERTICAL_INSET,
+): SparkGeometry {
+	if (values.length < 2) {
+		return { coords: [], polylinePoints: "" };
+	}
+	const min = Math.min(...values);
+	const max = Math.max(...values);
+	const range = max - min;
+	const plotWidth = width - insetX * 2;
+	const plotHeight = height - insetY * 2;
+	const stepX = plotWidth / (values.length - 1);
+	const midY = insetY + plotHeight / 2;
+
+	const coords = values.map((value, index) => {
+		const x = insetX + index * stepX;
+		const y = range === 0 ? midY : insetY + ((max - value) / range) * plotHeight;
+		return { x: Number(x.toFixed(2)), y: Number(y.toFixed(2)) };
+	});
+
+	return {
+		coords,
+		polylinePoints: coords.map(({ x, y }) => `${x},${y}`).join(" "),
+	};
+}
 
 /**
  * The index of the point nearest a pointer `x` pixels into a `width`-wide

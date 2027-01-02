@@ -510,7 +510,7 @@ func NewCorsMiddleware(config *lib.Config) *CorsMiddleware {
 
 // UpdateConfig atomically swaps in a fresh immutable snapshot of the configuration.
 // In-flight requests reading the pointer observe either the old or the new snapshot,
-// never a torn value. ReloadClientConfigFromConfigStore must call this whenever the
+// never a torn value. ReloadClientConfig must call this whenever the
 // client config is refreshed, mirroring how AuthMiddleware is updated.
 func (c *CorsMiddleware) UpdateConfig(config *lib.Config) {
 	c.config.Store(newCorsMiddlewareConfig(config))

@@ -38,6 +38,12 @@ func (m *MockGovernance) ResolveAccess(_ *schemas.BifrostContext) (schemas.Acces
 	return m.Access, nil
 }
 
+// ResolveFallbackAccess answers with Access too: which credential serves a fallback is governance's
+// to know.
+func (m *MockGovernance) ResolveFallbackAccess(_ *schemas.BifrostContext, _ schemas.ModelProvider, _ schemas.RequestType) (schemas.Access, error) {
+	return m.Access, nil
+}
+
 func (m *MockGovernance) PublishRoutingAllowlist(_ *schemas.BifrostContext, modelStr string) {
 	m.AllowlistModels = append(m.AllowlistModels, modelStr)
 }

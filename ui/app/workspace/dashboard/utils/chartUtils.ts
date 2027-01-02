@@ -1,33 +1,19 @@
 // Chart utility functions for the dashboard
 import { formatCompactNumber } from "@/lib/utils/numbers";
-import i18n, { getLocale } from "@/lib/i18n";
+import i18n from "@/lib/i18n";
+import { formatBucketRange, formatBucketTick, formatBucketTime } from "@/lib/utils/bucketTime";
 
-// Format timestamp based on bucket size
+// Bucket times are shown in the zone the buckets were laid out in; see lib/utils/bucketTime.
+export { formatBucketRange };
+
+// Format timestamp based on bucket size: the local date for day buckets, the local time otherwise.
 export function formatTimestamp(timestamp: string, bucketSizeSeconds: number): string {
-	const date = new Date(timestamp);
-
-	if (bucketSizeSeconds >= 86400) {
-		// Daily buckets: "Jan 20"
-		return date.toLocaleDateString(getLocale(), { month: "short", day: "numeric" });
-	} else if (bucketSizeSeconds >= 3600) {
-		// Hourly buckets: "10:00"
-		return date.toLocaleTimeString(getLocale(), { hour: "2-digit", minute: "2-digit", hour12: false });
-	} else {
-		// Sub-hourly: "10:15"
-		return date.toLocaleTimeString(getLocale(), { hour: "2-digit", minute: "2-digit", hour12: false });
-	}
+	return formatBucketTick(timestamp, bucketSizeSeconds);
 }
 
 // Format full timestamp for tooltip
 export function formatFullTimestamp(timestamp: string): string {
-	const date = new Date(timestamp);
-	return date.toLocaleString(getLocale(), {
-		month: "short",
-		day: "numeric",
-		hour: "2-digit",
-		minute: "2-digit",
-		hour12: false,
-	});
+	return formatBucketTime(timestamp);
 }
 
 // Format cost values
