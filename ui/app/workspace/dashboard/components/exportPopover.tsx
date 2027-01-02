@@ -16,6 +16,7 @@ import { useCallback, useState } from "react";
 import { type DashboardData, type DashboardTab, type ExportTab, getCSVSections, getExportTabLabel } from "../utils/exportUtils";
 import { useTranslation } from "react-i18next";
 import { withBasePath } from "@/lib/utils/basePath";
+import { toast } from "sonner";
 
 interface ExportPopoverProps {
 	getData: () => DashboardData;
@@ -54,12 +55,14 @@ export function ExportPopover({ getData, activeTab, onPreloadData, onPdfExport, 
 				if (parts.length > 0) {
 					downloadCSV(parts.join("\n"), fileName(scope));
 				}
+			} catch {
+				toast.error(t("dashboard.export.failed"));
 			} finally {
 				onExportDone();
 				setExporting(false);
 			}
 		},
-		[getData, onPreloadData, onExportStart, onExportDone, fileName],
+		[getData, onPreloadData, onExportStart, onExportDone, fileName, t],
 	);
 
 	const handlePdfExport = useCallback(
@@ -81,6 +84,8 @@ export function ExportPopover({ getData, activeTab, onPreloadData, onPdfExport, 
 						text: t("dashboard.export.poweredBy"),
 					},
 				});
+			} catch {
+				toast.error(t("dashboard.export.failed"));
 			} finally {
 				onExportDone();
 				setExporting(false);

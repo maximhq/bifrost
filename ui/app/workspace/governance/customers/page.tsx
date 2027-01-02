@@ -10,6 +10,7 @@ import { parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { pollWhileVisible } from "@/lib/store/polling";
 
 const POLLING_INTERVAL = 5000;
 const PAGE_SIZE = 25;
@@ -51,8 +52,7 @@ export default function GovernanceCustomersPage() {
 		},
 		{
 			skip: !hasCustomersAccess,
-			pollingInterval: isSheetOpen ? 0 : POLLING_INTERVAL,
-			skipPollingIfUnfocused: true,
+			...pollWhileVisible(isSheetOpen ? 0 : POLLING_INTERVAL),
 		},
 	);
 

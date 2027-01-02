@@ -27,6 +27,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { usePromptContext } from "../context";
+import { prefetchFolderSheet, prefetchPromptSheet } from "../components/sheets";
 
 /**
  * Renders the prompt-manager sidebar including search, folder hierarchy, root prompts, and drag-and-drop reorganization.
@@ -206,6 +207,8 @@ export function PromptSidebar() {
 							<DropdownMenuContent align="end">
 								<DropdownMenuItem
 									data-testid="sidebar-create-prompt"
+									onMouseEnter={prefetchPromptSheet}
+									onFocus={prefetchPromptSheet}
 									onClick={(e) => {
 										e.stopPropagation();
 										onCreatePrompt();
@@ -215,6 +218,8 @@ export function PromptSidebar() {
 								</DropdownMenuItem>
 								<DropdownMenuItem
 									data-testid="sidebar-create-folder"
+									onMouseEnter={prefetchFolderSheet}
+									onFocus={prefetchFolderSheet}
 									onClick={(e) => {
 										e.stopPropagation();
 										onCreateFolder();

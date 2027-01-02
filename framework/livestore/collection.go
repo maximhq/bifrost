@@ -47,9 +47,25 @@ const (
 	SetNull
 )
 
+// RowID declares the row ID of the kind's records: the database's own key for the row, which a
+// record created again under the same ID never reuses, as a provider's name or a key's or a
+// client's ID can be. A refresh that reads a record under the same ID with another row ID reads
+// again the records its References links find, since a record naming it by ID alone may already
+// name the new row; so does one that reads a record memory does not hold, whose earlier row memory
+// may have missed. rowID returns "" for a record with no row, such as one config.json declares.
+func RowID[T any](rowID func(*T) string) Option[T] {
+	return optionFunc[T](func(c *Collection[T]) error {
+		if rowID == nil {
+			return fmt.Errorf("livestore: RowID of %q has no function", c.kind)
+		}
+		c.rowID = rowID
+		return nil
+	})
+}
+
 // Option configures a collection at registration: UniqueIndex, MultiIndex, ChildOf, ChildIDsOf,
-// References, ReferencesByIndex, ReadInBatches, ShareIDs, WithNegativeTTL and Interns make one. An
-// invalid option returns an error, and Register stops there and returns it.
+// References, ReferencesByIndex, RowID, ReadInBatches, ShareIDs, WithNegativeTTL and Interns make
+// one. An invalid option returns an error, and Register stops there and returns it.
 type Option[T any] interface{ applyCollection(*Collection[T]) error }
 
 // optionFunc is an Option that sets up the collection itself.
@@ -73,6 +89,7 @@ type Collection[T any] struct {
 	interns  []internLink[T]
 	parents  []parentLink[T]
 	refs     []refLink[T]
+	rowID    func(*T) string // the record's row ID (RowID), nil when the kind declares none
 	negTTL   time.Duration
 	batch    int // the most IDs one Loader.ByID call is given, 0 for no limit (ReadInBatches)
 	share    func(rec *T, shared func(kind Kind, id string) string)
@@ -210,9 +227,12 @@ func ChildIDsOf[T any](parent Kind, parentID func(*T) string, childIDs func(ctx 
 // removes the records naming it (Cascade), or re-reads them (SetNull), in the removal's refresh
 // and with its options, as ChildOf does; a SetNull record whose row is gone is removed, and one
 // whose read fails keeps its record and the refresh returns the error, with the removal already
-// published. Unlike ChildOf, refreshing a parent reads nothing for this link, and refreshing a
-// record does not lock the parents it names: it suits a parent many records name, whose refresh
-// must not re-read them and whose removal is rare. The records naming a parent are found by
+// published. Unlike ChildOf, refreshing a parent reads nothing for this link, unless it finds the
+// parent's row replaced or new to memory (RowID), when it reads the records naming it again, and
+// refreshing a record
+// does not lock the parents it names: it suits a parent many records name, whose refresh must not
+// re-read them and whose removal is rare. A refresh that read a record naming a parent removed since
+// it began publishes nothing and reads again. The records naming a parent are found by
 // reading every record of the collection once per removal, which costs no memory;
 // ReferencesByIndex finds them through an index instead. References does not order kinds;
 // dependsOn does.
@@ -420,8 +440,8 @@ func (c *Collection[T]) Range(fn func(*T) bool) {
 }
 
 // Load is Get that reads the database on a miss and publishes what it finds, with its ChildOf
-// children, as Refresh does. It covers a row written to the database before a refresh brought it
-// in. A miss is never answered by a read that started before the call: calls made while a read of
+// children, as Refresh does, calling the store's hooks (Hook) as Refresh does too. It covers a row
+// written to the database before a refresh brought it in. A miss is never answered by a read that started before the call: calls made while a read of
 // the ID runs wait for it and share one follow-up read, so a burst costs at most two refreshes of
 // the ID, and a row written while the first read ran is found. A call whose ctx ends while it
 // waits returns the context's error. Reads of one ID run under its record lock, so an older read
@@ -468,6 +488,37 @@ func (c *Collection[T]) Load(ctx context.Context, id string) (*T, bool, error) {
 		c.negative.Put(id, struct{}{})
 	}
 	return v, ok, nil
+}
+
+// ReadFromDB reads the rows of ids from the database with the collection's loader and returns the
+// records a load would build from them, keyed by ID; an ID whose row is gone is absent. It
+// publishes nothing, notifies no subscriber and calls no hook, so memory keeps what it held. It
+// reads as a refresh reads a row by ID, in the collection's batches (ReadInBatches) and with the
+// IDs a record names shared (ShareIDs), but follows no children and takes no record lock. An
+// interned part (Interns) is the loader's own copy, which a publish would swap for the pool's
+// shared copy of equal content: a record compares equal (reflect.DeepEqual) to the one memory would
+// hold, while its interned parts are other pointers. It fails with ErrNotLoaded before LoadAll or
+// LoadRecords and with ErrNoDatabase on a store loaded from records.
+func (c *Collection[T]) ReadFromDB(ctx context.Context, ids ...string) (map[string]*T, error) {
+	s := c.store
+	if !s.loaded.Load() {
+		return nil, ErrNotLoaded
+	}
+	if s.db == nil {
+		return nil, ErrNoDatabase
+	}
+	out := make(map[string]*T, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	found, err := c.loadByID(ctx, s.db, dedupe(ids))
+	if err != nil {
+		return nil, fmt.Errorf("livestore: read %s: %w", c.kind, err)
+	}
+	for id, v := range found {
+		out[id] = v.(*T)
+	}
+	return out, nil
 }
 
 // Subscribe runs fn after each Refresh that changed this kind, with only the records that
@@ -537,6 +588,10 @@ func (c *Collection[T]) childHandle(pl parentLink[T]) childHandle {
 			return false
 		},
 		childrenOf: func(parentIDs []string) []string { return c.indexed(pl.index, parentIDs) },
+		names: func(recs map[string]any, parentIDs []string) []string {
+			want := wanted(parentIDs)
+			return recordsMatching(recs, func(rec *T) bool { return namesAny([]string{pl.parentID(rec)}, want) })
+		},
 	}
 }
 
@@ -549,10 +604,37 @@ func (c *Collection[T]) refHandle(rl refLink[T]) (childHandle, error) {
 			return childHandle{}, fmt.Errorf("livestore: reference of %q to %q names index %q, which %q does not have", c.kind, rl.parent, rl.index, c.kind)
 		}
 		h.childrenOf = func(parentIDs []string) []string { return c.indexed(rl.index, indexKeys(parentIDs, rl.key)) }
+		h.names = func(recs map[string]any, parentIDs []string) []string {
+			want := wanted(indexKeys(parentIDs, rl.key))
+			return recordsMatching(recs, func(rec *T) bool { return namesAny(c.indexes[rl.index].keys(rec), want) })
+		}
 		return h, nil
 	}
 	h.childrenOf = func(parentIDs []string) []string { return c.naming(rl.match, parentIDs) }
+	h.names = func(recs map[string]any, parentIDs []string) []string {
+		return recordsMatching(recs, rl.match(wanted(parentIDs)))
+	}
 	return h, nil
+}
+
+// recordsMatching returns the IDs of those of recs, records of T by ID, for which match holds.
+func recordsMatching[T any](recs map[string]any, match func(*T) bool) []string {
+	var ids []string
+	for id, rec := range recs {
+		if match(rec.(*T)) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// wanted is the set of ids a link's matcher takes.
+func wanted(ids []string) map[string]struct{} {
+	want := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		want[id] = struct{}{}
+	}
+	return want
 }
 
 // indexKeys turns parent IDs into their keys in an index through key, or returns them as they are
@@ -593,11 +675,7 @@ func (c *Collection[T]) naming(match func(want map[string]struct{}) func(*T) boo
 	if len(parentIDs) == 0 {
 		return nil
 	}
-	want := make(map[string]struct{}, len(parentIDs))
-	for _, id := range parentIDs {
-		want[id] = struct{}{}
-	}
-	names := match(want)
+	names := match(wanted(parentIDs))
 	var ids []string
 	c.records.each(func(id string, rec *T) bool {
 		if names(rec) {
@@ -719,6 +797,17 @@ func (c *Collection[T]) heldID(id string) (string, bool) {
 
 // idOf returns the primary key of a record held as any.
 func (c *Collection[T]) idOf(v any) string { return c.loader.ID(v.(*T)) }
+
+// declaresRowID reports whether the kind declares its records' row IDs (RowID).
+func (c *Collection[T]) declaresRowID() bool { return c.rowID != nil }
+
+// rowIDOf returns v's row ID (RowID), "" when the kind declares none.
+func (c *Collection[T]) rowIDOf(v any) string {
+	if c.rowID == nil {
+		return ""
+	}
+	return c.rowID(v.(*T))
+}
 
 // putAll publishes the records in ups in the order of ids, keeping the stored pointer of a record
 // that did not change, and returns what changed. It writes every record and adds its index keys

@@ -36,7 +36,7 @@ type warpLogReader struct {
 // routed returns a copy of filters with its router filter resolved (WithRouterRules), leaving
 // the filters Warp holds, and links from, as they were.
 func (r warpLogReader) routed(filters *logstore.SearchFilters) *logstore.SearchFilters {
-	if filters == nil || r.live == nil {
+	if filters == nil {
 		return filters
 	}
 	resolved := *filters

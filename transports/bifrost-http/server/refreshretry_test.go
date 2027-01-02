@@ -81,7 +81,7 @@ func TestVirtualMCPDetachRetriesTheKeyRead(t *testing.T) {
 			reads := &readFailures{}
 			reads.install(t, store.DB())
 			reads.left.Store(tc.failures)
-			err = server.ReloadVirtualMCPAssignment(ctx, "vk-1", def.ID, false)
+			err = server.RemoveVirtualMCPAssignment(ctx, "vk-1", def.ID)
 			reads.left.Store(0)
 			if tc.failures > 0 {
 				require.NoError(t, err, "the retry reads the key")
@@ -130,6 +130,44 @@ func TestVirtualMCPDefinitionReloadRetriesItsRead(t *testing.T) {
 			}
 			require.True(t, lib.IsSavedNotApplied(err), "the failed refresh is saved but not loaded, for the route to answer: %v", err)
 			require.Equal(t, "research", live.Name, "memory keeps the previous definition")
+		})
+	}
+}
+
+// TestFeatureFlagReloadRetriesItsRead checks that the reload after a feature flag toggle retries a
+// failed read, so a read failing once still brings the toggle into memory, and that when every
+// retry fails the reload returns a saved but not loaded error, which the route answers with its
+// 500, and memory keeps the flag's previous value.
+func TestFeatureFlagReloadRetriesItsRead(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int32
+	}{
+		{name: "a read failing once is retried", failures: 1},
+		{name: "reads failing past the retries keep the previous value", failures: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _ := governedServer(t)
+			ctx := context.Background()
+			store := server.Config.ConfigStore
+			require.NoError(t, store.UpsertFeatureFlag(ctx, "reload.retry", false, 1))
+			require.NoError(t, server.ReloadFeatureFlag(ctx, "reload.retry"))
+
+			require.NoError(t, store.UpsertFeatureFlag(ctx, "reload.retry", true, 2))
+			reads := &readFailures{}
+			reads.install(t, store.DB())
+			reads.left.Store(tc.failures)
+			err := server.ReloadFeatureFlag(ctx, "reload.retry")
+			reads.left.Store(0)
+			live, ok := server.Config.LiveStore.Collections.FeatureFlags.Get("reload.retry")
+			require.True(t, ok, "the flag stays in memory")
+			if tc.failures > 0 {
+				require.NoError(t, err, "the retry reads the flag")
+				require.True(t, live.Enabled, "the toggle is in memory")
+				return
+			}
+			require.True(t, lib.IsSavedNotApplied(err), "the failed reload is saved but not loaded, for the route to answer: %v", err)
+			require.False(t, live.Enabled, "memory keeps the previous value")
 		})
 	}
 }
