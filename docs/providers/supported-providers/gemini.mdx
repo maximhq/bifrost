@@ -512,7 +512,8 @@ resp, err := client.TranscriptionRequest(schemas.NewBifrostContext(ctx, schemas.
 
 ## Response Conversion
 
-- Transcribed text extracted from `candidates[0].content.parts[].text`
+- For each part, the transcript is read from `candidates[0].content.parts[].audioTranscription.text`, which dedicated transcription models such as `gemini-3.5-transcribe` return, and falls back to `parts[].text`
+- Stream chunks are read the same way
 - `task` set to `"transcribe"`
 - Usage metadata mapped:
   - `promptTokenCount` → `input_tokens`
