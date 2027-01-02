@@ -40,7 +40,9 @@ packages = ["src/revops_copilot"]
 [tool.uv]
 # Every dependency must be at least 7 days old when locked.
 exclude-newer = "2026-11-03T00:00:00Z"
-constraint-dependencies = ["orjson<3.12"]
+# These releases are newer than the cutoff; each was over 7 days old when locked.
+exclude-newer-package = { langgraph-sdk = "2026-12-11T00:00:00Z", langsmith = "2026-12-10T19:00:00Z", meteorjson = "2026-12-10T00:00:00Z" }
+constraint-dependencies = ["langgraph-sdk==0.4.16", "langsmith==0.16.11", "meteorjson==3.13.0"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
