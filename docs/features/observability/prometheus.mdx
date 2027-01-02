@@ -439,6 +439,28 @@ Enable them with the telemetry plugin's `user_labels_enabled` config field, or t
   Values are populated by the enterprise auth middleware that resolves the calling user. On an OSS build with no user resolution, the labels are present but empty.
 </Note>
 
+### Entity Labels
+
+Team, customer and business unit records have labels of their own. Records of any other entity type (a `department` or `region` you define, for example) become labels only for the types you list in the telemetry plugin's `entity_label_types` config field, or pick under **Entity labels** on the **Observability → Prometheus** page. Each listed type adds an `entity_<type>` label to the `bifrost_*`, MCP, A2A and relay metrics, holding the names of the request's records of that type, comma-joined when there are several. A request with no record of the type leaves the label empty.
+
+```json
+{
+  "plugins": [
+    {
+      "name": "telemetry",
+      "enabled": true,
+      "config": {
+        "entity_label_types": ["department", "region"]
+      }
+    }
+  ]
+}
+```
+
+<Note>
+  Prometheus fixes labels when metrics are registered, so changing the list takes effect when the plugin reloads. Every listed type multiplies series by its record count: list only the types you break dashboards down by. OpenTelemetry metrics and Datadog carry `entity.<type>` (names) and `entity.<type>.id` (ids) for every type without any setting, since those backends take open-ended attributes.
+</Note>
+
 ### Key Rotation Events <sup>v1.5.0-prerelease4+</sup>
 
 `bifrost_key_rotation_events_total` is incremented once per **actual key rotation**, i.e. when a per-key failure causes the next attempt to switch to a different key. Rotation-triggering failures are bound to the specific key/account rather than the request (see [how failures are classified](/features/retries-and-fallbacks#how-failures-are-classified)):

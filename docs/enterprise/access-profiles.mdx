@@ -99,7 +99,7 @@ A team, business unit, or customer can hold **one** profile. It acts as the grou
 When you attach a profile to a team, business unit, or customer:
 
 1. **Entity copy** - Bifrost copies the profile to the entity once. Its budgets and rate limits form one shared pool, and every member's requests count toward it.
-2. **Virtual keys** - The entity's keys stay owned by the entity. Because the entity now holds a profile, every key it owns is governed by that profile and locked: the profile's providers, budgets, limits, and MCP access replace the key's own.
+2. **Virtual keys** - The entity's keys stay owned by the entity. Because the entity now holds a profile, every key it owns is governed by that profile: the profile's providers, rate limit, and MCP access replace the key's own. A key can still have a [budget of its own](#budgets-on-a-group-owned-key).
 3. **Members** - Members are covered from their next request, and stop being covered as soon as they leave. No copies are made for them and no keys are issued to them.
 
 An entity uses **either** an access profile **or** its own legacy budgets and rate limit, never both. If the entity already has its own limits, Bifrost asks you to [migrate them](#migrate-legacy-budgets-to-a-profile) first.
@@ -174,6 +174,7 @@ A virtual key belongs to at most one owner: a user, a team, a business unit, or 
 
 - The key is governed by **its owner's profile**, plus the profile of every customer above that owner.
 - That profile is charged, and so is every customer profile above it.
+- If the key has a [budget of its own](#budgets-on-a-group-owned-key), that budget is charged too.
 - If the profile is detached and the keys are preserved, a key only reaches what a customer profile above its owner allows. With no customer profile above, it can't reach any model.
 
 A key whose owner holds no profile (for example, a team key on a team that has no profile, or a key owned by a user who holds none) is governed by its own settings **plus** every group profile above it. All of them must have room for the request to go through.
@@ -202,6 +203,14 @@ A virtual key is never attached to a profile directly. Every key has at most one
 ### Keys are locked when their owner holds a profile
 
 A key whose owner holds a profile can't be edited directly, except for its name and description. This stops a user who can edit keys from loosening their own policy. To change what the key allows, edit the owner's profile and propagate.
+
+### Budgets on a group-owned key
+
+Any key a team, business unit, or customer owns can have its own budget on top of the group's profile. Set it in the key's sheet, or send `budgets` when you create or update the key.
+
+Each request counts against both the key's budget and the profile's budgets, and requests stop when either runs out. For example, with a $10 team budget and a $2 budget on one key, that key stops at $2 while the team's other keys can spend what is left of the $10. You can set any amount; an amount above the group's budget has no extra effect, because the group's budget still applies.
+
+The API returns the key's own budgets in `own_budgets`. `budgets` lists them together with the profile's.
 
 ### Keys members create
 
@@ -425,14 +434,22 @@ Profiles are declared under `access_profiles`, and a team, business unit, or cus
 		}
 	],
 	"governance": {
-		"teams": [{ "id": "team-platform", "name": "Platform", "access_profile": "Engineering" }],
-		"business_units": [{ "id": "bu-emea", "name": "EMEA", "access_profile": "Engineering" }],
-		"customers": [{ "id": "customer-acme", "name": "Acme Corp", "access_profile": "Engineering" }]
+		"entities": {
+			"team": [
+				{ "id": "team-platform", "name": "Platform", "access_profile": "Engineering" }
+			],
+			"business_unit": [
+				{ "id": "bu-emea", "name": "EMEA", "access_profile": "Engineering" }
+			],
+			"customer": [
+				{ "id": "customer-acme", "name": "Acme Corp", "access_profile": "Engineering" }
+			]
+		}
 	}
 }
 ```
 
-In Helm, set the same fields under `bifrost.accessProfiles` and `bifrost.governance.teams[].access_profile`, `.businessUnits[].access_profile`, and `.customers[].access_profile`:
+In Helm, set the same fields under `bifrost.accessProfiles` and `bifrost.governance.entities.<type>[].access_profile`:
 
 ```yaml
 bifrost:
@@ -451,10 +468,11 @@ bifrost:
         - relay_name: translate
           routes: ["*"]
   governance:
-    teams:
-      - id: team-platform
-        name: Platform
-        access_profile: Engineering
+    entities:
+      team:
+        - id: team-platform
+          name: Platform
+          access_profile: Engineering
 ```
 
 `relay_configs` lists the [relays](#configure-relay-access) the profile allows and which of their routes; a profile still using the deprecated `relay_grants` keeps working and is not re-applied because of the new name. A profile that names a relay that does not exist is skipped as a whole, with a warning in the server log.
