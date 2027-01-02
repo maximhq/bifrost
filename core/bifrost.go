@@ -181,6 +181,7 @@ type Bifrost struct {
 	keySelector                schemas.KeySelector                   // Custom key selector function
 	keyPoolFilter              schemas.KeyPoolFilter                 // optional hook to veto keys before selection (nil = all eligible)
 	sessionAffinity            schemas.SessionAffinity               // decides which route and key a session stays on; nil when none is configured
+	upstreamHealth             upstreamHealthTracker                 // per provider/model upstream outcomes behind UpstreamHealthSnapshot
 	streamForwarderDoneHook    func()                                // optional test hook invoked after the nil-ctx stream forwarder closes wrapped
 }
 
@@ -342,6 +343,7 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 		mcpPerUserDiscoveryStore: config.MCPPerUserDiscoveryStore,
 	}
 	bifrost.tracer.Store(&tracerWrapper{tracer: tracer})
+	bifrost.upstreamHealth.baseProvider = bifrost.baseProviderType
 	if config.LLMPlugins == nil {
 		config.LLMPlugins = make([]schemas.LLMPlugin, 0)
 	}
@@ -4478,6 +4480,9 @@ func (bifrost *Bifrost) removeProviderLocked(providerKey schemas.ModelProvider) 
 
 	// Step 4: Remove the provider from the request queues.
 	bifrost.requestQueues.Delete(providerKey)
+	// Every worker has stopped, so no chain can record for the provider again; drop what it
+	// recorded so a removed provider no longer reports health, nor a re-added one the old state.
+	bifrost.upstreamHealth.removeProvider(providerKey)
 
 	// Step 5: Remove the provider from the wait groups.
 	bifrost.waitGroups.Delete(providerKey)
@@ -8279,6 +8284,7 @@ func executeRequestWithRetries[T any](
 			// The hint belongs to the attempt, not the request: by the time the request ends on
 			// another key, its final error carries that key's answer, not this one's.
 			last.RetryAfter = bifrostError.ExtraFields.RetryAfter
+			last.AnsweredAt = time.Now()
 			reason := class.FailReason()
 			if reason == "" {
 				reason = "unknown"
@@ -8790,6 +8796,15 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		}
 
 		var keys []schemas.Key
+		// poolSize is the number of keys the attempt chain may rotate across; the upstream health
+		// tracker starts a cooldown only once a refusal has come back from every one of them.
+		poolSize := 0
+		// aliasTargets collects the models the chain's keys resolved the requested model to through
+		// a key alias, so a refused pool is tracked when the catalog knows any of them.
+		var aliasTargets []string
+		// poolNarrowed is set when the pool was cut down for this request alone (a Responses
+		// continuation that only some keys reach), so its refusals say nothing about the pair.
+		poolNarrowed := false
 		// keyProvider is passed to executeRequestWithRetries to manage key selection and rotation.
 		// It is nil when no key is required (e.g. providerRequiresKey=false) or for multi-key
 		// batch/file/container operations that manage their own key lists.
@@ -8904,6 +8919,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					}
 
 					var placeErr *schemas.BifrostError
+					poolKeys := len(supportedKeys)
 					if supportedKeys, placeErr = narrowContinuationKeys(req.Context, provider, &req.BifrostRequest, supportedKeys); placeErr != nil {
 						placeErr.ExtraFields.Provider = provider.GetProviderKey()
 						placeErr.ExtraFields.RequestType = req.RequestType
@@ -8914,6 +8930,8 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					}
 					supportedKeys = narrowCallerStorageKeys(req.Context, provider, &req.BifrostRequest, supportedKeys)
 
+					poolNarrowed = len(supportedKeys) < poolKeys
+					poolSize = len(supportedKeys)
 					if len(supportedKeys) == 0 {
 						// SkipKeySelection path — keyProvider stays nil, zero Key is used.
 					} else if !canRotate {
@@ -9000,6 +9018,16 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		var heldBackError atomic.Bool
 		// Set once the current attempt's provider goroutine has ended the stream for plugins.
 		var streamEnded atomic.Bool
+		// Whether this provider's attempt chain speaks for the provider/model pair every reader
+		// of the upstream health tracker sees: only one on the shared key pool does.
+		recordHealth := model != "" && req.RequestType != schemas.ListModelsRequest && !poolNarrowed &&
+			upstreamPoolShared(req.Context, baseProvider, req.RequestType, providerRequiresKey(config.CustomProviderConfig))
+		// The provider's generation while this worker serves it: a stream outlives the worker, so
+		// it records its end only if the provider was not removed meanwhile.
+		var healthGen uint64
+		if recordHealth {
+			healthGen = bifrost.upstreamHealth.generation(provider.GetProviderKey())
+		}
 
 		// Key rotation can change the billed model. Publish the policy only
 		// after resolving this attempt's alias and raw-body passthrough.
@@ -9029,6 +9057,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				}
 				if aliasConfig := k.Aliases.ResolveConfig(originalModelRequested); aliasConfig != nil {
 					resolvedModel = aliasConfig.ModelID
+					aliasTargets = appendAliasTarget(aliasTargets, aliasConfig.ModelID)
 					req.Context.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: originalModelRequested, Config: aliasConfig})
 				} else {
 					resolvedModel = originalModelRequested
@@ -9093,6 +9122,13 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				}
 				startup := providerUtils.NewStreamStartupState(isPreamble, providerUtils.AttemptAbortFromContext(req.Context) != nil)
 				streamEnded.Store(false)
+				// Whether this attempt's stream reached its client, and whether its end went through
+				// postHookRunner. A provider goroutine that falls out of its read loop on EOF without a
+				// finish reason closes the stream with no final callback, so the finalizer records it.
+				var healthCommitted, healthEnded atomic.Bool
+				// The start of a passthrough stream's non-2xx body, kept for its final chunk, which
+				// carries the status but no body. Only the provider goroutine touches it.
+				var relayedFailureBody []byte
 				postHookRunner := func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 					// Populate extra fields before RunPostLLMHooks so plugins (e.g. logging)
 					// can read requestType/provider/model from the chunk or error.
@@ -9115,6 +9151,27 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					if result == nil && startup.IsStartupError(err) && err.ExtraFields.BilledUsage == nil && ctx.Err() == nil {
 						heldBackError.Store(true)
 						return nil, err
+					}
+					// The stream the client received ends here, on its provider goroutine: record
+					// how, before plugins can rewrite it. A startup error is the retry loop's, and
+					// the worker records the chain it ends. A passthrough stream relays the
+					// upstream's status with no error, so its final chunk's non-2xx status, read with
+					// the body its earlier chunks carried, is the failure it ended with. A final chunk
+					// that arrives after the client cancelled with no upstream failure is no success:
+					// it must not clear a cooldown. Reads only values fixed for this request, never
+					// the pooled req.
+					if recordHealth && result != nil && result.PassthroughResponse != nil {
+						relayedFailureBody = appendRelayedFailureBody(relayedFailureBody, result.PassthroughResponse)
+					}
+					if IsFinalChunk(ctx) {
+						healthEnded.Store(true)
+						outcome := err
+						if outcome == nil && result != nil {
+							outcome = passthroughStreamFailure(result.PassthroughResponse, relayedFailureBody)
+						}
+						if recordHealth && !startup.IsStartupError(err) && (outcome != nil || ctx.Err() == nil) {
+							bifrost.recordUpstreamStreamEnd(provider.GetProviderKey(), originalModelRequested, attemptResolvedModel, healthGen, outcome)
+						}
 					}
 					if err != nil {
 						input := schemas.BifrostRequest{ChatRequest: attemptChat, ResponsesRequest: attemptResponses, TextCompletionRequest: attemptText}
@@ -9140,6 +9197,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						resp.PopulateRoutingInfo(perAttemptRoutingInfo)
 					}
 					if startup.ObserveResult(ctx, resp, bifrostErr) {
+						healthCommitted.Store(true)
 						readyHeldStreamCommit(ctx)
 					}
 					return resp, bifrostErr
@@ -9151,6 +9209,13 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				var finalizerOnce sync.Once
 				postHookSpanFinalizer := func(ctx context.Context) {
 					finalizerOnce.Do(func() {
+						// A stream the client received that closed with no final callback ended
+						// early: record it as the truncated upstream stream it is. A cancelled or
+						// timed-out stream goes through postHookRunner, so it is never seen here.
+						if recordHealth && healthCommitted.Load() && !healthEnded.Load() && ctx.Err() == nil {
+							bifrost.recordUpstreamStreamEnd(provider.GetProviderKey(), originalModelRequested, attemptResolvedModel, healthGen,
+								providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderStreamTruncated, io.ErrUnexpectedEOF))
+						}
 						pipeline.FinalizeStreamingPostHookSpans(ctx)
 						bifrost.releasePluginPipeline(pipeline)
 					})
@@ -9184,6 +9249,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			result, bifrostError = executeRequestWithRetries(req.Context, config, func(k schemas.Key) (*schemas.BifrostResponse, *schemas.BifrostError) {
 				if aliasConfig := k.Aliases.ResolveConfig(originalModelRequested); aliasConfig != nil {
 					resolvedModel = aliasConfig.ModelID
+					aliasTargets = appendAliasTarget(aliasTargets, aliasConfig.ModelID)
 					req.Context.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: originalModelRequested, Config: aliasConfig})
 				} else {
 					resolvedModel = originalModelRequested
@@ -9226,6 +9292,19 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// socket poll. Record a disconnect before terminal post-hooks log them.
 		if keepOnDisconnect && (bifrostError != nil || !IsStreamRequestType(req.RequestType)) {
 			checkClientDisconnect(req.Context)
+		}
+
+		// Record what this provider's attempt chain says about the provider serving the model:
+		// a refusal that survived the key walk puts the pair in cooldown, a success clears it.
+		// A stream that started is recorded when it ends, by its postHookRunner. A passthrough
+		// answer carries the upstream's own status with no error, so a refusal it relays is
+		// recorded as the failure it is.
+		if recordHealth && (bifrostError != nil || !IsStreamRequestType(req.RequestType)) {
+			outcome := bifrostError
+			if outcome == nil && req.RequestType == schemas.PassthroughRequest && result != nil {
+				outcome = passthroughUpstreamFailure(result.PassthroughResponse)
+			}
+			bifrost.recordUpstreamOutcome(req.Context, provider.GetProviderKey(), model, outcome, poolSize, aliasTargets)
 		}
 
 		// For streaming with an error, route release through the LAST attempt's
