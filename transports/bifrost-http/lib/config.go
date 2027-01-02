@@ -3935,6 +3935,12 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 						perUserDiscoveryChanged[existingClientConfig.ID] = newClientConfig
 					}
 					applyMCPClientPinnedStateToRow(&fileClientRow, newClientConfig)
+					// The conversion leaves tls_config out, and UpdateMCPClientConfig writes the column, so a CA set
+					// through the UI or API would be cleared by an edit of any other field.
+					if newClientConfig.TLSConfig == nil {
+						newClientConfig.TLSConfig = existingClientConfig.TLSConfig
+						fileClientRow.TLSConfig = existingClientConfig.TLSConfig
+					}
 					fileClientRow.ClientID = existingClientConfig.ID
 					if incompleteRotation {
 						// Keep the prior stored hash so this file version is
