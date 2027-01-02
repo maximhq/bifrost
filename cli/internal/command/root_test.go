@@ -1485,7 +1485,6 @@ func knownPublicCatalogGap(path string) bool {
 		"/api/api-keys":                            {},
 		"/api/api-keys/{}":                         {},
 		"/api/config/metadata":                     {},
-		"/api/governance/users/{}/business-units":  {},
 		"/api/governance/virtual-keys/{}/copy":     {},
 		"/api/governance/virtual-keys/{}/reveal":   {},
 		"/api/large-payload-config":                {},
@@ -1535,11 +1534,11 @@ func TestDynamicResourceDispatch(t *testing.T) {
 		received = request
 		return jsonResponse(request, `{"data":[]}`), nil
 	}))
-	if err := runner.Run(context.Background(), []string{"business-units", "customers", "bu/one", "--output", "raw"}); err != nil {
+	if err := runner.Run(context.Background(), []string{"entities", "members", "business_unit", "bu/one", "--output", "raw"}); err != nil {
 		t.Fatal(err)
 	}
-	if received.URL.EscapedPath() != "/api/governance/business-units/bu%2Fone/customers" {
-		t.Fatalf("business-unit customers path = %q", received.URL.EscapedPath())
+	if received.URL.EscapedPath() != "/api/governance/entities/business_unit/bu%2Fone/members" {
+		t.Fatalf("entity members path = %q", received.URL.EscapedPath())
 	}
 }
 
@@ -1596,6 +1595,63 @@ func TestChatHelpDoesNotError(t *testing.T) {
 	}
 }
 
+// TestPerKindResourcesCallTheirRoutes checks that the teams, customers, business-units and per-user
+// commands send the request their route takes.
+func TestPerKindResourcesCallTheirRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		args         []string
+		method, path string
+		body         bool
+	}{
+		{[]string{"teams", "list"}, "GET", "/api/governance/teams", false},
+		{[]string{"teams", "get", "t/1"}, "GET", "/api/governance/teams/t%2F1", false},
+		{[]string{"teams", "create"}, "POST", "/api/governance/teams", true},
+		{[]string{"teams", "update", "t1"}, "PUT", "/api/governance/teams/t1", true},
+		{[]string{"teams", "delete", "t1"}, "DELETE", "/api/governance/teams/t1", false},
+		{[]string{"teams", "members", "t1"}, "GET", "/api/governance/teams/t1/members", false},
+		{[]string{"teams", "add-member", "t1"}, "POST", "/api/governance/teams/t1/members", true},
+		{[]string{"teams", "remove-member", "t1", "u1"}, "DELETE", "/api/governance/teams/t1/members/u1", false},
+		{[]string{"teams", "customers", "t1"}, "GET", "/api/governance/teams/t1/customers", false},
+		{[]string{"teams", "attach-customer", "t1"}, "POST", "/api/governance/teams/t1/customers", true},
+		{[]string{"teams", "detach-customer", "t1", "c1"}, "DELETE", "/api/governance/teams/t1/customers/c1", false},
+		{[]string{"teams", "access-profile", "t1"}, "GET", "/api/governance/teams/t1/access-profile", false},
+		{[]string{"teams", "attach-access-profile", "t1"}, "POST", "/api/governance/teams/t1/access-profile", true},
+		{[]string{"teams", "access-profile-limits"}, "GET", "/api/governance/teams/access-profiles", false},
+		{[]string{"customers", "list"}, "GET", "/api/governance/customers", false},
+		{[]string{"customers", "teams", "c1"}, "GET", "/api/governance/customers/c1/teams", false},
+		{[]string{"customers", "business-units", "c1"}, "GET", "/api/governance/customers/c1/business-units", false},
+		{[]string{"customers", "detach-access-profile", "c1"}, "DELETE", "/api/governance/customers/c1/access-profile", false},
+		{[]string{"business-units", "list"}, "GET", "/api/governance/business-units", false},
+		{[]string{"business-units", "users", "b1"}, "GET", "/api/governance/business-units/b1/users", false},
+		{[]string{"business-units", "add-user", "b1"}, "POST", "/api/governance/business-units/b1/users", true},
+		{[]string{"business-units", "remove-user", "b1", "u1"}, "DELETE", "/api/governance/business-units/b1/users/u1", false},
+		{[]string{"business-units", "attach-customer", "b1"}, "POST", "/api/governance/business-units/b1/customers", true},
+		{[]string{"business-units", "create-governance", "b1"}, "POST", "/api/governance/business-units/b1/governance", true},
+		{[]string{"business-units", "update-governance", "b1"}, "PUT", "/api/governance/business-units/b1/governance", true},
+		{[]string{"business-units", "delete-governance", "b1"}, "DELETE", "/api/governance/business-units/b1/governance", false},
+		{[]string{"users", "teams", "u1"}, "GET", "/api/governance/users/u1/teams", false},
+		{[]string{"users", "set-teams", "u1"}, "PUT", "/api/governance/users/u1/teams", true},
+		{[]string{"users", "business-units", "u1"}, "GET", "/api/governance/users/u1/business-units", false},
+	} {
+		var received *http.Request
+		runner, _, _ := newTestRunner(t, testRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+			received = request
+			return jsonResponse(request, `{}`), nil
+		}))
+		args := append(append([]string{}, tc.args...), "--yes", "--output", "raw")
+		if tc.body {
+			args = append(args, "--body", `{"name":"x"}`)
+		}
+		if err := runner.Run(context.Background(), args); err != nil {
+			t.Errorf("%v: %v", tc.args, err)
+			continue
+		}
+		if received.Method != tc.method || received.URL.EscapedPath() != tc.path {
+			t.Errorf("%v sent %s %s, want %s %s", tc.args, received.Method, received.URL.EscapedPath(), tc.method, tc.path)
+		}
+	}
+}
+
 // TestCompletionIncludesRegistryResources prevents shell completion from lagging
 // behind new first-class gateway resources.
 func TestCompletionIncludesRegistryResources(t *testing.T) {
@@ -1604,7 +1660,7 @@ func TestCompletionIncludesRegistryResources(t *testing.T) {
 		t.Fatal(err)
 	}
 	outputBuffer := runner.Out.(*bytes.Buffer)
-	for _, command := range []string{"business-units", "access-profiles", "virtual-mcps", "guardrails"} {
+	for _, command := range []string{"entities", "entity-types", "teams", "customers", "business-units", "access-profiles", "virtual-mcps", "guardrails"} {
 		if !strings.Contains(outputBuffer.String(), "-a "+command+"\n") {
 			t.Fatalf("completion does not include %q", command)
 		}
