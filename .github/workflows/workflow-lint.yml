@@ -253,6 +253,9 @@ jobs:
       - name: Check the release manifest signing script
         run: bash ./.github/workflows/scripts/release-manifest.test.sh
 
+      - name: Check the x86-64-v1 build pin
+        run: bash ./.github/workflows/scripts/build-executables.test.sh
+
       - name: Check the CLI binary signing wiring
         run: bash ./.github/workflows/scripts/release-cli-signing.test.sh
 
