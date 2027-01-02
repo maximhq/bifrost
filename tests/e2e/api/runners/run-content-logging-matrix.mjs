@@ -231,8 +231,8 @@ async function createTeam(teamMode, createdTeams) {
 	const body = { name: `${runTag}-team-${teamMode}` };
 	const decision = layerDisableValue(teamMode);
 	if (decision !== undefined) body.disable_content_logging = decision;
-	const res = await mustRequest("POST", "/api/governance/teams", body);
-	const team = res.json?.team;
+	const res = await mustRequest("POST", "/api/governance/entities/team", body);
+	const team = res.json?.entity;
 	if (!team?.id) throw new Error(`team create returned no id: ${res.text}`);
 	createdTeams.push(team.id);
 	checkStored(`team ${teamMode}`, team.disable_content_logging, decision);
@@ -251,7 +251,7 @@ async function createVirtualKey(vkMode, { teamMode, teamID, provider = providerN
 		provider_configs: [{ provider, weight: 1, allowed_models: ["*"], key_ids: ["*"] }],
 		relay_grants: [{ relay_name: relayName }],
 	};
-	if (teamID) body.team_id = teamID;
+	if (teamID) body.owner = { type: "team", id: teamID };
 	const decision = layerDisableValue(vkMode);
 	if (decision !== undefined) body.disable_content_logging = decision;
 	const res = await mustRequest("POST", "/api/governance/virtual-keys", body);
@@ -511,7 +511,7 @@ async function main() {
 			if (!res.ok) cleanupErrors.push(`delete virtual key ${id}: ${res.text}`);
 		}
 		for (const id of createdTeams) {
-			const res = await request("DELETE", `/api/governance/teams/${encodeURIComponent(id)}`).catch((e) => ({ ok: false, text: e.message }));
+			const res = await request("DELETE", `/api/governance/entities/team/${encodeURIComponent(id)}`).catch((e) => ({ ok: false, text: e.message }));
 			if (!res.ok) cleanupErrors.push(`delete team ${id}: ${res.text}`);
 		}
 		if (relayAdded) {

@@ -477,15 +477,20 @@ function expandScenario(sc) {
       }
       case "customer": {
         created.customers.push(step.ref);
-        capture(`create customer ${step.ref}`, "POST", ["api", "governance", "customers"], { name: nameSeg(sid, step.ref) },
-          `scopeid_${sid}_${step.ref}`, "((j.customer || j).id)");
+        capture(`create customer ${step.ref}`, "POST", ["api", "governance", "entities", "customer"], { name: nameSeg(sid, step.ref) },
+          `scopeid_${sid}_${step.ref}`, "((j.entity || j).id)");
         break;
       }
       case "team": {
         created.teams.push(step.ref);
-        const body = { name: nameSeg(sid, step.ref) };
-        if (step.customerRef) body.customer_id = `{{scopeid_${sid}_${step.customerRef}}}`;
-        capture(`create team ${step.ref}`, "POST", ["api", "governance", "teams"], body, `scopeid_${sid}_${step.ref}`, "((j.team || j).id)");
+        capture(`create team ${step.ref}`, "POST", ["api", "governance", "entities", "team"], { name: nameSeg(sid, step.ref) },
+          `scopeid_${sid}_${step.ref}`, "((j.entity || j).id)");
+        // The first customer listed is the team's primary one.
+        const customers = step.customerRefs || (step.customerRef ? [step.customerRef] : []);
+        customers.forEach((ref, i) => {
+          mutation(`put team ${step.ref} under customer ${ref}`, "PUT", ["api", "governance", "entities", "team", `{{scopeid_${sid}_${step.ref}}}`, "links"],
+            { parent_type: "customer", parent_id: `{{scopeid_${sid}_${ref}}}`, is_primary: i === 0 });
+        });
         break;
       }
       case "vk": {
@@ -499,7 +504,7 @@ function expandScenario(sc) {
             key_ids: pc.keyRefs ? pc.keyRefs.map((r) => nameSeg(sid, r)) : ["*"],
           })),
         };
-        if (step.teamRef) body.team_id = `{{scopeid_${sid}_${step.teamRef}}}`;
+        if (step.teamRef) body.owner = { type: "team", id: `{{scopeid_${sid}_${step.teamRef}}}` };
         const name = uniq(`create virtual key ${step.ref}`);
         items.push(item(nextId("create-vk"), name, request("POST", url(["api", "governance", "virtual-keys"]), body), events(null, [
           `pm.test(${jsLiteral(name)}, function () { pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code); });`,
@@ -886,8 +891,8 @@ function expandScenario(sc) {
   }
   for (const ref of [...created.routers].reverse()) del(`cleanup: delete router ${ref}`, ["api", "routing", "model-routers", nameSeg(sid, ref)]);
   for (const ref of [...created.vks].reverse()) del(`cleanup: delete virtual key ${ref}`, ["api", "governance", "virtual-keys", `{{scopeid_${sid}_${ref}}}`]);
-  for (const ref of [...created.teams].reverse()) del(`cleanup: delete team ${ref}`, ["api", "governance", "teams", `{{scopeid_${sid}_${ref}}}`]);
-  for (const ref of [...created.customers].reverse()) del(`cleanup: delete customer ${ref}`, ["api", "governance", "customers", `{{scopeid_${sid}_${ref}}}`]);
+  for (const ref of [...created.teams].reverse()) del(`cleanup: delete team ${ref}`, ["api", "governance", "entities", "team", `{{scopeid_${sid}_${ref}}}`]);
+  for (const ref of [...created.customers].reverse()) del(`cleanup: delete customer ${ref}`, ["api", "governance", "entities", "customer", `{{scopeid_${sid}_${ref}}}`]);
   for (const ref of [...created.providers].reverse()) del(`cleanup: delete provider ${ref}`, ["api", "providers", nameSeg(sid, ref)]);
   if (teardown.length === 0) {
     teardown.push(item(nextId("cleanup"), cleanupTarget, request("GET", url(["health"]), null), events(null, cleanupTest(cleanupTarget))));
@@ -983,6 +988,27 @@ const SCENARIOS = [
       { type: "log", expect: { router: "rglob" }, label: "the row names the global router" },
       { type: "deleteRouter", ref: "rglob" },
       { type: "send", vkRef: "vk", model: h.route("a", h.m("ok", "a")), expect: { provider: "a" }, label: "with none left the requested model serves" },
+      { type: "cleanup" },
+    ]),
+
+  scenario("scope-second-customer", "Router scopes: a router on a team's second customer takes its requests",
+    "A team can belong to several customers, and a router scoped to any of them routes the team's virtual key. When two of them have a matching router, the primary customer's is tried first; deleting it hands the request back to the other one.",
+    (h) => [
+      { type: "provider", ref: "a" },
+      { type: "provider", ref: "pmain" },
+      { type: "provider", ref: "psecond" },
+      { type: "customer", ref: "main" },
+      { type: "customer", ref: "second" },
+      { type: "team", ref: "team", customerRefs: ["main", "second"] },
+      { type: "vk", ref: "vk", teamRef: "team", providers: ["a", "pmain", "psecond"].map((ref) => ({ ref })) },
+      { type: "router", ref: "rsecond", scope: "customer", scopeRef: "second", cel: h.gate(), priority: 10, targets: [h.target("psecond", h.m("ok", "s"))] },
+      { type: "send", vkRef: "vk", model: h.route("a", h.m("ok", "a")), expect: { provider: "psecond" }, label: "the second customer's router takes the request" },
+      { type: "log", expect: { router: "rsecond" }, label: "the row names the second customer's router" },
+      { type: "router", ref: "rmain", scope: "customer", scopeRef: "main", cel: h.gate(), priority: 10, targets: [h.target("pmain", h.m("ok", "m"))] },
+      { type: "send", vkRef: "vk", model: h.route("a", h.m("ok", "a")), expect: { provider: "pmain" }, label: "the primary customer's router is tried first" },
+      { type: "log", expect: { router: "rmain" }, label: "the row names the primary customer's router" },
+      { type: "deleteRouter", ref: "rmain" },
+      { type: "send", vkRef: "vk", model: h.route("a", h.m("ok", "a")), expect: { provider: "psecond" }, label: "without it the second customer's router routes again" },
       { type: "cleanup" },
     ]),
 
