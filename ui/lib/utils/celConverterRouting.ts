@@ -4,6 +4,7 @@
  */
 
 import { RuleGroupType, RuleType } from "react-querybuilder";
+import { ENTITY_RECORDS_FIELD } from "@/lib/config/celFieldsRouting";
 import { getOperatorCELSyntax } from "@/lib/config/celOperatorsRouting";
 
 /**
@@ -145,6 +146,43 @@ function formatValue(value: any, operator: string): string {
 	return `"${escapeString(String(value))}"`;
 }
 
+/** Reads a membership rule's stored value: one "<type>:<id>" ref, or a JSON array of them. */
+function entityRefValues(value: unknown): string[] {
+	if (Array.isArray(value)) return value.map(String).filter(Boolean);
+	if (typeof value !== "string" || !value.trim()) return [];
+	try {
+		const parsed = JSON.parse(value);
+		if (Array.isArray(parsed)) return parsed.map(String).filter(Boolean);
+	} catch {
+		// A single ref is stored bare.
+	}
+	return [value.trim()];
+}
+
+/**
+ * Converts a condition on the request's records to a membership test on the `entities` list, since a
+ * request can belong to several records of a type.
+ */
+function convertEntityRuleToCEL(rule: RuleType): string {
+	const list = ENTITY_RECORDS_FIELD;
+	if (rule.operator === "null") return `${list}.size() == 0`;
+	if (rule.operator === "notNull") return `${list}.size() > 0`;
+	const refs = entityRefValues(rule.value);
+	if (refs.length === 0) return "";
+	const quoted = refs.map((ref) => `"${escapeString(ref)}"`);
+	switch (rule.operator) {
+		case "=":
+			return `${quoted[0]} in ${list}`;
+		case "!=":
+			return `!(${quoted[0]} in ${list})`;
+		case "in":
+			return `${list}.exists(e, e in [${quoted.join(", ")}])`;
+		case "notIn":
+			return `!${list}.exists(e, e in [${quoted.join(", ")}])`;
+	}
+	return "";
+}
+
 /**
  * Convert a single rule to CEL expression
  */
@@ -153,6 +191,10 @@ function convertRuleToCEL(rule: RuleType): string {
 
 	if (!field || !operator) {
 		return "";
+	}
+
+	if (field === ENTITY_RECORDS_FIELD) {
+		return convertEntityRuleToCEL(rule);
 	}
 
 	const celOperator = getOperatorCELSyntax(operator);
