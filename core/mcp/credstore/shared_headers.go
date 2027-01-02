@@ -61,3 +61,8 @@ func (r *sharedHeadersResolver) AdminConnectionHeaders(ctx context.Context, conf
 	}
 	return nil, fmt.Errorf("admin connection headers not supported for auth_type %q on a sticky connection", "headers")
 }
+
+// TryAdminConnectionHeaders: see tryAdminHeadersOnce.
+func (r *sharedHeadersResolver) TryAdminConnectionHeaders(ctx context.Context, config *schemas.MCPClientConfig, try func(http.Header) (rejected bool, err error)) error {
+	return tryAdminHeadersOnce(ctx, config, r.AdminConnectionHeaders, try)
+}

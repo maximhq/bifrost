@@ -1,8 +1,8 @@
 import { ThemeProvider } from "@/components/themeProvider";
-import { useBranding } from "@/lib/hooks/useBranding";
 import i18n from "@/lib/i18n";
 import { ReduxProvider } from "@/lib/store/provider";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
+import { getCachedBrandingAssets } from "@/lib/utils/brandingCache";
 import { DEFAULT_POST_LOGIN_PATH, getLoginGotoFromSearch } from "@/lib/utils/loginGoto";
 import { getApiBaseUrl } from "@/lib/utils/port";
 import { createFileRoute, redirect } from "@tanstack/react-router";
@@ -27,14 +27,12 @@ function RouteComponent() {
 	);
 }
 
-// Split out so it can call useBranding, which needs the Redux store. The
-// pending state previously rendered without ReduxProvider; it is now wrapped
-// below so this brief screen shows the customer's logo too rather than
-// flashing the Bifrost one on the way to the login form.
+// Reads the cached branding state directly so the pending screen shows the
+// customer's logo without pulling Redux or RTK Query into the entry chunk.
 function PendingCard() {
 	const { t } = useTranslation("login");
 	const { resolvedTheme } = useTheme();
-	const { logoSrc, logoAlt } = useBranding(resolvedTheme === "dark");
+	const { logoSrc, logoAlt } = getCachedBrandingAssets(resolvedTheme === "dark");
 	return (
 		<div className="flex min-h-screen items-center justify-center p-4">
 			<div className="w-full max-w-md">
@@ -55,9 +53,7 @@ function PendingComponent() {
 	return (
 		<I18nextProvider i18n={i18n}>
 			<ThemeProvider attribute="class" defaultTheme="system" enableSystem>
-				<ReduxProvider>
-					<PendingCard />
-				</ReduxProvider>
+				<PendingCard />
 			</ThemeProvider>
 		</I18nextProvider>
 	);

@@ -118,6 +118,6 @@ func TestUpdateProvider_AnUpsertThatAddsTheProviderRecordsItsCreate(t *testing.T
 
 	requireStatus(t, ctx, fasthttp.StatusOK)
 	requireRecordedOrNone(t, liveAuditChanges(ctx), true, "provider.created")
-	require.Equal(t, []bool{false}, manager.reloadNew)
+	require.Equal(t, []schemas.ModelProvider{name}, manager.reloadCalls)
 	require.True(t, cfg.IsProviderConfigured(name), "the reload brought the created provider into memory")
 }

@@ -37,16 +37,25 @@ export function overviewTokensToCSV(data: TokenHistogramResponse | null): CSVDat
 	return { headers, rows };
 }
 
+// Keeps the model key next to its canonical name, since several keys can share one name.
+function csvModelLabel(model: string, names?: Record<string, string>): string {
+	const name = names?.[model];
+	return name ? `${name} (${model})` : model;
+}
+
 export function overviewCostToCSV(data: CostHistogramResponse | null): CSVData {
 	const models = data?.models ?? [];
-	const headers = ["Timestamp", "Total Cost", ...models];
+	const headers = ["Timestamp", "Total Cost", ...models.map((m) => csvModelLabel(m, data?.canonical_model_names))];
 	const rows = (data?.buckets ?? []).map((b) => [b.timestamp, b.total_cost, ...models.map((m) => b.by_model?.[m] ?? 0)]);
 	return { headers, rows };
 }
 
 export function overviewModelUsageToCSV(data: ModelHistogramResponse | null): CSVData {
 	const models = data?.models ?? [];
-	const modelHeaders = models.flatMap((m) => [`${m} Total`, `${m} Success`, `${m} Error`, `${m} Cancelled`]);
+	const modelHeaders = models.flatMap((m) => {
+		const label = csvModelLabel(m, data?.canonical_model_names);
+		return [`${label} Total`, `${label} Success`, `${label} Error`, `${label} Cancelled`];
+	});
 	const headers = ["Timestamp", ...modelHeaders];
 	const rows = (data?.buckets ?? []).map((b) => [
 		b.timestamp,

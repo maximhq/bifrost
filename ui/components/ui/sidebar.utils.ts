@@ -11,3 +11,17 @@ export function readSidebarOpenCookie(cookie: string, fallback: boolean): boolea
 	}
 	return fallback;
 }
+
+/**
+ * Adds every id in `toAdd` to `prev`, returning `prev` unchanged when every
+ * id is already present so React state updates bail out with no extra render.
+ * Reads `toAdd` once, so a generator or other one-shot iterable works.
+ */
+export function mergeExpandedItems(prev: Set<string>, toAdd: Iterable<string>): Set<string> {
+	let next: Set<string> | null = null;
+	for (const id of toAdd) {
+		if (next) next.add(id);
+		else if (!prev.has(id)) next = new Set(prev).add(id);
+	}
+	return next ?? prev;
+}

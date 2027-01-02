@@ -49,11 +49,13 @@ func TestResolveMatViewRefreshTimeoutDefaults(t *testing.T) {
 	assert.Equal(t, matViewRefreshTimeoutFloor, resolveMatViewRefreshTimeout("", time.Minute, testLogger{}))
 	assert.Equal(t, 25*time.Minute, resolveMatViewRefreshTimeout("", 5*time.Minute, testLogger{}))
 	// Derived value is capped.
+	assert.Equal(t, 75*time.Minute, resolveMatViewRefreshTimeout("", 15*time.Minute, testLogger{}))
 	assert.Equal(t, maxMatViewRefreshTimeout, resolveMatViewRefreshTimeout("", time.Hour, testLogger{}))
 	// Explicit values are honoured, clamped at both ends.
 	assert.Equal(t, 90*time.Second, resolveMatViewRefreshTimeout("90s", time.Minute, testLogger{}))
 	assert.Equal(t, minMatViewRefreshTimeout, resolveMatViewRefreshTimeout("1s", time.Minute, testLogger{}))
-	assert.Equal(t, maxMatViewRefreshTimeout, resolveMatViewRefreshTimeout("2h", time.Minute, testLogger{}))
+	assert.Equal(t, 2*time.Hour, resolveMatViewRefreshTimeout("2h", time.Minute, testLogger{}))
+	assert.Equal(t, maxMatViewRefreshTimeout, resolveMatViewRefreshTimeout("5h", time.Minute, testLogger{}))
 	// A bad string falls back to the derived default rather than failing startup.
 	assert.Equal(t, matViewRefreshTimeoutFloor, resolveMatViewRefreshTimeout("not-a-duration", time.Minute, testLogger{}))
 }

@@ -1,6 +1,7 @@
+import type { AWSSigV4Config } from "./awsSigV4";
 import type { SecretVar } from "./schemas";
 
-export type AgentAuthType = "none" | "headers" | "oauth";
+export type AgentAuthType = "none" | "headers" | "oauth" | "aws_sigv4";
 
 export interface AgentOAuthConfig {
 	provider_url?: string;
@@ -25,6 +26,7 @@ export interface AgentUpstreamAuth {
 	type: AgentAuthType;
 	headers?: Record<string, SecretVar>;
 	oauth?: AgentOAuthConfig;
+	aws_sigv4?: AWSSigV4Config; // aws_sigv4 only
 	security_schemes?: string[];
 	advanced?: boolean;
 	tls?: AgentTLSConfig;

@@ -161,15 +161,15 @@ func omittedEffortReasons(caps schemas.ModelCaps, model string) bool {
 func defaultEffortControl(provider schemas.ModelProvider, model string) *schemas.EffortControl {
 	levels := []string{schemas.ReasoningEffortLow, schemas.ReasoningEffortMedium, schemas.ReasoningEffortHigh}
 	// BytePlus Ark accepts minimal/low/medium/high on every reasoning model; Baseten
-	// Model APIs accepts minimal through max, and models without a level ignore it.
-	if acceptsMinimalEffort(model) || provider == schemas.BytePlus || provider == schemas.Baseten {
+	// Model APIs and Alchemy accept minimal through max.
+	if acceptsMinimalEffort(model) || provider == schemas.BytePlus || provider == schemas.Baseten || provider == schemas.Alchemy {
 		levels = append([]string{schemas.ReasoningEffortMinimal}, levels...)
 	}
 	if includeXHighInDefaultLadder(provider, model) {
 		levels = append(levels, schemas.ReasoningEffortXHigh)
 	}
 	// MiniMax accepts "max" on every chat model (and defaults to it); M2.x ignores effort entirely.
-	if acceptsMaxEffort(model) || provider == schemas.MiniMax || provider == schemas.Baseten {
+	if acceptsMaxEffort(model) || provider == schemas.MiniMax || provider == schemas.Baseten || provider == schemas.Alchemy {
 		levels = append(levels, schemas.ReasoningEffortMax)
 	}
 	return &schemas.EffortControl{Levels: levels}

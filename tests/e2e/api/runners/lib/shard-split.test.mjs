@@ -828,5 +828,61 @@ test("Soniox rows run only in the soniox partition", () => {
   assert.deepEqual(runFilter(["--provider", "soniox"], { source }), ["soniox-speech-native", "soniox-speech-openai-route", "soniox-transcription-openai-route", "soniox-models"]);
 });
 
+// Alchemy rows can name upstream vendors inside model ids (such as alchemy/openai/whisper-large-v3-turbo)
+// and mention OpenAI shapes in folder descriptions. They call Alchemy, so the openai partition must
+// not claim them and the alchemy partition must own them all.
+test("Alchemy rows run only in the alchemy partition and openai excludes alchemy/openai whisper rows", () => {
+  const post = (name, url, model) => ({
+    name,
+    request: { method: "POST", url, body: { mode: "raw", raw: JSON.stringify({ model, max_tokens: 16, messages: [] }) } },
+  });
+  const source = join(WORK, "source-alchemy.json");
+  writeFileSync(
+    source,
+    JSON.stringify({
+      info: { name: "providers" },
+      item: [
+        {
+          name: "451. Alchemy provider (alchemy provider)",
+          description: "These cases pin OpenAI shape responses from the alchemy provider.",
+          item: [
+            post("alchemy-chat", "http://localhost:8080/v1/chat/completions", "alchemy/zai-org/GLM-5.3"),
+            {
+              name: "alchemy-whisper-transcription",
+              request: {
+                method: "POST",
+                url: "http://localhost:8080/v1/audio/transcriptions",
+                body: {
+                  mode: "formdata",
+                  formdata: [{ key: "model", value: "alchemy/openai/whisper-large-v3-turbo", type: "text" }],
+                },
+              },
+            },
+          ],
+        },
+        {
+          name: "OpenAI folder",
+          item: [
+            post("openai-chat", "http://localhost:8080/v1/chat/completions", "openai/gpt-4o-mini"),
+            {
+              name: "openai-chat-prompt-names-another-vendor",
+              request: {
+                method: "POST",
+                url: "http://localhost:8080/v1/chat/completions",
+                body: {
+                  mode: "raw",
+                  raw: JSON.stringify({ model: "openai/gpt-4o-mini", messages: [{ role: "user", content: "Explain alchemy." }] }),
+                },
+              },
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  assert.deepEqual(runFilter(["--provider", "alchemy"], { source }), ["alchemy-chat", "alchemy-whisper-transcription"]);
+  assert.deepEqual(runFilter(["--provider", "openai"], { source }), ["openai-chat", "openai-chat-prompt-names-another-vendor"]);
+});
+
 rmSync(WORK, { recursive: true, force: true });
 console.log(`\n${passed} passed`);

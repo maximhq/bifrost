@@ -58,8 +58,36 @@ export function useNotificationSync() {
 	);
 
 	useEffect(() => {
-		const timer = setInterval(() => dispatch(pruneExpiredNotifications()), PRUNE_INTERVAL_MS);
-		return () => clearInterval(timer);
+		let timer: ReturnType<typeof setInterval> | null = null;
+		const stop = () => {
+			if (timer !== null) {
+				clearInterval(timer);
+				timer = null;
+			}
+		};
+		const start = () => {
+			if (timer === null && (typeof document === "undefined" || !document.hidden)) {
+				timer = setInterval(() => dispatch(pruneExpiredNotifications()), PRUNE_INTERVAL_MS);
+			}
+		};
+		const handleVisibilityChange = () => {
+			if (document.hidden) {
+				stop();
+			} else {
+				dispatch(pruneExpiredNotifications());
+				start();
+			}
+		};
+		start();
+		if (typeof document !== "undefined") {
+			document.addEventListener("visibilitychange", handleVisibilityChange);
+		}
+		return () => {
+			stop();
+			if (typeof document !== "undefined") {
+				document.removeEventListener("visibilitychange", handleVisibilityChange);
+			}
+		};
 	}, [dispatch]);
 
 	useEffect(() => {
