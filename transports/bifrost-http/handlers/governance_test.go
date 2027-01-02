@@ -2712,6 +2712,34 @@ func TestApplyExternalBudgets_ManagedWithNoGovernanceFlagsAndClears(t *testing.T
 	}
 }
 
+// TestApplyExternalBudgets_KeepsTheKeysOwnBudgetsApart checks a governed key lists its own budgets apart
+// from the profile's.
+func TestApplyExternalBudgets_KeepsTheKeysOwnBudgetsApart(t *testing.T) {
+	resolver := func(context.Context, *configstoreTables.TableVirtualKey) (*ExternalQuotaBudgetResult, error) {
+		return &ExternalQuotaBudgetResult{
+			Managed:         true,
+			CalendarAligned: true,
+			Budgets: []SourcedBudget{
+				{TableBudget: configstoreTables.TableBudget{ID: "b-profile", MaxLimit: 100}, SourceType: "access_profile"},
+				{TableBudget: configstoreTables.TableBudget{ID: "b-own", MaxLimit: 5}, SourceType: configstoreTables.ModelConfigScopeVirtualKey},
+			},
+		}, nil
+	}
+	vk := &configstoreTables.TableVirtualKey{ID: "vk-1"}
+	if _, err := applyExternalQuotaBudgets(context.Background(), resolver, vk); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if len(vk.Budgets) != 2 {
+		t.Fatalf("budgets = %#v, want the profile's and the key's own", vk.Budgets)
+	}
+	if len(vk.OwnBudgets) != 1 || vk.OwnBudgets[0].ID != "b-own" {
+		t.Fatalf("own budgets = %#v, want only b-own", vk.OwnBudgets)
+	}
+	if vk.CalendarAligned {
+		t.Fatal("the calendar flag must describe the key's own budgets when it has some")
+	}
+}
+
 // TestApplyExternalBudgets_CalendarAlignedFollowsGovernance checks a managed key reports the
 // governing profile's reset mode, not its own, in both directions.
 func TestApplyExternalBudgets_CalendarAlignedFollowsGovernance(t *testing.T) {

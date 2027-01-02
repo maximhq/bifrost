@@ -21319,6 +21319,7 @@ var excludedGoFields = map[string]map[string]bool{
 		"config_hash": true, // Set by the loader from the declaration
 	},
 	"tables.TableVirtualKey": {
+		"own_budgets":               true, // Only in API answers
 		"previous_value_expires_at": true, // Key-rotation runtime state; excluded from the config hash
 		"rotated_at":                true, // Key-rotation runtime state; excluded from the config hash
 		"config_hash":               true,

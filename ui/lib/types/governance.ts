@@ -102,6 +102,9 @@ export interface VirtualKey {
 	owner_id?: string;
 	owner?: OwnerView | null;
 	budgets?: Budget[];
+	// Read-only: the part of budgets set on the key itself, when an access profile governs it and
+	// budgets lists the profile's too.
+	own_budgets?: Budget[];
 	rate_limit?: RateLimit;
 	// Read-only, server-computed: true when the VK is governed by an access profile.
 	// Lets the UI lock edits and show the managed-key notice without the separately

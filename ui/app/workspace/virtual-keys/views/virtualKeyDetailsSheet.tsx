@@ -108,6 +108,8 @@ export default function VirtualKeyDetailSheet({
 	// The list VK carries no Virtual MCP assignments; only the single-VK GET returns them.
 	const { data: vkDetail, isLoading: isVkDetailLoading } = useGetVirtualKeyQuery(virtualKey.id, { skip: isManagedByProfile });
 	const assignedVmcpIds = vkDetail?.virtual_mcp_ids ?? [];
+	// Budgets of its own on an owner-governed key, listed next to the profile's.
+	const ownBudgetIds = new Set((virtualKey.own_budgets ?? []).map((b) => b.id));
 	const [setBudgetOverride] = useSetVirtualKeyBudgetOverrideMutation();
 	const [removeBudgetOverride] = useRemoveVirtualKeyBudgetOverrideMutation();
 	const saveBudgetOverride = async (budgetId: string, data: BudgetOverrideRequest) => {
@@ -746,7 +748,12 @@ export default function VirtualKeyDetailSheet({
 									<div className="space-y-4">
 										{displayBudgets.map((b, bIdx) => (
 											<div key={bIdx} className="space-y-2 rounded-lg border p-4">
-												{b.id ? (
+												{ownBudgetIds.has(b.id) ? (
+													<Badge variant="outline" data-testid="vk-own-budget-badge">
+														{t("virtualKeys.setOnThisKey")}
+													</Badge>
+												) : null}
+												{b.id && (!isOwnerGoverned || ownBudgetIds.has(b.id)) ? (
 													<div className="flex justify-end">
 														<BudgetOverrideDialog
 															budget={b}
