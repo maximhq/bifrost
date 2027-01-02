@@ -23,6 +23,7 @@ import (
 	"github.com/maximhq/bifrost/core/mcp"
 	mcputils "github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/network"
+	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -2506,7 +2507,7 @@ type MCPClientUpdateRequest struct {
 	LastUserCredential     *schemas.MCPLastUserCredential      `json:"last_user_credential,omitempty"` // "inherit" clears the override
 	TokenExchange          *schemas.MCPTokenExchangeConfig     `json:"token_exchange,omitempty"`
 	ClientCredentials      *schemas.MCPClientCredentialsConfig `json:"client_credentials,omitempty"`
-	AWSSigV4               *schemas.MCPAWSSigV4Config          `json:"aws_sigv4,omitempty"`
+	AWSSigV4               *schemas.AWSSigV4Config             `json:"aws_sigv4,omitempty"`
 	TLSConfig              *schemas.MCPTLSConfig               `json:"tls_config,omitempty"`
 	VKConfigs              *[]MCPVKConfigRequest               `json:"vk_configs,omitempty"`
 	OauthConfig            *OAuthConfigRequest                 `json:"oauth_config,omitempty"`
@@ -2649,7 +2650,7 @@ func rejectStdioMCPClientIfAuthBypassed(ctx *fasthttp.RequestCtx, connType strin
 // identity (and any role it may assume), which is no more a caller's to direct
 // than a stored secret reference. Returns true if the request was rejected (the
 // error response has already been written).
-func rejectAWSSigV4IfAuthBypassed(ctx *fasthttp.RequestCtx, authType string, block *schemas.MCPAWSSigV4Config) bool {
+func rejectAWSSigV4IfAuthBypassed(ctx *fasthttp.RequestCtx, authType string, block *schemas.AWSSigV4Config) bool {
 	if authType != string(schemas.MCPAuthTypeAWSSigV4) && block == nil {
 		return false
 	}
@@ -3687,7 +3688,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 // led it to (a message endpoint on another origin, a redirect), which the same configuration repeats
 // on every attempt; 422 for any other refusal.
 func mcpConnectFailureStatus(err error) int {
-	if errors.Is(err, mcputils.ErrAWSSigV4OriginMismatch) || errors.Is(err, mcputils.ErrAWSSigV4Redirect) {
+	if errors.Is(err, awsauth.ErrAWSSigV4OriginMismatch) || errors.Is(err, awsauth.ErrAWSSigV4Redirect) {
 		return fasthttp.StatusBadRequest
 	}
 	return fasthttp.StatusUnprocessableEntity

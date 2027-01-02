@@ -87,6 +87,7 @@ var bifrostMCPDeniedRoutes = bifrostMCPRouteSet(
 	"GET /api/skills/serve/{skill-name}/files/{filepath}",
 	"GET /api/skills/serve/claude-code/.claude-plugin/marketplace.json",
 	"GET /api/skills/serve/codex/.agents/plugins/marketplace.json",
+	"GET /api/cluster/governance-diagnostics/{id}/download",
 )
 
 // bifrostMCPPathParam matches a path parameter in either a spec path

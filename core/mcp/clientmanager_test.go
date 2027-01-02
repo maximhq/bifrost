@@ -29,9 +29,9 @@ import (
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/maximhq/bifrost/core/mcp/credstore"
-	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/network/proxytest"
+	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -626,7 +626,7 @@ func TestAcquireClientConn_AWSSigV4RejectionRefreshesOnce(t *testing.T) {
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil, nil)
 	state := &schemas.MCPClientState{Name: "gateway", State: schemas.MCPConnectionStateHealthy, ExecutionConfig: &schemas.MCPClientConfig{
 		ID: "client-sigv4-refresh", Name: "gateway", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP,
-		ConnectionString: schemas.NewSecretVar(front.URL), AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-7")},
+		ConnectionString: schemas.NewSecretVar(front.URL), AWSSigV4: &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-7")},
 	}}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
@@ -639,7 +639,7 @@ func TestAcquireClientConn_AWSSigV4RejectionRefreshesOnce(t *testing.T) {
 
 	refusalsLeft.Store(2)
 	_, _, err = m.AcquireClientConn(ctx, state)
-	var rejected *utils.AWSSigV4RejectedError
+	var rejected *awsauth.AWSSigV4RejectedError
 	require.ErrorAs(t, err, &rejected, "a second refusal is reported, not retried again")
 	assert.Equal(t, int32(3), refusals.Load(), "one refresh per connection, never a loop")
 }
@@ -659,7 +659,7 @@ func TestUpdateClientCredentials_StickyAWSSigV4_ReconnectsWithNewBlock(t *testin
 	config := &schemas.MCPClientConfig{
 		ID: "client-sticky-sigv4", Name: "sticky_sigv4", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar(ts.URL), NeedsSessionStickiness: schemas.Ptr(true), ToolsToExecute: schemas.WhiteList{"*"},
-		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-8")},
+		AWSSigV4: &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-8")},
 	}
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, &MockLogger{}, nil)
 	require.NoError(t, m.AddClient(context.Background(), config.ID))
@@ -695,8 +695,8 @@ func TestUpdateClientCredentials_PerCallAWSSigV4_InstallsBlock(t *testing.T) {
 	} {
 		t.Setenv(k, v)
 	}
-	block := func(region string) *schemas.MCPAWSSigV4Config {
-		return &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region)}
+	block := func(region string) *schemas.AWSSigV4Config {
+		return &schemas.AWSSigV4Config{Region: schemas.NewSecretVar(region)}
 	}
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, nil, nil)
 	config := &schemas.MCPClientConfig{
@@ -789,11 +789,11 @@ func TestAWSSigV4Refusal_ServerBodyStaysOutOfErrorsLogsAndLastFailure(t *testing
 		state, exists := snapshotClientState(m, config.ID)
 		if sticky && !exists {
 			require.Error(t, err, "a refused persistent create fails")
-			assert.Contains(t, err.Error(), "refused the signed request with HTTP 403: "+string(utils.AWSSigV4ReasonCredentialScope))
+			assert.Contains(t, err.Error(), "refused the signed request with HTTP 403: "+string(awsauth.AWSSigV4ReasonCredentialScope))
 		} else {
 			require.True(t, exists)
 			require.NotNil(t, state.LastFailure, "sticky=%t", sticky)
-			assert.Contains(t, state.LastFailure.Message, "refused the signed request with HTTP 403: "+string(utils.AWSSigV4ReasonCredentialScope), "sticky=%t", sticky)
+			assert.Contains(t, state.LastFailure.Message, "refused the signed request with HTTP 403: "+string(awsauth.AWSSigV4ReasonCredentialScope), "sticky=%t", sticky)
 			assert.NotContains(t, state.LastFailure.Message, secret, "sticky=%t: last_failure", sticky)
 		}
 		assert.NotContains(t, logger.all(), secret, "sticky=%t: the logs", sticky)
@@ -811,7 +811,7 @@ func TestConnectGateFailure_KeepsOnlyTheSignerRefusal(t *testing.T) {
 		return &schemas.BifrostError{Error: &schemas.ErrorField{Message: "failed to initialize MCP client", Error: cause}}
 	}
 	unrelated := errors.New("unrelated failure")
-	for _, refusal := range []error{utils.ErrAWSSigV4OriginMismatch, utils.ErrAWSSigV4Redirect} {
+	for _, refusal := range []error{awsauth.ErrAWSSigV4OriginMismatch, awsauth.ErrAWSSigV4Redirect} {
 		for name, cause := range map[string]error{
 			"joined with an unrelated error": errors.Join(unrelated, fmt.Errorf("transport error: %w", refusal)),
 			"inside a typed wrapper":         fmt.Errorf("transport error: %w", &url.Error{Op: "Post", URL: "https://gw.example.com/sse/message?session=1", Err: refusal}),
@@ -856,7 +856,7 @@ func TestConnectGateFailure_KeepsOnlyTheSignerRefusal(t *testing.T) {
 	err := m.AddClient(context.Background(), config.ID)
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 	require.Error(t, err)
-	assert.ErrorIs(t, err, utils.ErrAWSSigV4OriginMismatch, "the create's error carries the signer's refusal")
+	assert.ErrorIs(t, err, awsauth.ErrAWSSigV4OriginMismatch, "the create's error carries the signer's refusal")
 }
 
 // TestVerifyClient_KeepsTheSignerRefusal: the check a client gets before it is saved keeps an
@@ -887,7 +887,7 @@ func TestVerifyClient_KeepsTheSignerRefusal(t *testing.T) {
 	_, err := m.VerifyClient(context.Background(), config)
 	require.Error(t, err)
 	assert.Less(t, time.Since(began), 10*time.Second, "the refusal fails the check at once, not at the endpoint timeout")
-	assert.ErrorIs(t, err, utils.ErrAWSSigV4OriginMismatch, "the check's error carries the signer's refusal")
+	assert.ErrorIs(t, err, awsauth.ErrAWSSigV4OriginMismatch, "the check's error carries the signer's refusal")
 	assert.True(t, strings.HasPrefix(err.Error(), "failed to verify MCP connection: "), "the text is the check's own: %v", err)
 }
 
@@ -926,7 +926,7 @@ func TestAWSSigV4ListenStreamRedirect_LogsNoURL(t *testing.T) {
 	require.NoError(t, m.AddClient(context.Background(), config.ID))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 
-	require.Eventually(t, func() bool { return strings.Contains(logs.String(), utils.ErrAWSSigV4Redirect.Error()) }, 5*time.Second, 50*time.Millisecond, "the listener logged the refusal: %s", logs.String())
+	require.Eventually(t, func() bool { return strings.Contains(logs.String(), awsauth.ErrAWSSigV4Redirect.Error()) }, 5*time.Second, 50*time.Millisecond, "the listener logged the refusal: %s", logs.String())
 	assert.NotContains(t, logs.String(), marker)
 	assert.NotContains(t, logs.String(), upstream.URL)
 }
@@ -937,7 +937,7 @@ func TestAWSSigV4ListenStreamRedirect_LogsNoURL(t *testing.T) {
 // before it is removed and the signer's text is kept; other fields are left as they are.
 func TestSignerSafeLogHandler_StripsEveryForm(t *testing.T) {
 	const marker = "log-form-marker-0123456789"
-	typed := &url.Error{Op: "Get", URL: "http://127.0.0.1:9/mcp?marker=" + marker, Err: utils.ErrAWSSigV4Redirect}
+	typed := &url.Error{Op: "Get", URL: "http://127.0.0.1:9/mcp?marker=" + marker, Err: awsauth.ErrAWSSigV4Redirect}
 	text := typed.Error()
 	var out syncBuffer
 	logger := slog.New(signerSafeLogHandler{slog.NewTextHandler(&out, nil)})
@@ -951,7 +951,7 @@ func TestSignerSafeLogHandler_StripsEveryForm(t *testing.T) {
 	got := out.String()
 	assert.NotContains(t, got, marker)
 	assert.NotContains(t, got, "127.0.0.1:9")
-	assert.Equal(t, 6, strings.Count(got, utils.ErrAWSSigV4Redirect.Error()), "the signer's text stays in every field: %s", got)
+	assert.Equal(t, 6, strings.Count(got, awsauth.ErrAWSSigV4Redirect.Error()), "the signer's text stays in every field: %s", got)
 	assert.Contains(t, got, "status=307")
 }
 
@@ -979,7 +979,7 @@ func TestAWSSigV4SSEStreamRedirect_LogsNoURL(t *testing.T) {
 	err := m.AddClient(context.Background(), config.ID)
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), utils.ErrAWSSigV4Redirect.Error())
+	assert.Contains(t, err.Error(), awsauth.ErrAWSSigV4Redirect.Error())
 	for _, text := range []string{err.Error(), logs.String(), recorder.all()} {
 		assert.NotContains(t, text, marker)
 	}
@@ -1147,10 +1147,10 @@ func TestAWSSigV4SignerFailures_NameNoURLOrCredentialText(t *testing.T) {
 		noKeys     bool
 		want       string
 	}{
-		{"redirect per-call", redirecting.URL + "/mcp", schemas.MCPConnectionTypeHTTP, false, false, utils.ErrAWSSigV4Redirect.Error()},
-		{"redirect persistent", redirecting.URL + "/mcp", schemas.MCPConnectionTypeHTTP, true, false, utils.ErrAWSSigV4Redirect.Error()},
-		{"advertised endpoint on another scheme", sse.URL + "/sse", schemas.MCPConnectionTypeSSE, true, false, utils.ErrAWSSigV4OriginMismatch.Error()},
-		{"credential endpoint answer", redirecting.URL + "/mcp", schemas.MCPConnectionTypeHTTP, true, true, utils.ErrAWSSigV4Credentials.Error()},
+		{"redirect per-call", redirecting.URL + "/mcp", schemas.MCPConnectionTypeHTTP, false, false, awsauth.ErrAWSSigV4Redirect.Error()},
+		{"redirect persistent", redirecting.URL + "/mcp", schemas.MCPConnectionTypeHTTP, true, false, awsauth.ErrAWSSigV4Redirect.Error()},
+		{"advertised endpoint on another scheme", sse.URL + "/sse", schemas.MCPConnectionTypeSSE, true, false, awsauth.ErrAWSSigV4OriginMismatch.Error()},
+		{"credential endpoint answer", redirecting.URL + "/mcp", schemas.MCPConnectionTypeHTTP, true, true, awsauth.ErrAWSSigV4Credentials.Error()},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1261,7 +1261,7 @@ func TestAWSSigV4CredentialFailure_RetriedOnlyWhenTransient(t *testing.T) {
 			reported = append(reported, state.LastFailure.Message)
 		}
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), utils.ErrAWSSigV4Credentials.Error()+" for region "+region)
+		assert.Contains(t, err.Error(), awsauth.ErrAWSSigV4Credentials.Error()+" for region "+region)
 		assert.Contains(t, logger.all(), "permanent error (not retrying)")
 		assert.NotContains(t, logger.all(), "retrying after", "a 403 from the credential endpoint is not retried")
 		for _, text := range reported {
@@ -1699,7 +1699,7 @@ func TestBuildTLSHTTPClient_SignsOnlyAWSSigV4Clients(t *testing.T) {
 
 	for _, authType := range []schemas.MCPAuthType{schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeClientCredentials} {
 		// A stray block on another auth type is ignored, never signed with.
-		plain, err := m.buildTLSHTTPClient(&schemas.MCPClientConfig{AuthType: authType, AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")}})
+		plain, err := m.buildTLSHTTPClient(&schemas.MCPClientConfig{AuthType: authType, AWSSigV4: &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")}})
 		require.NoError(t, err)
 		_, isPlain := plain.Transport.(*http.Transport)
 		assert.True(t, isPlain, "auth type %s must not sign", authType)
@@ -1730,7 +1730,7 @@ func TestCreateOpenAPIConnection_AWSSigV4SpecFetchUnsigned(t *testing.T) {
 	config := &schemas.MCPClientConfig{
 		ID: "api", Name: "api_gateway", ConnectionType: schemas.MCPConnectionTypeOpenAPI,
 		AuthType:      schemas.MCPAuthTypeAWSSigV4,
-		AWSSigV4:      &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-2"), Service: "execute-api"},
+		AWSSigV4:      &schemas.AWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-2"), Service: "execute-api"},
 		OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: "{}"},
 	}
 	conn, _, err := m.createOpenAPIConnection(context.Background(), config, nil)
@@ -2977,7 +2977,7 @@ func TestUpdateClient_OpenAPI_AWSSigV4EditRebuildsServer(t *testing.T) {
 		config := newOpenAPITestConfig("petstore", "listPets")
 		config.AuthType = schemas.MCPAuthTypeAWSSigV4
 		config.Headers = nil
-		config.AWSSigV4 = &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region), Service: "execute-api"}
+		config.AWSSigV4 = &schemas.AWSSigV4Config{Region: schemas.NewSecretVar(region), Service: "execute-api"}
 		return config
 	}
 	config := signed("us-east-1")

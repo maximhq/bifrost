@@ -18,6 +18,41 @@ export function scwNamespaceSuffix(runId) {
   return String(runId || "").replace(/[^A-Za-z0-9]/g, "");
 }
 
+// The keys H1 recorded in a newman CLI log. Without a terminal newman wraps
+// console output at a fixed width, mid-word, so join the wrapped lines first.
+export function expiredCacheKeys(log) {
+  const joined = log.replace(/\r?\n\s*│ /g, "");
+  return [...joined.matchAll(/SCW_EXPIRED_CACHE_KEY=(Scw[A-Za-z0-9]+:[A-Za-z0-9-]+)/g)].map((match) => match[1]);
+}
+
+// HTTP hit/miss checks alone pass with logical expiry but leaking Redis hashes.
+// Inspect only this run's namespaces after Newman, before any cleanup. The
+// injected redis-cli call keeps this check testable without another dependency.
+export function verifyRedisExpiry(runRedis, pattern, expiredKeys = []) {
+  const keys = runRedis("--scan", "--pattern", pattern).trim().split("\n").filter(Boolean);
+  let checked = 0;
+  for (const key of keys) {
+    // The absolute deadline (Redis 7.0+, Valkey) does not depend on how long
+    // each redis-cli call takes, unlike PTTL.
+    const deadline = runRedis("PEXPIRETIME", key).trim();
+    if (deadline === "-2") continue; // expired after SCAN
+    if (!/^\d+$/.test(deadline)) throw new Error(`${key} has no native expiry (PEXPIRETIME=${deadline})`);
+    const expiresAt = runRedis("HGET", key, "expires_at").trim();
+    if (!expiresAt && runRedis("EXISTS", key).trim() === "0") continue;
+    if (!/^-?\d+$/.test(expiresAt)) throw new Error(`${key} has invalid expires_at: ${expiresAt}`);
+    const difference = BigInt(deadline) - BigInt(expiresAt) * 1000n;
+    if (difference < -1000n || difference > 1000n) {
+      throw new Error(`${key} native deadline ${deadline}ms differs from expires_at ${expiresAt} by ${difference}ms`);
+    }
+    checked++;
+  }
+  if (!checked) throw new Error("no retained cache entries verified; check the Redis endpoint or rerun a narrower cache scope");
+  for (const key of expiredKeys) {
+    if (runRedis("EXISTS", key).trim() !== "0") throw new Error(`${key} remains after TTL without a matching cache lookup`);
+  }
+  return checked;
+}
+
 // The sandbox library. pm is the Postman sandbox object (or a fake in the unit tests).
 export function scwLib(pm) {
   var MAX_ATTEMPTS = 8;
