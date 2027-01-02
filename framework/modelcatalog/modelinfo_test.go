@@ -286,6 +286,33 @@ func TestApplyModelInfoClonesMutableEntryFields(t *testing.T) {
 	}
 }
 
+// A provider that reports only modalities, as Gemini's converter does for TTS and image models, keeps
+// them and still gets the catalog's other architecture fields.
+func TestApplyModelInfoFillsMissingArchitectureFields(t *testing.T) {
+	entry := &PricingEntry{Architecture: &schemas.Architecture{
+		Tokenizer:        new("gemini"),
+		InputModalities:  []string{"text", "image"},
+		OutputModalities: []string{"text"},
+	}}
+	reported := &schemas.Architecture{InputModalities: []string{"text"}, OutputModalities: []string{"audio"}}
+	model := &schemas.Model{ID: "gemini/gemini-2.5-flash-preview-tts", Architecture: reported}
+	ApplyModelInfo(model, entry)
+
+	got := model.Architecture
+	if !slices.Equal(got.InputModalities, []string{"text"}) || !slices.Equal(got.OutputModalities, []string{"audio"}) {
+		t.Errorf("modalities = %v -> %v, want the provider's text -> audio", got.InputModalities, got.OutputModalities)
+	}
+	if got.Tokenizer == nil || *got.Tokenizer != "gemini" {
+		t.Errorf("Tokenizer = %v, want the catalog's gemini", got.Tokenizer)
+	}
+	if got.Tokenizer == entry.Architecture.Tokenizer {
+		t.Error("Tokenizer pointer is shared with the entry, want a clone")
+	}
+	if reported.Tokenizer != nil {
+		t.Error("the provider's own Architecture was written")
+	}
+}
+
 func TestApplyModelInfoNilSafe(t *testing.T) {
 	ApplyModelInfo(nil, nil)
 	ApplyModelInfo(&schemas.Model{}, nil)

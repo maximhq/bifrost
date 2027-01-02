@@ -120,23 +120,8 @@ func ApplyModelInfo(model *schemas.Model, entry *PricingEntry) {
 	if entry.MaxOutputTokens != nil && model.MaxOutputTokens == nil {
 		model.MaxOutputTokens = new(*entry.MaxOutputTokens)
 	}
-	if entry.Architecture != nil && model.Architecture == nil {
-		arch := *entry.Architecture
-		// The scalar pointers need copying too, not just the slices: a struct
-		// copy carries them straight through, and the entry's Architecture is
-		// the very pointer the datasheet stores.
-		if entry.Architecture.Modality != nil {
-			arch.Modality = new(*entry.Architecture.Modality)
-		}
-		if entry.Architecture.Tokenizer != nil {
-			arch.Tokenizer = new(*entry.Architecture.Tokenizer)
-		}
-		if entry.Architecture.InstructType != nil {
-			arch.InstructType = new(*entry.Architecture.InstructType)
-		}
-		arch.InputModalities = slices.Clone(entry.Architecture.InputModalities)
-		arch.OutputModalities = slices.Clone(entry.Architecture.OutputModalities)
-		model.Architecture = &arch
+	if entry.Architecture != nil {
+		model.Architecture = withCatalogArchitecture(model.Architecture, entry.Architecture)
 	}
 
 	if model.Pricing != nil {
@@ -165,6 +150,32 @@ func ApplyModelInfo(model *schemas.Model, entry *PricingEntry) {
 		pricing.Request = new(formatCost(*entry.CostPerRequest))
 	}
 	model.Pricing = pricing
+}
+
+// withCatalogArchitecture returns the architecture a provider reported with every field it left empty
+// filled from the catalog's. It never writes through reported, which a caller may share, and clones what
+// it takes from the catalog: that is the very pointer the datasheet stores.
+func withCatalogArchitecture(reported, catalog *schemas.Architecture) *schemas.Architecture {
+	var arch schemas.Architecture
+	if reported != nil {
+		arch = *reported
+	}
+	if arch.Modality == nil && catalog.Modality != nil {
+		arch.Modality = new(*catalog.Modality)
+	}
+	if arch.Tokenizer == nil && catalog.Tokenizer != nil {
+		arch.Tokenizer = new(*catalog.Tokenizer)
+	}
+	if arch.InstructType == nil && catalog.InstructType != nil {
+		arch.InstructType = new(*catalog.InstructType)
+	}
+	if arch.InputModalities == nil {
+		arch.InputModalities = slices.Clone(catalog.InputModalities)
+	}
+	if arch.OutputModalities == nil {
+		arch.OutputModalities = slices.Clone(catalog.OutputModalities)
+	}
+	return &arch
 }
 
 // CalculateRequestCost returns the dollar cost of resp, resolving governance

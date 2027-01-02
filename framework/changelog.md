@@ -35,3 +35,4 @@
 - fix: openapimcp - every tool argument gets a name clients accept
 - chore: upgraded Go to 1.27.4 and core to v1.16.0
 - fix: Responses traces keep reasoning_text thinking from Anthropic, Gemini and Bedrock, with several blocks joined by newlines
+- fix: modelcatalog - a model whose provider reports only some `architecture` fields gets the missing ones, such as `tokenizer`, from the catalog (thanks [@Xytronix](https://github.com/Xytronix)!)
