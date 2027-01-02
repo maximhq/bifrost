@@ -300,7 +300,7 @@ func planRoutingRule(env *cel.Env, rule *tables.TableRoutingRule) routingRulePla
 	if strings.TrimSpace(rule.ID) == "" {
 		return skip("it has no id")
 	}
-	if !validModelRouterScopes[rule.Scope] {
+	if !ValidRoutingScope(rule.Scope) {
 		return skip(fmt.Sprintf("its scope %q is not one a request has, so it never matched", rule.Scope))
 	}
 	if rule.Scope != "global" && (rule.ScopeID == nil || strings.TrimSpace(*rule.ScopeID) == "") {
