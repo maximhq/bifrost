@@ -33,7 +33,7 @@ const tree: NavItem[] = [
 		],
 	}),
 	nav("Governance", "/workspace/governance", {
-		subItems: [nav("Virtual Keys", "/workspace/governance/virtual-keys"), nav("Teams", "/workspace/governance/teams")],
+		subItems: [nav("Virtual Keys", "/workspace/governance/virtual-keys"), nav("Teams", "/workspace/governance/entities/team")],
 	}),
 	nav("Settings", "/workspace/config", {
 		subItems: [
@@ -152,7 +152,7 @@ describe("findCurrentCommandId", () => {
 
 	it("prefers an exact match, including the tab param", () => {
 		expect(findCurrentCommandId(commands, "/workspace/config/caching", "?tab=semantic")).toBe("/workspace/config/caching?tab=semantic");
-		expect(findCurrentCommandId(commands, "/workspace/governance/teams", "")).toBe("/workspace/governance/teams");
+		expect(findCurrentCommandId(commands, "/workspace/governance/entities/team", "")).toBe("/workspace/governance/entities/team");
 	});
 
 	it("falls back to the deepest page containing the path", () => {
